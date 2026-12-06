@@ -42,7 +42,18 @@ void Application::pumpEvents() {
     const u32 windowId = SDL_GetWindowID(static_cast<SDL_Window*>(window_->nativeHandle()));
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (auto ev = platform::translate(e, windowId)) deliver(*ev);
+        // The debug UI gets first refusal on input.
+        const bool captured = renderer_ && renderer_->guiProcessEvent(e);
+        auto ev = platform::translate(e, windowId);
+        if (!ev) continue;
+        if (captured) {
+            // Releases still reach Input so that keys and buttons never stick.
+            const auto* k = ev->as<KeyEvent>();
+            const auto* m = ev->as<MouseButtonEvent>();
+            if ((k && !k->pressed) || (m && !m->pressed)) input_.process(*ev);
+            continue;
+        }
+        deliver(*ev);
     }
 }
 
@@ -67,6 +78,19 @@ int Application::run() {
     const auto fb = window_->framebufferSize();
     log::info("Window '{}' created: {}x{} pixels (scale {:.2f})", config_.window.title, fb.x, fb.y,
               window_->displayScale());
+
+    if (config_.enableRenderer) {
+        RendererConfig rc = config_.renderer;
+        if (rc.device.applicationName == DeviceConfig{}.applicationName) rc.device.applicationName = config_.window.title;
+        auto renderer = Renderer::create(rc, *window_);
+        if (!renderer) {
+            log::fatal("Renderer initialization failed: {}", renderer.error().message);
+            window_.reset();
+            platform::shutdown();
+            return 1;
+        }
+        renderer_ = std::move(*renderer);
+    }
 
     bool initialized = onInit();
     if (!initialized) {
@@ -114,7 +138,19 @@ int Application::run() {
 
         onUpdate(time_.delta);
         onLateUpdate(time_.delta);
-        onRender();
+
+        if (renderer_) {
+            if (renderer_->guiEnabled()) {
+                renderer_->guiBeginFrame();
+                onGui();
+                renderer_->guiEndFrame();
+            }
+            if (renderer_->beginFrame()) {
+                FrameContext frame = renderer_->frameContext();
+                onRender(frame);
+                renderer_->endFrame();
+            }
+        }
 
         ++time_.frameIndex;
         if (config_.maxFrames != 0 && time_.frameIndex >= config_.maxFrames) {
@@ -123,8 +159,18 @@ int Application::run() {
         }
     }
 
+    // Let onShutdown destroy GPU resources without worrying about frames in flight.
+    if (renderer_) renderer_->device().waitIdle();
     onShutdown();
 
+    if (renderer_ && config_.failOnValidationErrors) {
+        const u32 errors = renderer_->device().validationErrorCount();
+        if (errors > 0) {
+            log::error("{} Vulkan validation error(s) were reported", errors);
+            exitCode_ = 3;
+        }
+    }
+    renderer_.reset();
     input_.attach(nullptr);
     window_.reset();
     platform::shutdown();

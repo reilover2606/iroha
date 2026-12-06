@@ -10,11 +10,14 @@ engine/
   include/iroha/        public headers (the engine API)
     core/               types, logging, asserts, Expected, time, paths
     platform/           window, events, input (SDL3 is kept private)
+    render/             Vulkan device, resources, bindless heap, deletion queue,
+                        swapchain, pipelines, render graph, renderer
     app/                Application base class and main loop
-  src/                  implementation; SDL headers appear only here
+  src/                  implementation; SDL, vk-bootstrap and ImGui backends appear only here
 shaders/                engine Slang shaders (iroha/ = library modules, passes/ = entry points)
-tools/shaderc/          iroha_shaderc, the build-time Slang -> SPIR-V compiler
-apps/sandbox/           demo and test-bed application
+tools/shaderc/          iroha_shaderc, the build-time Slang -> SPIR-V compiler, and
+                        iroha_slang_compiler, the library it shares with hot reload
+apps/sandbox/           demo and test-bed application (shaders/ holds its own Slang)
 docs/                   these documents
 ```
 
@@ -56,7 +59,7 @@ These were agreed before any code was written. They are listed here so later wor
 
 ```
  app/        Application: main loop, hooks             <- user code derives from this
- renderer/   (M1+) device, frame graph, passes, scene rendering
+ render/     device, resources, bindless, render graph, renderer (M1); scene passes (M2+)
  scene/      (M3)  ECS, transforms, lights, cameras
  assets/     (M2)  glTF, textures, materials
  platform/   window, events, input (SDL3)
@@ -65,7 +68,52 @@ These were agreed before any code was written. They are listed here so later wor
 
 Each layer may depend only on the layers below it.
 
+## Rendering core (M1)
+
+```
+            Application::run
+                  |
+   onUpdate ... onGui -> Renderer::beginFrame -> onRender(FrameContext) -> Renderer::endFrame
+                              |                         |                        |
+              wait slot timeline value        app adds passes to     execute graph -> submit
+              collect deletion queue          the RenderGraph        (signal timeline) -> present
+              poll shader hot reload
+              acquire swapchain image
+```
+
+- **Frames in flight.** Two frame slots, each with a command pool, a command buffer and an
+  acquire semaphore. One timeline semaphore on the device counts frames: frame *n*
+  signals value *n*. `beginFrame` waits for the value the slot signalled last time, so
+  the CPU is at most one frame ahead. Render-finished semaphores are per swapchain image,
+  because presentation may hold them after the frame's fence-equivalent has passed.
+- **Deletion queue.** Every destroy call (buffers, images, samplers, pipelines, old
+  swapchains, bindless slots) is pushed with the current frame value and run once the
+  timeline has reached it. Nothing is freed while a frame might use it.
+- **Bindless.** One descriptor set with update-after-bind runtime arrays (sampled images,
+  storage images, samplers) and one pipeline layout with 128 bytes of push constants are
+  shared by every pipeline. Buffers are reached through buffer device addresses. The set
+  is bound once per pass for both bind points.
+- **Render graph.** Passes are recorded in declaration order. Each resource carries its
+  last layout, write stages and access, and the stages that have already read it since
+  that write. Before each pass, one `vkCmdPipelineBarrier2` carries only the image and
+  buffer barriers that pass needs. A read in a stage already synchronized with the last
+  write emits nothing, a read in a new stage waits on that write, and a write waits on
+  the last write and every read since. Transient images come from a pool that keeps their sync state across
+  frames, and are discarded to `UNDEFINED` at first use each frame. Imported images keep
+  their state by `Image::id`.
+- **Swapchain.** UNORM format (sRGB is encoded in shaders, so storage writes and blits to
+  the backbuffer stay possible), `COLOR_ATTACHMENT | TRANSFER_DST` usage, at least three
+  images. Recreated when the framebuffer size changes or present reports out of date.
+- **Shaders at runtime.** `PipelineManager` loads build-time SPIR-V. With hot reload on,
+  it links the same `iroha_slang_compiler` library as `iroha_shaderc`, so runtime and build
+  output use the same options, except that runtime compiles add debug info for
+  RenderDoc. Because of that, the first reload rebuilds every pipeline whose module it
+  recompiles.
+- **Debug UI.** Dear ImGui's SDL3 and Vulkan backends (dynamic rendering, volk), drawn
+  as the last graph pass on the backbuffer.
+
 ## Threading
 
-M0 runs on a single thread. Logging and the assert handler are thread-safe. Other APIs
-must be called from the main thread unless their documentation says otherwise.
+Rendering is single-threaded: record, submit and present happen on the main thread.
+Logging, the assert handler, `DeletionQueue::push` and `Device::defer` are thread-safe.
+Other APIs must be called from the main thread unless their documentation says otherwise.

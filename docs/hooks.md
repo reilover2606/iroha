@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone; anything marked *(planned)* does not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#20-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -16,8 +16,15 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [9. Assertion hook](#9-assertion-hook)
 - [10. Errors (`Expected<T>`)](#10-errors-expectedt)
 - [11. Paths and files](#11-paths-and-files)
-- [12. Build hooks (CMake)](#12-build-hooks-cmake)
-- [13. Planned hooks](#13-planned-hooks)
+- [12. Rendering: Renderer and FrameContext](#12-rendering-renderer-and-framecontext)
+- [13. Render graph](#13-render-graph)
+- [14. Pipelines and shader hot reload](#14-pipelines-and-shader-hot-reload)
+- [15. GPU resources (Device)](#15-gpu-resources-device)
+- [16. Bindless resources](#16-bindless-resources)
+- [17. Deferred deletion and the frame timeline](#17-deferred-deletion-and-the-frame-timeline)
+- [18. Debug UI (Dear ImGui)](#18-debug-ui-dear-imgui)
+- [19. Build hooks (CMake)](#19-build-hooks-cmake)
+- [20. Planned hooks](#20-planned-hooks)
 
 ---
 
@@ -30,12 +37,13 @@ empty default.
 | Hook | When | Notes |
 |---|---|---|
 | `bool onInit()` | once, after the window exists | Return `false` to abort; `run()` then returns 1. `onShutdown` still runs. |
-| `void onShutdown()` | once, after the loop ends | Runs while the window still exists. |
+| `void onShutdown()` | once, after the loop ends | Runs while the window and renderer still exist, after the GPU is idle: destroy GPU resources here. |
 | `void onEvent(Event&)` | for every platform event | Runs before EventBus listeners. Set `event.handled = true` to stop delivery. |
 | `void onFixedUpdate(f64 dt)` | 0..N times per frame | `dt` is always `config.fixedTimestep`. Put deterministic simulation here. |
 | `void onUpdate(f64 dt)` | once per frame | `dt` is the scaled frame delta. Gameplay, camera controls. |
 | `void onLateUpdate(f64 dt)` | once per frame, after `onUpdate` | Work that depends on everything having moved (camera follow). |
-| `void onRender()` | once per frame, last | M0 has no renderer yet. From M1 this hook receives the frame's render context. |
+| `void onGui()` | once per frame, after `onLateUpdate` | Build Dear ImGui windows (`#include <imgui.h>`). Only called when the debug UI is enabled. See [Debug UI](#18-debug-ui-dear-imgui). |
+| `void onRender(FrameContext& frame)` | once per frame, last | Add passes to `frame.graph`. Skipped on frames without a swapchain image (minimized, mid-resize). See [Rendering](#12-rendering-renderer-and-framecontext). |
 
 Methods you call on the application:
 
@@ -45,6 +53,7 @@ Methods you call on the application:
 | `void requestQuit(int exitCode = 0)` | Stop after the current frame. |
 | `bool isQuitRequested() const` | |
 | `Window& window()` | The main window (valid from `onInit` to `onShutdown`). |
+| `Renderer* renderer()` | The renderer, or `nullptr` when `enableRenderer` is false. Valid from `onInit` to `onShutdown`. |
 | `Input& input()` | Polled keyboard and mouse state. |
 | `EventBus& events()` | Subscribe callbacks to events. |
 | `const FrameTime& time() const` | Timing for the current frame. |
@@ -77,6 +86,9 @@ Each iteration of the main loop runs these steps in this order:
 
 1. `Input::beginFrame()` clears the per-frame edge flags and deltas.
 2. Every pending OS event is translated and delivered, one at a time, in this order:
+   0. The debug UI sees it first. If ImGui wants the mouse (for mouse events) or the
+      keyboard (for key and text events), delivery stops here, except that key and
+      button *releases* still reach `Input` so nothing stays stuck down.
    1. `Input` updates its state (always, even if the event ends up handled)
    2. `Application::onEvent`
    3. EventBus listeners, in subscription order, until one marks the event handled
@@ -88,10 +100,17 @@ Each iteration of the main loop runs these steps in this order:
    at most `maxFixedStepsPerFrame` times. Beyond that, excess time is dropped.
 6. `onUpdate(delta)`
 7. `onLateUpdate(delta)`
-8. `onRender()`
-9. `frameIndex` increments. If `maxFrames` is reached, the app quits.
+8. `onGui()`, between `ImGui::NewFrame()` and `ImGui::Render()` (debug UI enabled only).
+9. `Renderer::beginFrame()`: wait for this frame slot's previous GPU work, run the
+   deletion queue, poll shader hot reload, acquire a swapchain image. If no image is
+   available (minimized, out of date), steps 10 and 11 are skipped.
+10. `onRender(frame)`: the app adds render-graph passes.
+11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, add the debug UI
+    pass, execute the graph, submit, present.
+12. `frameIndex` increments. If `maxFrames` is reached, the app quits.
 
-When a debug UI is added (M1), it gets first refusal on events, ahead of `onEvent`.
+At shutdown: `Device::waitIdle()`, then `onShutdown()`, then the renderer and the
+window are destroyed.
 
 ## 3. ApplicationConfig
 
@@ -103,6 +122,22 @@ When a debug UI is added (M1), it gets first refusal on events, ahead of `onEven
 | `maxFrameDelta` | `0.25` | Frame-delta clamp, in seconds. |
 | `maxFrames` | `0` | Quit after this many frames; 0 runs forever. Used for CI smoke tests. |
 | `pauseWhenMinimized` | `true` | Skip update and render while minimized. |
+| `enableRenderer` | `true` | Create the Vulkan renderer. Without it, `onGui` and `onRender` never run. |
+| `renderer` | see below | `RendererConfig`. |
+| `failOnValidationErrors` | `false` | `run()` returns 3 if the Vulkan validation layer reported an error (CI). |
+
+`RendererConfig` (`iroha/render/renderer.hpp`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `device.validation` | on in debug builds | Enable `VK_LAYER_KHRONOS_validation` if installed (a warning is logged if not). |
+| `device.preferDiscreteGpu` | `true` | Rank discrete GPUs above integrated ones. |
+| `device.applicationName` | window title | Reported to the driver. |
+| `device.bindless` | `{16384, 4096, 256}` | Sampled images, storage images, samplers. Clamped to device limits. |
+| `presentMode` | `Fifo` | `Fifo` (vsync), `Mailbox`, `Immediate`. Falls back to `Fifo` if unsupported. |
+| `enableGui` | `true` | Dear ImGui debug UI. |
+| `shaderHotReload` | on in debug builds | Watch shader sources and rebuild pipelines on change. |
+| `shaderSourceDirs` | empty | Your `.slang` folders to watch (the engine's folder is added automatically in development builds). |
 
 ## 4. Events
 
@@ -282,7 +317,316 @@ iroha::Expected<Mesh> load(std::string_view path) {
 environment variable, then `<exe>/shaders`, then the build tree's shader folder
 (development builds only).
 
-## 12. Build hooks (CMake)
+## 12. Rendering: Renderer and FrameContext
+
+`iroha/render/renderer.hpp`. The `Renderer` owns the `Device`, swapchain, frames in
+flight (`Renderer::kFramesInFlight` = 2), `PipelineManager`, `RenderGraph` and debug UI.
+Application drives it; you reach it through `renderer()` and the `FrameContext`.
+
+`FrameContext`, passed to `onRender`:
+
+| Field | Meaning |
+|---|---|
+| `renderer` | The `Renderer`. |
+| `graph` | This frame's `RenderGraph`. Add passes to it. |
+| `backbuffer` | The swapchain image as a `GraphImage`. Whatever you write to it is presented. |
+| `backbufferFormat` | `VK_FORMAT_B8G8R8A8_UNORM` (or `R8G8B8A8_UNORM`). **Not sRGB:** encode sRGB in your final pass (`linearToSrgb` in `iroha/common.slang`). |
+| `extent` | Backbuffer size in pixels (`glm::uvec2`). |
+| `frameIndex` | Frames rendered before this one. |
+| `frameSlot` | `0 .. kFramesInFlight-1`. Index per-frame CPU data (e.g. ring-buffered uniforms) with it. |
+
+`Renderer` methods for applications:
+
+| Method | Meaning |
+|---|---|
+| `device()` | The `Device` ([GPU resources](#15-gpu-resources-device)). |
+| `pipelines()` | The `PipelineManager` ([pipelines](#14-pipelines-and-shader-hot-reload)). |
+| `swapchain()` | `extent()`, `format()`, `imageCount()`. |
+| `setPresentMode(PresentMode)` / `presentMode()` | Takes effect at the next frame (the swapchain is recreated). |
+| `sampler(DefaultSampler)` | The four default samplers (see [Bindless](#16-bindless-resources)). |
+| `addBlitPass(graph, name, source, target)` | Copy and rescale a sampled 2D image into a color target, typically the backbuffer. |
+| `stats()` | `RendererStats`: CPU record time, passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
+
+Window resizes are handled for you: the swapchain is recreated whenever the framebuffer
+size changes, or the presentation engine reports it out of date. Size your render
+targets from `frame.extent` each frame and transient images follow automatically.
+
+## 13. Render graph
+
+`iroha/render/render_graph.hpp`. Each frame you declare passes and what they touch; the
+graph inserts synchronization2 barriers and layout transitions, allocates transient
+images, and begins and ends dynamic rendering.
+
+```cpp
+void onRender(iroha::FrameContext& f) override {
+    using namespace iroha;
+    RenderGraph& g = f.graph;
+    GraphImage hdr = g.createImage("hdr", {.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                           .width = f.extent.x, .height = f.extent.y});
+    GraphImage ldr = g.createImage("ldr", {.format = VK_FORMAT_R8G8B8A8_UNORM,
+                                           .width = f.extent.x, .height = f.extent.y});
+
+    g.addGraphicsPass("scene",
+        [&](PassBuilder& b) { b.color(hdr, LoadOp::Clear, {0, 0, 0, 1}); },
+        [=, this](PassContext& ctx) {
+            ctx.bindPipeline(scenePso_);
+            ctx.pushConstants(sceneParams);
+            ctx.drawFullscreen();
+        });
+
+    g.addComputePass("tonemap",
+        [&](PassBuilder& b) {
+            b.sampled(hdr, ShaderStages::Compute);
+            b.storageWrite(ldr, ShaderStages::Compute);
+        },
+        [=, this](PassContext& ctx) {
+            ctx.bindPipeline(tonemapPso_);
+            ctx.pushConstants(TonemapParams{ctx.sampledIndex(hdr), ctx.storageIndex(ldr)});
+            ctx.dispatchFor(f.extent.x, f.extent.y);   // 8x8 groups by default
+        });
+
+    f.renderer.addBlitPass(g, "present", ldr, f.backbuffer);
+}
+```
+
+**Resources**
+
+| Call | Meaning |
+|---|---|
+| `createImage(name, GraphImageDesc)` | Transient image for this frame. Usage flags are inferred from the passes. Pooled across frames (matched by description and usage, freed after 3 unused frames). Contents are undefined at first use each frame. |
+| `importImage(name, image, layoutIfUnknown, finalLayout)` | A persistent `Image` whose layout changes (history buffers, shadow maps). Its state is tracked across frames by `Image::id`. |
+| `importBuffer(name, buffer)` | A persistent `Buffer`, so the graph can place buffer barriers. |
+| `desc(image)`, `isWritten(image)` | Queries while building. |
+
+Static textures that stay in `SHADER_READ_ONLY_OPTIMAL` (everything uploaded with
+`Device::uploadImage`) never need importing: read them through their bindless index.
+
+**PassBuilder: declaring usage**
+
+| Call | Use |
+|---|---|
+| `color(img, LoadOp, clear)` | Color attachment, in the pipeline's `colorFormats` order. |
+| `depth(img, LoadOp, clearDepth = 0, write = true)` | Depth attachment. Reverse-Z: clear to 0 (far). |
+| `sampled(img, stages)` | Read through the bindless sampled-image array. |
+| `storageRead / storageWrite / storageReadWrite(img, stages)` | Bindless storage-image access (mip 0). |
+| `transferSrc / transferDst(img)` | Copies and blits in your own commands. |
+| `buffer(buf, BufferAccess, stages)` | `StorageRead/Write/ReadWrite`, `Uniform`, `Vertex`, `Index`, `Indirect`, `TransferSrc/Dst`. |
+
+`LoadOp` is `Load`, `Clear` or `DontCare`. Declare each resource once per pass;
+combine read and write with the `*ReadWrite` variants.
+
+**PassContext: recording**
+
+| Call | Meaning |
+|---|---|
+| `cmd()` | The `VkCommandBuffer`; record anything with it. |
+| `bindPipeline(handle)` | The bindless set is already bound for graphics and compute. |
+| `pushConstants(T)` / `pushConstantsRaw(ptr, size)` | Up to 128 bytes, every stage, offset 0. |
+| `drawFullscreen()` | `vkCmdDraw(3, 1, 0, 0)`. |
+| `dispatch(x, y, z)` / `dispatchFor(w, h, d, gx = 8, gy = 8, gz = 1)` | Compute dispatch; `dispatchFor` rounds up. |
+| `image(img)`, `buffer(buf)` | The underlying `Image` / `Buffer`. |
+| `sampledIndex(img)`, `storageIndex(img)` | Bindless indices to pass to shaders. |
+| `renderExtent()` | Attachment size (viewport and scissor are already set to it). |
+| `device()`, `pipelines()` | |
+
+Rules:
+
+- Passes run in the order added. Nothing is culled or reordered.
+- Execute callbacks run after `onRender` returns (during `endFrame`). **Capture by value**
+  everything they use; `[&]` is fine in setup callbacks only.
+- A pass that adds its own barriers (e.g. for host readback) records them with
+  `vkCmdPipelineBarrier2` inside the callback.
+- Each pass gets a debug label (visible in RenderDoc and Nsight).
+
+## 14. Pipelines and shader hot reload
+
+`iroha/render/pipeline.hpp`. Every pipeline uses the single bindless pipeline layout, so
+a description only names shaders and fixed-function state.
+
+```cpp
+auto& pm = renderer()->pipelines();
+iroha::Expected<iroha::PipelineHandle> scene = pm.createGraphics({
+    .vertex = {"passes/fullscreen", "vsMain"},
+    .fragment = {"game/scene", "psScene"},
+    .colorFormats = {VK_FORMAT_R16G16B16A16_SFLOAT},
+    .depthFormat = VK_FORMAT_D32_SFLOAT,
+    .cullMode = VK_CULL_MODE_BACK_BIT,
+    .depthTest = true,
+    .depthWrite = true,
+    .blend = {iroha::BlendState::opaque()},
+    .debugName = "scene",
+});
+auto cull = pm.createCompute({.compute = {"game/cull", "csCull"}, .debugName = "cull"});
+pm.destroy(*scene);   // deferred until in-flight frames finish
+```
+
+| `GraphicsPipelineDesc` field | Default |
+|---|---|
+| `vertex`, `fragment` | `ShaderRef{module, entry}`. `fragment` may be empty (depth-only). |
+| `colorFormats`, `depthFormat` | none / `UNDEFINED` (dynamic rendering formats) |
+| `topology`, `polygonMode` | triangle list, fill |
+| `cullMode`, `frontFace` | none, counter-clockwise |
+| `depthTest`, `depthWrite`, `depthCompare`, `depthClamp` | off, off, `GREATER_OR_EQUAL` (reverse-Z), off |
+| `blend` | one `BlendState` per attachment; presets `opaque()`, `alphaBlend()`, `premultipliedAlpha()`, `additive()` |
+
+A **module** is a path relative to the shader folder, without extension:
+`"game/scene"` loads `paths::shaderDir()/game/scene.spv`, produced by
+`iroha_add_shaders` from `<BASE_DIR>/game/scene.slang`.
+
+**Hot reload hooks**
+
+| Call | Meaning |
+|---|---|
+| `PipelineManager::hotReloadSupported()` | `true` if built with `IROHA_SHADER_HOT_RELOAD` (default ON). |
+| `setHotReload(enabled, sourceDirs)` | Usually configured through `RendererConfig`. |
+| `hotReloadEnabled()` | |
+| `addReloadListener(fn)` → id / `removeReloadListener(id)` | `fn(const ShaderReloadEvent&)` runs on the main thread after every reload attempt, inside `beginFrame`. |
+| `reloadAll()` | Recompile every loaded module now (the sandbox binds it to F5). |
+| `stats()` | Pipelines, modules, reloads, failed reloads. |
+
+`ShaderReloadEvent` has `modules` (recompiled), `pipelinesRebuilt`, `success` and
+`diagnostics` (the compiler output on failure).
+
+Behaviour: every 0.25 s the manager checks the modification times of each loaded
+module's source and every file it imports. On a change it recompiles the modules
+(Slang, in-process), rebuilds only the pipelines whose SPIR-V changed, and sends the old
+`VkPipeline`s to the deletion queue. `PipelineHandle`s stay valid. If compilation fails,
+the error is logged, the old pipelines keep running, and the next save retries.
+
+## 15. GPU resources (Device)
+
+`iroha/render/device.hpp`, `iroha/render/resources.hpp`. Resources are plain value types.
+
+```cpp
+iroha::Device& dev = renderer()->device();
+
+// A device-local storage buffer, filled once:
+auto vb = dev.createBuffer({.size = bytes, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                            .debugName = "vertices"});
+dev.uploadBuffer(*vb, data, bytes);
+params.vertices = vb->address;          // buffer device address, read in Slang via a pointer
+
+// A persistently mapped buffer for per-frame data:
+auto ubo = dev.createBuffer({.size = 2 * sizeof(Frame), .memory = iroha::MemoryUsage::CpuToGpu});
+std::memcpy(static_cast<char*>(ubo->mapped) + frame.frameSlot * sizeof(Frame), &f, sizeof f);
+
+// A texture with a full mip chain:
+auto tex = dev.createImage({.format = VK_FORMAT_R8G8B8A8_SRGB, .width = w, .height = h,
+                            .mipLevels = 0 /* full chain */, .debugName = "albedo"});
+dev.uploadImage(*tex, pixels, w * h * 4, /*generateMips*/ true);
+params.albedo = tex->sampledIndex;      // bindless index
+
+dev.destroyImage(*tex);                 // deferred; also frees its bindless slot
+```
+
+| Method | Notes |
+|---|---|
+| `createBuffer(BufferDesc)` | `TRANSFER_DST` and `SHADER_DEVICE_ADDRESS` usage are always added. `MemoryUsage::GpuOnly`, `CpuToGpu` (mapped), `GpuToCpu` (mapped, cached; call `vmaInvalidateAllocation` before reading). |
+| `destroyBuffer(Buffer&)` | Deferred until every recorded frame has finished; resets the handle. |
+| `createImage(ImageDesc)` | Creates the image and a view of all mips and layers. `SAMPLED` usage registers a bindless sampled slot (`sampledIndex`); `STORAGE` registers a storage slot (`storageIndex`, view of mip 0). `mipLevels = 0` means a full chain. `ImageDimension::Tex2D`, `Tex3D`, `Cube` (6 layers). |
+| `destroyImage(Image&)` | Deferred, and releases the bindless slots. |
+| `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). |
+| `uploadBuffer(dst, data, size, offset)` | Blocking staging copy. Load time only. |
+| `uploadImage(dst, data, size, generateMips)` | Blocking. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
+| `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit, wait. |
+| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`. |
+| `setDebugName`, `beginLabel`, `endLabel` | Debug-utils names and command labels (no-ops without the extension). |
+| `validationErrorCount()` | Validation errors seen so far. |
+| `instance()`, `physicalDevice()`, `handle()`, `graphicsQueue()`, `allocator()` | Raw handles for code that goes below the engine. Vulkan functions come from volk (`#include <volk.h>`, already done by the engine headers). |
+
+`IROHA_VK_CHECK(expr)` asserts on a non-success `VkResult`; `IROHA_VK_TRY(expr, "what")`
+returns an `Expected` error from the calling function (`iroha/render/vulkan.hpp`).
+
+Device requirements: Vulkan 1.3 with dynamic rendering, synchronization2, descriptor
+indexing (update-after-bind, partially bound, runtime arrays, non-uniform indexing),
+buffer device address, timeline semaphores, scalar block layout, draw indirect count,
+multi-draw indirect, shader draw parameters, sampler anisotropy and storage image
+read/write without format. `Device::create` fails with `ErrorCode::Unsupported` otherwise.
+
+Threading: create and destroy resources on the main thread. `Device::defer` and
+`DeletionQueue::push` are thread-safe.
+
+## 16. Bindless resources
+
+Every pipeline sees one descriptor set (set 0) with three runtime arrays:
+
+| Binding | Slang (`import iroha.bindless;`) | C++ index |
+|---|---|---|
+| 0, sampled images | `gTextures2D[]`, `gTextures2DArray[]`, `gTexturesCube[]`, `gTextures3D[]` | `Image::sampledIndex` |
+| 1, storage images | `gStorage2D[]`, `gStorage2DArray[]`, `gStorage3D[]` (`float4`) | `Image::storageIndex` |
+| 2, samplers | `gSamplers[]` | `Sampler::index` |
+
+Buffers are not in the set: pass their 64-bit `Buffer::address` and dereference it in
+Slang. Per-draw data goes through push constants (128 bytes, all stages).
+
+Default samplers, registered first: `DefaultSampler::LinearRepeat` (0), `LinearClamp` (1),
+`NearestRepeat` (2), `NearestClamp` (3), matching `SAMPLER_*` in the Slang module.
+`renderer()->sampler(DefaultSampler::LinearClamp)` returns the C++ object.
+
+Slang helpers: `sampleTexture2D(tex, sampler, uv)`, `sampleTexture2DLevel(...)`,
+`loadTexture2D(tex, pixel, mip)`, `textureSize2D(tex)`, `storeImage2D(img, pixel, v)`,
+`loadImage2D(img, pixel)`, `imageSize2D(img)`. All wrap the index in
+`NonUniformResourceIndex`. `INVALID_INDEX` is `0xFFFFFFFF`.
+
+```slang
+import iroha.bindless;
+struct Params { uint albedo; uint sampler; };
+[[vk::push_constant]] ConstantBuffer<Params> gPush;
+float4 psMain(float2 uv : TEXCOORD0) : SV_Target0 {
+    return sampleTexture2D(gPush.albedo, gPush.sampler, uv);
+}
+```
+
+Low level, `device().bindless()` (`BindlessHeap`): `addSampledImage(view, layout)`,
+`addStorageImage(view)`, `addSampler(sampler)`, `updateSampledImage(index, view)` (swap a
+streamed texture in place), `release*(index)` (only once the GPU can no longer use it),
+`capacity()`, `used()`, `pipelineLayout()`, `setLayout()`, `set()`, `bind(cmd, bindPoint)`.
+
+## 17. Deferred deletion and the frame timeline
+
+A timeline semaphore counts frames. `Device::currentFrameValue()` is the value the frame
+being recorded will signal on the GPU; `completedFrameValue()` is how far the GPU got.
+
+```cpp
+// Destroy something only once no in-flight frame can still use it:
+dev.defer([d = dev.handle(), view] { vkDestroyImageView(d, view, nullptr); });
+
+// Or retire it at an explicit timeline value:
+dev.deletionQueue().push(dev.currentFrameValue(), [=] { /* ... */ });
+```
+
+| Call | Meaning |
+|---|---|
+| `Device::defer(fn)` | Run `fn` after every frame recorded so far has completed on the GPU. |
+| `DeletionQueue::push(value, fn)` | Run `fn` once the timeline reaches `value`. Thread-safe. |
+| `DeletionQueue::pending()` | Entries waiting. |
+| `Device::waitFrameValue(v)`, `completedFrameValue()`, `currentFrameValue()` | Timeline queries. |
+
+The renderer collects finished entries at the start of every frame, and flushes all of
+them at shutdown. All `destroy*` functions, pipeline destruction and hot reload use
+this queue, so destroying anything mid-frame (for example from `onGui`) is always safe.
+
+## 18. Debug UI (Dear ImGui)
+
+With `RendererConfig::enableGui` (the default), override `onGui()` and use the ImGui API
+directly. The engine starts and ends the ImGui frame, routes events, and draws the UI on
+top of the backbuffer after your passes.
+
+```cpp
+#include <imgui.h>
+void onGui() override {
+    ImGui::Begin("Lighting");
+    ImGui::SliderFloat("exposure", &exposure_, 0.1f, 8.f);
+    ImGui::End();
+}
+```
+
+- While ImGui wants the mouse or keyboard, those events skip `onEvent`, listeners
+  and `Input` (see [frame order](#2-frame-order-contract)).
+- Window layout is saved to `iroha_imgui.ini` in the working directory.
+- The UI is drawn on the non-sRGB backbuffer, so ImGui's colors appear as authored.
+
+## 19. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -291,19 +635,25 @@ These are available to any project that adds iroha with `add_subdirectory`.
 | `iroha::iroha` | Link this to use the engine. |
 | `iroha_add_shaders(<name> SOURCES ... [BASE_DIR] [INCLUDE_DIRS] [OUTPUT_DIR] [DEFINES])` | Compile Slang modules to SPIR-V at build time. See [shaders.md](shaders.md). |
 | `iroha_set_target_options(<target>)` | Apply iroha's warning flags and platform defines. |
-| `iroha_copy_slang_runtime(<target>)` | On Windows, copy the Slang DLLs next to an executable (needed once runtime shader compilation is used). |
+| `iroha_copy_slang_runtime(<target>)` | On Windows, copy the Slang DLLs next to an executable. Required for executables linking iroha with `IROHA_SHADER_HOT_RELOAD` on. |
 | `iroha::slang` | Imported Slang library target. |
 
 Cache options: `IROHA_BUILD_SANDBOX`, `IROHA_WARNINGS_AS_ERRORS`, `IROHA_SHADER_DEBUG_INFO`,
-`IROHA_SLANG_ROOT`, `IROHA_SLANG_VERSION`, `IROHA_SLANG_DOWNLOAD`, `IROHA_SHADER_OUTPUT_DIR`.
+`IROHA_SHADER_HOT_RELOAD` (link Slang into the engine; default ON), `IROHA_SLANG_ROOT`,
+`IROHA_SLANG_VERSION`, `IROHA_SLANG_DOWNLOAD`, `IROHA_SHADER_OUTPUT_DIR`.
 
-## 13. Planned hooks
+To hot-reload your own shaders, add their source folder to
+`RendererConfig::shaderSourceDirs`. The sandbox passes its folder through a compile
+definition:
+
+```cmake
+target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+```
+
+## 20. Planned hooks
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M1:** `onRender(FrameContext&)` (command buffer, frame index, swapchain image);
-  `onGui()` for Dear ImGui; `Renderer` access; `DeletionQueue::push`;
-  bindless resource handles; shader hot-reload callback; `onResize`.
 - **M2:** `assets::loadGltf`; mesh and texture handles; indirect draw submission.
 - **M3:** Scene and ECS API (`Scene::createEntity`, components); light add, remove and edit;
   camera add, remove and switch.

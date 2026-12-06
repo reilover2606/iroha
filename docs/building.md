@@ -118,6 +118,16 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | Flag | Meaning |
 |---|---|
 | `--frames N` | Quit after N frames. |
+| `--strict` | Exit with code 3 if the Vulkan validation layer reported any error. |
+| `--capture F` | Read back the tonemapped image of frame 30 (or the last frame) and write it to `F` as a PPM. |
+| `--no-gui` | Disable the Dear ImGui debug UI. |
+
+Sandbox keys: **Esc** quit, **F11** fullscreen, **P** pause simulation, **F5** recompile
+all shaders. Edit any `.slang` file under `shaders/` or `apps/sandbox/shaders/` while it
+runs and the affected pipelines are rebuilt within a quarter of a second.
+
+Exit codes: 0 success, 1 initialization failure (no Vulkan 1.3 GPU, missing shaders),
+3 validation errors under `--strict`.
 
 Environment variables:
 
@@ -128,13 +138,19 @@ Environment variables:
 
 ### Headless smoke test (Linux)
 
-With Mesa's software Vulkan driver (`apt install mesa-vulkan-drivers`):
+With Mesa's software Vulkan driver (lavapipe) and the validation layers
+(`apt install mesa-vulkan-drivers vulkan-validationlayers`):
 
 ```bash
-SDL_VIDEO_DRIVER=offscreen ./build/Debug/bin/Debug/iroha_sandbox --frames 120
+SDL_VIDEO_DRIVER=offscreen ./build/Debug/bin/Debug/iroha_sandbox --frames 120 --strict --capture frame.ppm
 ```
+
+Debug builds enable `VK_LAYER_KHRONOS_validation` automatically when it is installed.
+On Windows it ships with the Vulkan SDK.
 
 ## Continuous integration
 
 `.github/workflows/ci.yml` builds on Ubuntu 24.04 (GCC 13) and Windows Server 2022
-(MSVC), and runs the headless smoke test on Linux. The Conan cache is kept between runs.
+(MSVC), and runs the headless smoke test on Linux with lavapipe and the validation layers
+(`--strict`). The captured frame is uploaded as a build artifact. The Conan cache is
+kept between runs.
