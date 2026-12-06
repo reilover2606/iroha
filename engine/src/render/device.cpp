@@ -132,6 +132,7 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     f13.maintenance4 = VK_TRUE;
+    f13.shaderDemoteToHelperInvocation = VK_TRUE; // Slang lowers `discard` to OpDemoteToHelperInvocation
 
     vkb::PhysicalDeviceSelector selector(*inst);
     selector.set_surface(surface_)
@@ -408,7 +409,9 @@ Expected<Sampler> Device::createSampler(const SamplerDesc& d) {
     si.magFilter = d.magFilter;
     si.minFilter = d.minFilter;
     si.mipmapMode = d.mipmapMode;
-    si.addressModeU = si.addressModeV = si.addressModeW = d.addressMode;
+    si.addressModeU = d.addressModeU;
+    si.addressModeV = d.addressModeV;
+    si.addressModeW = d.addressModeW;
     si.anisotropyEnable = d.maxAnisotropy > 1.f ? VK_TRUE : VK_FALSE;
     si.maxAnisotropy = std::min(d.maxAnisotropy, info_.limits.maxSamplerAnisotropy);
     si.compareEnable = d.compareEnable ? VK_TRUE : VK_FALSE;
@@ -479,6 +482,16 @@ Expected<void> Device::uploadBuffer(const Buffer& dst, const void* data, u64 siz
     auto r = immediateSubmit([&](VkCommandBuffer cmd) {
         VkBufferCopy region{0, dstOffset, size};
         vkCmdCopyBuffer(cmd, staging->buffer, dst.buffer, 1, &region);
+        // Make the copy visible to every later command on the queue (later frames).
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1;
+        dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
     });
     // The copy has completed, so the staging buffer can go immediately.
     vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);

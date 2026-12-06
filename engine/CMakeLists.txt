@@ -6,6 +6,7 @@ add_library(iroha STATIC
     src/core/assert.cpp
     src/core/expected.cpp
     src/core/log.cpp
+    src/core/math.cpp
     src/core/paths.cpp
     src/core/time.cpp
     src/platform/event_bus.cpp
@@ -15,6 +16,7 @@ add_library(iroha STATIC
     src/render/bindless.cpp
     src/render/deletion_queue.cpp
     src/render/device.cpp
+    src/render/gpu_scene.cpp
     src/render/gui_layer.cpp
     src/render/pipeline.cpp
     src/render/render_graph.cpp
@@ -22,6 +24,8 @@ add_library(iroha STATIC
     src/render/swapchain.cpp
     src/render/vma_impl.cpp
     src/render/vulkan_utils.cpp
+    src/assets/gltf_loader.cpp
+    src/assets/image.cpp
     src/app/application.cpp
 )
 add_library(iroha::iroha ALIAS iroha)
@@ -57,7 +61,9 @@ target_link_libraries(iroha
         imgui::imgui
     PRIVATE
         vk-bootstrap::vk-bootstrap
-        SDL3::SDL3)
+        SDL3::SDL3
+        fastgltf::fastgltf
+        stb::stb)
 
 target_compile_definitions(iroha
     PUBLIC

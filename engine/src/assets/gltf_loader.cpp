@@ -1,0 +1,531 @@
+#include "iroha/assets/model.hpp"
+#include "iroha/core/log.hpp"
+
+#include <fastgltf/core.hpp>
+#include <fastgltf/glm_element_traits.hpp>
+#include <fastgltf/tools.hpp>
+#include <fastgltf/types.hpp>
+
+#include <glm/geometric.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <fstream>
+#include <thread>
+#include <variant>
+
+namespace iroha {
+
+usize ModelData::triangleCount() const {
+    usize n = 0;
+    for (const auto& m : meshes) n += m.indices.size() / 3;
+    return n;
+}
+
+namespace assets {
+
+namespace fs = std::filesystem;
+namespace fg = fastgltf;
+
+namespace {
+
+static_assert(sizeof(fg::math::nmat4x4) == sizeof(glm::mat4), "fastgltf must use 32-bit floats");
+
+glm::mat4 toGlm(const fg::math::nmat4x4& m) {
+    glm::mat4 r(1.f);
+    for (int c = 0; c < 4; ++c) {
+        for (int row = 0; row < 4; ++row) r[c][row] = m[c][row];
+    }
+    return r;
+}
+
+glm::mat4 localMatrix(const fg::Node& node) {
+    if (const auto* trs = std::get_if<fg::TRS>(&node.transform)) {
+        const glm::vec3 t(trs->translation.x(), trs->translation.y(), trs->translation.z());
+        const glm::quat q(trs->rotation.w(), trs->rotation.x(), trs->rotation.y(), trs->rotation.z());
+        const glm::vec3 s(trs->scale.x(), trs->scale.y(), trs->scale.z());
+        glm::mat4 m = glm::mat4_cast(q);
+        m[0] *= s.x;
+        m[1] *= s.y;
+        m[2] *= s.z;
+        m[3] = glm::vec4(t, 1.f);
+        return m;
+    }
+    return toGlm(std::get<fg::math::nmat4x4>(node.transform));
+}
+
+VkFilter toFilter(fg::Filter f) {
+    switch (f) {
+    case fg::Filter::Nearest:
+    case fg::Filter::NearestMipMapNearest:
+    case fg::Filter::NearestMipMapLinear: return VK_FILTER_NEAREST;
+    default: return VK_FILTER_LINEAR;
+    }
+}
+
+VkSamplerMipmapMode toMipmapMode(fg::Filter f) {
+    switch (f) {
+    case fg::Filter::NearestMipMapNearest:
+    case fg::Filter::LinearMipMapNearest: return VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    default: return VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    }
+}
+
+VkSamplerAddressMode toAddress(fg::Wrap w) {
+    switch (w) {
+    case fg::Wrap::ClampToEdge: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    case fg::Wrap::MirroredRepeat: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    default: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    }
+}
+
+/// Bytes of an image, wherever they live. Empty with `error` set on failure.
+struct ImageBytes {
+    std::vector<std::byte> owned;
+    std::span<const std::byte> view;
+    std::string error;
+};
+
+std::span<const std::byte> bufferBytes(const fg::Asset& asset, usize bufferIndex) {
+    const auto& data = asset.buffers[bufferIndex].data;
+    if (const auto* a = std::get_if<fg::sources::Array>(&data)) return {a->bytes.data(), a->bytes.size()};
+    if (const auto* v = std::get_if<fg::sources::Vector>(&data)) return {v->bytes.data(), v->bytes.size()};
+    if (const auto* b = std::get_if<fg::sources::ByteView>(&data)) return b->bytes;
+    return {};
+}
+
+ImageBytes imageBytes(const fg::Asset& asset, const fg::Image& image, const fs::path& dir) {
+    ImageBytes out;
+    std::visit(
+        [&](const auto& src) {
+            using T = std::decay_t<decltype(src)>;
+            if constexpr (std::is_same_v<T, fg::sources::Array>) {
+                out.view = {src.bytes.data(), src.bytes.size()};
+            } else if constexpr (std::is_same_v<T, fg::sources::Vector>) {
+                out.view = {src.bytes.data(), src.bytes.size()};
+            } else if constexpr (std::is_same_v<T, fg::sources::ByteView>) {
+                out.view = src.bytes;
+            } else if constexpr (std::is_same_v<T, fg::sources::BufferView>) {
+                const auto& bv = asset.bufferViews[src.bufferViewIndex];
+                const auto buf = bufferBytes(asset, bv.bufferIndex);
+                if (buf.size() < bv.byteOffset + bv.byteLength) {
+                    out.error = "buffer view out of range or buffer not loaded";
+                } else {
+                    out.view = buf.subspan(bv.byteOffset, bv.byteLength);
+                }
+            } else if constexpr (std::is_same_v<T, fg::sources::URI>) {
+                const fs::path path = dir / src.uri->fspath();
+                std::ifstream file(path, std::ios::binary | std::ios::ate);
+                if (!file) {
+                    out.error = "cannot open '" + path.string() + "'";
+                    return;
+                }
+                const auto size = static_cast<usize>(file.tellg());
+                const usize offset = std::min<usize>(src.fileByteOffset, size);
+                out.owned.resize(size - offset);
+                file.seekg(static_cast<std::streamoff>(offset));
+                file.read(reinterpret_cast<char*>(out.owned.data()), static_cast<std::streamsize>(out.owned.size()));
+                out.view = out.owned;
+            } else {
+                out.error = "unsupported image source";
+            }
+        },
+        image.data);
+    return out;
+}
+
+/// Decode every image, in parallel. Failed images become 1x1 magenta with a warning.
+void decodeImages(const fg::Asset& asset, const fs::path& dir, u32 threads, ModelData& model) {
+    const usize count = asset.images.size();
+    model.images.resize(count);
+    std::vector<std::string> errors(count);
+    std::atomic<usize> next{0};
+
+    auto worker = [&] {
+        for (usize i = next++; i < count; i = next++) {
+            const auto& image = asset.images[i];
+            const std::string name = image.name.empty() ? "image " + std::to_string(i) : image.name;
+            ImageBytes bytes = imageBytes(asset, image, dir);
+            if (!bytes.error.empty()) {
+                errors[i] = name + ": " + bytes.error;
+                continue;
+            }
+            auto decoded = loadImageFromMemory(bytes.view, name);
+            if (!decoded) {
+                errors[i] = decoded.error().message;
+                continue;
+            }
+            model.images[i] = std::move(*decoded);
+        }
+    };
+
+    if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+    threads = static_cast<u32>(std::min<usize>(threads, count));
+    std::vector<std::thread> pool;
+    for (u32 t = 1; t < threads; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+
+    for (usize i = 0; i < count; ++i) {
+        if (errors[i].empty()) continue;
+        model.warnings.push_back("image decode failed (" + errors[i] + "); using a placeholder");
+        model.images[i] = solidImage(1, 1, 255, 0, 255);
+        model.images[i].name = "missing";
+    }
+}
+
+TextureRef textureRef(const fg::TextureInfo& info, ModelData& model, std::string_view slot) {
+    TextureRef ref;
+    ref.texture = static_cast<i32>(info.textureIndex);
+    ref.texCoord = static_cast<u32>(info.texCoordIndex);
+    if (ref.texCoord != 0) {
+        model.warnings.push_back(std::format("{} uses TEXCOORD_{}; only TEXCOORD_0 is supported", slot, ref.texCoord));
+    }
+    if (info.transform) model.warnings.push_back(std::format("{} uses KHR_texture_transform (ignored)", slot));
+    return ref;
+}
+
+template <class OptionalTextureInfo>
+TextureRef optionalRef(const OptionalTextureInfo& info, ModelData& model, std::string_view slot) {
+    return info ? textureRef(*info, model, slot) : TextureRef{};
+}
+
+void loadMaterials(const fg::Asset& asset, ModelData& model) {
+    for (const auto& m : asset.materials) {
+        MaterialData mat;
+        mat.name = m.name;
+        const auto& pbr = m.pbrData;
+        mat.baseColorFactor = {pbr.baseColorFactor.x(), pbr.baseColorFactor.y(), pbr.baseColorFactor.z(),
+                               pbr.baseColorFactor.w()};
+        mat.baseColorTexture = optionalRef(pbr.baseColorTexture, model, "baseColorTexture");
+        mat.metallicFactor = pbr.metallicFactor;
+        mat.roughnessFactor = pbr.roughnessFactor;
+        mat.metallicRoughnessTexture = optionalRef(pbr.metallicRoughnessTexture, model, "metallicRoughnessTexture");
+        if (m.normalTexture) {
+            mat.normalTexture = textureRef(*m.normalTexture, model, "normalTexture");
+            mat.normalScale = m.normalTexture->scale;
+        }
+        if (m.occlusionTexture) {
+            mat.occlusionTexture = textureRef(*m.occlusionTexture, model, "occlusionTexture");
+            mat.occlusionStrength = m.occlusionTexture->strength;
+        }
+        if (m.emissiveTexture) mat.emissiveTexture = textureRef(*m.emissiveTexture, model, "emissiveTexture");
+        mat.emissiveFactor = {m.emissiveFactor.x(), m.emissiveFactor.y(), m.emissiveFactor.z()};
+        mat.emissiveStrength = m.emissiveStrength;
+        mat.alphaMode = m.alphaMode == fg::AlphaMode::Mask    ? AlphaMode::Mask
+                        : m.alphaMode == fg::AlphaMode::Blend ? AlphaMode::Blend
+                                                              : AlphaMode::Opaque;
+        mat.alphaCutoff = m.alphaCutoff;
+        mat.doubleSided = m.doubleSided;
+        mat.unlit = m.unlit;
+        mat.ior = m.ior;
+        if (m.transmission) mat.transmissionFactor = m.transmission->transmissionFactor;
+        if (m.volume) {
+            mat.thicknessFactor = m.volume->thicknessFactor;
+            mat.attenuationColor = {m.volume->attenuationColor.x(), m.volume->attenuationColor.y(),
+                                    m.volume->attenuationColor.z()};
+            mat.attenuationDistance = std::isinf(m.volume->attenuationDistance) ? 0.f : m.volume->attenuationDistance;
+        }
+        if (m.specularGlossiness) model.warnings.push_back("material '" + m.name + "' uses specular-glossiness (ignored)");
+        model.materials.push_back(std::move(mat));
+    }
+}
+
+void loadTextures(const fg::Asset& asset, ModelData& model) {
+    for (const auto& t : asset.textures) {
+        TextureData tex;
+        tex.name = t.name;
+        if (t.imageIndex) {
+            tex.image = static_cast<i32>(*t.imageIndex);
+        } else {
+            model.warnings.push_back("texture '" + t.name + "' has no PNG/JPEG image (KTX2/WebP/DDS are not supported)");
+        }
+        if (t.samplerIndex) {
+            const auto& s = asset.samplers[*t.samplerIndex];
+            const fg::Filter mag = s.magFilter ? *s.magFilter : fg::Filter::Linear;
+            const fg::Filter min = s.minFilter ? *s.minFilter : fg::Filter::LinearMipMapLinear;
+            tex.sampler.magFilter = toFilter(mag);
+            tex.sampler.minFilter = toFilter(min);
+            tex.sampler.mipmapMode = toMipmapMode(min);
+            tex.sampler.addressModeU = toAddress(s.wrapS);
+            tex.sampler.addressModeV = toAddress(s.wrapT);
+            // Anisotropic filtering only makes sense for linear minification.
+            if (tex.sampler.minFilter == VK_FILTER_NEAREST) tex.sampler.maxAnisotropy = 1.f;
+        }
+        model.textures.push_back(std::move(tex));
+    }
+}
+
+void flatNormals(std::vector<Vertex>& vertices, std::vector<u32>& indices) {
+    // Unshare vertices so every triangle gets its own face normal.
+    std::vector<Vertex> out;
+    out.reserve(indices.size());
+    for (usize i = 0; i + 2 < indices.size(); i += 3) {
+        Vertex a = vertices[indices[i]], b = vertices[indices[i + 1]], c = vertices[indices[i + 2]];
+        glm::vec3 n = glm::cross(b.position - a.position, c.position - a.position);
+        const f32 len = glm::length(n);
+        n = len > 0.f ? n / len : glm::vec3(0.f, 1.f, 0.f);
+        a.normal = b.normal = c.normal = n;
+        out.push_back(a);
+        out.push_back(b);
+        out.push_back(c);
+    }
+    vertices = std::move(out);
+    indices.resize(vertices.size());
+    for (u32 i = 0; i < indices.size(); ++i) indices[i] = i;
+}
+
+Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& prim, std::string name,
+                                 const GltfLoadOptions& options, ModelData& model) {
+    MeshData mesh;
+    mesh.name = std::move(name);
+    mesh.material = prim.materialIndex ? static_cast<i32>(*prim.materialIndex) : -1;
+
+    const auto pos = prim.findAttribute("POSITION");
+    if (pos == prim.attributes.end()) return makeError(ErrorCode::ParseError, "'{}' has no POSITION", mesh.name);
+    const auto& posAccessor = asset.accessors[pos->accessorIndex];
+    if (!posAccessor.bufferViewIndex && !posAccessor.sparse) {
+        return makeError(ErrorCode::ParseError, "'{}': POSITION has no data", mesh.name);
+    }
+
+    mesh.vertices.resize(posAccessor.count);
+    fg::iterateAccessorWithIndex<glm::vec3>(asset, posAccessor, [&](glm::vec3 p, usize i) {
+        mesh.vertices[i].position = p;
+        mesh.bounds.expand(p);
+    });
+
+    bool hasNormals = false, hasTangents = false, hasUVs = false;
+    if (const auto a = prim.findAttribute("NORMAL"); a != prim.attributes.end()) {
+        fg::iterateAccessorWithIndex<glm::vec3>(asset, asset.accessors[a->accessorIndex],
+                                                [&](glm::vec3 n, usize i) { mesh.vertices[i].normal = n; });
+        hasNormals = true;
+    }
+    if (const auto a = prim.findAttribute("TANGENT"); a != prim.attributes.end()) {
+        fg::iterateAccessorWithIndex<glm::vec4>(asset, asset.accessors[a->accessorIndex],
+                                                [&](glm::vec4 t, usize i) { mesh.vertices[i].tangent = t; });
+        hasTangents = true;
+    }
+    if (const auto a = prim.findAttribute("TEXCOORD_0"); a != prim.attributes.end()) {
+        fg::iterateAccessorWithIndex<glm::vec2>(asset, asset.accessors[a->accessorIndex],
+                                                [&](glm::vec2 uv, usize i) { mesh.vertices[i].uv = uv; });
+        hasUVs = true;
+    }
+    if (prim.findAttribute("COLOR_0") != prim.attributes.end()) {
+        model.warnings.push_back("'" + mesh.name + "' has vertex colors (ignored)");
+    }
+    if (prim.findAttribute("JOINTS_0") != prim.attributes.end()) {
+        model.warnings.push_back("'" + mesh.name + "' is skinned (drawn in bind pose)");
+    }
+    if (!prim.targets.empty()) model.warnings.push_back("'" + mesh.name + "' has morph targets (ignored)");
+
+    if (prim.indicesAccessor) {
+        const auto& acc = asset.accessors[*prim.indicesAccessor];
+        mesh.indices.resize(acc.count);
+        fg::iterateAccessorWithIndex<u32>(asset, acc, [&](u32 index, usize i) { mesh.indices[i] = index; });
+        for (u32 index : mesh.indices) {
+            if (index >= mesh.vertices.size()) {
+                return makeError(ErrorCode::ParseError, "'{}': index {} out of range", mesh.name, index);
+            }
+        }
+    } else {
+        mesh.indices.resize(mesh.vertices.size());
+        for (u32 i = 0; i < mesh.indices.size(); ++i) mesh.indices[i] = i;
+    }
+    mesh.indices.resize(mesh.indices.size() / 3 * 3);
+
+    if (!hasNormals && options.generateNormals) {
+        flatNormals(mesh.vertices, mesh.indices);
+        hasNormals = true;
+    }
+    if (!hasTangents && hasUVs && hasNormals && options.generateTangents) generateTangents(mesh.vertices, mesh.indices);
+    return mesh;
+}
+
+} // namespace
+
+void generateTangents(std::vector<Vertex>& vertices, const std::vector<u32>& indices) {
+    std::vector<glm::vec3> tan(vertices.size(), glm::vec3(0.f));
+    std::vector<glm::vec3> bitan(vertices.size(), glm::vec3(0.f));
+    for (usize i = 0; i + 2 < indices.size(); i += 3) {
+        const u32 i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+        const Vertex &v0 = vertices[i0], &v1 = vertices[i1], &v2 = vertices[i2];
+        const glm::vec3 e1 = v1.position - v0.position, e2 = v2.position - v0.position;
+        const glm::vec2 d1 = v1.uv - v0.uv, d2 = v2.uv - v0.uv;
+        const f32 det = d1.x * d2.y - d2.x * d1.y;
+        if (std::abs(det) < 1e-12f) continue;
+        const f32 r = 1.f / det;
+        // Area-weighted: the unnormalized cross terms scale with the triangle size.
+        const glm::vec3 t = (e1 * d2.y - e2 * d1.y) * r;
+        const glm::vec3 b = (e2 * d1.x - e1 * d2.x) * r;
+        for (u32 idx : {i0, i1, i2}) {
+            tan[idx] += t;
+            bitan[idx] += b;
+        }
+    }
+    for (usize i = 0; i < vertices.size(); ++i) {
+        const glm::vec3 n = vertices[i].normal;
+        glm::vec3 t = tan[i] - n * glm::dot(n, tan[i]);
+        const f32 len = glm::length(t);
+        if (len < 1e-8f) {
+            // No usable UV gradient: any vector perpendicular to the normal.
+            t = std::abs(n.x) < 0.9f ? glm::cross(n, glm::vec3(1, 0, 0)) : glm::cross(n, glm::vec3(0, 1, 0));
+            t = glm::normalize(t);
+        } else {
+            t /= len;
+        }
+        // glTF normal maps are +Y up in the image, while glTF's v axis points down the
+        // image: the bitangent cross(N, T) * w must point toward decreasing v.
+        const f32 w = glm::dot(glm::cross(n, t), bitan[i]) > 0.f ? -1.f : 1.f;
+        vertices[i].tangent = glm::vec4(t, w);
+    }
+}
+
+Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& options) {
+    constexpr auto kExtensions =
+        fg::Extensions::KHR_texture_transform | fg::Extensions::KHR_mesh_quantization |
+        fg::Extensions::KHR_lights_punctual | fg::Extensions::KHR_materials_ior |
+        fg::Extensions::KHR_materials_volume | fg::Extensions::KHR_materials_transmission |
+        fg::Extensions::KHR_materials_emissive_strength | fg::Extensions::KHR_materials_unlit |
+        fg::Extensions::KHR_materials_specular | fg::Extensions::KHR_materials_clearcoat |
+        fg::Extensions::KHR_materials_sheen | fg::Extensions::KHR_materials_iridescence |
+        fg::Extensions::KHR_materials_anisotropy | fg::Extensions::KHR_materials_dispersion |
+        fg::Extensions::KHR_materials_pbrSpecularGlossiness | fg::Extensions::KHR_texture_basisu |
+        fg::Extensions::EXT_texture_webp | fg::Extensions::MSFT_texture_dds;
+
+    auto data = fg::GltfDataBuffer::FromPath(path);
+    if (data.error() != fg::Error::None) {
+        return makeError(ErrorCode::NotFound, "glTF '{}': {}", path.string(), fg::getErrorMessage(data.error()));
+    }
+
+    fg::Parser parser(kExtensions);
+    constexpr auto kOptions = fg::Options::LoadExternalBuffers | fg::Options::DecomposeNodeMatrices;
+    auto asset = parser.loadGltf(data.get(), path.parent_path(), kOptions);
+    if (asset.error() != fg::Error::None) {
+        return makeError(ErrorCode::ParseError, "glTF '{}': {}", path.string(), fg::getErrorMessage(asset.error()));
+    }
+    const fg::Asset& gltf = asset.get();
+
+    ModelData model;
+    model.source = path;
+    model.name = path.stem().string();
+
+    for (const auto& ext : gltf.extensionsUsed) {
+        static constexpr std::string_view kIgnored[] = {"KHR_draco_mesh_compression", "EXT_meshopt_compression",
+                                                       "KHR_meshopt_compression", "KHR_materials_variants",
+                                                       "EXT_mesh_gpu_instancing"};
+        if (std::find(std::begin(kIgnored), std::end(kIgnored), ext) != std::end(kIgnored)) {
+            model.warnings.push_back("extension " + ext + " is not supported");
+        }
+    }
+    if (!gltf.skins.empty()) model.warnings.push_back("skins are not supported yet");
+    if (!gltf.animations.empty()) model.warnings.push_back("animations are not supported yet");
+
+    decodeImages(gltf, path.parent_path(), options.decodeThreads, model);
+    loadTextures(gltf, model);
+    loadMaterials(gltf, model);
+
+    // Meshes: one MeshData per triangle primitive.
+    std::vector<std::vector<u32>> meshPrimitives(gltf.meshes.size());
+    for (usize m = 0; m < gltf.meshes.size(); ++m) {
+        const auto& mesh = gltf.meshes[m];
+        for (usize p = 0; p < mesh.primitives.size(); ++p) {
+            const auto& prim = mesh.primitives[p];
+            std::string name = mesh.name.empty() ? "mesh " + std::to_string(m) : mesh.name;
+            if (mesh.primitives.size() > 1) name += " #" + std::to_string(p);
+            if (prim.type != fg::PrimitiveType::Triangles) {
+                model.warnings.push_back("'" + name + "' is not a triangle list (skipped)");
+                continue;
+            }
+            auto loaded = loadPrimitive(gltf, prim, name, options, model);
+            if (!loaded) {
+                model.warnings.push_back(loaded.error().message + " (skipped)");
+                continue;
+            }
+            meshPrimitives[m].push_back(static_cast<u32>(model.meshes.size()));
+            model.meshes.push_back(std::move(*loaded));
+        }
+    }
+
+    for (const auto& l : gltf.lights) {
+        LightData light;
+        light.name = l.name;
+        light.type = l.type == fg::LightType::Directional ? LightType::Directional
+                     : l.type == fg::LightType::Spot      ? LightType::Spot
+                                                          : LightType::Point;
+        light.color = {l.color.x(), l.color.y(), l.color.z()};
+        light.intensity = l.intensity;
+        light.range = l.range ? *l.range : 0.f;
+        if (l.innerConeAngle) light.innerConeAngle = *l.innerConeAngle;
+        if (l.outerConeAngle) light.outerConeAngle = *l.outerConeAngle;
+        model.lights.push_back(std::move(light));
+    }
+    for (const auto& c : gltf.cameras) {
+        CameraData cam;
+        cam.name = c.name;
+        if (const auto* p = std::get_if<fg::Camera::Perspective>(&c.camera)) {
+            cam.perspective = true;
+            cam.yfov = p->yfov;
+            cam.aspectRatio = p->aspectRatio ? *p->aspectRatio : 0.f;
+            cam.znear = p->znear;
+            cam.zfar = p->zfar ? *p->zfar : 0.f;
+        } else if (const auto* o = std::get_if<fg::Camera::Orthographic>(&c.camera)) {
+            cam.perspective = false;
+            cam.xmag = o->xmag;
+            cam.ymag = o->ymag;
+            cam.znear = o->znear;
+            cam.zfar = o->zfar;
+        }
+        model.cameras.push_back(std::move(cam));
+    }
+
+    // Nodes.
+    model.nodes.resize(gltf.nodes.size());
+    for (usize i = 0; i < gltf.nodes.size(); ++i) {
+        const auto& src = gltf.nodes[i];
+        NodeData& node = model.nodes[i];
+        node.name = src.name;
+        node.local = localMatrix(src);
+        if (src.meshIndex) node.meshes = meshPrimitives[*src.meshIndex];
+        if (src.lightIndex) node.light = static_cast<i32>(*src.lightIndex);
+        if (src.cameraIndex) node.camera = static_cast<i32>(*src.cameraIndex);
+        for (usize child : src.children) {
+            node.children.push_back(static_cast<u32>(child));
+            if (child < model.nodes.size()) model.nodes[child].parent = static_cast<i32>(i);
+        }
+    }
+
+    // Default scene: world transforms and bounds. Without scenes, every parentless node is a root.
+    if (!gltf.scenes.empty()) {
+        const usize sceneIndex = gltf.defaultScene ? *gltf.defaultScene : 0;
+        for (usize root : gltf.scenes[sceneIndex].nodeIndices) model.roots.push_back(static_cast<u32>(root));
+    } else {
+        for (u32 i = 0; i < model.nodes.size(); ++i) {
+            if (model.nodes[i].parent < 0) model.roots.push_back(i);
+        }
+    }
+    std::vector<std::pair<u32, glm::mat4>> stack;
+    for (u32 root : model.roots) stack.emplace_back(root, glm::mat4(1.f));
+    while (!stack.empty()) {
+        auto [index, parentWorld] = stack.back();
+        stack.pop_back();
+        NodeData& node = model.nodes[index];
+        if (node.inScene) continue; // guard against malformed cycles
+        node.inScene = true;
+        node.world = parentWorld * node.local;
+        for (u32 m : node.meshes) model.bounds.expand(model.meshes[m].bounds.transformed(node.world));
+        for (u32 child : node.children) stack.emplace_back(child, node.world);
+    }
+
+    std::sort(model.warnings.begin(), model.warnings.end());
+    model.warnings.erase(std::unique(model.warnings.begin(), model.warnings.end()), model.warnings.end());
+    log::info("Loaded '{}': {} meshes, {} materials, {} images, {} nodes, {} triangles", path.filename().string(),
+              model.meshes.size(), model.materials.size(), model.images.size(), model.nodes.size(),
+              model.triangleCount());
+    for (const auto& w : model.warnings) log::warn("{}: {}", path.filename().string(), w);
+    return model;
+}
+
+} // namespace assets
+} // namespace iroha

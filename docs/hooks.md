@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#20-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#23-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -23,8 +23,11 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [16. Bindless resources](#16-bindless-resources)
 - [17. Deferred deletion and the frame timeline](#17-deferred-deletion-and-the-frame-timeline)
 - [18. Debug UI (Dear ImGui)](#18-debug-ui-dear-imgui)
-- [19. Build hooks (CMake)](#19-build-hooks-cmake)
-- [20. Planned hooks](#20-planned-hooks)
+- [19. Math helpers](#19-math-helpers)
+- [20. Assets: images and glTF models](#20-assets-images-and-gltf-models)
+- [21. GPU scene: meshes, textures, materials, instances](#21-gpu-scene-meshes-textures-materials-instances)
+- [22. Build hooks (CMake)](#22-build-hooks-cmake)
+- [23. Planned hooks](#23-planned-hooks)
 
 ---
 
@@ -523,10 +526,10 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 |---|---|
 | `createBuffer(BufferDesc)` | `TRANSFER_DST` and `SHADER_DEVICE_ADDRESS` usage are always added. `MemoryUsage::GpuOnly`, `CpuToGpu` (mapped), `GpuToCpu` (mapped, cached; call `vmaInvalidateAllocation` before reading). |
 | `destroyBuffer(Buffer&)` | Deferred until every recorded frame has finished; resets the handle. |
-| `createImage(ImageDesc)` | Creates the image and a view of all mips and layers. `SAMPLED` usage registers a bindless sampled slot (`sampledIndex`); `STORAGE` registers a storage slot (`storageIndex`, view of mip 0). `mipLevels = 0` means a full chain. `ImageDimension::Tex2D`, `Tex3D`, `Cube` (6 layers). |
+| `createImage(ImageDesc)` | Creates the image and a view of all mips and layers. With more than one mip and `TRANSFER_DST` usage, `TRANSFER_SRC` is added so `uploadImage` can blit the mip chain. `SAMPLED` usage registers a bindless sampled slot (`sampledIndex`); `STORAGE` registers a storage slot (`storageIndex`, view of mip 0). `mipLevels = 0` means a full chain. `ImageDimension::Tex2D`, `Tex3D`, `Cube` (6 layers). |
 | `destroyImage(Image&)` | Deferred, and releases the bindless slots. |
-| `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). |
-| `uploadBuffer(dst, data, size, offset)` | Blocking staging copy. Load time only. |
+| `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). `SamplerDesc` has filters, mipmap mode, `addressModeU/V/W` (default `REPEAT`), anisotropy, compare op and LOD range; `SamplerDesc::withAddressMode(mode)` sets all three axes, and descriptions compare with `==`. |
+| `uploadBuffer(dst, data, size, offset)` | Blocking staging copy, followed by a barrier that makes the data visible to every later command. Load time only. |
 | `uploadImage(dst, data, size, generateMips)` | Blocking. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
 | `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit, wait. |
 | `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`. |
@@ -540,8 +543,8 @@ returns an `Expected` error from the calling function (`iroha/render/vulkan.hpp`
 Device requirements: Vulkan 1.3 with dynamic rendering, synchronization2, descriptor
 indexing (update-after-bind, partially bound, runtime arrays, non-uniform indexing),
 buffer device address, timeline semaphores, scalar block layout, draw indirect count,
-multi-draw indirect, shader draw parameters, sampler anisotropy and storage image
-read/write without format. `Device::create` fails with `ErrorCode::Unsupported` otherwise.
+multi-draw indirect, shader draw parameters, sampler anisotropy, storage image
+read/write without format and shader demote-to-helper-invocation. `Device::create` fails with `ErrorCode::Unsupported` otherwise.
 
 Threading: create and destroy resources on the main thread. `Device::defer` and
 `DeletionQueue::push` are thread-safe.
@@ -626,7 +629,224 @@ void onGui() override {
 - Window layout is saved to `iroha_imgui.ini` in the working directory.
 - The UI is drawn on the non-sRGB backbuffer, so ImGui's colors appear as authored.
 
-## 19. Build hooks (CMake)
+## 19. Math helpers
+
+`iroha/core/math.hpp`. glm types throughout; the engine is right-handed with +Y up and
+cameras looking down -Z.
+
+| Function / type | Notes |
+|---|---|
+| `Aabb{min, max}` | Default-constructed empty. `empty()`, `center()`, `extent()`, `expand(point or Aabb)`, `transformed(mat4)` (the box around the transformed box). |
+| `Sphere` | `glm::vec4`: xyz center, w radius. `boundingSphere(Aabb)`. |
+| `perspectiveReverseZ(fovY, aspect, near)` | Reverse-Z, infinite far plane, Vulkan clip space (Y down, depth 0..1). Depth 1 is the near plane, 0 is infinitely far: clear depth to 0 and test with `GREATER_OR_EQUAL` (the default in `GraphicsPipelineDesc`). |
+| `perspectiveReverseZ(fovY, aspect, near, far)` | The same with a finite far plane. |
+| `orthographicReverseZ(l, r, b, t, near, far)` | Orthographic, same conventions. |
+| `frustumPlanes(viewProj)` | Six normalized planes (left, right, top, bottom, near, far) with normals pointing inside. An infinite far plane comes back as `(0,0,0,1)`, which never culls. |
+| `sphereInFrustum(planes, sphere)` | The CPU version of the GPU cull test. |
+| `maxScale(mat4)` | Largest axis scale, to scale a bounding radius. |
+
+## 20. Assets: images and glTF models
+
+`iroha/assets/image.hpp`, `iroha/assets/model.hpp`. Loaders return plain CPU data and
+touch no engine state, so they can run on any thread. Upload the result on the main
+thread (see [GPU scene](#21-gpu-scene-meshes-textures-materials-instances)).
+
+```cpp
+// Decode in the background, upload when ready:
+auto future = std::async(std::launch::async, [] { return iroha::assets::loadGltf("ship.glb"); });
+// ... later, in onUpdate:
+if (future.wait_for(0s) == std::future_status::ready) {
+    if (auto model = future.get()) {
+        auto handle = scene_->uploadModel(*model);
+        if (handle) scene_->instantiate(*handle, glm::mat4(1.f));
+    } else {
+        iroha::log::error("{}", model.error().message);
+    }
+}
+```
+
+### Images
+
+| Function | Notes |
+|---|---|
+| `assets::loadImage(path)` | PNG, JPEG, TGA, BMP, PSD, GIF (first frame), HDR, PIC, PNM. 8-bit files become `PixelFormat::Rgba8`, `.hdr` files `Rgba32F`. |
+| `assets::loadImageFromMemory(bytes, name)` | The same from memory. |
+| `assets::solidImage(w, h, r, g, b, a)` | A 1-color RGBA8 image (placeholders, defaults). |
+
+`ImageData{width, height, format, pixels, name}` is tightly packed RGBA, row 0 at the top.
+`valid()` checks it has pixels; `bytesPerPixel(format)` gives 4 or 16.
+
+### glTF 2.0
+
+`assets::loadGltf(path, GltfLoadOptions)` reads `.gltf` (external, embedded or data-URI
+buffers) and `.glb`. Blender's glTF exporter output loads as-is.
+
+| `GltfLoadOptions` | Default | Meaning |
+|---|---|---|
+| `generateTangents` | true | Compute tangents for primitives that have UVs but no `TANGENT`. |
+| `generateNormals` | true | Flat normals for primitives without `NORMAL`. |
+| `decodeThreads` | 0 | Image decode threads (0 = hardware concurrency). |
+
+Supported: triangle primitives (indexed or not), `POSITION`, `NORMAL`, `TANGENT`,
+`TEXCOORD_0` in any accessor type (normalized or quantized), sparse accessors, PNG and
+JPEG images, samplers, the metallic-roughness model, node hierarchies with TRS or
+matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
+`_transmission`, `_volume`, `KHR_mesh_quantization`.
+
+Skipped with a warning (logged once and listed in `ModelData::warnings`): non-triangle
+primitives, skins, morph targets, animations, `KHR_texture_transform`, texture coordinate
+sets other than 0, vertex colors, KTX2/WebP/DDS images, Draco and meshopt compression.
+An image that fails to decode is replaced by a magenta placeholder.
+
+`ModelData` is index-based, mirroring glTF:
+
+| Field | Contents |
+|---|---|
+| `images` | `ImageData`, decoded. |
+| `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
+| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior`, `transmissionFactor`, `thicknessFactor`, `attenuationColor`, `attenuationDistance` (used from M7). |
+| `meshes` | `MeshData{name, vertices, indices, material, bounds}`, one per glTF primitive. |
+| `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, inScene}`. `world` is computed for the default scene. |
+| `roots` | Root nodes of the default scene. |
+| `lights` | `LightData{name, type, color, intensity, range, innerConeAngle, outerConeAngle}` (used from M3). |
+| `cameras` | `CameraData{name, perspective, yfov, aspectRatio, xmag, ymag, znear, zfar}` (used from M3). |
+| `bounds` | World-space bounds of the default scene. |
+| `warnings` | Features that were skipped. |
+
+`Vertex` is the engine's only vertex format: `position`, `normal`, `tangent` (xyz, w =
+bitangent sign), `uv`; 48 bytes. `assets::generateTangents(vertices, indices)` can be called
+on procedural meshes. Tangents follow the glTF convention: `cross(normal, tangent.xyz) *
+tangent.w` points toward decreasing v, and normal maps have +Y up (OpenGL style, which is
+what Blender bakes).
+
+## 21. GPU scene: meshes, textures, materials, instances
+
+`iroha/render/gpu_scene.hpp`. `GpuScene` owns GPU geometry, textures, materials and
+instances, and draws them with GPU frustum culling and indirect-count draws (see
+[architecture.md](architecture.md#gpu-driven-scene-m2)). It is the rendering backend the
+M3 ECS scene will drive; until then applications use it directly.
+
+```cpp
+class Game : public iroha::Application {
+    std::unique_ptr<iroha::GpuScene> scene_;
+
+    bool onInit() override {
+        auto scene = iroha::GpuScene::create(*renderer());
+        if (!scene) return false;
+        scene_ = std::move(*scene);
+
+        auto model = iroha::assets::loadGltf("level.glb");
+        if (!model) return false;
+        auto level = scene_->uploadModel(*model);
+        scene_->instantiate(*level);                       // at its glTF transform
+
+        // Procedural geometry and a hand-made material:
+        std::vector<iroha::Vertex> verts = makeQuad();
+        std::vector<iroha::u32> idx = {0, 1, 2, 0, 2, 3};
+        iroha::assets::generateTangents(verts, idx);
+        auto quad = scene_->createMesh(verts, idx, "quad");
+        auto gold = scene_->createMaterial({.name = "gold", .baseColorFactor = {1.f, 0.78f, 0.34f, 1.f},
+                                            .metallicFactor = 1.f, .roughnessFactor = 0.3f});
+        sign_ = *scene_->addInstance(*quad, *gold, glm::translate(glm::mat4(1.f), {0, 2, 0}));
+        return true;
+    }
+
+    void onRender(iroha::FrameContext& f) override {
+        auto hdr = f.graph.createImage("hdr", {.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                               .width = f.extent.x, .height = f.extent.y});
+        auto depth = f.graph.createImage("depth", {.format = iroha::GpuScene::kDepthFormat,
+                                                   .width = f.extent.x, .height = f.extent.y});
+        iroha::SceneView view;
+        view.view = camera_.view();
+        view.proj = iroha::perspectiveReverseZ(glm::radians(60.f), aspect, 0.05f);
+        scene_->addPasses(f, view, hdr, depth);
+        // ... tonemap hdr and blit to f.backbuffer
+    }
+
+    void onShutdown() override { scene_.reset(); } // before the renderer goes away
+};
+```
+
+### Creating the scene
+
+`GpuScene::create(renderer, GpuSceneConfig)`:
+
+| `GpuSceneConfig` | Default | Meaning |
+|---|---|---|
+| `colorFormat` | `R16G16B16A16_SFLOAT` | Format of the color target given to `addPasses`. |
+| `maxInstances` | 65536 | Visible instances (draw records). Sizes the draw table and the command buffers. |
+| `maxMaterials` | 8192 | Live materials. |
+| `initialVertexCapacity` | 1 Mi | Vertices in the shared vertex buffer; it doubles when full. |
+| `initialIndexCapacity` | 4 Mi | Indices in the shared index buffer; it doubles when full. |
+
+The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
+(reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
+
+### Handles
+
+`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle` and `ModelHandle` are
+`Handle<Tag>{index, generation}`. A default-constructed handle is invalid (`valid()`).
+Destroying an object bumps its slot's generation, so a stale handle is detected: getters
+return `nullptr` or `std::nullopt`, setters and destroys do nothing, and `updateMaterial`
+returns false.
+
+### API
+
+| Method | Notes |
+|---|---|
+| `createMesh(vertices, indices, name)` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. |
+| `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
+| `meshBounds(mesh)` | Object-space `Aabb`. |
+| `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. Mips are generated with blits where the format allows. |
+| `destroyTexture(texture)` | Deferred. Materials that use it lose that texture. |
+| `sampler(SamplerDesc)` | Bindless index of a sampler with this description, created once and cached. |
+| `createMaterial(Material)` / `updateMaterial(handle, Material)` / `material(handle)` / `destroyMaterial(handle)` | Materials are edited by value; an update reaches the GPU on the next frame. Instances of a destroyed material fall back to `defaultMaterial()`. |
+| `defaultMaterial()` | White dielectric, roughness 0.5. Never destroyed. |
+| `materials()` | Every live material, for editors. |
+| `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
+| `setTransform`, `transform`, `setMaterial`, `setVisible`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. |
+| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count). |
+| `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. |
+| `destroyModel(model)` | Removes its instances and frees its meshes, materials and textures. |
+| `models()` | Every live model. |
+| `addPasses(frame, SceneView, color, depth)` | Adds the scene passes to this frame's graph (see below). |
+| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and visible draws per bucket (from the GPU, two frames late). |
+
+`Material` mirrors `MaterialData` with handles instead of indices: each texture slot is a
+`TextureBinding{texture, sampler}` where `sampler` is a bindless sampler index
+(`LinearRepeat` by default, or one from `sampler(desc)`).
+
+### SceneView
+
+Per-frame input to `addPasses`:
+
+| Field | Meaning |
+|---|---|
+| `view`, `proj` | World-to-view and projection (use `perspectiveReverseZ`). |
+| `frustumCulling` | GPU frustum culling on (default) or off. |
+| `cullViewProj` | Cull against this matrix instead of `proj * view`, to look at culling from outside. |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`. |
+| `environment` | `SceneEnvironment`: `sunDirection` (direction the light travels), `sunColor`, `sunIntensity`, `skyColor`, `groundColor`, `ambientIntensity`. Placeholder lighting until M3. |
+| `clearColor` | Clear the color target first (`std::nullopt` keeps its contents, to draw over a sky). |
+| `clearDepth` | Clear depth to 0 first (default true). |
+
+### Passes added to the graph
+
+| Pass | Queue work |
+|---|---|
+| `scene: reset counts` | Transfer: zero the six bucket counters. |
+| `scene: cull` | Compute: one thread per draw record; frustum test; append a `VkDrawIndexedIndirectCommand` to its bucket. Skipped when there are no instances. |
+| `scene: draw` | Graphics into `color` + `depth`: one `vkCmdDrawIndexedIndirectCount` per bucket, in the order opaque, opaque double-sided, masked, masked double-sided, blend, blend double-sided. |
+| `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
+
+Passes added after `addPasses` that read `color` or `depth` are synchronized by the
+graph as usual.
+
+Threading: call `GpuScene` from the main thread. The blocking uploads (`createMesh`,
+`createTexture`, `uploadModel`) wait for the GPU, so do them at load time or between
+levels, not every frame.
+
+## 22. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -650,12 +870,11 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 20. Planned hooks
+## 23. Planned hooks
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M2:** `assets::loadGltf`; mesh and texture handles; indirect draw submission.
 - **M3:** Scene and ECS API (`Scene::createEntity`, components); light add, remove and edit;
-  camera add, remove and switch.
+  camera add, remove and switch; glTF lights and cameras turned into scene objects.
 - **M4–M7:** post-process settings structs (tonemapper, bloom, depth of field, motion blur,
   fog, OIT and refraction), plus custom render-pass registration in the render graph.

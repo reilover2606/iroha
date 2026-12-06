@@ -56,19 +56,19 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
     }
 
     // Default samplers, in DefaultSampler order (shaders hard-code these indices).
+    auto makeDefault = [](VkFilter filter, VkSamplerAddressMode address, f32 anisotropy, const char* name) {
+        SamplerDesc d = SamplerDesc::withAddressMode(address);
+        d.magFilter = d.minFilter = filter;
+        d.mipmapMode = filter == VK_FILTER_LINEAR ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        d.maxAnisotropy = anisotropy;
+        d.debugName = name;
+        return d;
+    };
     const SamplerDesc defaults[4] = {
-        {VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, 16.f,
-         false, VK_COMPARE_OP_ALWAYS, VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
-         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, "linear repeat"},
-        {VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.f,
-         false, VK_COMPARE_OP_ALWAYS, VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
-         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, "linear clamp"},
-        {VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, 1.f,
-         false, VK_COMPARE_OP_ALWAYS, VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
-         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, "nearest repeat"},
-        {VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-         1.f, false, VK_COMPARE_OP_ALWAYS, VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
-         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, "nearest clamp"},
+        makeDefault(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT, 16.f, "linear repeat"),
+        makeDefault(VK_FILTER_LINEAR, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.f, "linear clamp"),
+        makeDefault(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT, 1.f, "nearest repeat"),
+        makeDefault(VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.f, "nearest clamp"),
     };
     for (u32 i = 0; i < 4; ++i) {
         auto s = device_->createSampler(defaults[i]);

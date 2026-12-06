@@ -88,7 +88,9 @@ struct SamplerDesc {
     VkFilter magFilter = VK_FILTER_LINEAR;
     VkFilter minFilter = VK_FILTER_LINEAR;
     VkSamplerMipmapMode mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-    VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkSamplerAddressMode addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkSamplerAddressMode addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    VkSamplerAddressMode addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     f32 maxAnisotropy = 16.f; ///< <= 1 disables anisotropic filtering
     bool compareEnable = false;
     VkCompareOp compareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
@@ -96,6 +98,19 @@ struct SamplerDesc {
     VkSamplerReductionMode reduction = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
     VkBorderColor borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     const char* debugName = nullptr;
+
+    /// Same wrap mode on every axis.
+    static SamplerDesc withAddressMode(VkSamplerAddressMode mode) {
+        SamplerDesc d;
+        d.addressModeU = d.addressModeV = d.addressModeW = mode;
+        return d;
+    }
+    bool operator==(const SamplerDesc& o) const {
+        return magFilter == o.magFilter && minFilter == o.minFilter && mipmapMode == o.mipmapMode &&
+               addressModeU == o.addressModeU && addressModeV == o.addressModeV && addressModeW == o.addressModeW &&
+               maxAnisotropy == o.maxAnisotropy && compareEnable == o.compareEnable && compareOp == o.compareOp &&
+               reduction == o.reduction && borderColor == o.borderColor;
+    }
 };
 
 struct Sampler {

@@ -8,16 +8,20 @@ CMakeLists.txt          top-level build
 cmake/                  build helpers: Slang lookup, shader compilation, compiler flags
 engine/
   include/iroha/        public headers (the engine API)
-    core/               types, logging, asserts, Expected, time, paths
+    core/               types, logging, asserts, Expected, time, paths, math (bounds,
+                        reverse-Z projections, frustum planes)
+    assets/             CPU-side images and glTF models (pure data, any thread)
     platform/           window, events, input (SDL3 is kept private)
     render/             Vulkan device, resources, bindless heap, deletion queue,
-                        swapchain, pipelines, render graph, renderer
+                        swapchain, pipelines, render graph, renderer, GpuScene
     app/                Application base class and main loop
   src/                  implementation; SDL, vk-bootstrap and ImGui backends appear only here
 shaders/                engine Slang shaders (iroha/ = library modules, passes/ = entry points)
 tools/shaderc/          iroha_shaderc, the build-time Slang -> SPIR-V compiler, and
                         iroha_slang_compiler, the library it shares with hot reload
-apps/sandbox/           demo and test-bed application (shaders/ holds its own Slang)
+apps/sandbox/           demo and test-bed application (shaders/ holds its own Slang,
+                        assets/ the generated glTF test scene)
+tools/assets/           make_test_scene.py, the generator of the sandbox test scene
 docs/                   these documents
 ```
 
@@ -59,11 +63,11 @@ These were agreed before any code was written. They are listed here so later wor
 
 ```
  app/        Application: main loop, hooks             <- user code derives from this
- render/     device, resources, bindless, render graph, renderer (M1); scene passes (M2+)
+ render/     device, resources, bindless, render graph, renderer (M1); GpuScene (M2)
  scene/      (M3)  ECS, transforms, lights, cameras
- assets/     (M2)  glTF, textures, materials
+ assets/     images (stb_image) and glTF models (fastgltf) as plain CPU data (M2)
  platform/   window, events, input (SDL3)
- core/       types, log, assert, Expected, time, paths
+ core/       types, log, assert, Expected, time, paths, math
 ```
 
 Each layer may depend only on the layers below it.
@@ -112,8 +116,61 @@ Each layer may depend only on the layers below it.
 - **Debug UI.** Dear ImGui's SDL3 and Vulkan backends (dynamic rendering, volk), drawn
   as the last graph pass on the backbuffer.
 
+## GPU-driven scene (M2)
+
+```
+ CPU, per frame                         GPU, per frame
+ ---------------------------------      --------------------------------------------------
+ upload dirty tables to this slot:      scene: reset counts   vkCmdFillBuffer(counts, 0)
+   globals (camera, frustum, sun)       scene: cull           1 thread per draw record:
+   draws   (one record per instance)                            sphere vs 6 frustum planes,
+   materials                                                    atomicAdd(counts[bucket]),
+                                                                write DrawIndexedIndirectCommand
+                                        scene: draw           bind the shared index buffer,
+                                                                6 x vkCmdDrawIndexedIndirectCount
+                                        scene: stats readback copy counts -> host buffer
+```
+
+- **Geometry.** One vertex buffer (48-byte `Vertex`: position, normal, tangent, uv) and
+  one 32-bit index buffer hold every mesh. Ranges are sub-allocated first-fit. When a
+  buffer is full it is replaced by one twice as large: the old contents are copied on
+  the GPU, and the old buffer goes to the deletion queue. Freed ranges are reused only
+  after the frames that might still read them have finished. Shaders pull vertices
+  through the buffer's device address (no vertex input state).
+- **Tables.** Draw records (128 bytes: 3x4 model matrix, 3x4 normal matrix, world
+  bounding sphere, mesh range, material) and materials (96 bytes) live in host-visible
+  buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
+  changed since that slot last uploaded it. Draw records are dense: removing an instance
+  moves the last record into its place, so the cull pass never sees holes.
+- **Draw index.** The cull pass writes the record's index into `firstInstance`; the
+  vertex shader reads it from `SV_StartInstanceLocation` and fetches the record. One
+  bindless pipeline per bucket and no per-draw CPU work means 10 or 100 000 instances
+  cost the same six draw calls.
+- **Buckets.** Opaque and alpha-masked draws write depth; masked ones use a fragment
+  shader that discards below the cutoff. Blended draws test depth without writing it and
+  blend with straight alpha, unsorted: in whatever order the cull pass appended them (M7
+  replaces this with weighted blended OIT). Each mode exists single- and double-sided; double-sided pipelines disable culling
+  and flip the normal on back faces.
+- **Synchronization.** The persistent command and count buffers are imported into the
+  render graph every frame, so transfer -> compute -> indirect -> transfer barriers come
+  from the graph like any others. Visible-draw counts reach the CPU two frames late,
+  through a host-visible buffer per frame slot.
+- **Textures.** Uploaded with a staging buffer and a blit-generated mip chain (where the
+  format supports linear blits). Base color and emissive images use an `_SRGB` format,
+  normal, metallic-roughness and occlusion maps a `_UNORM` one; an image used both ways
+  is uploaded once per color space. Materials refer to textures and samplers by bindless
+  index.
+- **Shading (until M3).** GGX specular with height-correlated Smith visibility and
+  Schlick Fresnel, Lambert diffuse, one placeholder sun and a sky/ground hemispheric
+  ambient with an analytic split-sum approximation. Normal maps use the glTF convention
+  (+Y up in the texture, tangent `w` = bitangent sign).
+- **Projection.** Reverse-Z with an infinite far plane (`perspectiveReverseZ`): depth
+  clears to 0 and tests with `GREATER_OR_EQUAL`, which keeps float depth precise far away.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.
 Logging, the assert handler, `DeletionQueue::push` and `Device::defer` are thread-safe.
+`assets::loadGltf`, `assets::loadImage` and the other asset loaders touch no engine state
+and can run on any thread; upload their results on the main thread.
 Other APIs must be called from the main thread unless their documentation says otherwise.
