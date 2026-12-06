@@ -63,8 +63,9 @@ These were agreed before any code was written. They are listed here so later wor
 
 ```
  app/        Application: main loop, hooks             <- user code derives from this
- render/     device, resources, bindless, render graph, renderer (M1); GpuScene (M2)
- scene/      (M3)  ECS, transforms, lights, cameras
+ scene/      ECS (EnTT): entities, transform hierarchy, meshes, lights, cameras (M3)
+ render/     device, resources, bindless, render graph, renderer (M1);
+             GpuScene: GPU-driven drawing (M2), lights, clusters, shadows, sky (M3)
  assets/     images (stb_image) and glTF models (fastgltf) as plain CPU data (M2)
  platform/   window, events, input (SDL3)
  core/       types, log, assert, Expected, time, paths, math
@@ -160,12 +161,66 @@ Each layer may depend only on the layers below it.
   normal, metallic-roughness and occlusion maps a `_UNORM` one; an image used both ways
   is uploaded once per color space. Materials refer to textures and samplers by bindless
   index.
-- **Shading (until M3).** GGX specular with height-correlated Smith visibility and
-  Schlick Fresnel, Lambert diffuse, one placeholder sun and a sky/ground hemispheric
-  ambient with an analytic split-sum approximation. Normal maps use the glTF convention
-  (+Y up in the texture, tangent `w` = bitangent sign).
+- **Shading.** GGX specular with height-correlated Smith visibility and Schlick
+  Fresnel, Lambert diffuse, and a sky/ground hemispheric ambient with an analytic
+  split-sum approximation. Normal maps use the glTF convention (+Y up in the texture,
+  tangent `w` = bitangent sign). Lights arrive in M3, below.
 - **Projection.** Reverse-Z with an infinite far plane (`perspectiveReverseZ`): depth
   clears to 0 and tests with `GREATER_OR_EQUAL`, which keeps float depth precise far away.
+
+## Scene, lights, shadows and sky (M3)
+
+```
+ CPU, per frame                          GPU, per frame
+ ----------------------------------      ------------------------------------------------
+ Scene::update()                         scene: reset counts
+   dirty transforms -> world matrices    scene: cull            (draws x views) threads;
+   -> GpuScene instances and lights                               view 0 = camera,
+ GpuScene::addPasses()                                            1..4 = sun cascades,
+   frustum-cull point / spot lights                               then spot shadows
+   fit sun cascades, pick spot shadows   scene: light clusters  16 x 9 x 24 clusters,
+   upload views, lights, shadows,                                 <= 128 lights each
+   globals                               scene: sun shadow cascade x N   depth only,
+                                         scene: spot shadow x M          indirect-count
+                                         scene: draw   opaque, masked, sky, blended
+                                         scene: stats readback
+```
+
+- **ECS.** `Scene` wraps an EnTT registry. EnTT signals on `Transform`, `MeshRenderer`
+  and `Light` set empty tag components (`TransformDirty`, `MeshDirty`, `LightDirty`);
+  `update()` walks each dirty subtree once from its topmost dirty entity, then pushes
+  dirty meshes and lights to the `GpuScene`. A static scene costs nothing per frame.
+  Destroying a component (or its entity) removes the GPU instance or light through the
+  `on_destroy` signal.
+- **Multi-view culling.** The cull pass runs one thread per draw record and view. Each
+  view owns a region of the command buffer (`view * drawCount`) split into the six
+  buckets; the CPU computes where each bucket starts from the materials, so the regions
+  are tight. Shadow views skip blended buckets and instances that do not cast shadows.
+  Cascade views ignore their near plane: with depth clamping, casters between the light
+  and the cascade still land in the map.
+- **Clusters.** 16 × 9 tiles in screen space times 24 exponential depth slices between
+  `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
+  outside the camera frustum and puts directional lights first; the cluster pass tests
+  each light's bounding sphere (a cone's tight sphere for spots) against the cluster's
+  view-space box and writes up to 128 light indices into fixed slots. The fragment
+  shader loops the directional lights, then its cluster's list.
+- **Cascaded sun shadows.** Splits mix uniform and logarithmic spacing (`splitLambda`)
+  up to `ShadowSettings::distance`. Each cascade is fit with the slice's bounding sphere
+  in a rotation-only light space and snapped to whole texels, so the map does not
+  shimmer as the camera moves or turns. Receivers pick the cascade by view depth and
+  fade out over the end of the last one.
+- **Spot shadows.** The nearest casting spot lights in view (up to `maxSpotShadows`)
+  get a perspective shadow map with a field of view a little wider than the outer cone
+  and a far plane at the light's range.
+- **Filtering and bias.** Shadow maps are reverse-Z `D32_SFLOAT`, sampled through a
+  comparison sampler with a 3 × 3 tent of bilinear comparisons. Casters use slope-scaled
+  depth bias; receivers move along their geometric normal by `normalBias` texels (scaled
+  by distance for spots, and more at grazing angles).
+- **Sky.** A fullscreen triangle at depth 0 (the far plane in reverse-Z) drawn after the
+  opaque buckets with a `GREATER_OR_EQUAL` test, so it only touches empty pixels, and
+  before the blended ones, so glass shows it. The procedural sky is a zenith / horizon /
+  ground gradient; the texture sky samples an equirectangular panorama. The sun light
+  adds a disk and a glow.
 
 ## Threading
 

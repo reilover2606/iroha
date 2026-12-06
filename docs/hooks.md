@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#23-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#24-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -26,8 +26,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [19. Math helpers](#19-math-helpers)
 - [20. Assets: images and glTF models](#20-assets-images-and-gltf-models)
 - [21. GPU scene: meshes, textures, materials, instances](#21-gpu-scene-meshes-textures-materials-instances)
-- [22. Build hooks (CMake)](#22-build-hooks-cmake)
-- [23. Planned hooks](#23-planned-hooks)
+- [22. Scene (ECS): entities, transforms, lights, cameras](#22-scene-ecs-entities-transforms-lights-cameras)
+- [23. Build hooks (CMake)](#23-build-hooks-cmake)
+- [24. Planned hooks](#24-planned-hooks)
 
 ---
 
@@ -470,6 +471,7 @@ pm.destroy(*scene);   // deferred until in-flight frames finish
 | `topology`, `polygonMode` | triangle list, fill |
 | `cullMode`, `frontFace` | none, counter-clockwise |
 | `depthTest`, `depthWrite`, `depthCompare`, `depthClamp` | off, off, `GREATER_OR_EQUAL` (reverse-Z), off |
+| `depthBiasConstant`, `depthBiasSlope`, `depthBiasClamp` | 0, 0, 0. Depth bias is enabled when either factor is non-zero; with reverse-Z use negative values to push depth away from the light (the shadow passes use -1 and -1.75). |
 | `blend` | one `BlendState` per attachment; presets `opaque()`, `alphaBlend()`, `premultipliedAlpha()`, `additive()` |
 
 A **module** is a path relative to the shader folder, without extension:
@@ -555,9 +557,14 @@ Every pipeline sees one descriptor set (set 0) with three runtime arrays:
 
 | Binding | Slang (`import iroha.bindless;`) | C++ index |
 |---|---|---|
-| 0, sampled images | `gTextures2D[]`, `gTextures2DArray[]`, `gTexturesCube[]`, `gTextures3D[]` | `Image::sampledIndex` |
+| 0, sampled images | `gTextures2D[]`, `gTextures2DArray[]`, `gTexturesCube[]`, `gTextures3D[]`, `gDepthTextures2D[]` (`float`) | `Image::sampledIndex` |
 | 1, storage images | `gStorage2D[]`, `gStorage2DArray[]`, `gStorage3D[]` (`float4`) | `Image::storageIndex` |
-| 2, samplers | `gSamplers[]` | `Sampler::index` |
+| 2, samplers | `gSamplers[]`, `gComparisonSamplers[]` | `Sampler::index` |
+
+For depth comparisons (shadow maps), create a sampler with `SamplerDesc::compareEnable`
+(and `compareOp`, `GREATER_OR_EQUAL` by default for reverse-Z) and call
+`sampleDepthCompare(depthTexture, comparisonSampler, uv, reference)`: it returns the
+filtered fraction of texels that pass the comparison.
 
 Buffers are not in the set: pass their 64-bit `Buffer::address` and dereference it in
 Slang. Per-draw data goes through push constants (128 bytes, all stages).
@@ -721,10 +728,12 @@ what Blender bakes).
 
 ## 21. GPU scene: meshes, textures, materials, instances
 
-`iroha/render/gpu_scene.hpp`. `GpuScene` owns GPU geometry, textures, materials and
-instances, and draws them with GPU frustum culling and indirect-count draws (see
-[architecture.md](architecture.md#gpu-driven-scene-m2)). It is the rendering backend the
-M3 ECS scene will drive; until then applications use it directly.
+`iroha/render/gpu_scene.hpp`. `GpuScene` owns GPU geometry, textures, materials,
+instances and lights, and draws them with GPU frustum culling, indirect-count draws,
+clustered (Forward+) lighting and shadow maps (see
+[architecture.md](architecture.md#gpu-driven-scene-m2)). It is the rendering backend of
+the ECS [Scene](#22-scene-ecs-entities-transforms-lights-cameras), which most
+applications use instead; it can also be driven directly, as below.
 
 ```cpp
 class Game : public iroha::Application {
@@ -778,13 +787,18 @@ class Game : public iroha::Application {
 | `maxMaterials` | 8192 | Live materials. |
 | `initialVertexCapacity` | 1 Mi | Vertices in the shared vertex buffer; it doubles when full. |
 | `initialIndexCapacity` | 4 Mi | Indices in the shared index buffer; it doubles when full. |
+| `maxLights` | 4096 | Lights of every type. |
+| `sunShadowResolution` | 2048 | Size of each sun cascade shadow map. |
+| `spotShadowResolution` | 1024 | Size of each spot light shadow map. |
+| `maxSpotShadows` | 8 | Spot shadow maps per frame. The nearest casting spot lights in view get them. |
+| `clusterDepthRange` | 500 | Depth covered by the light clusters; the last slice extends to infinity. |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
 
 ### Handles
 
-`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle` and `ModelHandle` are
+`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle`, `ModelHandle` and `LightHandle` are
 `Handle<Tag>{index, generation}`. A default-constructed handle is invalid (`valid()`).
 Destroying an object bumps its slot's generation, so a stale handle is detected: getters
 return `nullptr` or `std::nullopt`, setters and destroys do nothing, and `updateMaterial`
@@ -804,10 +818,11 @@ returns false.
 | `defaultMaterial()` | White dielectric, roughness 0.5. Never destroyed. |
 | `materials()` | Every live material, for editors. |
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
-| `setTransform`, `transform`, `setMaterial`, `setVisible`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. |
-| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count). |
-| `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. |
-| `destroyModel(model)` | Removes its instances and frees its meshes, materials and textures. |
+| `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended materials never do. |
+| `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
+| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
+| `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. Lights and cameras are not created: use `Scene::instantiate` for those. |
+| `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
 | `addPasses(frame, SceneView, color, depth)` | Adds the scene passes to this frame's graph (see below). |
 | `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and visible draws per bucket (from the GPU, two frames late). |
@@ -816,28 +831,82 @@ returns false.
 `TextureBinding{texture, sampler}` where `sampler` is a bindless sampler index
 (`LinearRepeat` by default, or one from `sampler(desc)`).
 
+### Lights
+
+`LightDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `type` | `LightType::Point` | `Directional`, `Point` or `Spot`. |
+| `position` | 0 | World position (point, spot). |
+| `direction` | (0, 0, -1) | Direction the light travels (spot, directional). Normalized for you. |
+| `color` | white | Linear RGB. |
+| `intensity` | 1 | Candela (point, spot) or lux (directional), as in glTF `KHR_lights_punctual`. Until physical exposure (M4) arrives, scale intensities to the tonemapper's manual exposure. |
+| `range` | 0 | Distance where the light reaches zero (point, spot). 0 derives it from the intensity: the distance where it falls to 0.02. Smaller ranges mean fewer lights per cluster. |
+| `innerConeAngle`, `outerConeAngle` | 0, π/4 | Spot cone half-angles in radians; full intensity inside the inner one, zero outside the outer one. |
+| `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point light shadows are not supported yet. |
+
+Falloff follows the glTF recommendation: inverse square with a smooth window to zero at
+`range`. Before each frame the CPU drops point and spot lights whose bounds are outside
+the camera frustum, and the cluster pass assigns the rest to a 16 × 9 × 24 grid of
+view-space clusters (at most 128 lights per cluster).
+
 ### SceneView
 
 Per-frame input to `addPasses`:
 
 | Field | Meaning |
 |---|---|
-| `view`, `proj` | World-to-view and projection (use `perspectiveReverseZ`). |
-| `frustumCulling` | GPU frustum culling on (default) or off. |
-| `cullViewProj` | Cull against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`. |
-| `environment` | `SceneEnvironment`: `sunDirection` (direction the light travels), `sunColor`, `sunIntensity`, `skyColor`, `groundColor`, `ambientIntensity`. Placeholder lighting until M3. |
-| `clearColor` | Clear the color target first (`std::nullopt` keeps its contents, to draw over a sky). |
+| `view`, `proj` | World-to-view and projection (`perspectiveReverseZ` or `orthographicReverseZ`, without off-center terms). |
+| `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
+| `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
+| `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster). |
+| `environment` | `SceneEnvironment`, below. |
+| `shadows` | `ShadowSettings`, below. |
+| `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
+
+`SceneEnvironment`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `sky` | `SkyMode::Procedural` | `None` (keep the clear color), `Procedural` (zenith, horizon and ground gradient) or `Texture` (equirectangular panorama). |
+| `zenithColor`, `horizonColor`, `groundColor` | blue, pale blue, brown | Procedural sky colors (linear). |
+| `skyIntensity` | 1 | Scales the procedural colors or the texture. |
+| `skyTexture` | none | Panorama for `SkyMode::Texture`. Create it with `createTexture(image, srgb = false)` for `.hdr` files. Sampled at mip 0: +Y is up, the image's center column looks down -Z. |
+| `sunLight` | none | A directional light: it gets the cascaded shadows and is drawn as a disk in the sky. Without one, no directional light casts shadows. |
+| `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. |
+| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 0.4 | Hemispherical ambient light (sky from above, ground from below). Image-based lighting replaces it in a later milestone. |
+
+`ShadowSettings`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | All shadows on or off. |
+| `distance` | 60 | Sun shadows end this far from the camera (view depth). |
+| `cascadeCount` | 4 | 1 to 4 cascades. |
+| `splitLambda` | 0.75 | Blend between uniform (0) and logarithmic (1) cascade splits. |
+| `normalBias` | 1 | Receiver offset along the surface normal, in shadow-map texels. Raise it for acne, lower it for peter-panning. |
+| `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
+| `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
 
 ### Passes added to the graph
 
 | Pass | Queue work |
 |---|---|
-| `scene: reset counts` | Transfer: zero the six bucket counters. |
-| `scene: cull` | Compute: one thread per draw record; frustum test; append a `VkDrawIndexedIndirectCommand` to its bucket. Skipped when there are no instances. |
-| `scene: draw` | Graphics into `color` + `depth`: one `vkCmdDrawIndexedIndirectCount` per bucket, in the order opaque, opaque double-sided, masked, masked double-sided, blend, blend double-sided. |
+| `scene: reset counts` | Transfer: zero the bucket counters of every view. |
+| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended materials and instances that do not cast shadows. Skipped when there are no instances. |
+| `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
+| `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
+| `scene: draw` | Graphics into `color` + `depth`, sampling the shadow maps: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane), then blend, blend double-sided. |
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
+
+`stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
+lights), `shadowMaps` and `shadowDraws`.
+
+Shadow maps are persistent `D32_SFLOAT` images, created the first time they are needed
+and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
 graph as usual.
@@ -846,7 +915,100 @@ Threading: call `GpuScene` from the main thread. The blocking uploads (`createMe
 `createTexture`, `uploadModel`) wait for the GPU, so do them at load time or between
 levels, not every frame.
 
-## 22. Build hooks (CMake)
+## 22. Scene (ECS): entities, transforms, lights, cameras
+
+`iroha/scene/scene.hpp`, `iroha/scene/components.hpp`. `Scene` is an
+[EnTT](https://github.com/skypjack/entt) registry with a transform hierarchy, kept in
+sync with a `GpuScene`: meshes become GPU instances, lights become GPU lights, and the
+active camera gives the `SceneView`.
+
+```cpp
+class Game : public iroha::Application {
+    std::unique_ptr<iroha::GpuScene> gpu_;
+    std::unique_ptr<iroha::Scene> scene_;
+    iroha::Entity sun_, player_;
+
+    bool onInit() override {
+        gpu_ = std::move(*iroha::GpuScene::create(*renderer()));
+        scene_ = std::make_unique<iroha::Scene>(*gpu_);
+
+        auto level = gpu_->uploadModel(*iroha::assets::loadGltf("level.glb"));
+        scene_->instantiate(*level);                 // entities for nodes, lights, cameras
+
+        sun_ = scene_->createLight("sun", {.type = iroha::LightType::Directional,
+                                           .intensity = 3.f, .castShadows = true});
+        scene_->lookAt(sun_, {-0.4f, -1.f, -0.3f});  // aim -Z (from the origin)
+
+        player_ = scene_->createEntity("player");
+        iroha::Entity cam = scene_->createCamera("eyes", {.fovY = glm::radians(75.f)},
+                                                 {.position = {0.f, 1.7f, 0.f}}, player_);
+        scene_->setActiveCamera(cam);
+        return true;
+    }
+
+    void onUpdate(iroha::f64 dt) override {
+        scene_->setPosition(player_, scene_->transform(player_).position + velocity_ * float(dt));
+    }
+
+    void onRender(iroha::FrameContext& f) override {
+        scene_->update();                            // push changes to the GPU scene
+        scene_->settings.environment.sunLight = scene_->registry().get<iroha::Light>(sun_).handle;
+        iroha::SceneView view = scene_->view(float(f.extent.x) / float(f.extent.y));
+        gpu_->addPasses(f, view, hdr, depth);        // hdr and depth as in section 21
+    }
+
+    void onShutdown() override {
+        scene_.reset();                              // before the GpuScene
+        gpu_.reset();
+    }
+};
+```
+
+### Components
+
+`Entity` is `entt::entity`; `kNullEntity` is the null entity. `Scene::createEntity` adds
+the first four components below to every entity.
+
+| Component | Fields | Notes |
+|---|---|---|
+| `Name` | `value` | Shown by editors; `Scene::find(name)` looks it up. |
+| `Transform` | `position`, `rotation` (quaternion), `scale` | Local, relative to the parent. `matrix()` (T·R·S), `forward()` (-Z), `right()`, `up()`; `Transform::fromMatrix(m)` decomposes a matrix; `Transform::fromEuler({pitch, yaw, roll})` and `toEuler(q)` convert Euler angles (radians, yaw then pitch then roll). |
+| `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
+| `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
+| `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
+| `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows` | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
+| `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. |
+
+Change engine components through the Scene (setters, or `scene.patch<T>(entity, fn)`), so
+the change is tracked. Writing through `registry().get<T>()` skips the tracking. Your own
+components can live in the same registry (`scene.registry()`).
+
+### API
+
+| Method | Notes |
+|---|---|
+| `createEntity(name, parent, transform)` | All arguments optional. |
+| `destroyEntity(e)` | Destroys the entity and all of its descendants, with their GPU instances and lights. |
+| `valid(e)`, `find(name)`, `name(e)`, `setName(e, name)`, `entityCount()` | `find` returns the first entity created with that name, or `kNullEntity`. |
+| `setParent(child, parent, keepWorldTransform = true)` | `kNullEntity` makes it a root. Returns false (and changes nothing) if `parent` is the child or one of its descendants. |
+| `parent(e)`, `children(e)`, `roots()` | `roots()` is in creation order. |
+| `transform(e)`, `setTransform(e, t)`, `setPosition`, `setRotation`, `setScale` | Local transform. |
+| `lookAt(e, target, up)` | Rotate so -Z points at a world-space target. |
+| `worldMatrix(e)`, `worldPosition(e)`, `setWorldMatrix(e, m)` | Computed from the parent chain on demand, so they are current even before `update()`. `setWorldMatrix` derives the local transform. |
+| `patch<T>(e, fn)` | Edit a component in place and mark it changed. |
+| `setMesh(e, mesh, material)`, `removeMesh(e)` | Add or change the `MeshRenderer`. |
+| `setLight(e, Light)`, `removeLight(e)`, `createLight(name, Light, transform, parent)` | Add, change or remove a light. |
+| `createCamera(name, Camera, transform, parent)` | The first camera created becomes the active one. |
+| `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
+| `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
+| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes and lights to the `GpuScene`. |
+| `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, and the scene's `settings`. Adjust it (debug view, culling) before `addPasses`. |
+| `settings` | `SceneSettings{environment, shadows}`, copied into every view. |
+
+Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
+`GpuScene::destroyModel`. Main thread only.
+
+## 23. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -870,11 +1032,11 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 23. Planned hooks
+## 24. Planned hooks
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M3:** Scene and ECS API (`Scene::createEntity`, components); light add, remove and edit;
-  camera add, remove and switch; glTF lights and cameras turned into scene objects.
-- **M4–M7:** post-process settings structs (tonemapper, bloom, depth of field, motion blur,
-  fog, OIT and refraction), plus custom render-pass registration in the render graph.
+- **M4:** physical camera settings on `Camera` (f-stop, shutter speed, ISO) driving
+  exposure, auto-exposure, tonemapper selection, anti-aliasing settings.
+- **M5–M7:** settings structs for bloom, depth of field, motion blur, froxel fog, OIT and
+  refraction, plus custom render-pass registration in the render graph.

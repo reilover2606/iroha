@@ -1,6 +1,8 @@
 // Scene mesh pass, drawn with vkCmdDrawIndexedIndirectCount from the culling output.
 // Vertices are pulled from SceneGlobals.vertices; SV_StartInstanceLocation (the command's
-// firstInstance) is the draw index.
+// firstInstance) is the draw index. Lighting is clustered Forward+: directional lights
+// (with cascaded shadows for one of them), then the point and spot lights of the
+// fragment's cluster, then hemispheric ambient.
 //
 // Entry points:
 //   vsMesh      vertex shader for every bucket
@@ -11,6 +13,7 @@ import iroha.common;
 import iroha.bindless;
 import iroha.scene;
 import iroha.pbr;
+import iroha.lighting;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -53,10 +56,16 @@ float3 hashColor(uint x) {
     return float3(float(x & 255u), float((x >> 8) & 255u), float((x >> 16) & 255u)) / 255.0;
 }
 
+float3 heatColor(float t) {
+    // "Jet" ramp: dark blue -> blue -> cyan -> yellow -> red -> dark red.
+    t = saturate(t);
+    return saturate(float3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)));
+}
+
 float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[i.drawIndex];
-    GpuMaterial m = g.materials[draw.material];
+    GpuMaterial m = g.materials[materialIndex(draw)];
 
     float4 baseColor = m.baseColorFactor * sampleOr(m.baseColorTexture, i.uv, float4(1.0));
     if (masked && baseColor.a < m.alphaCutoff) discard;
@@ -76,6 +85,7 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         N = -N;
         T = -T;
     }
+    float3 geometricNormal = N;
     if (m.normalTexture != NO_TEXTURE) {
         float3 tn = sampleOr(m.normalTexture, i.uv, float4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
         tn.xy *= m.normalScale;
@@ -94,7 +104,26 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     case 6: return float4(s.emissive, 1.0);
     case 7: return float4(frac(i.uv), 0.0, 1.0);
     case 8: return float4(hashColor(i.drawIndex), 1.0);
-    case 9: return float4(hashColor(draw.material), 1.0);
+    case 9: return float4(hashColor(materialIndex(draw)), 1.0);
+    default: break;
+    }
+
+    float viewDepth = -mul(g.view, float4(i.worldPos, 1.0)).z;
+    if ((g.flags & SCENE_ORTHOGRAPHIC) != 0) viewDepth = max(viewDepth, 0.0);
+    switch (g.debugView) {
+    case 10: {
+        uint c = clusterIndex(g, i.position.xy, viewDepth);
+        uint n = g.clusterCounts[c];
+        // Log scale: 1 light is dark blue, CLUSTER_MAX_LIGHTS is red.
+        return float4(n == 0 ? float3(0.02) : heatColor(log2(float(n) + 1.0) / log2(float(CLUSTER_MAX_LIGHTS) + 1.0)), 1.0);
+    }
+    case 11: {
+        uint c = cascadeIndex(g, viewDepth);
+        const float3 tints[5] = { float3(1, 0.3, 0.3), float3(0.3, 1, 0.3), float3(0.3, 0.3, 1), float3(1, 1, 0.3),
+                                  float3(1) };
+        return float4(s.albedo * 0.3 + tints[min(c, 4u)] * 0.7, 1.0);
+    }
+    case 12: return float4(hashColor(clusterIndex(g, i.position.xy, viewDepth)), 1.0);
     default: break;
     }
 
@@ -102,10 +131,10 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
-        float3 V = normalize(g.cameraPosition.xyz - i.worldPos);
-        float3 L = -normalize(g.sunDirection.xyz);
-        color = evaluateLight(s, V, L, g.sunColor.rgb * g.sunDirection.w);
-        color += evaluateAmbient(s, V, g.skyColor.rgb, g.groundColor.rgb);
+        float3 V = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
+                                                       : normalize(g.cameraPosition.xyz - i.worldPos);
+        color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth);
+        color += evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
     }
     color += s.emissive;
     return float4(color, baseColor.a);

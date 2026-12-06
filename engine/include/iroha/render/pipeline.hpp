@@ -73,6 +73,11 @@ struct GraphicsPipelineDesc {
     /// Reverse-Z is the engine convention: near = 1, far = 0, so "closer" is GREATER.
     VkCompareOp depthCompare = VK_COMPARE_OP_GREATER_OR_EQUAL;
     bool depthClamp = false;
+    /// Rasterizer depth bias (enabled when either factor is non-zero). With reverse-Z,
+    /// negative values push depth away from the viewer (e.g. shadow casters from the light).
+    f32 depthBiasConstant = 0.f;
+    f32 depthBiasSlope = 0.f;
+    f32 depthBiasClamp = 0.f;
     /// One entry per color attachment; missing entries mean opaque.
     std::vector<BlendState> blend;
     std::string debugName;

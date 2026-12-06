@@ -155,6 +155,10 @@ struct PipelineManager::Impl {
         rs.cullMode = d.cullMode;
         rs.frontFace = d.frontFace;
         rs.depthClampEnable = d.depthClamp ? VK_TRUE : VK_FALSE;
+        rs.depthBiasEnable = (d.depthBiasConstant != 0.f || d.depthBiasSlope != 0.f) ? VK_TRUE : VK_FALSE;
+        rs.depthBiasConstantFactor = d.depthBiasConstant;
+        rs.depthBiasSlopeFactor = d.depthBiasSlope;
+        rs.depthBiasClamp = d.depthBiasClamp;
         rs.lineWidth = 1.f;
 
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};

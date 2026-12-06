@@ -22,5 +22,7 @@
 #include "iroha/render/render_graph.hpp"
 #include "iroha/render/renderer.hpp"
 #include "iroha/render/resources.hpp"
+#include "iroha/scene/components.hpp"
+#include "iroha/scene/scene.hpp"
 #include "iroha/app/application.hpp"
 #include "iroha/version.hpp"

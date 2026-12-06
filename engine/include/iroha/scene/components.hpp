@@ -1,0 +1,105 @@
+#pragma once
+
+/// @file components.hpp
+/// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
+/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer and Light
+/// in sync with the GpuScene.
+///
+/// Edit Transform, MeshRenderer, Light and Camera through Scene's setters or
+/// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
+/// reference from `registry().get<T>()` bypasses change tracking.
+
+#include "iroha/core/types.hpp"
+#include "iroha/render/gpu_scene.hpp"
+
+#include <entt/entity/entity.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/mat4x4.hpp>
+#include <glm/vec3.hpp>
+
+#include <string>
+#include <vector>
+
+namespace iroha {
+
+using Entity = entt::entity;
+inline constexpr Entity kNullEntity = entt::null;
+
+struct Name {
+    std::string value;
+};
+
+/// @brief Local transform, relative to the parent entity (or the world for roots).
+struct Transform {
+    glm::vec3 position{0.f};
+    glm::quat rotation{1.f, 0.f, 0.f, 0.f}; ///< w, x, y, z
+    glm::vec3 scale{1.f};
+
+    [[nodiscard]] glm::mat4 matrix() const;
+    /// @brief Decompose a TRS matrix (shear is dropped).
+    [[nodiscard]] static Transform fromMatrix(const glm::mat4& m);
+    /// @brief Rotation from Euler angles in radians (pitch about X, yaw about Y, roll
+    /// about Z, applied in Y-X-Z order: yaw, then pitch, then roll).
+    [[nodiscard]] static glm::quat fromEuler(const glm::vec3& pitchYawRoll);
+    /// @brief Inverse of fromEuler: (pitch, yaw, roll) in radians.
+    [[nodiscard]] static glm::vec3 toEuler(const glm::quat& rotation);
+    [[nodiscard]] glm::vec3 forward() const { return rotation * glm::vec3(0.f, 0.f, -1.f); }
+    [[nodiscard]] glm::vec3 right() const { return rotation * glm::vec3(1.f, 0.f, 0.f); }
+    [[nodiscard]] glm::vec3 up() const { return rotation * glm::vec3(0.f, 1.f, 0.f); }
+};
+
+/// @brief Parent and children. Maintained by Scene (use Scene::setParent).
+struct Hierarchy {
+    Entity parent = kNullEntity;
+    std::vector<Entity> children;
+};
+
+/// @brief Local-to-world matrix. Maintained by Scene::update (read-only for apps).
+struct WorldTransform {
+    glm::mat4 matrix{1.f};
+};
+
+/// @brief Draws a mesh at the entity's world transform.
+struct MeshRenderer {
+    MeshHandle mesh;
+    MaterialHandle material; ///< invalid = the GpuScene's default material
+    bool visible = true;
+    bool castShadows = true;
+
+    // Managed by Scene.
+    InstanceHandle instance;
+    MeshHandle syncedMesh;
+};
+
+/// @brief A light at the entity's position. Spot and directional lights shine along
+/// the entity's forward axis (-Z), like glTF lights.
+struct Light {
+    LightType type = LightType::Point;
+    glm::vec3 color{1.f};
+    f32 intensity = 10.f;           ///< candela (point, spot) or lux (directional)
+    f32 range = 0.f;                ///< 0 = derived from intensity
+    f32 innerConeAngle = 0.f;       ///< spot, radians
+    f32 outerConeAngle = 0.785398f; ///< spot, radians
+    bool castShadows = false;
+
+    // Managed by Scene.
+    LightHandle handle;
+};
+
+enum class Projection : u8 { Perspective, Orthographic };
+
+/// @brief A camera looking down the entity's -Z axis. Scene::setActiveCamera picks the
+/// one Scene::view renders from.
+struct Camera {
+    Projection projection = Projection::Perspective;
+    f32 fovY = 1.0471976f;  ///< vertical field of view, radians (perspective)
+    f32 orthoHeight = 10.f; ///< height of the view volume (orthographic)
+    f32 zNear = 0.05f;
+    f32 zFar = 0.f;         ///< 0 = infinite (perspective); orthographic uses 1000 when 0
+    f32 aspect = 0.f;       ///< 0 = the render target's
+
+    /// @brief Reverse-Z projection for a target with this aspect ratio.
+    [[nodiscard]] glm::mat4 projectionMatrix(f32 targetAspect) const;
+};
+
+} // namespace iroha

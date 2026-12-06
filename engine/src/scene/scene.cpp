@@ -1,0 +1,495 @@
+#include "iroha/scene/scene.hpp"
+
+#include "iroha/core/log.hpp"
+#include "iroha/core/math.hpp"
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtx/quaternion.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <unordered_set>
+
+namespace iroha {
+
+namespace {
+
+// Change-tracking tags (empty components).
+struct TransformDirty {};
+struct MeshDirty {};
+struct LightDirty {};
+
+const std::string kEmptyName;
+
+/// Rotation and translation of a matrix, without scale.
+glm::mat4 rigid(const glm::mat4& m) {
+    glm::mat4 r(1.f);
+    for (int c = 0; c < 3; ++c) {
+        const glm::vec3 axis(m[c]);
+        const f32 len = glm::length(axis);
+        r[c] = glm::vec4(len > 1e-12f ? axis / len : glm::vec3(c == 0, c == 1, c == 2), 0.f);
+    }
+    r[3] = m[3];
+    return r;
+}
+
+} // namespace
+
+// -- Components ------------------------------------------------------------------------
+
+glm::mat4 Transform::matrix() const {
+    return glm::translate(glm::mat4(1.f), position) * glm::mat4_cast(rotation) * glm::scale(glm::mat4(1.f), scale);
+}
+
+Transform Transform::fromMatrix(const glm::mat4& m) {
+    Transform t;
+    t.position = glm::vec3(m[3]);
+    glm::vec3 axes[3] = {glm::vec3(m[0]), glm::vec3(m[1]), glm::vec3(m[2])};
+    t.scale = glm::vec3(glm::length(axes[0]), glm::length(axes[1]), glm::length(axes[2]));
+    if (glm::determinant(glm::mat3(m)) < 0.f) t.scale.x = -t.scale.x; // mirrored
+    glm::mat3 r(1.f);
+    for (int c = 0; c < 3; ++c) {
+        if (std::abs(t.scale[c]) > 1e-12f) r[c] = axes[c] / t.scale[c];
+    }
+    t.rotation = glm::normalize(glm::quat_cast(r));
+    return t;
+}
+
+glm::quat Transform::fromEuler(const glm::vec3& pitchYawRoll) {
+    const glm::quat yaw = glm::angleAxis(pitchYawRoll.y, glm::vec3(0.f, 1.f, 0.f));
+    const glm::quat pitch = glm::angleAxis(pitchYawRoll.x, glm::vec3(1.f, 0.f, 0.f));
+    const glm::quat roll = glm::angleAxis(pitchYawRoll.z, glm::vec3(0.f, 0.f, 1.f));
+    return glm::normalize(yaw * pitch * roll);
+}
+
+glm::vec3 Transform::toEuler(const glm::quat& rotation) {
+    // R = Ry(yaw) * Rx(pitch) * Rz(roll); m[col][row].
+    const glm::mat3 m = glm::mat3_cast(glm::normalize(rotation));
+    const f32 pitch = std::asin(std::clamp(-m[2][1], -1.f, 1.f));
+    if (std::abs(m[2][1]) > 0.9999f) {
+        // Gimbal lock: fold roll into yaw.
+        return {pitch, std::atan2(-m[0][2], m[0][0]), 0.f};
+    }
+    return {pitch, std::atan2(m[2][0], m[2][2]), std::atan2(m[0][1], m[1][1])};
+}
+
+glm::mat4 Camera::projectionMatrix(f32 targetAspect) const {
+    const f32 a = aspect > 0.f ? aspect : (targetAspect > 0.f ? targetAspect : 1.f);
+    const f32 n = std::max(zNear, 1e-4f);
+    if (projection == Projection::Orthographic) {
+        const f32 h = orthoHeight * 0.5f;
+        const f32 w = h * a;
+        return orthographicReverseZ(-w, w, -h, h, n, zFar > n ? zFar : 1000.f);
+    }
+    return zFar > n ? perspectiveReverseZ(fovY, a, n, zFar) : perspectiveReverseZ(fovY, a, n);
+}
+
+// -- Scene ---------------------------------------------------------------------------------
+
+Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
+    registry_.on_construct<Transform>().connect<&Scene::onTransformChanged>(*this);
+    registry_.on_update<Transform>().connect<&Scene::onTransformChanged>(*this);
+    registry_.on_construct<MeshRenderer>().connect<&Scene::onMeshChanged>(*this);
+    registry_.on_update<MeshRenderer>().connect<&Scene::onMeshChanged>(*this);
+    registry_.on_destroy<MeshRenderer>().connect<&Scene::onMeshDestroyed>(*this);
+    registry_.on_construct<Light>().connect<&Scene::onLightChanged>(*this);
+    registry_.on_update<Light>().connect<&Scene::onLightChanged>(*this);
+    registry_.on_destroy<Light>().connect<&Scene::onLightDestroyed>(*this);
+    registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
+    registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
+}
+
+Scene::~Scene() {
+    // Return GPU objects explicitly, then destroy the registry without callbacks.
+    for (auto [e, mr] : registry_.view<MeshRenderer>().each()) {
+        if (mr.instance.valid()) gpu_.removeInstance(mr.instance);
+    }
+    for (auto [e, l] : registry_.view<Light>().each()) {
+        if (l.handle.valid()) gpu_.removeLight(l.handle);
+    }
+    registry_.on_destroy<MeshRenderer>().disconnect<&Scene::onMeshDestroyed>(*this);
+    registry_.on_destroy<Light>().disconnect<&Scene::onLightDestroyed>(*this);
+    registry_.on_destroy<Camera>().disconnect<&Scene::onCameraDestroyed>(*this);
+}
+
+// -- Signals ---------------------------------------------------------------------------------
+
+void Scene::onTransformChanged(entt::registry& r, Entity e) { r.emplace_or_replace<TransformDirty>(e); }
+void Scene::onMeshChanged(entt::registry& r, Entity e) { r.emplace_or_replace<MeshDirty>(e); }
+void Scene::onLightChanged(entt::registry& r, Entity e) { r.emplace_or_replace<LightDirty>(e); }
+
+void Scene::onMeshDestroyed(entt::registry& r, Entity e) {
+    const MeshRenderer& mr = r.get<MeshRenderer>(e);
+    if (mr.instance.valid()) gpu_.removeInstance(mr.instance);
+}
+
+void Scene::onLightDestroyed(entt::registry& r, Entity e) {
+    const Light& l = r.get<Light>(e);
+    if (l.handle.valid()) gpu_.removeLight(l.handle);
+}
+
+void Scene::onCameraCreated(entt::registry&, Entity e) {
+    cameraOrder_.push_back(e);
+    if (activeCamera_ == kNullEntity) activeCamera_ = e;
+}
+
+void Scene::onCameraDestroyed(entt::registry&, Entity e) {
+    std::erase(cameraOrder_, e);
+    if (activeCamera_ == e) activeCamera_ = cameraOrder_.empty() ? kNullEntity : cameraOrder_.front();
+}
+
+// -- Entities --------------------------------------------------------------------------------
+
+Entity Scene::createEntity(std::string_view name, Entity parent, const Transform& transform) {
+    const Entity e = registry_.create();
+    registry_.emplace<Name>(e, std::string(name));
+    registry_.emplace<Hierarchy>(e);
+    registry_.emplace<WorldTransform>(e);
+    registry_.emplace<Transform>(e, transform);
+    if (valid(parent)) {
+        registry_.get<Hierarchy>(e).parent = parent;
+        registry_.get<Hierarchy>(parent).children.push_back(e);
+    }
+    return e;
+}
+
+void Scene::destroyEntity(Entity entity) {
+    if (!valid(entity)) return;
+    const std::vector<Entity> kids = registry_.get<Hierarchy>(entity).children; // copy: recursion edits it
+    for (Entity child : kids) destroyEntity(child);
+    const Entity p = registry_.get<Hierarchy>(entity).parent;
+    if (valid(p)) std::erase(registry_.get<Hierarchy>(p).children, entity);
+    registry_.destroy(entity);
+}
+
+bool Scene::valid(Entity entity) const {
+    return entity != kNullEntity && registry_.valid(entity) && registry_.all_of<Hierarchy>(entity);
+}
+
+Entity Scene::find(std::string_view name) const {
+    Entity found = kNullEntity;
+    for (auto [e, n] : registry_.view<Name>().each()) {
+        if (n.value == name && (found == kNullEntity || entt::to_integral(e) < entt::to_integral(found))) found = e;
+    }
+    return found;
+}
+
+const std::string& Scene::name(Entity entity) const {
+    return valid(entity) ? registry_.get<Name>(entity).value : kEmptyName;
+}
+
+void Scene::setName(Entity entity, std::string_view name) {
+    if (valid(entity)) registry_.get<Name>(entity).value = name;
+}
+
+usize Scene::entityCount() const { return registry_.view<Hierarchy>().size(); }
+
+// -- Hierarchy -------------------------------------------------------------------------------
+
+bool Scene::setParent(Entity child, Entity newParent, bool keepWorldTransform) {
+    if (!valid(child)) return false;
+    if (newParent != kNullEntity && !valid(newParent)) return false;
+    for (Entity p = newParent; p != kNullEntity; p = registry_.get<Hierarchy>(p).parent) {
+        if (p == child) {
+            log::warn("Scene::setParent: '{}' cannot become a child of its descendant '{}'", name(child),
+                      name(newParent));
+            return false;
+        }
+    }
+    const glm::mat4 world = worldMatrix(child);
+    Hierarchy& h = registry_.get<Hierarchy>(child);
+    if (valid(h.parent)) std::erase(registry_.get<Hierarchy>(h.parent).children, child);
+    h.parent = newParent;
+    if (newParent != kNullEntity) registry_.get<Hierarchy>(newParent).children.push_back(child);
+    if (keepWorldTransform) {
+        setWorldMatrix(child, world);
+    } else {
+        registry_.emplace_or_replace<TransformDirty>(child);
+    }
+    return true;
+}
+
+Entity Scene::parent(Entity entity) const {
+    return valid(entity) ? registry_.get<Hierarchy>(entity).parent : kNullEntity;
+}
+
+std::span<const Entity> Scene::children(Entity entity) const {
+    if (!valid(entity)) return {};
+    return registry_.get<Hierarchy>(entity).children;
+}
+
+std::vector<Entity> Scene::roots() const {
+    std::vector<Entity> out;
+    for (auto [e, h] : registry_.view<Hierarchy>().each()) {
+        if (h.parent == kNullEntity) out.push_back(e);
+    }
+    std::sort(out.begin(), out.end(), [](Entity a, Entity b) { return entt::to_integral(a) < entt::to_integral(b); });
+    return out;
+}
+
+// -- Transforms ------------------------------------------------------------------------------
+
+const Transform& Scene::transform(Entity entity) const {
+    static const Transform kIdentity;
+    return valid(entity) ? registry_.get<Transform>(entity) : kIdentity;
+}
+
+void Scene::setTransform(Entity entity, const Transform& transform) {
+    if (valid(entity)) registry_.replace<Transform>(entity, transform);
+}
+
+void Scene::setPosition(Entity entity, const glm::vec3& position) {
+    if (valid(entity)) registry_.patch<Transform>(entity, [&](Transform& t) { t.position = position; });
+}
+
+void Scene::setRotation(Entity entity, const glm::quat& rotation) {
+    if (valid(entity)) registry_.patch<Transform>(entity, [&](Transform& t) { t.rotation = glm::normalize(rotation); });
+}
+
+void Scene::setScale(Entity entity, const glm::vec3& scale) {
+    if (valid(entity)) registry_.patch<Transform>(entity, [&](Transform& t) { t.scale = scale; });
+}
+
+void Scene::lookAt(Entity entity, const glm::vec3& target, const glm::vec3& up) {
+    if (!valid(entity)) return;
+    const glm::vec3 dir = target - worldPosition(entity);
+    const f32 len = glm::length(dir);
+    if (len < 1e-6f) return;
+    const glm::vec3 d = dir / len;
+    const glm::vec3 u = std::abs(glm::dot(d, glm::normalize(up))) > 0.999f ? glm::vec3(1.f, 0.f, 0.f) : up;
+    const glm::quat worldRot = glm::quatLookAtRH(d, u);
+    const Entity p = parent(entity);
+    const glm::quat parentRot = valid(p) ? Transform::fromMatrix(worldMatrix(p)).rotation : glm::quat(1.f, 0.f, 0.f, 0.f);
+    setRotation(entity, glm::inverse(parentRot) * worldRot);
+}
+
+glm::mat4 Scene::worldMatrix(Entity entity) const {
+    if (!valid(entity)) return glm::mat4(1.f);
+    glm::mat4 m = registry_.get<Transform>(entity).matrix();
+    for (Entity p = registry_.get<Hierarchy>(entity).parent; p != kNullEntity; p = registry_.get<Hierarchy>(p).parent) {
+        m = registry_.get<Transform>(p).matrix() * m;
+    }
+    return m;
+}
+
+glm::vec3 Scene::worldPosition(Entity entity) const { return glm::vec3(worldMatrix(entity)[3]); }
+
+void Scene::setWorldMatrix(Entity entity, const glm::mat4& world) {
+    if (!valid(entity)) return;
+    const Entity p = parent(entity);
+    const glm::mat4 local = valid(p) ? glm::inverse(worldMatrix(p)) * world : world;
+    setTransform(entity, Transform::fromMatrix(local));
+}
+
+// -- Components ------------------------------------------------------------------------------
+
+void Scene::setMesh(Entity entity, MeshHandle mesh, MaterialHandle material) {
+    if (!valid(entity)) return;
+    if (registry_.all_of<MeshRenderer>(entity)) {
+        registry_.patch<MeshRenderer>(entity, [&](MeshRenderer& mr) {
+            mr.mesh = mesh;
+            mr.material = material;
+        });
+    } else {
+        registry_.emplace<MeshRenderer>(entity, MeshRenderer{.mesh = mesh, .material = material});
+    }
+}
+
+void Scene::removeMesh(Entity entity) {
+    if (valid(entity)) registry_.remove<MeshRenderer>(entity);
+}
+
+void Scene::setLight(Entity entity, const Light& light) {
+    if (!valid(entity)) return;
+    if (registry_.all_of<Light>(entity)) {
+        registry_.patch<Light>(entity, [&](Light& l) {
+            const LightHandle handle = l.handle;
+            l = light;
+            l.handle = handle;
+        });
+    } else {
+        Light l = light;
+        l.handle = {};
+        registry_.emplace<Light>(entity, l);
+    }
+}
+
+void Scene::removeLight(Entity entity) {
+    if (valid(entity)) registry_.remove<Light>(entity);
+}
+
+Entity Scene::createLight(std::string_view name, const Light& light, const Transform& transform, Entity parent) {
+    const Entity e = createEntity(name, parent, transform);
+    setLight(e, light);
+    return e;
+}
+
+// -- Cameras ---------------------------------------------------------------------------------
+
+Entity Scene::createCamera(std::string_view name, const Camera& camera, const Transform& transform, Entity parent) {
+    const Entity e = createEntity(name, parent, transform);
+    registry_.emplace<Camera>(e, camera);
+    return e;
+}
+
+void Scene::setActiveCamera(Entity camera) {
+    if (valid(camera) && registry_.all_of<Camera>(camera)) activeCamera_ = camera;
+}
+
+std::vector<Entity> Scene::cameras() const { return cameraOrder_; }
+
+// -- Models ----------------------------------------------------------------------------------
+
+Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity parentEntity) {
+    const ModelInfo* info = gpu_.model(model);
+    if (!info) return kNullEntity;
+    const Entity root = createEntity(info->name, parentEntity, transform);
+
+    std::unordered_set<u32> visited;
+    auto build = [&](auto&& self, u32 index, Entity parentNode) -> void {
+        if (index >= info->nodes.size() || !visited.insert(index).second) return; // cycle guard
+        const NodeData& node = info->nodes[index];
+        const std::string nodeName = node.name.empty() ? "node " + std::to_string(index) : node.name;
+        const Entity e = createEntity(nodeName, parentNode, Transform::fromMatrix(node.local));
+
+        for (usize k = 0; k < node.meshes.size(); ++k) {
+            const u32 m = node.meshes[k];
+            if (m >= info->meshes.size() || !info->meshes[m].valid()) continue;
+            // An entity holds one mesh: extra glTF primitives become child entities.
+            const Entity target = k == 0 ? e : createEntity(nodeName + "#" + std::to_string(k), e);
+            setMesh(target, info->meshes[m], info->meshMaterials[m]);
+        }
+        if (node.light >= 0 && static_cast<usize>(node.light) < info->lights.size()) {
+            const LightData& ld = info->lights[static_cast<usize>(node.light)];
+            setLight(e, Light{.type = ld.type,
+                              .color = ld.color,
+                              .intensity = ld.intensity,
+                              .range = ld.range,
+                              .innerConeAngle = ld.innerConeAngle,
+                              .outerConeAngle = ld.outerConeAngle});
+        }
+        if (node.camera >= 0 && static_cast<usize>(node.camera) < info->cameras.size()) {
+            const CameraData& cd = info->cameras[static_cast<usize>(node.camera)];
+            registry_.emplace<Camera>(e, Camera{.projection = cd.perspective ? Projection::Perspective
+                                                                              : Projection::Orthographic,
+                                                .fovY = cd.yfov,
+                                                .orthoHeight = cd.ymag * 2.f,
+                                                .zNear = cd.znear,
+                                                .zFar = cd.zfar,
+                                                .aspect = cd.aspectRatio});
+        }
+        for (u32 child : node.children) self(self, child, e);
+    };
+    for (u32 r : info->roots) build(build, r, root);
+    return root;
+}
+
+// -- Frame -----------------------------------------------------------------------------------
+
+void Scene::refreshWorld(Entity e, const glm::mat4& parentWorld) {
+    const glm::mat4 world = parentWorld * registry_.get<Transform>(e).matrix();
+    registry_.get<WorldTransform>(e).matrix = world;
+    if (const MeshRenderer* mr = registry_.try_get<MeshRenderer>(e); mr && mr->instance.valid()) {
+        gpu_.setTransform(mr->instance, world);
+    }
+    if (registry_.all_of<Light>(e)) registry_.emplace_or_replace<LightDirty>(e);
+    for (Entity child : registry_.get<Hierarchy>(e).children) refreshWorld(child, world);
+}
+
+void Scene::syncMesh(Entity e) {
+    if (!registry_.all_of<MeshRenderer>(e)) return;
+    MeshRenderer& mr = registry_.get<MeshRenderer>(e); // managed fields: written without signals
+    const glm::mat4& world = registry_.get<WorldTransform>(e).matrix;
+    if (mr.instance.valid() && (mr.syncedMesh != mr.mesh || !gpu_.transform(mr.instance))) {
+        gpu_.removeInstance(mr.instance);
+        mr.instance = {};
+    }
+    mr.syncedMesh = mr.mesh;
+    if (!mr.instance.valid()) {
+        if (!gpu_.meshBounds(mr.mesh)) return; // no (or a destroyed) mesh
+        auto inst = gpu_.addInstance(mr.mesh, mr.material, world);
+        if (!inst) {
+            log::warn("Scene: '{}': {}", name(e), inst.error().message);
+            return;
+        }
+        mr.instance = *inst;
+    } else {
+        gpu_.setMaterial(mr.instance, mr.material);
+        gpu_.setTransform(mr.instance, world);
+    }
+    gpu_.setVisible(mr.instance, mr.visible);
+    gpu_.setCastShadows(mr.instance, mr.castShadows);
+}
+
+void Scene::syncLight(Entity e) {
+    if (!registry_.all_of<Light>(e)) return;
+    Light& l = registry_.get<Light>(e);
+    const glm::mat4& world = registry_.get<WorldTransform>(e).matrix;
+    const LightDesc desc{.type = l.type,
+                         .position = glm::vec3(world[3]),
+                         .direction = -glm::vec3(world[2]),
+                         .color = l.color,
+                         .intensity = l.intensity,
+                         .range = l.range,
+                         .innerConeAngle = l.innerConeAngle,
+                         .outerConeAngle = l.outerConeAngle,
+                         .castShadows = l.castShadows};
+    if (l.handle.valid() && gpu_.updateLight(l.handle, desc)) return;
+    auto handle = gpu_.addLight(desc);
+    if (!handle) {
+        log::warn("Scene: light '{}': {}", name(e), handle.error().message);
+        l.handle = {};
+        return;
+    }
+    l.handle = *handle;
+}
+
+void Scene::update() {
+    // 1. Transforms: recompute each dirty subtree once, from its topmost dirty entity.
+    std::vector<Entity> dirtyRoots;
+    for (Entity e : registry_.view<TransformDirty>()) {
+        bool ancestorDirty = false;
+        for (Entity p = registry_.get<Hierarchy>(e).parent; p != kNullEntity; p = registry_.get<Hierarchy>(p).parent) {
+            if (registry_.all_of<TransformDirty>(p)) {
+                ancestorDirty = true;
+                break;
+            }
+        }
+        if (!ancestorDirty) dirtyRoots.push_back(e);
+    }
+    for (Entity e : dirtyRoots) {
+        const Entity p = registry_.get<Hierarchy>(e).parent;
+        refreshWorld(e, p != kNullEntity ? registry_.get<WorldTransform>(p).matrix : glm::mat4(1.f));
+    }
+    registry_.clear<TransformDirty>();
+
+    // 2. Meshes and lights whose component changed (or whose transform did).
+    std::vector<Entity> pending(registry_.view<MeshDirty>().begin(), registry_.view<MeshDirty>().end());
+    for (Entity e : pending) syncMesh(e);
+    registry_.clear<MeshDirty>();
+    pending.assign(registry_.view<LightDirty>().begin(), registry_.view<LightDirty>().end());
+    for (Entity e : pending) syncLight(e);
+    registry_.clear<LightDirty>();
+}
+
+SceneView Scene::view(f32 aspect) const { return view(activeCamera_, aspect); }
+
+SceneView Scene::view(Entity camera, f32 aspect) const {
+    SceneView v;
+    v.environment = settings.environment;
+    v.shadows = settings.shadows;
+    if (!valid(camera) || !registry_.all_of<Camera>(camera)) {
+        v.proj = perspectiveReverseZ(glm::radians(60.f), aspect, v.zNear);
+        return v;
+    }
+    const Camera& c = registry_.get<Camera>(camera);
+    v.view = glm::inverse(rigid(worldMatrix(camera)));
+    v.proj = c.projectionMatrix(aspect);
+    v.zNear = std::max(c.zNear, 1e-4f);
+    v.zFar = c.projection == Projection::Orthographic ? (c.zFar > v.zNear ? c.zFar : 1000.f) : c.zFar;
+    return v;
+}
+
+} // namespace iroha

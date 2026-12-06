@@ -2,19 +2,24 @@
 
 /// @file gpu_scene.hpp
 /// @brief GPU-resident scene: meshes, textures, materials and instances, drawn with
-/// GPU culling and indirect draws.
+/// GPU culling and indirect draws, lit by clustered Forward+ lights with shadows.
 ///
 /// All geometry lives in one vertex buffer and one index buffer (sub-allocated, grown on
 /// demand). Materials and per-instance draw records are tables in GPU memory, indexed by
 /// shaders through buffer device addresses. Every frame:
 ///
-///   1. a compute pass frustum-culls every instance and appends a
+///   1. a compute pass frustum-culls every instance against every view (the camera, the
+///      sun's shadow cascades and shadowed spot lights) and appends a
 ///      VkDrawIndexedIndirectCommand to one of six buckets (opaque, alpha-masked and
-///      blended, each single- or double-sided);
-///   2. one vkCmdDrawIndexedIndirectCount per bucket draws the survivors.
+///      blended, each single- or double-sided) of that view;
+///   2. a compute pass assigns the visible point and spot lights to a 16 x 9 x 24 grid
+///      of view-space clusters;
+///   3. each shadow map is drawn with indirect-count draws from its view's commands;
+///   4. the camera view draws opaque and masked buckets, the sky, then blended buckets,
+///      each fragment shading the lights of its cluster.
 ///
 /// The CPU never issues per-object draw calls: 10 or 100 000 instances cost the same
-/// six draws.
+/// few draws per view.
 ///
 /// @code
 /// auto scene = iroha::GpuScene::create(*renderer());
@@ -71,6 +76,7 @@ using TextureHandle = Handle<struct TextureTag>;
 using MaterialHandle = Handle<struct MaterialTag>;
 using InstanceHandle = Handle<struct InstanceTag>;
 using ModelHandle = Handle<struct ModelTag>;
+using LightHandle = Handle<struct LightTag>;
 
 /// @brief A texture plus the bindless sampler it is read with.
 struct TextureBinding {
@@ -103,15 +109,60 @@ struct Material {
     f32 thicknessFactor = 0.f;               ///< used from M7
 };
 
-/// @brief Placeholder lighting until scene lights arrive in M3: one sun plus a
-/// two-color hemispheric ambient.
+/// @brief A light in the GPU scene. Position and direction are world space.
+///
+/// Units follow glTF KHR_lights_punctual: `intensity` is candela for point and spot
+/// lights (inverse-square falloff) and lux for directional lights. Until physical camera
+/// exposure arrives (M4), scale intensities to the tonemapper's manual exposure.
+struct LightDesc {
+    LightType type = LightType::Point;
+    glm::vec3 position{0.f};
+    glm::vec3 direction{0.f, 0.f, -1.f}; ///< the direction the light travels (spot, directional)
+    glm::vec3 color{1.f};                ///< linear RGB
+    f32 intensity = 1.f;
+    /// Influence radius of point and spot lights. 0 = derived from intensity (where the
+    /// falloff drops below 1/50). A tight range makes clustering cheaper.
+    f32 range = 0.f;
+    f32 innerConeAngle = 0.f;            ///< spot: full intensity inside this half-angle (radians)
+    f32 outerConeAngle = 0.785398f;      ///< spot: zero intensity outside this half-angle
+    /// Directional: the first casting directional light gets cascaded shadows.
+    /// Spot: up to GpuSceneConfig::maxSpotShadows visible spots get a shadow map.
+    /// Point lights do not cast shadows yet.
+    bool castShadows = false;
+};
+
+enum class SkyMode : u8 {
+    None,       ///< keep SceneView::clearColor (or the target's contents)
+    Procedural, ///< zenith / horizon / ground gradient with a sun disk
+    Texture,    ///< equirectangular (latitude-longitude) texture, e.g. an .hdr panorama
+};
+
+/// @brief Sky and ambient light.
 struct SceneEnvironment {
-    glm::vec3 sunDirection{-0.4f, -1.f, -0.3f}; ///< direction the light travels (normalized internally)
-    glm::vec3 sunColor{1.f, 0.96f, 0.9f};
-    f32 sunIntensity = 3.f;
-    glm::vec3 skyColor{0.45f, 0.6f, 0.85f};
-    glm::vec3 groundColor{0.25f, 0.22f, 0.2f};
-    f32 ambientIntensity = 0.5f;
+    SkyMode sky = SkyMode::Procedural;
+    glm::vec3 zenithColor{0.25f, 0.45f, 0.85f};
+    glm::vec3 horizonColor{0.7f, 0.8f, 0.92f};
+    glm::vec3 groundColor{0.28f, 0.25f, 0.22f};
+    f32 skyIntensity = 1.f;        ///< scales the procedural colors or the texture
+    TextureHandle skyTexture;      ///< for SkyMode::Texture (upload it with srgb = false for .hdr)
+    /// Light drawn as the sun disk: the first directional light when invalid.
+    LightHandle sunLight;
+    f32 sunDiskAngle = 0.0093f;    ///< angular radius of the sun disk (radians)
+    /// Hemispheric ambient: sky color from above, ground color from below.
+    glm::vec3 ambientSkyColor{0.45f, 0.6f, 0.85f};
+    glm::vec3 ambientGroundColor{0.25f, 0.22f, 0.2f};
+    f32 ambientIntensity = 0.4f;
+};
+
+/// @brief Shadow quality settings, per frame.
+struct ShadowSettings {
+    bool enabled = true;
+    f32 distance = 60.f;       ///< sun shadows end this far from the camera
+    u32 cascadeCount = 4;      ///< 1 to 4
+    f32 splitLambda = 0.75f;   ///< 0 = uniform cascade splits, 1 = logarithmic
+    f32 normalBias = 1.f;      ///< receiver offset along the normal, in shadow-map texels
+    f32 filterRadius = 1.f;    ///< PCF footprint in texels
+    f32 cascadeFade = 0.1f;    ///< fraction of the last cascade over which shadows fade out
 };
 
 enum class SceneDebugView : u32 {
@@ -125,19 +176,27 @@ enum class SceneDebugView : u32 {
     UV,
     DrawId,
     MaterialId,
+    LightCount,     ///< lights per cluster (heat map)
+    ShadowCascades, ///< tinted by sun cascade
+    Clusters,       ///< one color per light cluster
 };
 
-/// @brief Per-frame camera and options for GpuScene::addPasses.
+/// @brief Per-frame camera and options for GpuScene::addPasses. Scene::view builds one
+/// from the active camera.
 struct SceneView {
     glm::mat4 view{1.f};             ///< world to view (right-handed, looking down -Z)
-    glm::mat4 proj{1.f};             ///< e.g. perspectiveReverseZ
+    glm::mat4 proj{1.f};             ///< perspectiveReverseZ or orthographicReverseZ, no off-center terms
+    f32 zNear = 0.05f;               ///< near plane distance used to build `proj` (light clusters, cascades)
+    f32 zFar = 0.f;                  ///< far plane distance, 0 = infinite
     bool frustumCulling = true;
     /// Cull against this world-to-clip matrix instead of proj * view (to inspect culling
     /// from outside the frustum).
     std::optional<glm::mat4> cullViewProj;
     SceneDebugView debugView = SceneDebugView::Lit;
     SceneEnvironment environment;
-    /// Clear the color target to this before drawing (nullopt = keep its contents).
+    ShadowSettings shadows;
+    /// Clear the color target to this before drawing (nullopt = keep its contents). The
+    /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
     bool clearDepth = true;
 };
@@ -149,6 +208,13 @@ struct GpuSceneConfig {
     u32 maxMaterials = 8192;
     u64 initialVertexCapacity = 1u << 20; ///< vertices (48 bytes each); grows as needed
     u64 initialIndexCapacity = 4u << 20;  ///< indices (4 bytes each); grows as needed
+    u32 maxLights = 4096;                 ///< lights of every type
+    u32 sunShadowResolution = 2048;       ///< per cascade
+    u32 spotShadowResolution = 1024;
+    u32 maxSpotShadows = 8;               ///< spot shadow maps per frame (nearest visible casting spots)
+    /// Depth range covered by the exponential cluster slices (the camera's far plane when
+    /// closer). The last slice extends to infinity.
+    f32 clusterDepthRange = 500.f;
 };
 
 struct GpuSceneStats {
@@ -164,6 +230,10 @@ struct GpuSceneStats {
     /// Draws that survived culling, per bucket, read back from the GPU two frames late.
     std::array<u32, 6> visibleDraws{};
     u32 totalVisibleDraws = 0;
+    u32 lights = 0;              ///< all lights
+    u32 visibleLights = 0;       ///< directional lights plus point / spot lights in the view
+    u32 shadowMaps = 0;          ///< cascades plus spot shadow maps rendered last frame
+    u32 shadowDraws = 0;         ///< draws in all shadow views (two frames late)
 };
 
 /// @brief What uploadModel created.
@@ -176,6 +246,12 @@ struct ModelInfo {
     std::vector<InstanceHandle> instances; ///< live instances created by instantiate()
     Aabb bounds;                           ///< default-scene bounds in model space
     usize triangles = 0;
+    /// The model's node hierarchy, lights and cameras (copied from ModelData), used by
+    /// Scene::instantiate to build entities. NodeData::meshes index `meshes` above.
+    std::vector<NodeData> nodes;
+    std::vector<u32> roots;
+    std::vector<LightData> lights;
+    std::vector<CameraData> cameras;
 };
 
 class GpuScene {
@@ -226,7 +302,17 @@ public:
     void setMaterial(InstanceHandle instance, MaterialHandle material);
     /// @brief Hidden instances keep their data but are not sent to the GPU.
     void setVisible(InstanceHandle instance, bool visible);
+    /// @brief Whether the instance is drawn into shadow maps (default true).
+    void setCastShadows(InstanceHandle instance, bool castShadows);
     void removeInstance(InstanceHandle instance);
+
+    // -- Lights ---------------------------------------------------------------------
+    [[nodiscard]] Expected<LightHandle> addLight(const LightDesc& light);
+    /// @return false if the handle is stale
+    bool updateLight(LightHandle handle, const LightDesc& light);
+    [[nodiscard]] const LightDesc* light(LightHandle handle) const;
+    void removeLight(LightHandle handle);
+    [[nodiscard]] std::vector<LightHandle> lights() const;
 
     // -- Models ---------------------------------------------------------------------
     /// @brief Upload every mesh, texture and material of a loaded model (blocking).
@@ -241,9 +327,10 @@ public:
     [[nodiscard]] std::vector<ModelHandle> models() const;
 
     // -- Rendering ------------------------------------------------------------------
-    /// @brief Add the scene passes to this frame's graph: reset counters, cull, draw
-    /// (opaque, masked, then blended), and read back statistics. `color` must have
-    /// GpuSceneConfig::colorFormat and `depth` kDepthFormat, both the same size.
+    /// @brief Add the scene passes to this frame's graph: reset counters, cull, assign
+    /// lights to clusters, render shadow maps, draw (opaque, masked, sky, then blended),
+    /// and read back statistics. `color` must have GpuSceneConfig::colorFormat and
+    /// `depth` kDepthFormat, both the same size.
     void addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth);
 
     [[nodiscard]] GpuSceneStats stats() const;

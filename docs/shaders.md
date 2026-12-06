@@ -16,16 +16,20 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | Module | Contents |
 |---|---|
 | `iroha.common` | `PI`, `TWO_PI`, `INV_PI`, `linearToSrgb`, `srgbToLinear`, `luminance` |
-| `iroha.bindless` | The bindless arrays, default sampler indices and access helpers (see [hooks.md](hooks.md#16-bindless-resources)) |
-| `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `SceneGlobals`, `ScenePush`; bucket, alpha-mode and flag constants; `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
+| `iroha.bindless` | The bindless arrays, default sampler indices and access helpers (see [hooks.md](hooks.md#16-bindless-resources)). `gDepthTextures2D` and `gComparisonSamplers` alias the sampled-image and sampler arrays for depth comparisons; `sampleDepthCompare(texture, sampler, uv, reference)` |
+| `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `GpuView`, `GpuLight`, `GpuShadow`, `SceneGlobals`, `ScenePush`; bucket, alpha-mode, view, light, cluster and sky constants; `materialIndex(draw)`, `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
 | `iroha.pbr` | `SurfaceData`, `D_GGX`, `V_SmithGGXCorrelated`, `F_Schlick`, `evaluateLight` (one light, GGX + Lambert), `envBRDFApprox`, `evaluateAmbient` (hemispheric) |
+| `iroha.lighting` | `distanceAttenuation`, `spotAttenuation`, `lightBounds`; clusters: `clusterSlice`, `sliceDepth`, `clusterIndex`; shadows: `sampleShadow` (3 × 3 tent PCF), `cascadeIndex`, `sunShadow`, `spotShadow`; `evaluateLights` (directional lights plus the fragment's cluster); `skyRadiance` |
 
 | Pass module | Entry points |
 |---|---|
 | `passes/fullscreen` | `vsMain` (fullscreen triangle), `psDebugUV` |
 | `passes/blit` | `psBlit` (used by `Renderer::addBlitPass`) |
-| `passes/cull` | `csCull`: frustum culling and indirect command generation (64 threads per group) |
-| `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque`, `psMasked` (alpha test); debug views |
+| `passes/cull` | `csCull`: frustum culling and indirect command generation for every view (64 threads per group; dispatch y = view) |
+| `passes/clusters` | `csClusterLights`: assigns point and spot lights to the light clusters (one thread per cluster) |
+| `passes/shadow` | `vsShadow`, `vsShadowMasked`, `psShadowMasked` (alpha test): depth-only shadow-map rendering of `ScenePush::view` |
+| `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque`, `psMasked` (alpha test); lighting and debug views |
+| `passes/sky` | `vsSky` (fullscreen triangle at the far plane), `psSky` (procedural or panorama sky) |
 
 ## Conventions
 
@@ -35,10 +39,15 @@ Library modules are imported by dotted path: `import iroha.common;`.
 - **Matrices are column-major,** to match glm. Write `mul(M, v)`: the matrix goes on the left.
 - **Clip space is Vulkan's:** depth runs 0..1 (`GLM_FORCE_DEPTH_ZERO_TO_ONE`) and +Y points
   down in NDC. Projection matrices built by the engine account for this.
+- **Depth is reversed:** near is 1, far is 0, tests use `GREATER_OR_EQUAL`. Shadow maps
+  follow the same rule, so a comparison sampler with `GREATER_OR_EQUAL` returns 1 when
+  the receiver is lit. A shadow-map lookup uses `uv = ndc.xy * 0.5 + 0.5` with no flip,
+  because the map was rendered with the same clip-space convention.
 - **Fullscreen passes** draw 3 vertices with `passes/fullscreen.slang`'s `vsMain`.
   It outputs `uv` with (0,0) at the top-left.
 - **Scene data is read through pointers.** `ScenePush` holds a `SceneGlobals*`; the
-  globals hold pointers to the vertex, draw, material, command and count buffers. Pointer
+  globals hold pointers to the vertex, draw, material, command, count, view, light,
+  shadow and cluster buffers. Pointer
   memory uses scalar layout, so the C++ mirrors in `engine/src/render/gpu_scene_types.hpp`
   are plain structs with `static_assert`ed sizes. Change both sides together.
 - **The draw index** is `SV_StartInstanceLocation` (the command's `firstInstance`), and
