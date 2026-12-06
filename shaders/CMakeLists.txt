@@ -1,0 +1,12 @@
+# Engine shaders. Modules under iroha/ are importable libraries (no entry points);
+# files under passes/ declare entry points and are compiled to SPIR-V.
+
+iroha_add_shaders(iroha_engine_shaders
+    BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
+    SOURCES
+        passes/fullscreen.slang
+)
+
+# Make the library modules visible in IDEs.
+target_sources(iroha_engine_shaders PRIVATE
+    iroha/common.slang)

@@ -1,0 +1,13 @@
+# Build output (Conan layout puts everything under build/)
+/build/
+/out/
+CMakeUserPresets.json
+compile_commands.json
+
+# IDE / tooling
+/.vs/
+/.vscode/
+/.idea/
+/.cache/
+*.swp
+.DS_Store
