@@ -24,6 +24,8 @@ class IrohaConan(ConanFile):
         self.requires("entt/3.16.0")
         self.requires("imgui/1.93.1")
         self.requires("tl-expected/1.2.0")
+        self.requires("fastgltf/1.0.1")
+        self.requires("stb/cci.20240531")
 
     def configure(self):
         # SDL is used for windowing, input and the Vulkan surface only.

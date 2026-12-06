@@ -2,11 +2,12 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M1 (Vulkan core). On top of the M0 foundation (build system, Slang
-shader pipeline, window, input, application hooks), the engine now has a Vulkan 1.3
-device, bindless descriptors, a timeline-driven deletion queue, a render graph, shader
-hot reload and a Dear ImGui debug UI. Scene rendering starts with M2. See
-[docs/roadmap.md](docs/roadmap.md).
+**Status:** milestone M2 (GPU-driven scene rendering). On top of the Vulkan core from M1
+(bindless descriptors, a timeline-driven deletion queue, a render graph, shader hot
+reload, Dear ImGui), the engine now loads glTF 2.0 models (Blender exports included)
+with their textures and PBR metallic-roughness materials, and draws them with GPU
+frustum culling and indirect-count draws. Lights, cameras and Forward+ arrive in M3.
+See [docs/roadmap.md](docs/roadmap.md).
 
 ## Planned feature set
 
@@ -18,7 +19,7 @@ hot reload and a Dear ImGui debug UI. Scene rendering starts with M2. See
 - Weighted blended order-independent transparency with refraction
 - glTF 2.0 loading (Blender export), PBR materials, multiple cameras
 
-Built with volk, vk-bootstrap, VulkanMemoryAllocator, glm, SDL3, EnTT, Dear ImGui and Slang.
+Built with volk, vk-bootstrap, VulkanMemoryAllocator, glm, SDL3, EnTT, Dear ImGui, fastgltf, stb_image and Slang.
 
 ## Build
 
@@ -40,7 +41,7 @@ Full instructions, including Slang setup and headless runs, are in [docs/buildin
 
 | Document | Contents |
 |---|---|
-| [docs/hooks.md](docs/hooks.md) | **Engine hook reference:** lifecycle, events, input, rendering, render graph, pipelines, GPU resources, bindless, deletion queue, debug UI and build hooks |
+| [docs/hooks.md](docs/hooks.md) | **Engine hook reference:** lifecycle, events, input, rendering, render graph, pipelines, GPU resources, bindless, deletion queue, debug UI, assets (glTF, images), the GPU scene and build hooks |
 | [docs/architecture.md](docs/architecture.md) | Layout, layers and design decisions |
 | [docs/shaders.md](docs/shaders.md) | Slang conventions and compiling your own shaders |
 | [docs/building.md](docs/building.md) | Prerequisites, build, run, CI |

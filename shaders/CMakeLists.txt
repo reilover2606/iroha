@@ -6,9 +6,13 @@ iroha_add_shaders(iroha_engine_shaders
     SOURCES
         passes/fullscreen.slang
         passes/blit.slang
+        passes/cull.slang
+        passes/mesh.slang
 )
 
 # Make the library modules visible in IDEs.
 target_sources(iroha_engine_shaders PRIVATE
     iroha/common.slang
-    iroha/bindless.slang)
+    iroha/bindless.slang
+    iroha/pbr.slang
+    iroha/scene.slang)

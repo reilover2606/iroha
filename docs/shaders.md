@@ -17,11 +17,15 @@ Library modules are imported by dotted path: `import iroha.common;`.
 |---|---|
 | `iroha.common` | `PI`, `TWO_PI`, `INV_PI`, `linearToSrgb`, `srgbToLinear`, `luminance` |
 | `iroha.bindless` | The bindless arrays, default sampler indices and access helpers (see [hooks.md](hooks.md#16-bindless-resources)) |
+| `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `SceneGlobals`, `ScenePush`; bucket, alpha-mode and flag constants; `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
+| `iroha.pbr` | `SurfaceData`, `D_GGX`, `V_SmithGGXCorrelated`, `F_Schlick`, `evaluateLight` (one light, GGX + Lambert), `envBRDFApprox`, `evaluateAmbient` (hemispheric) |
 
 | Pass module | Entry points |
 |---|---|
 | `passes/fullscreen` | `vsMain` (fullscreen triangle), `psDebugUV` |
 | `passes/blit` | `psBlit` (used by `Renderer::addBlitPass`) |
+| `passes/cull` | `csCull`: frustum culling and indirect command generation (64 threads per group) |
+| `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque`, `psMasked` (alpha test); debug views |
 
 ## Conventions
 
@@ -33,6 +37,14 @@ Library modules are imported by dotted path: `import iroha.common;`.
   down in NDC. Projection matrices built by the engine account for this.
 - **Fullscreen passes** draw 3 vertices with `passes/fullscreen.slang`'s `vsMain`.
   It outputs `uv` with (0,0) at the top-left.
+- **Scene data is read through pointers.** `ScenePush` holds a `SceneGlobals*`; the
+  globals hold pointers to the vertex, draw, material, command and count buffers. Pointer
+  memory uses scalar layout, so the C++ mirrors in `engine/src/render/gpu_scene_types.hpp`
+  are plain structs with `static_assert`ed sizes. Change both sides together.
+- **The draw index** is `SV_StartInstanceLocation` (the command's `firstInstance`), and
+  `SV_VertexID` already has the base vertex subtracted.
+- **`discard`** compiles to `OpDemoteToHelperInvocation`, so derivatives stay valid after
+  it; the device enables `shaderDemoteToHelperInvocation` for that.
 - **Library symbols must be `public`.** Library modules start with a `module <name>;`
   declaration, and anything not marked `public` stays private to the module.
 - **Resources are bindless.** Import `iroha.bindless`, take indices from push constants,

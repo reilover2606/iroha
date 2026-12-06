@@ -87,7 +87,10 @@ CompileResult compile(const CompileOptions& opt) {
     addInt(slang::CompilerOptionName::Optimization, opt.optimization);
     // 39001: the bindless arrays intentionally alias bindings.
     // 41012: informational "profile implicitly upgraded" notice.
+    // Front-end diagnostics (module loading) read session options, so the list is set
+    // on the session as well as the target.
     addString(slang::CompilerOptionName::DisableWarnings, "39001,41012");
+    const slang::CompilerOptionEntry sessionOpts[] = {targetOpts.back()};
     if (opt.debugInfo) {
         addInt(slang::CompilerOptionName::DebugInformation, SLANG_DEBUG_INFO_LEVEL_STANDARD);
     }
@@ -114,6 +117,8 @@ CompileResult compile(const CompileOptions& opt) {
     sessionDesc.preprocessorMacros = macros.data();
     sessionDesc.preprocessorMacroCount = static_cast<SlangInt>(macros.size());
     sessionDesc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
+    sessionDesc.compilerOptionEntries = const_cast<slang::CompilerOptionEntry*>(sessionOpts);
+    sessionDesc.compilerOptionEntryCount = 1;
 
     Ref<slang::ISession> session;
     if (SLANG_FAILED(global->createSession(sessionDesc, session.put()))) {
