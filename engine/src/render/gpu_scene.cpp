@@ -6,6 +6,7 @@
 #include "iroha/render/renderer.hpp"
 
 #include <glm/geometric.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/matrix.hpp>
 
 #include <algorithm>
@@ -17,6 +18,7 @@ namespace iroha {
 namespace {
 
 constexpr u32 kFrames = Renderer::kFramesInFlight;
+constexpr u32 kMaxCascades = 4;
 
 /// First-fit allocator of [offset, offset + size) ranges in element units.
 class RangeAllocator {
@@ -155,6 +157,7 @@ struct InstanceRecord {
     MaterialHandle material;
     glm::mat4 transform{1.f};
     bool visible = true;
+    bool castShadows = true;
     u32 drawSlot = 0xFFFFFFFFu; ///< index into Impl::draws, when visible
     ModelHandle owner;
 };
@@ -175,6 +178,61 @@ u32 packTexture(BindlessIndex image, BindlessIndex sampler) {
     return (image & 0x00FFFFFFu) | (sampler << 24);
 }
 
+/// Influence radius: the explicit range, or where inverse-square falloff of the
+/// brightest channel drops below 1/50.
+f32 effectiveRange(const LightDesc& l) {
+    if (l.range > 0.f) return l.range;
+    const f32 peak = std::max(0.f, l.intensity * std::max(l.color.r, std::max(l.color.g, l.color.b)));
+    return std::max(0.1f, std::sqrt(peak / 0.02f));
+}
+
+glm::vec3 safeDirection(const glm::vec3& d) {
+    const f32 len = glm::length(d);
+    return len > 1e-6f ? d / len : glm::vec3(0.f, 0.f, -1.f);
+}
+
+gpu::Light toGpuLight(const LightDesc& l) {
+    gpu::Light g{};
+    g.position = l.position;
+    g.range = effectiveRange(l);
+    g.direction = safeDirection(l.direction);
+    g.type = l.type == LightType::Directional ? gpu::kLightDirectional
+             : l.type == LightType::Spot      ? gpu::kLightSpot
+                                              : gpu::kLightPoint;
+    g.color = l.color * l.intensity;
+    g.shadow = -1;
+    if (l.type == LightType::Spot) {
+        const f32 outer = std::clamp(l.outerConeAngle, 0.001f, 1.5707f);
+        const f32 inner = std::clamp(l.innerConeAngle, 0.f, outer - 0.0005f);
+        const f32 cosOuter = std::cos(outer);
+        g.spotScale = 1.f / std::max(1e-3f, std::cos(inner) - cosOuter);
+        g.spotOffset = -cosOuter * g.spotScale;
+    }
+    return g;
+}
+
+/// CPU twin of lightBounds() in shaders/iroha/lighting.slang.
+Sphere lightBounds(const gpu::Light& l) {
+    if (l.type != gpu::kLightSpot) return Sphere(l.position, l.range);
+    const f32 cosA = std::clamp(-l.spotOffset / std::max(l.spotScale, 1e-6f), 0.f, 1.f);
+    if (cosA < 0.70710678f) {
+        const f32 sinA = std::sqrt(1.f - cosA * cosA);
+        return Sphere(l.position + l.direction * (l.range * cosA), l.range * sinA);
+    }
+    const f32 r = l.range / (2.f * cosA);
+    return Sphere(l.position + l.direction * r, r);
+}
+
+glm::vec3 upFor(const glm::vec3& dir) {
+    return std::abs(dir.y) > 0.99f ? glm::vec3(1.f, 0.f, 0.f) : glm::vec3(0.f, 1.f, 0.f);
+}
+
+/// View-space point at NDC (x, y) and view depth d (matches clusters.slang).
+glm::vec3 viewPoint(const glm::mat4& proj, glm::vec2 ndc, f32 d) {
+    if (proj[3][3] == 1.f) return {(ndc.x - proj[3][0]) / proj[0][0], (ndc.y - proj[3][1]) / proj[1][1], -d};
+    return {ndc.x * d / proj[0][0], ndc.y * d / proj[1][1], -d};
+}
+
 } // namespace
 
 struct GpuScene::Impl {
@@ -187,6 +245,7 @@ struct GpuScene::Impl {
     Pool<Material, MaterialTag> materials;
     Pool<InstanceRecord, InstanceTag> instances;
     Pool<ModelRecord, ModelTag> models;
+    Pool<LightDesc, LightTag> lightPool;
 
     // Geometry.
     Buffer vertexBuffer, indexBuffer;
@@ -203,18 +262,33 @@ struct GpuScene::Impl {
     u64 materialsVersion = 1;
 
     struct FrameBuffers {
-        Buffer globals, draws, materials, readback;
+        Buffer globals, draws, materials, readback, views, lights, shadows;
         u64 drawsVersion = 0, materialsVersion = 0;
-        bool readbackValid = false;
+        u32 readbackViews = 0; ///< views counted by the readback (0 = none yet)
     };
     FrameBuffers frames[kFrames];
     Buffer commands, counts;
+    Buffer clusterLights, clusterCounts;
+    u64 commandCapacity = 0; ///< in commands
 
-    PipelineHandle cullPso;
+    PipelineHandle cullPso, clusterPso, skyPso;
     PipelineHandle drawPso[GpuScene::kBucketCount];
+    PipelineHandle shadowPso, shadowMaskedPso;
+    Sampler shadowSampler;
+    std::vector<Image> cascadeMaps;
+    std::vector<Image> spotMaps;
+
+    // Bucket layout of the draw table (recomputed when draws or materials change).
+    std::array<u32, 8> bucketOffset{};
+    u64 bucketDrawsVersion = 0, bucketMaterialsVersion = 0;
 
     std::array<u32, 6> visible{};
+    u32 shadowDraws = 0;
+    u32 lastShadowMaps = 0;
+    u32 lastVisibleLights = 0;
     u64 textureBytes = 0;
+
+    [[nodiscard]] u32 maxViews() const { return 1 + kMaxCascades + config.maxSpotShadows; }
 
     Impl(Renderer& r, const GpuSceneConfig& c) : renderer(r), device(r.device()), config(c) {}
 
@@ -224,15 +298,27 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.draws);
             device.destroyBuffer(f.materials);
             device.destroyBuffer(f.readback);
+            device.destroyBuffer(f.views);
+            device.destroyBuffer(f.lights);
+            device.destroyBuffer(f.shadows);
         }
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
+        device.destroyBuffer(clusterLights);
+        device.destroyBuffer(clusterCounts);
+        for (auto& img : cascadeMaps) device.destroyImage(img);
+        for (auto& img : spotMaps) device.destroyImage(img);
+        device.destroySampler(shadowSampler);
         device.destroyBuffer(vertexBuffer);
         device.destroyBuffer(indexBuffer);
         textures.forEach([&](TextureHandle, TextureRecord& t) { device.destroyImage(t.image); });
         for (auto& [desc, s] : samplers) device.destroySampler(s);
         auto& pm = renderer.pipelines();
         pm.destroy(cullPso);
+        pm.destroy(clusterPso);
+        pm.destroy(skyPso);
+        pm.destroy(shadowPso);
+        pm.destroy(shadowMaskedPso);
         for (auto& p : drawPso) pm.destroy(p);
     }
 
@@ -248,29 +334,90 @@ struct GpuScene::Impl {
             auto m = device.createBuffer({u64(config.maxMaterials) * sizeof(gpu::Material),
                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
                                           "scene materials"});
-            auto rb = device.createBuffer({kBucketCount * sizeof(u32), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                           MemoryUsage::GpuToCpu, "scene stats readback"});
-            if (!g || !d || !m || !rb) return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
+            auto rb = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuToCpu,
+                                           "scene stats readback"});
+            auto v = device.createBuffer({u64(maxViews()) * sizeof(gpu::View), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          MemoryUsage::CpuToGpu, "scene views"});
+            auto l = device.createBuffer({u64(std::max(1u, config.maxLights)) * sizeof(gpu::Light),
+                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "scene lights"});
+            auto sh = device.createBuffer({u64(maxViews()) * sizeof(gpu::Shadow), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                           MemoryUsage::CpuToGpu, "scene shadows"});
+            if (!g || !d || !m || !rb || !v || !l || !sh) {
+                return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
+            }
             frames[i].globals = *g;
             frames[i].draws = *d;
             frames[i].materials = *m;
             frames[i].readback = *rb;
+            frames[i].views = *v;
+            frames[i].lights = *l;
+            frames[i].shadows = *sh;
         }
-        auto cmds = device.createBuffer({u64(kBucketCount) * config.maxInstances * sizeof(gpu::DrawCommand),
-                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                                         MemoryUsage::GpuOnly, "scene draw commands"});
-        auto cnt = device.createBuffer({kBucketCount * sizeof(u32),
+        if (auto r = ensureCommandCapacity(1024); !r) return r;
+        auto cnt = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                         MemoryUsage::GpuOnly, "scene draw counts"});
-        if (!cmds || !cnt) return makeError(ErrorCode::OutOfMemory, "GpuScene: indirect buffers");
-        commands = *cmds;
+        auto cl = device.createBuffer({u64(gpu::kClusterCount) * gpu::kClusterMaxLights * sizeof(u32),
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly, "scene cluster lights"});
+        auto cc = device.createBuffer({u64(gpu::kClusterCount) * sizeof(u32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                       MemoryUsage::GpuOnly, "scene cluster counts"});
+        if (!cnt || !cl || !cc) return makeError(ErrorCode::OutOfMemory, "GpuScene: indirect and cluster buffers");
         counts = *cnt;
+        clusterLights = *cl;
+        clusterCounts = *cc;
+
+        SamplerDesc cmp = SamplerDesc::withAddressMode(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        cmp.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        cmp.maxAnisotropy = 1.f;
+        cmp.compareEnable = true;
+        cmp.compareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; // reverse-Z: lit when the receiver is at least as close
+        cmp.debugName = "shadow comparison";
+        auto smp = device.createSampler(cmp);
+        if (!smp) return Unexpected(smp.error());
+        shadowSampler = *smp;
 
         auto& pm = renderer.pipelines();
         auto cull = pm.createCompute({.compute = {"passes/cull", "csCull"}, .debugName = "scene cull"});
         if (!cull) return Unexpected(cull.error());
         cullPso = *cull;
+        auto clusters = pm.createCompute({.compute = {"passes/clusters", "csClusterLights"},
+                                          .debugName = "scene light clusters"});
+        if (!clusters) return Unexpected(clusters.error());
+        clusterPso = *clusters;
+
+        GraphicsPipelineDesc shadow;
+        shadow.vertex = {"passes/shadow", "vsShadow"};
+        shadow.depthFormat = GpuScene::kDepthFormat;
+        shadow.cullMode = VK_CULL_MODE_NONE; // both faces cast: no leaks through single-sided geometry
+        shadow.depthTest = true;
+        shadow.depthWrite = true;
+        shadow.depthClamp = true;            // casters in front of a cascade still land in it
+        shadow.depthBiasConstant = -1.f;     // reverse-Z: negative pushes casters away from the light
+        shadow.depthBiasSlope = -1.75f;
+        shadow.debugName = "scene shadow";
+        auto sp = pm.createGraphics(shadow);
+        if (!sp) return Unexpected(sp.error());
+        shadowPso = *sp;
+        shadow.vertex = {"passes/shadow", "vsShadowMasked"};
+        shadow.fragment = {"passes/shadow", "psShadowMasked"};
+        shadow.debugName = "scene shadow masked";
+        auto spm = pm.createGraphics(shadow);
+        if (!spm) return Unexpected(spm.error());
+        shadowMaskedPso = *spm;
+
+        GraphicsPipelineDesc sky;
+        sky.vertex = {"passes/sky", "vsSky"};
+        sky.fragment = {"passes/sky", "psSky"};
+        sky.colorFormats = {config.colorFormat};
+        sky.depthFormat = GpuScene::kDepthFormat;
+        sky.depthTest = true; // only where depth is still 0 (nothing drawn)
+        sky.depthWrite = false;
+        sky.debugName = "scene sky";
+        auto skp = pm.createGraphics(sky);
+        if (!skp) return Unexpected(skp.error());
+        skyPso = *skp;
 
         for (u32 b = 0; b < kBucketCount; ++b) {
             const u32 alpha = b / 2;
@@ -293,6 +440,59 @@ struct GpuScene::Impl {
             drawPso[b] = *pso;
         }
         return {};
+    }
+
+    /// Make room for `count` indirect commands (all views together).
+    Expected<void> ensureCommandCapacity(u64 count) {
+        if (count <= commandCapacity) return {};
+        const u64 capacity = std::max<u64>(count, commandCapacity * 2);
+        auto cmds = device.createBuffer({capacity * sizeof(gpu::DrawCommand),
+                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                         MemoryUsage::GpuOnly, "scene draw commands"});
+        if (!cmds) return Unexpected(cmds.error());
+        device.destroyBuffer(commands); // deferred: in-flight frames may still read it
+        commands = *cmds;
+        commandCapacity = capacity;
+        return {};
+    }
+
+    /// Lazily create shadow map `index` of `maps` at `resolution`.
+    const Image* shadowMap(std::vector<Image>& maps, u32 index, u32 resolution, const char* name) {
+        if (maps.size() <= index) maps.resize(index + 1);
+        Image& img = maps[index];
+        if (!img.valid()) {
+            auto made = device.createImage({.format = GpuScene::kDepthFormat,
+                                            .width = resolution,
+                                            .height = resolution,
+                                            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                                     VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            .debugName = name});
+            if (!made) {
+                log::error("GpuScene: shadow map: {}", made.error().message);
+                return nullptr;
+            }
+            img = *made;
+        }
+        return &img;
+    }
+
+    /// Recompute where each bucket starts inside a view's command region.
+    void updateBucketLayout() {
+        if (bucketDrawsVersion == drawsVersion && bucketMaterialsVersion == materialsVersion) return;
+        std::array<u32, 6> sizes{};
+        for (const gpu::Draw& d : draws) {
+            const u32 mi = d.material & gpu::kDrawMaterialMask;
+            const gpu::Material& m = gpuMaterials[mi < gpuMaterials.size() ? mi : defaultMaterialIndex];
+            ++sizes[m.alphaMode * 2 + ((m.flags & gpu::kMaterialDoubleSided) ? 1u : 0u)];
+        }
+        u32 offset = 0;
+        for (u32 b = 0; b < 6; ++b) {
+            bucketOffset[b] = offset;
+            offset += sizes[b];
+        }
+        bucketOffset[6] = bucketOffset[7] = offset;
+        bucketDrawsVersion = drawsVersion;
+        bucketMaterialsVersion = materialsVersion;
     }
 
     Expected<void> createGeometryBuffers(u64 vertexCapacity, u64 indexCapacity) {
@@ -391,7 +591,7 @@ struct GpuScene::Impl {
         d.firstIndex = static_cast<u32>(mesh.firstIndex);
         d.indexCount = static_cast<u32>(mesh.indexCount);
         const Material* mat = materials.get(inst.material);
-        d.material = mat ? inst.material.index : defaultMaterialIndex;
+        d.material = (mat ? inst.material.index : defaultMaterialIndex) | (inst.castShadows ? 0u : gpu::kDrawNoShadow);
     }
 
     void addDraw(InstanceHandle h, InstanceRecord& inst) {
@@ -709,6 +909,14 @@ void GpuScene::setVisible(InstanceHandle instance, bool visible) {
     }
 }
 
+void GpuScene::setCastShadows(InstanceHandle instance, bool castShadows) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    if (!inst || inst->castShadows == castShadows) return;
+    inst->castShadows = castShadows;
+    s.refreshDraw(*inst);
+}
+
 void GpuScene::removeInstance(InstanceHandle instance) {
     Impl& s = *impl_;
     InstanceRecord* inst = s.instances.get(instance);
@@ -716,6 +924,33 @@ void GpuScene::removeInstance(InstanceHandle instance) {
     s.removeDraw(*inst);
     if (ModelRecord* model = s.models.get(inst->owner)) std::erase(model->info.instances, instance);
     s.instances.remove(instance);
+}
+
+// -- Lights -------------------------------------------------------------------------------
+
+Expected<LightHandle> GpuScene::addLight(const LightDesc& light) {
+    Impl& s = *impl_;
+    if (s.lightPool.size() >= s.config.maxLights) {
+        return makeError(ErrorCode::OutOfMemory, "GpuScene: more than {} lights", s.config.maxLights);
+    }
+    return s.lightPool.add(light);
+}
+
+bool GpuScene::updateLight(LightHandle handle, const LightDesc& light) {
+    LightDesc* l = impl_->lightPool.get(handle);
+    if (!l) return false;
+    *l = light;
+    return true;
+}
+
+const LightDesc* GpuScene::light(LightHandle handle) const { return impl_->lightPool.get(handle); }
+
+void GpuScene::removeLight(LightHandle handle) { impl_->lightPool.remove(handle); }
+
+std::vector<LightHandle> GpuScene::lights() const {
+    std::vector<LightHandle> out;
+    impl_->lightPool.forEach([&](LightHandle h, const LightDesc&) { out.push_back(h); });
+    return out;
 }
 
 // -- Models -------------------------------------------------------------------------------
@@ -810,6 +1045,10 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         if (!node.inScene) continue;
         for (u32 m : node.meshes) rec.placements.emplace_back(m, node.world);
     }
+    info.nodes = data.nodes;
+    info.roots = data.roots;
+    info.lights = data.lights;
+    info.cameras = data.cameras;
     return impl_->models.add(std::move(rec));
 }
 
@@ -859,12 +1098,18 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     Impl& s = *impl_;
     s.processPendingFrees(false);
     Impl::FrameBuffers& fb = s.frames[frame.frameSlot];
+    RenderGraph& graph = frame.graph;
 
-    // Statistics written by this slot's previous frame (its GPU work has completed:
-    // the renderer waited for it in beginFrame).
-    if (fb.readbackValid) {
+    // Statistics written by this slot's previous frame (its GPU work has completed: the
+    // renderer waited for it in beginFrame).
+    if (fb.readbackViews > 0) {
         vmaInvalidateAllocation(s.device.allocator(), fb.readback.allocation, 0, VK_WHOLE_SIZE);
-        std::memcpy(s.visible.data(), fb.readback.mapped, sizeof(u32) * kBucketCount);
+        const auto* c = static_cast<const u32*>(fb.readback.mapped);
+        for (u32 b = 0; b < kBucketCount; ++b) s.visible[b] = c[b];
+        s.shadowDraws = 0;
+        for (u32 v = 1; v < fb.readbackViews; ++v) {
+            for (u32 b = 0; b < 4; ++b) s.shadowDraws += c[v * gpu::kCountStride + b];
+        }
     }
 
     // Upload the CPU tables to this slot's copies when they changed.
@@ -878,46 +1123,234 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         vmaFlushAllocation(s.device.allocator(), fb.materials.allocation, 0, VK_WHOLE_SIZE);
         fb.materialsVersion = s.materialsVersion;
     }
+    s.updateBucketLayout();
 
+    const glm::mat4 viewProj = view.proj * view.view;
+    const glm::mat4 invView = glm::inverse(view.view);
+    const glm::vec3 cameraPos(invView[3]);
+    const bool ortho = view.proj[3][3] == 1.f;
+    const auto cameraPlanes = frustumPlanes(viewProj);
     const SceneEnvironment& env = view.environment;
+    const ShadowSettings& sh = view.shadows;
+
+    // -- Lights: directional lights first, then point and spot lights that reach the view.
+    std::vector<gpu::Light> lights;
+    std::vector<LightHandle> lightHandles;
+    const usize lightCap = s.config.maxLights;
+    s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
+        if (l.type != LightType::Directional || lights.size() >= lightCap) return;
+        lights.push_back(toGpuLight(l));
+        lightHandles.push_back(h);
+    });
+    const u32 directionalCount = static_cast<u32>(lights.size());
+    s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
+        if (l.type == LightType::Directional || lights.size() >= lightCap) return;
+        const gpu::Light gl = toGpuLight(l);
+        if (!sphereInFrustum(cameraPlanes, lightBounds(gl))) return;
+        lights.push_back(gl);
+        lightHandles.push_back(h);
+    });
+
+    // -- Views: the camera, then shadow views.
+    auto makeView = [](const glm::mat4& vp, const std::array<glm::vec4, 6>& planes, u32 flags) {
+        gpu::View v{};
+        v.viewProj = vp;
+        for (int i = 0; i < 6; ++i) v.frustum[i] = planes[i];
+        v.flags = flags;
+        return v;
+    };
+    std::vector<gpu::View> views;
+    views.push_back(makeView(viewProj, view.cullViewProj ? frustumPlanes(*view.cullViewProj) : cameraPlanes,
+                             view.frustumCulling ? 0u : gpu::kViewNoCull));
+    std::vector<gpu::Shadow> shadows;
+    std::vector<Image> shadowImages;    // one per shadow view, in view order
+
+    i32 sunShadowLight = -1;
+    u32 cascadeCount = 0;
+    glm::vec4 splits(1e30f);
+    if (sh.enabled) {
+        for (u32 i = 0; i < directionalCount; ++i) {
+            if (s.lightPool.get(lightHandles[i])->castShadows) {
+                sunShadowLight = static_cast<i32>(i);
+                break;
+            }
+        }
+    }
+    if (sunShadowLight >= 0) {
+        // Cascaded shadow maps fitted to slices of the camera frustum. Each cascade is a
+        // bounding sphere (stable under camera rotation) whose center is snapped to the
+        // shadow-map texel grid (stable under camera translation).
+        const u32 n = std::clamp(sh.cascadeCount, 1u, kMaxCascades);
+        const f32 zNear = std::max(view.zNear, 1e-3f);
+        f32 zFar = view.zFar > 0.f ? std::min(sh.distance, view.zFar) : sh.distance;
+        zFar = std::max(zFar, zNear * 2.f);
+        const u32 res = s.config.sunShadowResolution;
+        const glm::vec3 dir = lights[sunShadowLight].direction;
+        const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
+        f32 d0 = zNear;
+        for (u32 c = 0; c < n; ++c) {
+            const f32 t = static_cast<f32>(c + 1) / static_cast<f32>(n);
+            const f32 d1 = sh.splitLambda * zNear * std::pow(zFar / zNear, t) +
+                           (1.f - sh.splitLambda) * (zNear + (zFar - zNear) * t);
+            glm::vec3 corners[8];
+            glm::vec3 center(0.f);
+            for (u32 k = 0; k < 8; ++k) {
+                const glm::vec2 ndc((k & 1) ? 1.f : -1.f, (k & 2) ? 1.f : -1.f);
+                corners[k] = glm::vec3(invView * glm::vec4(viewPoint(view.proj, ndc, (k & 4) ? d1 : d0), 1.f));
+                center += corners[k] * 0.125f;
+            }
+            f32 radius = 0.f;
+            for (const auto& p : corners) radius = std::max(radius, glm::length(p - center));
+            radius = std::ceil(radius * 16.f) / 16.f;
+            const f32 texel = 2.f * radius / static_cast<f32>(res);
+            glm::vec3 lc = glm::vec3(lightRot * glm::vec4(center, 1.f));
+            lc.x = std::floor(lc.x / texel) * texel;
+            lc.y = std::floor(lc.y / texel) * texel;
+            const glm::mat4 proj = orthographicReverseZ(lc.x - radius, lc.x + radius, lc.y - radius, lc.y + radius,
+                                                        -lc.z - radius, -lc.z + radius);
+            const Image* img = s.shadowMap(s.cascadeMaps, c, res, "sun shadow cascade");
+            if (!img) break;
+            const glm::mat4 vp = proj * lightRot;
+            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow | gpu::kViewNoNear));
+            shadows.push_back({vp, img->sampledIndex, texel, 0, 0.f});
+            shadowImages.push_back(*img);
+            splits[static_cast<int>(c)] = d1;
+            ++cascadeCount;
+            d0 = d1;
+        }
+        if (cascadeCount > 0) {
+            lights[sunShadowLight].shadow = 0;
+        } else {
+            sunShadowLight = -1;
+        }
+    }
+    if (sh.enabled && s.config.maxSpotShadows > 0) {
+        // The nearest visible casting spot lights get shadow maps.
+        std::vector<u32> spots;
+        for (u32 i = directionalCount; i < lights.size(); ++i) {
+            if (lights[i].type == gpu::kLightSpot && s.lightPool.get(lightHandles[i])->castShadows) spots.push_back(i);
+        }
+        std::sort(spots.begin(), spots.end(), [&](u32 a, u32 b) {
+            return glm::length(lights[a].position - cameraPos) < glm::length(lights[b].position - cameraPos);
+        });
+        if (spots.size() > s.config.maxSpotShadows) spots.resize(s.config.maxSpotShadows);
+        const u32 res = s.config.spotShadowResolution;
+        for (u32 k = 0; k < spots.size(); ++k) {
+            gpu::Light& l = lights[spots[k]];
+            const LightDesc* desc = s.lightPool.get(lightHandles[spots[k]]);
+            const f32 fov = std::min(2.f * std::clamp(desc->outerConeAngle, 0.01f, 1.5707f) + 0.1f, glm::radians(170.f));
+            const f32 zNear = std::max(0.02f, l.range * 0.002f);
+            const glm::mat4 proj = perspectiveReverseZ(fov, 1.f, zNear, l.range);
+            const glm::mat4 lightView = glm::lookAt(l.position, l.position + l.direction, upFor(l.direction));
+            const Image* img = s.shadowMap(s.spotMaps, k, res, "spot shadow");
+            if (!img) break;
+            const glm::mat4 vp = proj * lightView;
+            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow));
+            shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res), 1, 0.f});
+            shadowImages.push_back(*img);
+            l.shadow = static_cast<i32>(shadows.size() - 1);
+        }
+    }
+
+    const u32 drawCount = static_cast<u32>(s.draws.size());
+    const u32 viewCount = static_cast<u32>(views.size());
+    for (u32 v = 0; v < viewCount; ++v) {
+        views[v].commandBase = v * drawCount;
+        views[v].countBase = v * gpu::kCountStride;
+    }
+    if (auto r = s.ensureCommandCapacity(u64(viewCount) * std::max(drawCount, 1u)); !r) {
+        log::error("GpuScene: {}", r.error().message);
+        return;
+    }
+    s.lastShadowMaps = viewCount - 1;
+    s.lastVisibleLights = static_cast<u32>(lights.size());
+
+    auto upload = [&](Buffer& dst, const void* src, usize bytes) {
+        if (bytes) std::memcpy(dst.mapped, src, bytes);
+        vmaFlushAllocation(s.device.allocator(), dst.allocation, 0, VK_WHOLE_SIZE);
+    };
+    upload(fb.views, views.data(), views.size() * sizeof(gpu::View));
+    upload(fb.lights, lights.data(), lights.size() * sizeof(gpu::Light));
+    upload(fb.shadows, shadows.data(), shadows.size() * sizeof(gpu::Shadow));
+
+    // -- Globals.
+    const GraphImageDesc& target = graph.desc(color);
     gpu::SceneGlobals g{};
+    g.viewProj = viewProj;
     g.view = view.view;
     g.proj = view.proj;
-    g.viewProj = view.proj * view.view;
-    g.cameraPosition = glm::vec4(glm::vec3(glm::inverse(view.view)[3]), 1.f);
-    const auto planes = frustumPlanes(view.cullViewProj ? *view.cullViewProj : g.viewProj);
-    for (int i = 0; i < 6; ++i) g.frustum[i] = planes[i];
-    const f32 sunLen = glm::length(env.sunDirection);
-    g.sunDirection = glm::vec4(sunLen > 0.f ? env.sunDirection / sunLen : glm::vec3(0, -1, 0), env.sunIntensity);
-    g.sunColor = glm::vec4(env.sunColor, 1.f);
-    g.skyColor = glm::vec4(env.skyColor * env.ambientIntensity, 1.f);
-    g.groundColor = glm::vec4(env.groundColor * env.ambientIntensity, 1.f);
+    g.invViewProj = glm::inverse(viewProj);
+    g.cameraPosition = glm::vec4(cameraPos, 1.f);
+    g.viewport = glm::vec4(static_cast<f32>(target.width), static_cast<f32>(target.height),
+                           1.f / static_cast<f32>(target.width), 1.f / static_cast<f32>(target.height));
+    {
+        const f32 zNear = std::max(view.zNear, 1e-3f);
+        f32 zFar = view.zFar > 0.f ? std::min(view.zFar, s.config.clusterDepthRange) : s.config.clusterDepthRange;
+        zFar = std::max(zFar, zNear * 2.f);
+        const f32 logRatio = std::log(zFar / zNear);
+        const f32 slices = static_cast<f32>(gpu::kClusterZ);
+        g.clusterParams = glm::vec4(zNear, zFar, slices / logRatio, -slices * std::log(zNear) / logRatio);
+    }
+    g.projParams = glm::vec4(view.proj[0][0], view.proj[1][1], view.proj[3][0], view.proj[3][1]);
+    g.cascadeSplits = splits;
+    g.skyZenith = glm::vec4(env.zenithColor * env.skyIntensity, env.skyIntensity);
+    g.skyHorizon = glm::vec4(env.horizonColor * env.skyIntensity, std::cos(env.sunDiskAngle));
+    g.skyGround = glm::vec4(env.groundColor * env.skyIntensity, 0.f);
+    g.ambientSky = glm::vec4(env.ambientSkyColor * env.ambientIntensity, 0.f);
+    g.ambientGround = glm::vec4(env.ambientGroundColor * env.ambientIntensity, 0.f);
+    g.shadowParams = glm::vec4(sh.normalBias, sh.filterRadius, std::clamp(sh.cascadeFade, 0.f, 1.f), 0.f);
     g.vertices = s.vertexBuffer.address;
     g.draws = fb.draws.address;
     g.materials = fb.materials.address;
     g.commands = s.commands.address;
     g.counts = s.counts.address;
-    g.drawCount = static_cast<u32>(s.draws.size());
-    g.bucketCapacity = s.config.maxInstances;
-    g.flags = view.frustumCulling ? gpu::kSceneCulling : 0u;
+    g.views = fb.views.address;
+    g.lights = fb.lights.address;
+    g.shadows = fb.shadows.address;
+    g.clusterLights = s.clusterLights.address;
+    g.clusterCounts = s.clusterCounts.address;
+    g.drawCount = drawCount;
+    g.viewCount = viewCount;
+    g.lightCount = static_cast<u32>(lights.size());
+    g.directionalCount = directionalCount;
+    g.cascadeCount = cascadeCount;
+    g.sunShadowLight = sunShadowLight;
+    g.flags = ortho ? gpu::kSceneOrthographic : 0u;
     g.debugView = static_cast<u32>(view.debugView);
+    const TextureRecord* skyTex = s.textures.get(env.skyTexture);
+    g.skyMode = env.sky == SkyMode::None         ? gpu::kSkyNone
+                : env.sky == SkyMode::Texture && skyTex ? gpu::kSkyTexture
+                                                         : gpu::kSkyProcedural;
+    g.skyTexture = skyTex ? packTexture(skyTex->image.sampledIndex, static_cast<BindlessIndex>(DefaultSampler::LinearRepeat))
+                          : gpu::kNoTexture;
+    g.shadowSampler = s.shadowSampler.index;
+    g.sunLight = directionalCount > 0 ? 0u : gpu::kNoIndex;
+    for (u32 i = 0; i < directionalCount; ++i) {
+        if (lightHandles[i] == env.sunLight) g.sunLight = i;
+    }
+    std::copy(s.bucketOffset.begin(), s.bucketOffset.end(), g.bucketOffset);
     std::memcpy(fb.globals.mapped, &g, sizeof(g));
     vmaFlushAllocation(s.device.allocator(), fb.globals.allocation, 0, VK_WHOLE_SIZE);
 
-    RenderGraph& graph = frame.graph;
+    // -- Passes.
     const GraphBuffer counts = graph.importBuffer("scene counts", s.counts);
     const GraphBuffer commands = graph.importBuffer("scene commands", s.commands);
     const GraphBuffer readback = graph.importBuffer("scene readback", fb.readback);
+    const GraphBuffer clusterLights = graph.importBuffer("scene cluster lights", s.clusterLights);
+    const GraphBuffer clusterCounts = graph.importBuffer("scene cluster counts", s.clusterCounts);
+    std::vector<GraphImage> shadowTargets;
+    for (const Image& img : shadowImages) shadowTargets.push_back(graph.importImage("shadow map", img));
+
     const gpu::ScenePush basePush{fb.globals.address, 0, 0};
-    const u32 drawCount = g.drawCount;
-    const u32 capacity = s.config.maxInstances;
     const VkBuffer countsBuffer = s.counts.buffer;
     const VkBuffer commandsBuffer = s.commands.buffer;
     const VkBuffer indexBuffer = s.indexBuffer.buffer;
+    const std::array<u32, 8> bucketOffset = s.bucketOffset;
+    const u32 countBytes = viewCount * gpu::kCountStride * sizeof(u32);
 
     graph.addTransferPass(
         "scene: reset counts", [&](PassBuilder& b) { b.buffer(counts, BufferAccess::TransferDst); },
-        [countsBuffer](PassContext& ctx) { vkCmdFillBuffer(ctx.cmd(), countsBuffer, 0, kBucketCount * sizeof(u32), 0); });
+        [countsBuffer, countBytes](PassContext& ctx) { vkCmdFillBuffer(ctx.cmd(), countsBuffer, 0, countBytes, 0); });
 
     if (drawCount > 0) {
         const PipelineHandle cull = s.cullPso;
@@ -927,15 +1360,65 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.buffer(counts, BufferAccess::StorageReadWrite, ShaderStages::Compute);
                 b.buffer(commands, BufferAccess::StorageWrite, ShaderStages::Compute);
             },
-            [cull, basePush, drawCount](PassContext& ctx) {
+            [cull, basePush, drawCount, viewCount](PassContext& ctx) {
                 ctx.bindPipeline(cull);
                 ctx.pushConstants(basePush);
-                ctx.dispatch((drawCount + 63) / 64);
+                ctx.dispatch((drawCount + 63) / 64, viewCount);
+            });
+    }
+
+    const PipelineHandle clusterPso = s.clusterPso;
+    graph.addComputePass(
+        "scene: light clusters",
+        [&](PassBuilder& b) {
+            b.buffer(clusterLights, BufferAccess::StorageWrite, ShaderStages::Compute);
+            b.buffer(clusterCounts, BufferAccess::StorageWrite, ShaderStages::Compute);
+        },
+        [clusterPso, basePush](PassContext& ctx) {
+            ctx.bindPipeline(clusterPso);
+            ctx.pushConstants(basePush);
+            ctx.dispatch((gpu::kClusterCount + 63) / 64);
+        });
+
+    // Indirect-count draws of one view's buckets [first, last).
+    auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor) {
+        for (u32 bucket = first; bucket < last; ++bucket) {
+            const u32 size = bucketOffset[bucket + 1] - bucketOffset[bucket];
+            if (size == 0) continue;
+            ctx.bindPipeline(pipelineFor(bucket));
+            gpu::ScenePush push = basePush;
+            push.bucket = bucket;
+            push.view = viewIndex;
+            ctx.pushConstants(push);
+            vkCmdDrawIndexedIndirectCount(
+                ctx.cmd(), commandsBuffer, (u64(viewIndex) * drawCount + bucketOffset[bucket]) * sizeof(gpu::DrawCommand),
+                countsBuffer, (viewIndex * gpu::kCountStride + bucket) * sizeof(u32), size, sizeof(gpu::DrawCommand));
+        }
+    };
+
+    const PipelineHandle shadowPso = s.shadowPso;
+    const PipelineHandle shadowMaskedPso = s.shadowMaskedPso;
+    for (u32 v = 1; v < viewCount; ++v) {
+        const GraphImage shadowTarget = shadowTargets[v - 1];
+        graph.addGraphicsPass(
+            v <= cascadeCount ? "scene: sun shadow cascade" : "scene: spot shadow",
+            [&](PassBuilder& b) {
+                b.depth(shadowTarget, LoadOp::Clear, 0.f, true);
+                b.buffer(commands, BufferAccess::Indirect);
+                b.buffer(counts, BufferAccess::Indirect);
+            },
+            [=](PassContext& ctx) {
+                if (drawCount == 0) return;
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                // Opaque and masked buckets only; the cull pass skipped blended draws.
+                drawBuckets(ctx, v, 0, 4, [&](u32 bucket) { return bucket < 2 ? shadowPso : shadowMaskedPso; });
             });
     }
 
     std::array<PipelineHandle, kBucketCount> psos;
     std::copy(std::begin(s.drawPso), std::end(s.drawPso), psos.begin());
+    const PipelineHandle skyPso = s.skyPso;
+    const bool drawSky = g.skyMode != gpu::kSkyNone;
     const std::optional<glm::vec4> clearColor = view.clearColor;
     const bool clearDepth = view.clearDepth;
     graph.addGraphicsPass(
@@ -949,20 +1432,22 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
             b.buffer(commands, BufferAccess::Indirect);
             b.buffer(counts, BufferAccess::Indirect);
+            b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Fragment);
+            b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Fragment);
+            for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
         },
-        [psos, basePush, drawCount, capacity, countsBuffer, commandsBuffer, indexBuffer](PassContext& ctx) {
-            if (drawCount == 0) return;
-            vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-            // Opaque and masked first (depth writes on), blended last.
-            for (u32 bucket = 0; bucket < kBucketCount; ++bucket) {
-                ctx.bindPipeline(psos[bucket]);
-                gpu::ScenePush push = basePush;
-                push.bucket = bucket;
-                ctx.pushConstants(push);
-                vkCmdDrawIndexedIndirectCount(ctx.cmd(), commandsBuffer,
-                                              u64(bucket) * capacity * sizeof(gpu::DrawCommand), countsBuffer,
-                                              bucket * sizeof(u32), capacity, sizeof(gpu::DrawCommand));
+        [=](PassContext& ctx) {
+            auto pipelineFor = [&](u32 bucket) { return psos[bucket]; };
+            if (drawCount > 0) {
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, 0, 0, 4, pipelineFor); // opaque and masked (depth writes on)
             }
+            if (drawSky) {
+                ctx.bindPipeline(skyPso);
+                ctx.pushConstants(basePush);
+                vkCmdDraw(ctx.cmd(), 3, 1, 0, 0);
+            }
+            if (drawCount > 0) drawBuckets(ctx, 0, 4, 6, pipelineFor); // blended, over the sky
         });
 
     const VkBuffer readbackBuffer = fb.readback.buffer;
@@ -972,8 +1457,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             b.buffer(counts, BufferAccess::TransferSrc);
             b.buffer(readback, BufferAccess::TransferDst);
         },
-        [countsBuffer, readbackBuffer](PassContext& ctx) {
-            VkBufferCopy region{0, 0, kBucketCount * sizeof(u32)};
+        [countsBuffer, readbackBuffer, countBytes](PassContext& ctx) {
+            VkBufferCopy region{0, 0, countBytes};
             vkCmdCopyBuffer(ctx.cmd(), countsBuffer, readbackBuffer, 1, &region);
             VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             toHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -985,7 +1470,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             dep.pMemoryBarriers = &toHost;
             vkCmdPipelineBarrier2(ctx.cmd(), &dep);
         });
-    fb.readbackValid = true;
+    fb.readbackViews = viewCount;
 }
 
 GpuSceneStats GpuScene::stats() const {
@@ -1003,9 +1488,13 @@ GpuSceneStats GpuScene::stats() const {
     st.indexCapacity = s.indexRanges.capacity();
     st.textureBytes = s.textureBytes;
     for (u32 b = 0; b < kBucketCount; ++b) {
-        st.visibleDraws[b] = std::min(s.visible[b], s.config.maxInstances);
+        st.visibleDraws[b] = std::min(s.visible[b], st.drawRecords);
         st.totalVisibleDraws += st.visibleDraws[b];
     }
+    st.lights = s.lightPool.size();
+    st.visibleLights = s.lastVisibleLights;
+    st.shadowMaps = s.lastShadowMaps;
+    st.shadowDraws = s.shadowDraws;
     return st;
 }
 

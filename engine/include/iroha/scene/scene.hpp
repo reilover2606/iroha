@@ -1,0 +1,157 @@
+#pragma once
+
+/// @file scene.hpp
+/// @brief The ECS scene: entities with a transform hierarchy, meshes, lights and
+/// cameras, kept in sync with a GpuScene.
+///
+/// @code
+/// iroha::Scene scene(*gpuScene);
+/// auto model = gpuScene->uploadModel(*iroha::assets::loadGltf("level.glb"));
+/// iroha::Entity level = scene.instantiate(*model);
+///
+/// iroha::Entity sun = scene.createLight("sun", {.type = iroha::LightType::Directional,
+///                                                .intensity = 3.f, .castShadows = true});
+/// scene.lookAt(sun, {-0.4f, -1.f, -0.3f}); // point it (from the origin) along a direction
+///
+/// iroha::Entity cam = scene.createCamera("main", {.fovY = glm::radians(70.f)});
+/// scene.setPosition(cam, {0, 2, 8});
+/// scene.setActiveCamera(cam);
+///
+/// // Each frame:
+/// scene.update();
+/// iroha::SceneView view = scene.view(aspect);
+/// gpuScene->addPasses(frame, view, hdr, depth);
+/// @endcode
+///
+/// Destroy the Scene before the GpuScene it uses (it removes its instances and lights).
+/// Main thread only.
+
+#include "iroha/render/gpu_scene.hpp"
+#include "iroha/scene/components.hpp"
+
+#include <entt/entity/registry.hpp>
+
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace iroha {
+
+/// @brief Per-scene render settings, copied into every SceneView.
+struct SceneSettings {
+    SceneEnvironment environment;
+    ShadowSettings shadows;
+};
+
+class Scene {
+public:
+    explicit Scene(GpuScene& gpu);
+    ~Scene();
+    Scene(const Scene&) = delete;
+    Scene& operator=(const Scene&) = delete;
+
+    [[nodiscard]] GpuScene& gpu() { return gpu_; }
+    /// @brief The EnTT registry, for app components and views. Engine components must be
+    /// changed through the Scene (see components.hpp).
+    [[nodiscard]] entt::registry& registry() { return registry_; }
+    [[nodiscard]] const entt::registry& registry() const { return registry_; }
+
+    // -- Entities -------------------------------------------------------------------
+    /// @brief New entity with Name, Transform, Hierarchy and WorldTransform.
+    Entity createEntity(std::string_view name = {}, Entity parent = kNullEntity, const Transform& transform = {});
+    /// @brief Destroy the entity and all of its descendants.
+    void destroyEntity(Entity entity);
+    [[nodiscard]] bool valid(Entity entity) const;
+    /// @brief An entity with this name (the first one created, if several), or kNullEntity.
+    [[nodiscard]] Entity find(std::string_view name) const;
+    [[nodiscard]] const std::string& name(Entity entity) const;
+    void setName(Entity entity, std::string_view name);
+    [[nodiscard]] usize entityCount() const;
+
+    // -- Hierarchy ------------------------------------------------------------------
+    /// @brief Re-parent `child` (kNullEntity makes it a root). With `keepWorldTransform`,
+    /// its local transform is adjusted so it does not move. Cycles are refused.
+    bool setParent(Entity child, Entity parent, bool keepWorldTransform = true);
+    [[nodiscard]] Entity parent(Entity entity) const;
+    [[nodiscard]] std::span<const Entity> children(Entity entity) const;
+    [[nodiscard]] std::vector<Entity> roots() const;
+
+    // -- Transforms -----------------------------------------------------------------
+    [[nodiscard]] const Transform& transform(Entity entity) const;
+    void setTransform(Entity entity, const Transform& transform);
+    void setPosition(Entity entity, const glm::vec3& position);
+    void setRotation(Entity entity, const glm::quat& rotation);
+    void setScale(Entity entity, const glm::vec3& scale);
+    /// @brief Rotate so that -Z points at `target` (world space), keeping the position.
+    void lookAt(Entity entity, const glm::vec3& target, const glm::vec3& up = {0.f, 1.f, 0.f});
+    /// @brief Current local-to-world matrix (computed from the hierarchy if needed).
+    [[nodiscard]] glm::mat4 worldMatrix(Entity entity) const;
+    [[nodiscard]] glm::vec3 worldPosition(Entity entity) const;
+    /// @brief Set the world transform; the local transform is derived from the parent's.
+    void setWorldMatrix(Entity entity, const glm::mat4& world);
+
+    // -- Components -----------------------------------------------------------------
+    /// @brief Modify an engine component in place and mark it changed:
+    /// `scene.patch<iroha::Light>(e, [](iroha::Light& l) { l.intensity = 5.f; });`
+    template <class T, class... Func>
+    decltype(auto) patch(Entity entity, Func&&... func) {
+        return registry_.patch<T>(entity, std::forward<Func>(func)...);
+    }
+
+    /// @brief Add or replace the entity's MeshRenderer.
+    void setMesh(Entity entity, MeshHandle mesh, MaterialHandle material = {});
+    void removeMesh(Entity entity);
+    /// @brief Add or replace the entity's Light.
+    void setLight(Entity entity, const Light& light);
+    void removeLight(Entity entity);
+    /// @brief New entity with a Light.
+    Entity createLight(std::string_view name, const Light& light, const Transform& transform = {},
+                       Entity parent = kNullEntity);
+
+    // -- Cameras --------------------------------------------------------------------
+    Entity createCamera(std::string_view name, const Camera& camera = {}, const Transform& transform = {},
+                        Entity parent = kNullEntity);
+    /// @brief The camera Scene::view renders from. The first camera created becomes active.
+    void setActiveCamera(Entity camera);
+    [[nodiscard]] Entity activeCamera() const { return activeCamera_; }
+    /// @brief Every entity with a Camera, in creation order.
+    [[nodiscard]] std::vector<Entity> cameras() const;
+
+    // -- Models ---------------------------------------------------------------------
+    /// @brief Create entities for a model uploaded with GpuScene::uploadModel: a root
+    /// entity (named after the model, with `transform`) and one child per glTF node, with
+    /// MeshRenderer, Light and Camera components. Returns the root. Destroy the root
+    /// before calling GpuScene::destroyModel.
+    Entity instantiate(ModelHandle model, const Transform& transform = {}, Entity parent = kNullEntity);
+
+    // -- Frame ------------------------------------------------------------------------
+    /// @brief Propagate changed transforms and push changed meshes and lights to the
+    /// GpuScene. Call once per frame before rendering.
+    void update();
+    /// @brief A SceneView from the active camera (identity when there is none), with the
+    /// scene's settings. Adjust it (debug view, culling) before GpuScene::addPasses.
+    [[nodiscard]] SceneView view(f32 aspect) const;
+    /// @brief view() for a specific camera entity.
+    [[nodiscard]] SceneView view(Entity camera, f32 aspect) const;
+
+    SceneSettings settings;
+
+private:
+    void onTransformChanged(entt::registry& r, Entity e);
+    void onMeshChanged(entt::registry& r, Entity e);
+    void onMeshDestroyed(entt::registry& r, Entity e);
+    void onLightChanged(entt::registry& r, Entity e);
+    void onLightDestroyed(entt::registry& r, Entity e);
+    void onCameraCreated(entt::registry& r, Entity e);
+    void onCameraDestroyed(entt::registry& r, Entity e);
+    void refreshWorld(Entity e, const glm::mat4& parentWorld);
+    void syncMesh(Entity e);
+    void syncLight(Entity e);
+
+    GpuScene& gpu_;
+    entt::registry registry_;
+    Entity activeCamera_ = kNullEntity;
+    std::vector<Entity> cameraOrder_;
+};
+
+} // namespace iroha

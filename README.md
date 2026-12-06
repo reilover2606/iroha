@@ -2,11 +2,12 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M2 (GPU-driven scene rendering). On top of the Vulkan core from M1
-(bindless descriptors, a timeline-driven deletion queue, a render graph, shader hot
-reload, Dear ImGui), the engine now loads glTF 2.0 models (Blender exports included)
-with their textures and PBR metallic-roughness materials, and draws them with GPU
-frustum culling and indirect-count draws. Lights, cameras and Forward+ arrive in M3.
+**Status:** milestone M3 (scene, lights, shadows). On top of the Vulkan core from M1
+and the GPU-driven glTF renderer from M2, the engine now has an EnTT scene with a
+transform hierarchy, clustered Forward+ lighting with sun, point and spot lights that can
+be added, edited and removed at runtime, cascaded sun shadows and spot shadows, ambient
+light with a procedural or HDR panorama sky, and multiple cameras that can be added,
+removed and switched. Physical exposure and tonemapping arrive in M4.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Planned feature set

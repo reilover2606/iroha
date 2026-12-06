@@ -123,16 +123,29 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-gui` | Disable the Dear ImGui debug UI. |
 | `--model PATH` | Load a glTF 2.0 file (`.gltf` or `.glb`); repeatable. Default: `apps/sandbox/assets/test_scene.glb`. |
 | `--grid N` | Place an N x N grid of copies of every model (culling stress test). |
-| `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id. |
+| `--lights N` | Add N random point lights over the scene (clustered lighting stress test). |
+| `--sky PATH` | Use an equirectangular image (`.hdr` or LDR) as the sky. |
+| `--sun AZ,EL` | Sun azimuth and elevation in degrees (default `50,50`). |
+| `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters. |
 | `--no-cull` | Start with GPU frustum culling off. |
-| `--self-test` | Load, remove and re-instance models at runtime, starting from tiny geometry buffers so they grow. Use with `--strict` and `--frames 40` or more. |
+| `--no-shadows` | Start with shadows off. |
+| `--paused` | Start with simulation time paused, so animated objects hold still (deterministic captures). |
+| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights and cameras, re-parenting (cycles must be refused, world transforms kept). Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
 
 Sandbox controls: hold the **right mouse button** and use **W A S D** (and **Q E** for
-down and up) to fly, **Shift** to go faster and the **wheel** to change speed. **F**
-frames every model, **Esc** quits, **F11** toggles fullscreen, **P** pauses simulation
-and **F5** recompiles all shaders. Drop a `.gltf` or `.glb` file on the window to load it;
-it is decoded on a worker thread. When the first model contains a glTF camera, the
-sandbox starts from that camera's pose.
+down and up) to fly the active camera, **Shift** to go faster and the **wheel** to change
+speed. **C** switches to the next camera, **L** adds a point light in front of the
+camera, **F** frames every model, **Esc** quits, **F11** toggles fullscreen, **P** pauses
+simulation and **F5** recompiles all shaders. Drop a `.gltf` or `.glb` file on the window
+to load it (it is decoded on a worker thread), or an `.hdr` panorama to use it as the
+sky. The sandbox starts with an editor camera at the pose of the first glTF camera, and
+a shadow-casting sun.
+
+The debug UI has panels for cameras (switch, add, delete, projection and FOV), lighting
+(add point, spot and directional lights, random light sets, the sun, sky, ambient and
+shadow settings), models and materials, and an **Outliner** window: the entity tree
+(drag an entity onto another to re-parent it) with an inspector for the transform, mesh,
+light and camera of the selected entity.
 
 Edit any `.slang` file under `shaders/` or `apps/sandbox/shaders/` while the sandbox
 runs and the affected pipelines are rebuilt within a quarter of a second.
@@ -151,7 +164,7 @@ python3 tools/assets/make_test_scene.py
 ```
 
 Exit codes: 0 success, 1 initialization failure (no Vulkan 1.3 GPU, missing shaders),
-3 validation errors under `--strict`.
+3 validation errors under `--strict`, 4 a failed `--self-test` check.
 
 Environment variables:
 
@@ -176,7 +189,7 @@ On Windows it ships with the Vulkan SDK.
 
 `.github/workflows/ci.yml` builds on Ubuntu 24.04 (GCC 13) and Windows Server 2022
 (MSVC), and runs the headless smoke test on Linux with lavapipe and the validation layers
-(`--strict`): a 120-frame run with a frame capture, the `--self-test` runtime
-load/remove run and a `--grid 10` culling run. The captured frame is uploaded as a build
+(`--strict`): a 120-frame run with a frame capture, the `--self-test` runtime run, a
+`--grid 10` culling run and a `--lights 1000` clustered lighting run. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.

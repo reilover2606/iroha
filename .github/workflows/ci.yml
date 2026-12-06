@@ -72,10 +72,13 @@ jobs:
           sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-validationlayers
           # --strict fails the job on any Vulkan validation error.
           ${{ matrix.sandbox }} --frames 120 --strict --capture sandbox.ppm
-          # Runtime model load / remove / re-instance with growing geometry buffers.
+          # Runtime model load / remove / re-instance with growing geometry buffers, light and
+          # camera add / remove and re-parenting (exit code 4 on a failed check).
           ${{ matrix.sandbox }} --frames 40 --strict --no-gui --self-test
           # GPU culling over a 10 x 10 grid of the test scene (2100 draws).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --grid 10
+          # Clustered lighting with 1000 random point lights.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --lights 1000
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

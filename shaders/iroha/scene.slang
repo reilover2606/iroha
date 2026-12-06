@@ -1,8 +1,9 @@
-// GPU scene data shared by the culling and mesh passes (GpuScene in C++).
+// GPU scene data shared by the scene passes (GpuScene in C++).
 // Every struct uses scalar layout and mirrors engine/src/render/gpu_scene_types.hpp.
 module scene;
 
 public static const uint DRAW_BUCKET_COUNT = 6; // alphaMode (opaque, mask, blend) x doubleSided
+public static const uint COUNT_STRIDE = 8;      // draw counters per view
 
 public static const uint ALPHA_OPAQUE = 0;
 public static const uint ALPHA_MASK = 1;
@@ -11,11 +12,34 @@ public static const uint ALPHA_BLEND = 2;
 public static const uint MATERIAL_DOUBLE_SIDED = 1u << 0;
 public static const uint MATERIAL_UNLIT = 1u << 1;
 
-public static const uint SCENE_CULLING = 1u << 0; // SceneGlobals.flags: frustum culling on
+public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
+
+public static const uint VIEW_SHADOW = 1u << 0;  // shadow view: skips blended draws and non-casters
+public static const uint VIEW_NO_CULL = 1u << 1; // frustum culling off
+public static const uint VIEW_NO_NEAR = 1u << 2; // ignore the near plane (depth-clamped cascades)
+
+public static const uint DRAW_MATERIAL_MASK = 0x00FFFFFF;
+public static const uint DRAW_NO_SHADOW = 1u << 31;
+
+public static const uint LIGHT_DIRECTIONAL = 0;
+public static const uint LIGHT_POINT = 1;
+public static const uint LIGHT_SPOT = 2;
+
+// Light clusters: CLUSTER_X x CLUSTER_Y screen tiles, CLUSTER_Z exponential depth slices.
+public static const uint CLUSTER_X = 16;
+public static const uint CLUSTER_Y = 9;
+public static const uint CLUSTER_Z = 24;
+public static const uint CLUSTER_COUNT = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
+public static const uint CLUSTER_MAX_LIGHTS = 128;
+
+public static const uint SKY_NONE = 0;
+public static const uint SKY_PROCEDURAL = 1;
+public static const uint SKY_TEXTURE = 2;
 
 /// Packed texture reference: bindless sampled-image index in bits 0-23, bindless
 /// sampler index in bits 24-31. 0xFFFFFFFF = no texture.
 public static const uint NO_TEXTURE = 0xFFFFFFFF;
+public static const uint NO_INDEX = 0xFFFFFFFF;
 
 public struct Vertex {
     public float3 position;
@@ -53,7 +77,7 @@ public struct GpuDraw {
     public uint baseVertex;       // first vertex in SceneGlobals.vertices
     public uint firstIndex;
     public uint indexCount;
-    public uint material;         // index into SceneGlobals.materials
+    public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand
@@ -64,31 +88,82 @@ public struct DrawCommand {       // VkDrawIndexedIndirectCommand
     public uint firstInstance;    // = draw index, read back as SV_StartInstanceLocation
 };
 
+/// One culling view: the camera (view 0), a sun cascade or a spot light.
+public struct GpuView {
+    public float4x4 viewProj;
+    public float4 frustum[6];
+    public uint commandBase;      // first command of this view in SceneGlobals.commands
+    public uint countBase;        // first of its COUNT_STRIDE counters in SceneGlobals.counts
+    public uint flags;            // VIEW_*
+    public uint pad;
+};
+
+public struct GpuLight {
+    public float3 position;
+    public float range;           // influence radius (point, spot)
+    public float3 direction;      // the direction the light travels (directional, spot)
+    public uint type;             // LIGHT_*
+    public float3 color;          // color * intensity
+    public int shadow;            // index into SceneGlobals.shadows, -1 = none
+    public float spotScale;       // glTF cone attenuation: saturate(cos * scale + offset)^2
+    public float spotOffset;
+    public float pad0;
+    public float pad1;
+};
+
+public struct GpuShadow {
+    public float4x4 viewProj;     // world to the shadow map's clip space
+    public uint texture;          // bindless sampled index of the depth map
+    public float texelScale;      // world size of a texel (ortho) or per unit distance (perspective)
+    public uint perspective;
+    public float pad;
+};
+
 public struct SceneGlobals {
     public float4x4 viewProj;
     public float4x4 view;
     public float4x4 proj;
+    public float4x4 invViewProj;
     public float4 cameraPosition;  // xyz world position
-    public float4 frustum[6];      // culling planes (may be frozen while the camera moves)
-    public float4 sunDirection;    // xyz: direction the light travels; w: illuminance
-    public float4 sunColor;
-    public float4 skyColor;        // rgb ambient from above (already scaled)
-    public float4 groundColor;     // rgb ambient from below
+    public float4 viewport;        // width, height, 1 / width, 1 / height
+    public float4 clusterParams;   // near, far, slice scale, slice bias
+    public float4 projParams;      // proj[0][0], proj[1][1], proj[3][0], proj[3][1] (glm indexing)
+    public float4 cascadeSplits;   // view depth at which each cascade ends
+    public float4 skyZenith;       // procedural sky colors (already scaled by intensity)
+    public float4 skyHorizon;
+    public float4 skyGround;
+    public float4 ambientSky;      // hemispheric ambient (already scaled)
+    public float4 ambientGround;
+    public float4 shadowParams;    // normal bias (texels), filter radius (texels), cascade fade, unused
     public Vertex* vertices;
     public GpuDraw* draws;
     public GpuMaterial* materials;
-    public DrawCommand* commands;  // DRAW_BUCKET_COUNT regions of bucketCapacity commands
-    public uint* counts;           // DRAW_BUCKET_COUNT draw counts
+    public DrawCommand* commands;
+    public uint* counts;
+    public GpuView* views;
+    public GpuLight* lights;       // directional lights first, then visible point and spot lights
+    public GpuShadow* shadows;     // sun cascades first, then spot shadows
+    public uint* clusterLights;    // CLUSTER_MAX_LIGHTS light indices per cluster
+    public uint* clusterCounts;    // lights per cluster
     public uint drawCount;
-    public uint bucketCapacity;
+    public uint viewCount;
+    public uint lightCount;
+    public uint directionalCount;
+    public uint cascadeCount;
+    public int sunShadowLight;     // directional light that owns the cascades, -1 = none
     public uint flags;
     public uint debugView;
+    public uint skyMode;           // SKY_*
+    public uint skyTexture;        // packed equirectangular texture
+    public uint shadowSampler;     // comparison sampler
+    public uint sunLight;          // light shown as the sky's sun disk, NO_INDEX = none
+    public uint bucketOffset[8];   // start of each bucket in a view's command region; [6] = total
 };
 
 public struct ScenePush {
     public SceneGlobals* globals;
     public uint bucket;
-    public uint pad;
+    public uint view;
 };
 
 public float3 transformPoint(GpuDraw d, float3 p) {
@@ -111,5 +186,6 @@ public float maxScale(GpuDraw d) {
     return sqrt(max(dot(c0, c0), max(dot(c1, c1), dot(c2, c2))));
 }
 
+public uint materialIndex(GpuDraw d) { return d.material & DRAW_MATERIAL_MASK; }
 public uint textureIndex(uint packed) { return packed & 0x00FFFFFF; }
 public uint samplerIndex(uint packed) { return packed >> 24; }

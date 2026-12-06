@@ -17,6 +17,7 @@ add_library(iroha STATIC
     src/render/deletion_queue.cpp
     src/render/device.cpp
     src/render/gpu_scene.cpp
+    src/scene/scene.cpp
     src/render/gui_layer.cpp
     src/render/pipeline.cpp
     src/render/render_graph.cpp

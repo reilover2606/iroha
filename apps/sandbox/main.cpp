@@ -1,50 +1,66 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M2 frame:
-//   scene: reset counts (transfer) -> cull (compute) -> draw (6 indirect-count draws)
-//          into a transient RGBA16F HDR target + D32 depth
-//   tonemap (compute)  HDR -> RGBA8 (Reinhard + sRGB encode)
+// M3 frame:
+//   Scene::update() pushes changed transforms, meshes and lights to the GpuScene, then
+//   GpuScene::addPasses records:
+//     reset counts -> cull (camera + shadow views) -> light clusters -> sun cascades and
+//     spot shadow maps -> draw (opaque, masked, sky, blended) into an RGBA16F HDR target
+//   tonemap (compute)  HDR -> RGBA8
 //   present (blit)     RGBA8 -> swapchain, then the engine draws the debug UI on top
 //
 // Controls:
-//   right mouse + WASD/QE   fly (Shift = faster, wheel = speed)
+//   right mouse + WASD/QE   fly the active camera (Shift = faster, wheel = speed)
+//   C                       switch to the next camera
+//   L                       add a point light in front of the camera
 //   F                       frame everything
 //   Esc                     quit
 //   F11                     toggle fullscreen
 //   P                       pause / resume simulation time
 //   F5                      recompile every shader now
 //   drop a .gltf / .glb     load it (decoded on a worker thread)
+//   drop a .hdr             use it as the sky (equirectangular)
 //
 // Command line:
 //   --model PATH    load a glTF model (repeatable; default: assets/test_scene.glb)
 //   --grid N        place an N x N grid of copies of every loaded model
+//   --lights N      add N random point lights over the scene (clustered lighting stress test)
+//   --sky PATH      equirectangular .hdr (or LDR) image for the sky
+//   --sun AZ,EL     sun azimuth and elevation in degrees (default 50,50)
 //   --frames N      quit after N frames (smoke tests / CI)
 //   --strict        exit with code 3 if the Vulkan validation layer reported errors
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 9)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 12)
 //   --no-cull       start with GPU frustum culling off
-//   --self-test     load, remove and re-instance models at runtime (with tiny initial
-//                   geometry buffers, so they grow); for CI together with --strict
+//   --no-shadows    start with shadows off
+//   --paused        start with simulation time paused (deterministic captures)
+//   --self-test     exercise runtime paths: async model load and removal, re-instancing,
+//                   material edits, light and camera add / remove, re-parenting. Exits
+//                   with code 4 if a check fails. Use with --strict and --frames 40.
 
 #include "fly_camera.hpp"
 
-#include <iroha/assets/model.hpp>
 #include <iroha/iroha.hpp>
-#include <iroha/render/gpu_scene.hpp>
 
 #include <imgui.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <future>
 #include <optional>
+#include <random>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace iroha;
@@ -80,30 +96,56 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
     }
 }
 
-constexpr const char* kDebugViews[] = {"lit",       "base color", "normals", "metallic", "roughness",
-                                       "occlusion", "emissive",   "uv",      "draw id",  "material id"};
+constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
+                                       "occlusion", "emissive",   "uv",          "draw id",         "material id",
+                                       "light count", "shadow cascades", "clusters"};
+constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",
                                     "masked 2-sided", "blend",          "blend 2-sided"};
+constexpr const char* kLightTypes[] = {"directional", "point", "spot"};
 
 struct SandboxOptions {
     std::vector<std::filesystem::path> models;
     u32 grid = 1;
+    u32 lights = 0;
+    std::filesystem::path sky;
+    glm::vec2 sun{50.f, 50.f};
     std::filesystem::path capturePath;
     u32 debugView = 0;
     bool culling = true;
+    bool shadows = true;
+    bool paused = false;
     bool selfTest = false;
 };
 
 struct LoadedModel {
     ModelHandle handle;
     std::string name;
-    Aabb bounds;                         ///< model space
-    std::vector<glm::mat4> placements;   ///< one per instantiate() call
-    usize lightCount = 0;                ///< glTF punctual lights (used from M3)
+    Aabb bounds;                ///< model space
+    std::vector<Entity> roots;  ///< one per Scene::instantiate() call
+    usize lightCount = 0;
     usize cameraCount = 0;
-    std::optional<glm::mat4> camera;     ///< world transform of the first glTF camera node
-    f32 cameraFov = 0.8f;
 };
+
+struct Spinner {
+    Entity entity;
+    glm::quat base;
+};
+
+bool nearlyEqual(const glm::mat4& a, const glm::mat4& b, f32 eps = 1e-4f) {
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            if (std::abs(a[c][r] - b[c][r]) > eps) return false;
+        }
+    }
+    return true;
+}
+
+std::string lowerExtension(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    std::ranges::transform(ext, ext.begin(), [](char c) { return static_cast<char>(std::tolower(c)); });
+    return ext;
+}
 
 } // namespace
 
@@ -126,12 +168,13 @@ protected:
             sceneConfig.initialVertexCapacity = 1024;
             sceneConfig.initialIndexCapacity = 2048;
         }
-        auto scene = GpuScene::create(r, sceneConfig);
-        if (!scene) {
-            log::error("GpuScene: {}", scene.error().message);
+        auto gpuScene = GpuScene::create(r, sceneConfig);
+        if (!gpuScene) {
+            log::error("GpuScene: {}", gpuScene.error().message);
             return false;
         }
-        scene_ = std::move(*scene);
+        gpu_ = std::move(*gpuScene);
+        scene_ = std::make_unique<Scene>(*gpu_);
 
         auto tonemap = r.pipelines().createCompute({
             .compute = {"sandbox/tonemap", "csTonemap"},
@@ -142,8 +185,20 @@ protected:
             return false;
         }
         tonemapPso_ = *tonemap;
-        view_.debugView = static_cast<SceneDebugView>(std::min(options_.debugView, 9u));
-        view_.frustumCulling = options_.culling;
+        debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
+        culling_ = options_.culling;
+        scene_->settings.shadows.enabled = options_.shadows;
+        if (options_.paused) togglePause();
+
+        sunAzimuth_ = options_.sun.x;
+        sunElevation_ = options_.sun.y;
+        // The editor camera is created first, so it is the active one.
+        editorCamera_ = scene_->createCamera("editor camera");
+        sun_ = scene_->createLight("sun", Light{.type = LightType::Directional,
+                                                .color = {1.f, 0.95f, 0.88f},
+                                                .intensity = 3.f,
+                                                .castShadows = true});
+        aimSun();
 
         // Load the requested models synchronously so the first frame shows them.
         for (const auto& path : options_.models) {
@@ -154,12 +209,24 @@ protected:
             }
             addModel(*data, options_.grid);
         }
-        // Start from the first model's own camera when it has one (F frames everything).
-        if (!models_.empty() && models_.front().camera) {
-            camera_.setFromTransform(*models_.front().camera, models_.front().cameraFov);
+        // Start from the first glTF camera's pose and FOV when there is one.
+        Entity gltfCamera = kNullEntity;
+        for (Entity c : scene_->cameras()) {
+            if (c != editorCamera_) {
+                gltfCamera = c;
+                break;
+            }
+        }
+        if (gltfCamera != kNullEntity) {
+            fly_.setFromTransform(scene_->worldMatrix(gltfCamera));
+            const Camera src = scene_->registry().get<Camera>(gltfCamera);
+            scene_->patch<Camera>(editorCamera_, [&](Camera& c) { c.fovY = src.fovY; });
+            scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
         } else {
             frameAll();
         }
+        if (options_.lights > 0) addRandomLights(options_.lights);
+        if (!options_.sky.empty()) loadSky(options_.sky);
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
         reloadListener_ = r.pipelines().addReloadListener([this](const ShaderReloadEvent& e) {
@@ -175,8 +242,16 @@ protected:
             if (k.key == Key::P) togglePause();
             if (k.key == Key::F5) renderer()->pipelines().reloadAll();
             if (k.key == Key::F) frameAll();
+            if (k.key == Key::C) cycleCamera();
+            if (k.key == Key::L) addLightAtView(LightType::Point);
         });
-        events().on<FileDropEvent>([this](const FileDropEvent& f) { startLoad(f.path); });
+        events().on<FileDropEvent>([this](const FileDropEvent& f) {
+            if (lowerExtension(f.path) == ".hdr") {
+                loadSky(f.path);
+            } else {
+                startLoad(f.path);
+            }
+        });
         return true;
     }
 
@@ -190,10 +265,10 @@ protected:
     void onFixedUpdate(f64 dt) override { simulatedSeconds_ += dt; }
 
     void onUpdate(f64) override {
-        const f32 dt = static_cast<f32>(time().unscaledDelta); // the camera ignores pause
-        camera_.update(input(), dt);
         pollPendingLoads();
         if (options_.selfTest) runSelfTestStep();
+        driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
+        animate();
 
         fpsAccum_ += time().unscaledDelta;
         ++fpsFrames_;
@@ -208,13 +283,21 @@ protected:
 
     void onGui() override {
         ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(420, 0), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(430, 0), ImGuiCond_FirstUseEver);
         ImGui::Begin("iroha sandbox");
         guiRenderer();
         guiView();
+        guiCameras();
+        guiLighting();
         guiScene();
         guiMaterials();
         guiShaders();
+        ImGui::End();
+
+        ImGui::SetNextWindowPos(ImVec2(460, 12), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(360, 520), ImGuiCond_FirstUseEver);
+        ImGui::Begin("Outliner");
+        guiOutliner();
         ImGui::End();
     }
 
@@ -228,16 +311,21 @@ protected:
             g.createImage("depth", {.format = GpuScene::kDepthFormat, .width = w, .height = h});
         const GraphImage ldr = g.createImage("ldr", {.format = kLdrFormat, .width = w, .height = h});
 
-        view_.view = camera_.view();
-        view_.proj = camera_.projection(static_cast<f32>(w) / static_cast<f32>(h));
+        scene_->update();
+        const Light* sun = scene_->valid(sun_) ? scene_->registry().try_get<Light>(sun_) : nullptr;
+        scene_->settings.environment.sunLight = sun && sun->type == LightType::Directional ? sun->handle : LightHandle{};
+
+        SceneView view = scene_->view(static_cast<f32>(w) / static_cast<f32>(h));
+        view.debugView = debugView_;
+        view.frustumCulling = culling_;
         if (freezeCulling_) {
-            if (!view_.cullViewProj) view_.cullViewProj = view_.proj * view_.view;
+            if (!frozenViewProj_) frozenViewProj_ = view.proj * view.view;
+            view.cullViewProj = frozenViewProj_;
         } else {
-            view_.cullViewProj.reset();
+            frozenViewProj_.reset();
         }
-        const glm::vec3 sky = view_.environment.skyColor * view_.environment.ambientIntensity;
-        view_.clearColor = glm::vec4(sky, 1.f);
-        scene_->addPasses(f, view_, hdr, depth);
+        view.clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
+        gpu_->addPasses(f, view, hdr, depth);
 
         const f32 exposure = exposure_;
         const u32 op = static_cast<u32>(tonemapOp_);
@@ -267,7 +355,8 @@ protected:
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(tonemapPso_);
-        scene_.reset(); // GPU resources go back to the device before the renderer shuts down
+        scene_.reset(); // removes its instances and lights from the GpuScene
+        gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
         log::info("Sandbox ran {:.2f} s of simulation time", simulatedSeconds_);
     }
 
@@ -275,7 +364,7 @@ private:
     // -- Models -----------------------------------------------------------------------
 
     void addModel(const ModelData& data, u32 grid) {
-        auto handle = scene_->uploadModel(data);
+        auto handle = gpu_->uploadModel(data);
         if (!handle) {
             log::error("Upload of '{}' failed: {}", data.name, handle.error().message);
             return;
@@ -286,18 +375,11 @@ private:
         m.bounds = data.bounds;
         m.lightCount = data.lights.size();
         m.cameraCount = data.cameras.size();
-        for (const NodeData& node : data.nodes) {
-            if (!node.inScene || node.camera < 0) continue;
-            const CameraData& c = data.cameras[static_cast<usize>(node.camera)];
-            if (!c.perspective) continue;
-            m.camera = node.world;
-            m.cameraFov = c.yfov;
-            break;
-        }
         models_.push_back(std::move(m));
         placeGrid(models_.back(), grid);
-        log::info("Loaded '{}': {} meshes, {} materials, {} textures, {} triangles", data.name, data.meshes.size(),
-                  data.materials.size(), data.textures.size(), data.triangleCount());
+        log::info("Loaded '{}': {} meshes, {} materials, {} textures, {} triangles, {} lights, {} cameras", data.name,
+                  data.meshes.size(), data.materials.size(), data.textures.size(), data.triangleCount(),
+                  data.lights.size(), data.cameras.size());
     }
 
     /// Instantiate `grid` x `grid` copies of a model side by side.
@@ -309,22 +391,29 @@ private:
             for (u32 x = 0; x < grid; ++x) {
                 const glm::vec3 offset((static_cast<f32>(x) - half) * spacing, 0.f,
                                        (static_cast<f32>(z) - half) * spacing);
-                const glm::mat4 placement = glm::translate(glm::mat4(1.f), offset);
-                scene_->instantiate(m.handle, placement);
-                m.placements.push_back(placement);
+                const Entity root = scene_->instantiate(m.handle, Transform{.position = offset});
+                if (root == kNullEntity) continue;
+                m.roots.push_back(root);
+                collectSpinners(root);
             }
         }
     }
 
+    void collectSpinners(Entity e) {
+        if (scene_->name(e) == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
+        for (Entity c : scene_->children(e)) collectSpinners(c);
+    }
+
     void removeModel(usize index) {
-        scene_->destroyModel(models_[index].handle);
+        for (Entity root : models_[index].roots) scene_->destroyEntity(root);
+        gpu_->destroyModel(models_[index].handle); // after its entities are gone
         models_.erase(models_.begin() + static_cast<std::ptrdiff_t>(index));
+        std::erase_if(spinners_, [&](const Spinner& s) { return !scene_->valid(s.entity); });
         selectedMaterial_ = 0;
     }
 
     void startLoad(const std::filesystem::path& path) {
-        std::string ext = path.extension().string();
-        std::ranges::transform(ext, ext.begin(), [](char c) { return static_cast<char>(std::tolower(c)); });
+        const std::string ext = lowerExtension(path);
         if (ext != ".gltf" && ext != ".glb") {
             log::warn("Not a glTF file: {}", path.string());
             return;
@@ -351,19 +440,145 @@ private:
         }
     }
 
+    void loadSky(const std::filesystem::path& path) {
+        auto image = assets::loadImage(path);
+        if (!image) {
+            log::error("Sky: {}", image.error().message);
+            return;
+        }
+        const bool hdr = image->format == PixelFormat::Rgba32F;
+        auto texture = gpu_->createTexture(*image, !hdr);
+        if (!texture) {
+            log::error("Sky: {}", texture.error().message);
+            return;
+        }
+        SceneEnvironment& env = scene_->settings.environment;
+        if (env.skyTexture.valid()) gpu_->destroyTexture(env.skyTexture);
+        env.skyTexture = *texture;
+        env.sky = SkyMode::Texture;
+        log::info("Sky: '{}' ({}x{}, {})", path.string(), image->width, image->height, hdr ? "HDR" : "LDR");
+    }
+
     [[nodiscard]] Aabb sceneBounds() const {
         Aabb all;
         for (const auto& m : models_) {
             if (m.bounds.empty()) continue;
-            for (const glm::mat4& p : m.placements) all.expand(m.bounds.transformed(p));
+            for (Entity root : m.roots) {
+                if (scene_->valid(root)) all.expand(m.bounds.transformed(scene_->worldMatrix(root)));
+            }
         }
         return all;
     }
 
-    void frameAll() { camera_.frame(sceneBounds()); }
+    // -- Cameras ----------------------------------------------------------------------
 
-    /// --self-test: exercise the runtime paths a static scene never hits (async load,
-    /// model removal with deferred frees, re-instancing, material edits). Run it with
+    [[nodiscard]] Camera activeCameraComponent() const {
+        const Entity cam = scene_->activeCamera();
+        return scene_->valid(cam) ? scene_->registry().get<Camera>(cam) : Camera{};
+    }
+
+    void frameAll() {
+        fly_.frame(sceneBounds(), activeCameraComponent().fovY);
+        if (scene_->valid(scene_->activeCamera())) scene_->setWorldMatrix(scene_->activeCamera(), fly_.worldMatrix());
+    }
+
+    void cycleCamera() {
+        const std::vector<Entity> cams = scene_->cameras();
+        if (cams.empty()) return;
+        auto it = std::ranges::find(cams, scene_->activeCamera());
+        const usize next = it == cams.end() ? 0 : (static_cast<usize>(it - cams.begin()) + 1) % cams.size();
+        scene_->setActiveCamera(cams[next]);
+        log::info("Camera: {}", scene_->name(cams[next]));
+    }
+
+    /// The fly controls move whichever camera is active. When the camera is moved by other
+    /// means (inspector, a moving parent), the controller picks up its new pose.
+    void driveCamera(f32 dt) {
+        Entity cam = scene_->activeCamera();
+        if (!scene_->valid(cam)) {
+            editorCamera_ = scene_->createCamera("editor camera", Camera{}, Transform::fromMatrix(fly_.worldMatrix()));
+            scene_->setActiveCamera(editorCamera_);
+            cam = editorCamera_;
+        }
+        const glm::mat4 world = scene_->worldMatrix(cam);
+        if (cam != drivenCamera_ || !nearlyEqual(world, lastCameraWorld_)) {
+            fly_.setFromTransform(world);
+            drivenCamera_ = cam;
+        }
+        if (fly_.update(input(), dt)) scene_->setWorldMatrix(cam, fly_.worldMatrix());
+        lastCameraWorld_ = scene_->worldMatrix(cam);
+    }
+
+    void animate() {
+        if (simulatedSeconds_ == lastAnimated_) return;
+        lastAnimated_ = simulatedSeconds_;
+        const glm::quat spin = glm::angleAxis(static_cast<f32>(simulatedSeconds_) * 0.8f, glm::vec3(0.f, 1.f, 0.f));
+        for (const Spinner& s : spinners_) {
+            if (scene_->valid(s.entity)) scene_->setRotation(s.entity, spin * s.base);
+        }
+    }
+
+    // -- Lights -----------------------------------------------------------------------
+
+    /// Point the sun along the azimuth / elevation sliders.
+    void aimSun() {
+        if (!scene_->valid(sun_)) return;
+        const f32 az = glm::radians(sunAzimuth_);
+        const f32 el = glm::radians(sunElevation_);
+        const glm::vec3 toSun(std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az));
+        scene_->lookAt(sun_, scene_->worldPosition(sun_) - toSun);
+    }
+
+    Entity addLightAtView(LightType type) {
+        Light light{.type = type};
+        const char* name = "point light";
+        if (type == LightType::Spot) {
+            light.intensity = 40.f;
+            light.innerConeAngle = glm::radians(20.f);
+            light.outerConeAngle = glm::radians(30.f);
+            light.castShadows = true;
+            name = "spot light";
+        } else if (type == LightType::Directional) {
+            light.intensity = 1.f;
+            name = "directional light";
+        }
+        const glm::vec3 pos = type == LightType::Directional ? glm::vec3(0.f) : fly_.position + fly_.forward() * 2.f;
+        const Entity e = scene_->createLight(name, light, Transform{.position = pos});
+        scene_->lookAt(e, pos + fly_.forward());
+        selected_ = e;
+        return e;
+    }
+
+    void addRandomLights(u32 count) {
+        Aabb box = sceneBounds();
+        if (box.empty()) box = Aabb{glm::vec3(-10.f, 0.f, -10.f), glm::vec3(10.f, 2.f, 10.f)};
+        if (!scene_->valid(randomLights_)) randomLights_ = scene_->createEntity("random lights");
+        std::uniform_real_distribution<f32> unit(0.f, 1.f);
+        const f32 height = std::min(box.extent().y, 3.f);
+        for (u32 i = 0; i < count; ++i) {
+            const glm::vec3 p(glm::mix(box.min.x, box.max.x, unit(rng_)), box.min.y + 0.3f + height * unit(rng_),
+                              glm::mix(box.min.z, box.max.z, unit(rng_)));
+            glm::vec3 color;
+            ImGui::ColorConvertHSVtoRGB(unit(rng_), 0.75f, 1.f, color.r, color.g, color.b);
+            scene_->createLight("random " + std::to_string(i),
+                                Light{.type = LightType::Point,
+                                      .color = color,
+                                      .intensity = 2.f + 4.f * unit(rng_),
+                                      .range = 2.5f + 2.5f * unit(rng_)},
+                                Transform{.position = p}, randomLights_);
+        }
+        log::info("Added {} random point lights", count);
+    }
+
+    // -- Self test --------------------------------------------------------------------
+
+    void check(bool ok, std::string_view what) {
+        if (ok) return;
+        log::error("Self-test failed: {}", what);
+        requestQuit(4);
+    }
+
+    /// --self-test: exercise the runtime paths a static scene never hits. Run it with
     /// --strict and a --frames count of at least 40.
     void runSelfTestStep() {
         ++selfTestFrame_;
@@ -376,17 +591,48 @@ private:
             break;
         case 20:
             if (!models_.empty()) placeGrid(models_.front(), 2);
-            if (auto mats = scene_->materials(); !mats.empty()) {
-                Material m = *scene_->material(mats.back());
+            if (auto mats = gpu_->materials(); !mats.empty()) {
+                Material m = *gpu_->material(mats.back());
                 m.baseColorFactor = glm::vec4(1.f, 0.2f, 0.2f, 1.f);
-                scene_->updateMaterial(mats.back(), m);
+                gpu_->updateMaterial(mats.back(), m);
             }
             break;
-        case 25: {
-            const GpuSceneStats st = scene_->stats();
-            log::info("Self-test: {} models, {} instances, {} meshes, {} materials, {} textures, "
-                      "{} / {} vertices", st.models, st.instances, st.meshes, st.materials, st.textures,
-                      st.verticesUsed, st.vertexCapacity);
+        case 22: {
+            testPoint_ = addLightAtView(LightType::Point);
+            testSpot_ = addLightAtView(LightType::Spot);
+            if (!spinners_.empty()) check(scene_->setParent(testSpot_, spinners_.front().entity), "reparent spot");
+            testCamera_ = scene_->createCamera("test camera", Camera{.fovY = glm::radians(45.f)},
+                                               Transform{.position = {4.f, 3.f, 6.f}});
+            scene_->lookAt(testCamera_, glm::vec3(0.f));
+            scene_->setActiveCamera(testCamera_);
+            const Entity a = scene_->createEntity("group a");
+            const Entity b = scene_->createEntity("group b", a);
+            check(!scene_->setParent(a, b), "cycle refused");
+            scene_->destroyEntity(a);
+            check(!scene_->valid(b), "children destroyed with their parent");
+            addRandomLights(64);
+            break;
+        }
+        case 26: {
+            scene_->removeLight(testPoint_);
+            const glm::vec3 before = scene_->worldPosition(testSpot_);
+            check(scene_->setParent(testSpot_, kNullEntity), "unparent spot");
+            check(glm::length(scene_->worldPosition(testSpot_) - before) < 1e-3f, "keep world transform");
+            scene_->destroyEntity(testCamera_);
+            check(scene_->activeCamera() == editorCamera_, "active camera falls back");
+            scene_->destroyEntity(randomLights_);
+            break;
+        }
+        case 30: {
+            const GpuSceneStats st = gpu_->stats();
+            const auto lightEntities = static_cast<u32>(scene_->registry().view<Light>().size());
+            check(st.lights == lightEntities, "GPU lights match Light components");
+            check(st.instances == static_cast<u32>(scene_->registry().view<MeshRenderer>().size()),
+                  "GPU instances match MeshRenderer components");
+            log::info("Self-test: {} entities, {} models, {} instances, {} lights ({} visible), {} shadow maps, "
+                      "{} meshes, {} materials, {} / {} vertices",
+                      scene_->entityCount(), st.models, st.instances, st.lights, st.visibleLights, st.shadowMaps,
+                      st.meshes, st.materials, st.verticesUsed, st.vertexCapacity);
             break;
         }
         default: break;
@@ -428,43 +674,153 @@ private:
     }
 
     void guiView() {
-        if (!ImGui::CollapsingHeader("Camera and view", ImGuiTreeNodeFlags_DefaultOpen)) return;
-        ImGui::Text("pos %.2f %.2f %.2f  |  speed %.1f m/s", camera_.position.x, camera_.position.y,
-                    camera_.position.z, camera_.speed);
-        f32 fov = glm::degrees(camera_.fovY);
-        if (ImGui::SliderFloat("fov", &fov, 20.f, 110.f, "%.0f deg")) camera_.fovY = glm::radians(fov);
-        int dv = static_cast<int>(view_.debugView);
-        if (ImGui::Combo("debug view", &dv, kDebugViews, IM_ARRAYSIZE(kDebugViews))) {
-            view_.debugView = static_cast<SceneDebugView>(dv);
+        if (!ImGui::CollapsingHeader("View", ImGuiTreeNodeFlags_DefaultOpen)) return;
+        int dv = static_cast<int>(debugView_);
+        if (ImGui::Combo("debug view", &dv, kDebugViews, static_cast<int>(kDebugViewCount))) {
+            debugView_ = static_cast<SceneDebugView>(dv);
         }
-        ImGui::Checkbox("frustum culling", &view_.frustumCulling);
+        ImGui::Checkbox("frustum culling", &culling_);
         ImGui::SameLine();
         ImGui::Checkbox("freeze frustum", &freezeCulling_);
         ImGui::SliderFloat("exposure", &exposure_, 0.05f, 8.f, "%.2f", ImGuiSliderFlags_Logarithmic);
         const char* ops[] = {"clamp", "Reinhard (luminance)", "Reinhard (per channel)"};
         ImGui::Combo("tonemap", &tonemapOp_, ops, 3);
+    }
 
-        SceneEnvironment& env = view_.environment;
-        ImGui::SeparatorText("Preview lighting (scene lights arrive in M3)");
-        bool sunChanged = ImGui::SliderFloat("sun azimuth", &sunAzimuth_, -180.f, 180.f, "%.0f deg");
-        sunChanged |= ImGui::SliderFloat("sun elevation", &sunElevation_, 1.f, 90.f, "%.0f deg");
-        if (sunChanged) {
-            const f32 az = glm::radians(sunAzimuth_);
-            const f32 el = glm::radians(sunElevation_);
-            env.sunDirection = -glm::vec3(std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az));
+    /// Returns true if the camera was edited.
+    static bool editCamera(Camera& c) {
+        bool changed = false;
+        int proj = static_cast<int>(c.projection);
+        const char* projections[] = {"perspective", "orthographic"};
+        if (ImGui::Combo("projection", &proj, projections, 2)) {
+            c.projection = static_cast<Projection>(proj);
+            changed = true;
         }
-        ImGui::SliderFloat("sun intensity", &env.sunIntensity, 0.f, 10.f);
-        ImGui::ColorEdit3("sun color", &env.sunColor.x);
-        ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.f, 2.f);
-        ImGui::ColorEdit3("sky", &env.skyColor.x);
+        if (c.projection == Projection::Perspective) {
+            changed |= ImGui::SliderAngle("fov", &c.fovY, 10.f, 150.f, "%.0f deg");
+        } else {
+            changed |= ImGui::DragFloat("height", &c.orthoHeight, 0.1f, 0.01f, 10000.f, "%.2f m");
+        }
+        changed |= ImGui::DragFloat("near", &c.zNear, 0.001f, 0.001f, 100.f, "%.3f m");
+        changed |= ImGui::DragFloat("far", &c.zFar, 1.f, 0.f, 100000.f, c.zFar <= 0.f ? "infinite" : "%.1f m");
+        return changed;
+    }
+
+    void guiCameras() {
+        if (!ImGui::CollapsingHeader("Cameras", ImGuiTreeNodeFlags_DefaultOpen)) return;
+        const Entity active = scene_->activeCamera();
+        for (Entity cam : scene_->cameras()) {
+            ImGui::PushID(static_cast<int>(entt::to_integral(cam)));
+            if (ImGui::RadioButton(scene_->name(cam).c_str(), cam == active)) scene_->setActiveCamera(cam);
+            ImGui::PopID();
+        }
+        ImGui::Text("pos %.2f %.2f %.2f  |  speed %.1f m/s (wheel)", fly_.position.x, fly_.position.y, fly_.position.z,
+                    fly_.speed);
+        if (scene_->valid(active)) {
+            Camera c = scene_->registry().get<Camera>(active);
+            if (editCamera(c)) scene_->patch<Camera>(active, [&](Camera& dst) { dst = c; });
+        }
+        if (ImGui::Button("add camera here")) {
+            const Entity cam = scene_->createCamera("camera " + std::to_string(++cameraCounter_),
+                                                    activeCameraComponent(), Transform::fromMatrix(fly_.worldMatrix()));
+            scene_->setActiveCamera(cam);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("next (C)")) cycleCamera();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(scene_->cameras().size() < 2);
+        if (ImGui::Button("delete active")) scene_->destroyEntity(active);
+        ImGui::EndDisabled();
+    }
+
+    /// Returns true if the light was edited.
+    static bool editLight(Light& l) {
+        bool changed = false;
+        int type = static_cast<int>(l.type);
+        if (ImGui::Combo("type", &type, kLightTypes, 3)) {
+            l.type = static_cast<LightType>(type);
+            changed = true;
+        }
+        changed |= ImGui::ColorEdit3("color", &l.color.x);
+        changed |= ImGui::DragFloat("intensity", &l.intensity, 0.05f, 0.f, 100000.f,
+                                    l.type == LightType::Directional ? "%.2f lux" : "%.2f cd",
+                                    ImGuiSliderFlags_Logarithmic);
+        if (l.type != LightType::Directional) {
+            changed |= ImGui::DragFloat("range", &l.range, 0.05f, 0.f, 1000.f, l.range <= 0.f ? "auto" : "%.2f m");
+        }
+        if (l.type == LightType::Spot) {
+            changed |= ImGui::SliderAngle("outer cone", &l.outerConeAngle, 1.f, 89.f, "%.0f deg");
+            changed |= ImGui::SliderAngle("inner cone", &l.innerConeAngle, 0.f, glm::degrees(l.outerConeAngle),
+                                          "%.0f deg");
+        }
+        if (l.type != LightType::Point) changed |= ImGui::Checkbox("cast shadows", &l.castShadows);
+        else ImGui::TextDisabled("point light shadows: not supported yet");
+        return changed;
+    }
+
+    void guiLighting() {
+        if (!ImGui::CollapsingHeader("Lighting and sky", ImGuiTreeNodeFlags_DefaultOpen)) return;
+        const GpuSceneStats st = gpu_->stats();
+        ImGui::Text("%u lights, %u in view, %u shadow maps (%u shadow draws)", st.lights, st.visibleLights,
+                    st.shadowMaps, st.shadowDraws);
+        if (ImGui::Button("+ point (L)")) addLightAtView(LightType::Point);
+        ImGui::SameLine();
+        if (ImGui::Button("+ spot")) addLightAtView(LightType::Spot);
+        ImGui::SameLine();
+        if (ImGui::Button("+ directional")) addLightAtView(LightType::Directional);
+        if (ImGui::Button("+ 256 random point lights")) addRandomLights(256);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!scene_->valid(randomLights_));
+        if (ImGui::Button("remove random")) scene_->destroyEntity(randomLights_);
+        ImGui::EndDisabled();
+
+        if (scene_->valid(sun_) && scene_->registry().all_of<Light>(sun_)) {
+            ImGui::SeparatorText("Sun");
+            ImGui::PushID("sun");
+            bool aim = ImGui::SliderFloat("azimuth", &sunAzimuth_, -180.f, 180.f, "%.0f deg");
+            aim |= ImGui::SliderFloat("elevation", &sunElevation_, -10.f, 90.f, "%.0f deg");
+            if (aim) aimSun();
+            Light sun = scene_->registry().get<Light>(sun_);
+            if (editLight(sun)) scene_->setLight(sun_, sun);
+            ImGui::PopID();
+        } else {
+            ImGui::TextDisabled("No sun: select a directional light and press 'use as sun'.");
+        }
+
+        SceneEnvironment& env = scene_->settings.environment;
+        ImGui::SeparatorText("Sky and ambient");
+        int sky = static_cast<int>(env.sky);
+        const char* skies[] = {"none (clear color)", "procedural", "texture"};
+        if (ImGui::Combo("sky", &sky, skies, 3)) env.sky = static_cast<SkyMode>(sky);
+        if (env.sky == SkyMode::Texture && !env.skyTexture.valid()) {
+            ImGui::TextDisabled("Drop an .hdr panorama on the window (or use --sky).");
+        }
+        ImGui::SliderFloat("sky intensity", &env.skyIntensity, 0.f, 4.f);
+        ImGui::ColorEdit3("zenith", &env.zenithColor.x);
+        ImGui::ColorEdit3("horizon", &env.horizonColor.x);
         ImGui::ColorEdit3("ground", &env.groundColor.x);
+        ImGui::SliderAngle("sun disk", &env.sunDiskAngle, 0.f, 5.f, "%.2f deg");
+        ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.f, 2.f);
+        ImGui::ColorEdit3("ambient sky", &env.ambientSkyColor.x);
+        ImGui::ColorEdit3("ambient ground", &env.ambientGroundColor.x);
+
+        ShadowSettings& sh = scene_->settings.shadows;
+        ImGui::SeparatorText("Shadows");
+        ImGui::Checkbox("enabled", &sh.enabled);
+        ImGui::SliderFloat("distance", &sh.distance, 5.f, 500.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        int cascades = static_cast<int>(sh.cascadeCount);
+        if (ImGui::SliderInt("cascades", &cascades, 1, 4)) sh.cascadeCount = static_cast<u32>(cascades);
+        ImGui::SliderFloat("split lambda", &sh.splitLambda, 0.f, 1.f);
+        ImGui::SliderFloat("normal bias", &sh.normalBias, 0.f, 4.f, "%.2f texels");
+        ImGui::SliderFloat("filter radius", &sh.filterRadius, 0.f, 4.f, "%.2f texels");
+        ImGui::SliderFloat("cascade fade", &sh.cascadeFade, 0.f, 0.5f);
     }
 
     void guiScene() {
         if (!ImGui::CollapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen)) return;
-        const GpuSceneStats st = scene_->stats();
-        ImGui::Text("%u instances (%u draw records), %u meshes, %u materials, %u textures", st.instances,
-                    st.drawRecords, st.meshes, st.materials, st.textures);
+        const GpuSceneStats st = gpu_->stats();
+        ImGui::Text("%zu entities, %u instances (%u draw records), %u meshes, %u materials, %u textures",
+                    scene_->entityCount(), st.instances, st.drawRecords, st.meshes, st.materials, st.textures);
         ImGui::Text("geometry: %.2f / %.2f M vertices, %.2f / %.2f M indices",
                     static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.vertexCapacity) / 1e6,
                     static_cast<f64>(st.indicesUsed) / 1e6, static_cast<f64>(st.indexCapacity) / 1e6);
@@ -479,17 +835,11 @@ private:
         ImGui::TextDisabled("Drop a .gltf / .glb on the window to load it.");
         for (usize i = 0; i < models_.size(); ++i) {
             ImGui::PushID(static_cast<int>(i));
-            const ModelInfo* info = scene_->model(models_[i].handle);
-            ImGui::Text("%s: %zu instances, %zu triangles, %zu lights, %zu cameras", models_[i].name.c_str(),
-                        info ? info->instances.size() : 0, info ? info->triangles : 0, models_[i].lightCount,
+            const ModelInfo* info = gpu_->model(models_[i].handle);
+            ImGui::Text("%s: %zu copies, %zu triangles, %zu lights, %zu cameras", models_[i].name.c_str(),
+                        models_[i].roots.size(), info ? info->triangles : 0, models_[i].lightCount,
                         models_[i].cameraCount);
             if (ImGui::SmallButton("+ 8x8 grid")) placeGrid(models_[i], 8);
-            if (models_[i].camera) {
-                ImGui::SameLine();
-                if (ImGui::SmallButton("view from its camera")) {
-                    camera_.setFromTransform(*models_[i].camera, models_[i].cameraFov);
-                }
-            }
             ImGui::SameLine();
             if (ImGui::SmallButton("remove")) {
                 removeModel(i);
@@ -501,15 +851,135 @@ private:
         if (!pending_.empty()) ImGui::Text("loading %zu model(s)...", pending_.size());
     }
 
+    void outlinerNode(Entity e) {
+        const std::vector<Entity> kids(scene_->children(e).begin(), scene_->children(e).end());
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
+        if (kids.empty()) flags |= ImGuiTreeNodeFlags_Leaf;
+        if (e == selected_) flags |= ImGuiTreeNodeFlags_Selected;
+        const auto& reg = scene_->registry();
+        const char* tag = reg.all_of<Camera>(e) ? "  [camera]"
+                          : reg.all_of<Light>(e) ? "  [light]"
+                          : reg.all_of<MeshRenderer>(e) ? "  [mesh]" : "";
+        const std::string& name = scene_->name(e);
+        const bool open = ImGui::TreeNodeEx(reinterpret_cast<void*>(static_cast<uintptr_t>(entt::to_integral(e))),
+                                            flags, "%s%s", name.empty() ? "(unnamed)" : name.c_str(), tag);
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) selected_ = e;
+        // Drag an entity onto another to re-parent it (onto the empty area: make it a root).
+        if (ImGui::BeginDragDropSource()) {
+            ImGui::SetDragDropPayload("iroha.entity", &e, sizeof(Entity));
+            ImGui::Text("%s", name.c_str());
+            ImGui::EndDragDropSource();
+        }
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("iroha.entity")) {
+                pendingReparent_ = {*static_cast<const Entity*>(p->Data), e};
+            }
+            ImGui::EndDragDropTarget();
+        }
+        if (open) {
+            for (Entity c : kids) outlinerNode(c);
+            ImGui::TreePop();
+        }
+    }
+
+    void guiOutliner() {
+        ImGui::BeginChild("tree", ImVec2(0, ImGui::GetContentRegionAvail().y * 0.45f), ImGuiChildFlags_Borders);
+        for (Entity root : scene_->roots()) outlinerNode(root);
+        ImGui::Dummy(ImGui::GetContentRegionAvail());
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* p = ImGui::AcceptDragDropPayload("iroha.entity")) {
+                pendingReparent_ = {*static_cast<const Entity*>(p->Data), kNullEntity};
+            }
+            ImGui::EndDragDropTarget();
+        }
+        ImGui::EndChild();
+        if (pendingReparent_) {
+            scene_->setParent(pendingReparent_->first, pendingReparent_->second);
+            pendingReparent_.reset();
+        }
+        if (ImGui::Button("+ empty")) selected_ = scene_->createEntity("entity", scene_->valid(selected_) ? selected_ : kNullEntity);
+        ImGui::SameLine();
+        ImGui::TextDisabled("drag to re-parent");
+
+        if (!scene_->valid(selected_)) return;
+        const Entity e = selected_;
+        ImGui::SeparatorText("Inspector");
+        char name[128];
+        std::snprintf(name, sizeof(name), "%s", scene_->name(e).c_str());
+        if (ImGui::InputText("name", name, sizeof(name))) scene_->setName(e, name);
+        const Entity parent = scene_->parent(e);
+        ImGui::Text("parent: %s", parent == kNullEntity ? "(root)" : scene_->name(parent).c_str());
+        if (parent != kNullEntity) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("make root")) scene_->setParent(e, kNullEntity);
+        }
+
+        Transform t = scene_->transform(e);
+        bool moved = ImGui::DragFloat3("position", &t.position.x, 0.02f);
+        if (eulerEntity_ != e || eulerQuat_ != t.rotation) {
+            eulerDegrees_ = glm::degrees(Transform::toEuler(t.rotation));
+            eulerEntity_ = e;
+        }
+        if (ImGui::DragFloat3("rotation", &eulerDegrees_.x, 0.5f, -360.f, 360.f, "%.1f deg")) {
+            t.rotation = Transform::fromEuler(glm::radians(eulerDegrees_));
+            moved = true;
+        }
+        moved |= ImGui::DragFloat3("scale", &t.scale.x, 0.01f);
+        if (moved) scene_->setTransform(e, t);
+        eulerQuat_ = scene_->transform(e).rotation;
+        const glm::vec3 wp = scene_->worldPosition(e);
+        ImGui::TextDisabled("world position %.2f %.2f %.2f", wp.x, wp.y, wp.z);
+
+        auto& reg = scene_->registry();
+        if (const MeshRenderer* mr = reg.try_get<MeshRenderer>(e)) {
+            ImGui::SeparatorText("Mesh renderer");
+            bool visible = mr->visible;
+            bool shadows = mr->castShadows;
+            if (ImGui::Checkbox("visible", &visible)) scene_->patch<MeshRenderer>(e, [&](MeshRenderer& m) { m.visible = visible; });
+            ImGui::SameLine();
+            if (ImGui::Checkbox("cast shadows##mesh", &shadows)) {
+                scene_->patch<MeshRenderer>(e, [&](MeshRenderer& m) { m.castShadows = shadows; });
+            }
+            const Material* mat = gpu_->material(mr->material.valid() ? mr->material : gpu_->defaultMaterial());
+            ImGui::TextDisabled("material: %s", mat ? mat->name.c_str() : "?");
+        }
+        if (reg.all_of<Light>(e)) {
+            ImGui::SeparatorText("Light");
+            Light l = reg.get<Light>(e);
+            if (editLight(l)) scene_->setLight(e, l);
+            if (l.type == LightType::Directional && e != sun_) {
+                if (ImGui::Button("use as sun")) sun_ = e;
+                ImGui::SameLine();
+            }
+            if (ImGui::Button("remove light")) scene_->removeLight(e);
+        } else if (ImGui::Button("add light component")) {
+            scene_->setLight(e, Light{});
+        }
+        if (reg.all_of<Camera>(e)) {
+            ImGui::SeparatorText("Camera");
+            Camera c = reg.get<Camera>(e);
+            if (editCamera(c)) scene_->patch<Camera>(e, [&](Camera& dst) { dst = c; });
+            ImGui::BeginDisabled(scene_->activeCamera() == e);
+            if (ImGui::Button("make active")) scene_->setActiveCamera(e);
+            ImGui::EndDisabled();
+        }
+        ImGui::Separator();
+        if (ImGui::Button("delete entity (and children)")) {
+            if (e == sun_) sun_ = kNullEntity;
+            scene_->destroyEntity(e);
+            selected_ = kNullEntity;
+        }
+    }
+
     void guiMaterials() {
         if (!ImGui::CollapsingHeader("Material editor")) return;
-        const std::vector<MaterialHandle> mats = scene_->materials();
+        const std::vector<MaterialHandle> mats = gpu_->materials();
         if (mats.empty()) return;
         selectedMaterial_ = std::min(selectedMaterial_, mats.size() - 1);
-        const Material* current = scene_->material(mats[selectedMaterial_]);
+        const Material* current = gpu_->material(mats[selectedMaterial_]);
         if (ImGui::BeginCombo("material", current ? current->name.c_str() : "?")) {
             for (usize i = 0; i < mats.size(); ++i) {
-                const Material* m = scene_->material(mats[i]);
+                const Material* m = gpu_->material(mats[i]);
                 ImGui::PushID(static_cast<int>(i));
                 if (m && ImGui::Selectable(m->name.empty() ? "(unnamed)" : m->name.c_str(), i == selectedMaterial_)) {
                     selectedMaterial_ = i;
@@ -542,7 +1012,7 @@ private:
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
                             m.emissiveTexture.texture.valid() ? "emissive" : "");
-        if (changed) scene_->updateMaterial(mats[selectedMaterial_], m);
+        if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 
     void guiShaders() {
@@ -631,9 +1101,10 @@ private:
             std::fwrite(row.data(), 1, row.size(), file);
         }
         std::fclose(file);
-        const GpuSceneStats st = scene_->stats();
-        log::info("Captured frame {} to '{}' ({} of {} draws visible)", captureFrame(),
-                  options_.capturePath.string(), st.totalVisibleDraws, st.drawRecords);
+        const GpuSceneStats st = gpu_->stats();
+        log::info("Captured frame {} to '{}' ({} of {} draws visible, {} of {} lights in view, {} shadow maps)",
+                  captureFrame(), options_.capturePath.string(), st.totalVisibleDraws, st.drawRecords,
+                  st.visibleLights, st.lights, st.shadowMaps);
     }
 
     void togglePause() {
@@ -643,16 +1114,41 @@ private:
     }
 
     SandboxOptions options_;
-    std::unique_ptr<GpuScene> scene_;
+    std::unique_ptr<GpuScene> gpu_;
+    std::unique_ptr<Scene> scene_;
     std::vector<LoadedModel> models_;
     std::vector<std::future<Expected<ModelData>>> pending_;
-    FlyCamera camera_;
-    SceneView view_;
-    bool freezeCulling_ = false;
+    std::vector<Spinner> spinners_;
+    f64 lastAnimated_ = -1.0;
+
+    FlyCamera fly_;
+    Entity editorCamera_ = kNullEntity;
+    Entity drivenCamera_ = kNullEntity;
+    glm::mat4 lastCameraWorld_{1.f};
+    u32 cameraCounter_ = 0;
+
+    Entity sun_ = kNullEntity;
     f32 sunAzimuth_ = 50.f;
-    f32 sunElevation_ = 55.f;
+    f32 sunElevation_ = 50.f;
+    Entity randomLights_ = kNullEntity;
+    std::mt19937 rng_{1234};
+
+    Entity selected_ = kNullEntity;
+    Entity eulerEntity_ = kNullEntity;
+    glm::quat eulerQuat_{1.f, 0.f, 0.f, 0.f};
+    glm::vec3 eulerDegrees_{0.f};
+    std::optional<std::pair<Entity, Entity>> pendingReparent_;
+
+    SceneDebugView debugView_ = SceneDebugView::Lit;
+    bool culling_ = true;
+    bool freezeCulling_ = false;
+    std::optional<glm::mat4> frozenViewProj_;
     usize selectedMaterial_ = 0;
+
     u32 selfTestFrame_ = 0;
+    Entity testPoint_ = kNullEntity;
+    Entity testSpot_ = kNullEntity;
+    Entity testCamera_ = kNullEntity;
 
     Buffer capture_;
     glm::uvec2 captureExtent_{0, 0};
@@ -691,12 +1187,25 @@ int main(int argc, char** argv) {
         } else if (arg == "--grid" && i + 1 < argc) {
             parseUnsigned(argv[++i], options.grid);
             options.grid = std::clamp(options.grid, 1u, 200u);
+        } else if (arg == "--lights" && i + 1 < argc) {
+            parseUnsigned(argv[++i], options.lights);
+        } else if (arg == "--sky" && i + 1 < argc) {
+            options.sky = argv[++i];
+        } else if (arg == "--sun" && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            const usize comma = v.find(',');
+            std::from_chars(v.data(), v.data() + std::min(comma, v.size()), options.sun.x);
+            if (comma != std::string_view::npos) std::from_chars(v.data() + comma + 1, v.data() + v.size(), options.sun.y);
         } else if (arg == "--debug-view" && i + 1 < argc) {
             parseUnsigned(argv[++i], options.debugView);
         } else if (arg == "--self-test") {
             options.selfTest = true;
         } else if (arg == "--no-cull") {
             options.culling = false;
+        } else if (arg == "--paused") {
+            options.paused = true;
+        } else if (arg == "--no-shadows") {
+            options.shadows = false;
         } else if (arg == "--strict") {
             config.failOnValidationErrors = true;
         } else if (arg == "--capture" && i + 1 < argc) {

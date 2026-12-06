@@ -1,14 +1,19 @@
-// GPU-driven culling: one thread per draw. Visible draws are appended to their bucket's
-// region of SceneGlobals.commands as VkDrawIndexedIndirectCommand, and the bucket's count
-// (read by vkCmdDrawIndexedIndirectCount) is incremented atomically.
+// GPU-driven culling: one thread per (draw, view). Dispatched with one group row per
+// view (SV_GroupID.y = view index). Visible draws are appended to their bucket inside the
+// view's region of SceneGlobals.commands as VkDrawIndexedIndirectCommand, and the bucket's
+// counter (read by vkCmdDrawIndexedIndirectCount) is incremented atomically.
+//
+// Views: 0 is the camera; the others render shadow maps (sun cascades, spot lights) and
+// skip blended draws and draws that do not cast shadows.
 
 import iroha.scene;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
-bool sphereVisible(SceneGlobals* g, float3 center, float radius) {
+bool sphereVisible(GpuView view, float3 center, float radius) {
     for (uint p = 0; p < 6; ++p) {
-        float4 plane = g.frustum[p];
+        if (p == 4 && (view.flags & VIEW_NO_NEAR) != 0) continue;
+        float4 plane = view.frustum[p];
         if (dot(plane.xyz, center) + plane.w < -radius) return false;
     }
     return true;
@@ -19,21 +24,27 @@ bool sphereVisible(SceneGlobals* g, float3 center, float radius) {
 void csCull(uint3 id: SV_DispatchThreadID) {
     SceneGlobals* g = gPush.globals;
     uint index = id.x;
-    if (index >= g.drawCount) return;
+    uint viewIndex = id.y;
+    if (index >= g.drawCount || viewIndex >= g.viewCount) return;
 
+    GpuView view = g.views[viewIndex];
     GpuDraw draw = g.draws[index];
-    if ((g.flags & SCENE_CULLING) != 0) {
+    bool shadowView = (view.flags & VIEW_SHADOW) != 0;
+    if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
+
+    GpuMaterial* material = g.materials + materialIndex(draw);
+    if (shadowView && material.alphaMode == ALPHA_BLEND) return;
+
+    if ((view.flags & VIEW_NO_CULL) == 0) {
         float3 center = transformPoint(draw, draw.boundsSphere.xyz);
         float radius = draw.boundsSphere.w * maxScale(draw);
-        if (!sphereVisible(g, center, radius)) return;
+        if (!sphereVisible(view, center, radius)) return;
     }
 
-    GpuMaterial* material = g.materials + draw.material;
     uint bucket = material.alphaMode * 2 + ((material.flags & MATERIAL_DOUBLE_SIDED) != 0 ? 1 : 0);
-
     uint slot;
-    InterlockedAdd(g.counts[bucket], 1u, slot);
-    if (slot >= g.bucketCapacity) return;
+    InterlockedAdd(g.counts[view.countBase + bucket], 1u, slot);
+    // Each draw lands in a bucket at most once per view, so slot < bucket size always holds.
 
     DrawCommand cmd;
     cmd.indexCount = draw.indexCount;
@@ -41,5 +52,5 @@ void csCull(uint3 id: SV_DispatchThreadID) {
     cmd.firstIndex = draw.firstIndex;
     cmd.vertexOffset = 0;
     cmd.firstInstance = index;
-    g.commands[bucket * g.bucketCapacity + slot] = cmd;
+    g.commands[view.commandBase + g.bucketOffset[bucket] + slot] = cmd;
 }

@@ -24,7 +24,12 @@ module bindless;
 [[vk::binding(1, 0)]] public RWTexture2DArray<float4> gStorage2DArray[];
 [[vk::binding(1, 0)]] public RWTexture3D<float4> gStorage3D[];
 
+// Depth textures for comparison sampling (shadow maps) alias the sampled-image binding.
+[[vk::binding(0, 0)]] public Texture2D<float> gDepthTextures2D[];
+
 [[vk::binding(2, 0)]] public SamplerState gSamplers[];
+// Comparison samplers (SamplerDesc::compareEnable) alias the sampler binding.
+[[vk::binding(2, 0)]] public SamplerComparisonState gComparisonSamplers[];
 
 // Built-in samplers, registered first by the renderer (iroha::DefaultSampler).
 public static const uint SAMPLER_LINEAR_REPEAT = 0;
@@ -42,6 +47,13 @@ public float4 sampleTexture2D(uint texture, uint samplerIndex, float2 uv) {
 public float4 sampleTexture2DLevel(uint texture, uint samplerIndex, float2 uv, float lod) {
     return gTextures2D[NonUniformResourceIndex(texture)].SampleLevel(
         gSamplers[NonUniformResourceIndex(samplerIndex)], uv, lod);
+}
+
+/// Hardware depth comparison: the fraction of the 2x2 bilinear footprint for which
+/// `reference <op> depth` holds, with the sampler's compare op.
+public float sampleDepthCompare(uint texture, uint comparisonSampler, float2 uv, float reference) {
+    return gDepthTextures2D[NonUniformResourceIndex(texture)].SampleCmpLevelZero(
+        gComparisonSamplers[NonUniformResourceIndex(comparisonSampler)], uv, reference);
 }
 
 public float4 loadTexture2D(uint texture, int2 pixel, int mip = 0) {
