@@ -13,6 +13,16 @@ shaders/
 
 Library modules are imported by dotted path: `import iroha.common;`.
 
+| Module | Contents |
+|---|---|
+| `iroha.common` | `PI`, `TWO_PI`, `INV_PI`, `linearToSrgb`, `srgbToLinear`, `luminance` |
+| `iroha.bindless` | The bindless arrays, default sampler indices and access helpers (see [hooks.md](hooks.md#16-bindless-resources)) |
+
+| Pass module | Entry points |
+|---|---|
+| `passes/fullscreen` | `vsMain` (fullscreen triangle), `psDebugUV` |
+| `passes/blit` | `psBlit` (used by `Renderer::addBlitPass`) |
+
 ## Conventions
 
 - **One `.spv` per module, holding every entry point.** Each entry point keeps its
@@ -25,6 +35,14 @@ Library modules are imported by dotted path: `import iroha.common;`.
   It outputs `uv` with (0,0) at the top-left.
 - **Library symbols must be `public`.** Library modules start with a `module <name>;`
   declaration, and anything not marked `public` stays private to the module.
+- **Resources are bindless.** Import `iroha.bindless`, take indices from push constants,
+  and never declare your own descriptor bindings: every pipeline shares one layout.
+- **Push constants** are a single `[[vk::push_constant]] ConstantBuffer<T> gPush;` of at
+  most 128 bytes, visible to every stage. Lay `T` out to match the C++ struct (scalar
+  layout: 4-byte `uint`/`float`, 8-byte `uint64_t` buffer addresses).
+- **`operator` is a reserved word** in Slang; don't use it as a field name.
+- Warnings 39001 (bindless arrays overlap a binding on purpose) and 41012 (profile
+  upgraded for an extension) are disabled.
 
 ## Compiling your own shaders
 
@@ -47,7 +65,16 @@ recompiles every shader that imports it, because depfiles track the imports.
 iroha_shaderc [-I dir]... [-D NAME[=VALUE]]... [-g] [-O0..3] [--depfile out.d] -o out.spv in.slang
 ```
 
-## Runtime compilation
+## Runtime compilation (hot reload)
 
-From M1, the engine also links Slang at runtime to hot-reload shaders during development.
-Build-time SPIR-V stays the shipping path.
+With `IROHA_SHADER_HOT_RELOAD` (default ON), the engine links Slang through the same
+`iroha_slang_compiler` library that `iroha_shaderc` uses, with the same options plus
+debug info (so RenderDoc shows Slang source).
+When `RendererConfig::shaderHotReload` is on (debug builds), saving a `.slang` file
+recompiles it and rebuilds the pipelines that use it; a compile error is logged and the
+previous pipeline keeps running. Watched folders are the engine's `shaders/` (development
+builds) plus `RendererConfig::shaderSourceDirs`. Build-time SPIR-V stays the shipping
+path: a release build can turn the option off and drop the Slang runtime library.
+
+On Windows, call `iroha_copy_slang_runtime(<exe>)` so the Slang DLLs sit next to your
+executable.

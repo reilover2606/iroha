@@ -5,8 +5,10 @@ iroha_add_shaders(iroha_engine_shaders
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}"
     SOURCES
         passes/fullscreen.slang
+        passes/blit.slang
 )
 
 # Make the library modules visible in IDEs.
 target_sources(iroha_engine_shaders PRIVATE
-    iroha/common.slang)
+    iroha/common.slang
+    iroha/bindless.slang)

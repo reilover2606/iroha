@@ -1,5 +1,7 @@
 configure_file(version.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/iroha/version.hpp" @ONLY)
 
+option(IROHA_SHADER_HOT_RELOAD "Link Slang into the engine for runtime shader recompilation" ON)
+
 add_library(iroha STATIC
     src/core/assert.cpp
     src/core/expected.cpp
@@ -10,32 +12,72 @@ add_library(iroha STATIC
     src/platform/input.cpp
     src/platform/sdl_platform.cpp
     src/platform/window.cpp
+    src/render/bindless.cpp
+    src/render/deletion_queue.cpp
+    src/render/device.cpp
+    src/render/gui_layer.cpp
+    src/render/pipeline.cpp
+    src/render/render_graph.cpp
+    src/render/renderer.cpp
+    src/render/swapchain.cpp
+    src/render/vma_impl.cpp
+    src/render/vulkan_utils.cpp
     src/app/application.cpp
 )
 add_library(iroha::iroha ALIAS iroha)
+
+# Dear ImGui platform/renderer backends ship as sources in the Conan package.
+set(IROHA_IMGUI_BINDINGS "${imgui_PACKAGE_FOLDER_DEBUG}${imgui_PACKAGE_FOLDER_RELEASE}${imgui_PACKAGE_FOLDER_RELWITHDEBINFO}${imgui_PACKAGE_FOLDER_MINSIZEREL}/res/bindings")
+if(NOT EXISTS "${IROHA_IMGUI_BINDINGS}/imgui_impl_vulkan.cpp")
+    message(FATAL_ERROR "iroha: Dear ImGui backends not found in '${IROHA_IMGUI_BINDINGS}'")
+endif()
+target_sources(iroha PRIVATE
+    "${IROHA_IMGUI_BINDINGS}/imgui_impl_sdl3.cpp"
+    "${IROHA_IMGUI_BINDINGS}/imgui_impl_vulkan.cpp")
+set_source_files_properties(
+    "${IROHA_IMGUI_BINDINGS}/imgui_impl_sdl3.cpp"
+    "${IROHA_IMGUI_BINDINGS}/imgui_impl_vulkan.cpp"
+    PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
 target_include_directories(iroha
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${IROHA_IMGUI_BINDINGS}")
 
 target_link_libraries(iroha
     PUBLIC
         glm::glm
         tl::expected
         EnTT::EnTT
+        volk::volk
+        GPUOpen::VulkanMemoryAllocator
+        imgui::imgui
     PRIVATE
+        vk-bootstrap::vk-bootstrap
         SDL3::SDL3)
 
 target_compile_definitions(iroha
     PUBLIC
+        VK_NO_PROTOTYPES              # Vulkan entry points come from volk
         GLM_FORCE_DEPTH_ZERO_TO_ONE   # Vulkan clip space depth is [0, 1]
         GLM_FORCE_RADIANS
         GLM_ENABLE_EXPERIMENTAL
     PRIVATE
+        IMGUI_IMPL_VULKAN_USE_VOLK
         IROHA_BUILD_SHADER_DIR="${IROHA_SHADER_OUTPUT_DIR}")
+
+if(IROHA_SHADER_HOT_RELOAD)
+    target_link_libraries(iroha PRIVATE iroha_slang_compiler)
+    target_compile_definitions(iroha PRIVATE
+        IROHA_HAS_SLANG_RUNTIME=1
+        # Development builds watch the engine's own shader sources.
+        IROHA_ENGINE_SHADER_SOURCE_DIR="${IROHA_ENGINE_SHADER_DIR}")
+else()
+    target_compile_definitions(iroha PRIVATE IROHA_HAS_SLANG_RUNTIME=0)
+endif()
 
 iroha_set_target_options(iroha)
 

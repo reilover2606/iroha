@@ -1,0 +1,145 @@
+#pragma once
+
+/// @file renderer.hpp
+/// @brief Owns the device, swapchain, frames in flight, pipelines, render graph and
+/// debug UI, and runs the per-frame submission.
+///
+/// Frame lifecycle (driven by Application):
+///   1. beginFrame(): wait until the frame slot's previous GPU work is done (frame
+///      timeline), run the deletion queue up to that point, poll shader hot reload,
+///      acquire a swapchain image, and reset the render graph.
+///   2. Application::onRender(FrameContext&): the app adds passes to the graph.
+///   3. endFrame(): clear the backbuffer if no pass wrote it, add the debug-UI pass,
+///      execute the graph into the slot's command buffer, submit (signalling the frame
+///      timeline), and present.
+
+#include "iroha/core/expected.hpp"
+#include "iroha/core/types.hpp"
+#include "iroha/render/device.hpp"
+#include "iroha/render/pipeline.hpp"
+#include "iroha/render/render_graph.hpp"
+#include "iroha/render/swapchain.hpp"
+
+#include <glm/vec2.hpp>
+
+#include <filesystem>
+#include <memory>
+#include <vector>
+
+union SDL_Event;
+
+namespace iroha {
+
+class Window;
+class Renderer;
+class GuiLayer;
+
+struct RendererConfig {
+    DeviceConfig device;
+    PresentMode presentMode = PresentMode::Fifo;
+    /// Dear ImGui debug UI (Application::onGui).
+    bool enableGui = true;
+#ifdef NDEBUG
+    bool shaderHotReload = false;
+#else
+    bool shaderHotReload = true;
+#endif
+    /// Extra folders of application .slang sources to watch and import from.
+    /// The engine's own shader folder is always included in development builds.
+    std::vector<std::filesystem::path> shaderSourceDirs;
+};
+
+/// @brief Passed to Application::onRender.
+struct FrameContext {
+    Renderer& renderer;
+    RenderGraph& graph;
+    GraphImage backbuffer;           ///< this frame's swapchain image (presented after onRender)
+    VkFormat backbufferFormat;
+    glm::uvec2 extent;               ///< backbuffer size in pixels
+    u64 frameIndex;                  ///< frames rendered before this one
+    u32 frameSlot;                   ///< 0 .. kFramesInFlight-1, for per-frame CPU data
+};
+
+struct RendererStats {
+    f64 cpuRecordMs = 0.0;           ///< time spent in endFrame (graph execute + submit)
+    u32 passes = 0;
+    u32 barriers = 0;
+    u32 transientImages = 0;
+    u64 transientBytes = 0;
+    usize pendingDeletions = 0;
+    BindlessCapacity bindlessUsed;
+    u32 swapchainRecreations = 0;
+    u64 framesRendered = 0;
+};
+
+class Renderer {
+public:
+    static constexpr u32 kFramesInFlight = 2;
+
+    [[nodiscard]] static Expected<std::unique_ptr<Renderer>> create(const RendererConfig& config, Window& window);
+    ~Renderer();
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    [[nodiscard]] Device& device() { return *device_; }
+    [[nodiscard]] PipelineManager& pipelines() { return *pipelines_; }
+    [[nodiscard]] Swapchain& swapchain() { return *swapchain_; }
+    [[nodiscard]] const RendererStats& stats() const { return stats_; }
+
+    void setPresentMode(PresentMode mode);
+    [[nodiscard]] PresentMode presentMode() const { return presentMode_; }
+
+    /// @brief Default samplers (see DefaultSampler).
+    [[nodiscard]] const Sampler& sampler(DefaultSampler which) const;
+
+    /// @brief Add a pass that copies `source` (any sampled 2D color image) into all of
+    /// `target` with linear filtering, rescaling if the sizes differ. `target` is used as
+    /// a color attachment; one blit pipeline is built per target format on first use.
+    void addBlitPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target);
+
+    // -- Engine internal (called by Application) ----------------------------------
+    bool beginFrame();
+    [[nodiscard]] FrameContext frameContext();
+    void endFrame();
+    [[nodiscard]] bool guiEnabled() const { return gui_ != nullptr; }
+    /// @return true if the debug UI wants to consume this event
+    bool guiProcessEvent(const SDL_Event& event);
+    void guiBeginFrame();
+    void guiEndFrame();
+
+private:
+    Renderer() = default;
+    Expected<void> init(const RendererConfig& config, Window& window);
+    Expected<void> recreateSwapchain();
+    Expected<PipelineHandle> blitPipeline(VkFormat format);
+
+    struct FrameSlot {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore imageAcquired = VK_NULL_HANDLE;
+        u64 timelineValue = 0; ///< value signalled by the last submit from this slot
+    };
+
+    Window* window_ = nullptr;
+    std::unique_ptr<Device> device_;
+    std::unique_ptr<Swapchain> swapchain_;
+    std::unique_ptr<PipelineManager> pipelines_;
+    std::unique_ptr<RenderGraph> graph_;
+    std::unique_ptr<GuiLayer> gui_;
+    FrameSlot slots_[kFramesInFlight];
+    Sampler defaultSamplers_[4];
+    std::vector<std::pair<VkFormat, PipelineHandle>> blitPipelines_;
+
+    PresentMode presentMode_ = PresentMode::Fifo;
+    /// Set when present/acquire report OUT_OF_DATE or SUBOPTIMAL, or the present mode
+    /// changes. Window resizes are detected by comparing the framebuffer size.
+    bool swapchainDirty_ = false;
+    bool frameActive_ = false;
+    u32 slotIndex_ = 0;
+    u32 imageIndex_ = 0;
+    GraphImage backbuffer_;
+    u64 frameIndex_ = 0;
+    RendererStats stats_;
+};
+
+} // namespace iroha

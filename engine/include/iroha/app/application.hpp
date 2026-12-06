@@ -23,13 +23,15 @@
 /// @endcode
 ///
 /// Frame order (see docs/hooks.md for the full contract):
-///   poll events -> onEvent / listeners -> onFixedUpdate x N -> onUpdate -> onLateUpdate -> onRender
+///   poll events -> onEvent / listeners -> onFixedUpdate x N -> onUpdate -> onLateUpdate
+///   -> onGui -> onRender(FrameContext&) -> submit + present
 
 #include "iroha/core/time.hpp"
 #include "iroha/core/types.hpp"
 #include "iroha/platform/event.hpp"
 #include "iroha/platform/input.hpp"
 #include "iroha/platform/window.hpp"
+#include "iroha/render/renderer.hpp"
 
 #include <memory>
 
@@ -49,6 +51,12 @@ struct ApplicationConfig {
     u64 maxFrames = 0;
     /// Skip update and render while the window is minimized.
     bool pauseWhenMinimized = true;
+
+    /// Create the Vulkan renderer. Without it, onGui/onRender are never called.
+    bool enableRenderer = true;
+    RendererConfig renderer;
+    /// Make run() return 3 if the validation layer reported any error (for CI).
+    bool failOnValidationErrors = false;
 };
 
 class Application {
@@ -68,6 +76,8 @@ public:
     [[nodiscard]] bool isQuitRequested() const { return quitRequested_; }
 
     [[nodiscard]] Window& window() { return *window_; }
+    /// @brief The renderer, or nullptr when ApplicationConfig::enableRenderer is false.
+    [[nodiscard]] Renderer* renderer() { return renderer_.get(); }
     [[nodiscard]] Input& input() { return input_; }
     [[nodiscard]] EventBus& events() { return events_; }
     [[nodiscard]] const FrameTime& time() const { return time_; }
@@ -89,8 +99,14 @@ protected:
     virtual void onUpdate(f64 /*dt*/) {}
     /// @brief Once per frame after onUpdate (e.g. camera follow after objects moved).
     virtual void onLateUpdate(f64 /*dt*/) {}
-    /// @brief Once per frame after the updates; submit rendering work here.
-    virtual void onRender() {}
+    /// @brief Once per frame, between ImGui::NewFrame and ImGui::Render: build debug UI
+    /// with the Dear ImGui API (#include <imgui.h>). Called only when the renderer has
+    /// the debug UI enabled.
+    virtual void onGui() {}
+    /// @brief Once per frame after the updates: add passes to `frame.graph`. Anything
+    /// written to `frame.backbuffer` is presented. If nothing writes it, it is cleared.
+    /// Skipped on frames where no swapchain image could be acquired (e.g. while resizing).
+    virtual void onRender(FrameContext& /*frame*/) {}
 
 private:
     void pumpEvents();
@@ -98,6 +114,7 @@ private:
 
     ApplicationConfig config_;
     std::unique_ptr<Window> window_;
+    std::unique_ptr<Renderer> renderer_;
     Input input_;
     EventBus events_;
     FrameTime time_;

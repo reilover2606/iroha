@@ -1,0 +1,158 @@
+#pragma once
+
+/// @file device.hpp
+/// @brief Vulkan instance, device, queue, memory allocator, bindless heap and deferred deletion.
+
+#include "iroha/core/expected.hpp"
+#include "iroha/core/types.hpp"
+#include "iroha/render/bindless.hpp"
+#include "iroha/render/deletion_queue.hpp"
+#include "iroha/render/resources.hpp"
+#include "iroha/render/vulkan.hpp"
+
+#include <glm/vec4.hpp>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace iroha {
+
+class Window;
+
+struct DeviceConfig {
+#ifdef NDEBUG
+    bool validation = false;
+#else
+    bool validation = true; ///< enable VK_LAYER_KHRONOS_validation when installed
+#endif
+    bool preferDiscreteGpu = true;
+    std::string applicationName = "iroha application";
+    BindlessCapacity bindless{16384, 4096, 256};
+};
+
+/// @brief Facts about the selected GPU.
+struct GpuInfo {
+    std::string name;
+    u32 vendorId = 0;
+    u32 deviceId = 0;
+    u32 apiVersion = 0;
+    u32 driverVersion = 0;
+    VkPhysicalDeviceType type = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+    VkPhysicalDeviceLimits limits{};
+    bool debugUtils = false; ///< object names and command labels available
+    bool memoryBudget = false;
+};
+
+class Device {
+public:
+    /// @brief Create the instance, the window surface, the logical device and every
+    /// supporting object. Fails with ErrorCode::Unsupported if no GPU meets the
+    /// requirements listed in docs/architecture.md (Vulkan 1.3 core plus descriptor
+    /// indexing, buffer device address and the other required features).
+    [[nodiscard]] static Expected<std::unique_ptr<Device>> create(const DeviceConfig& config, Window& window);
+
+    ~Device();
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+
+    // -- Core handles --------------------------------------------------------
+    [[nodiscard]] VkInstance instance() const { return instance_; }
+    [[nodiscard]] VkPhysicalDevice physicalDevice() const { return physicalDevice_; }
+    [[nodiscard]] VkDevice handle() const { return device_; }
+    [[nodiscard]] VkSurfaceKHR surface() const { return surface_; }
+    [[nodiscard]] VkQueue graphicsQueue() const { return graphicsQueue_; }
+    [[nodiscard]] u32 graphicsQueueFamily() const { return graphicsFamily_; }
+    [[nodiscard]] VmaAllocator allocator() const { return allocator_; }
+    [[nodiscard]] const GpuInfo& info() const { return info_; }
+    [[nodiscard]] BindlessHeap& bindless() { return bindless_; }
+
+    // -- Resources -------------------------------------------------------------
+    [[nodiscard]] Expected<Buffer> createBuffer(const BufferDesc& desc);
+    /// @brief Destroy once the GPU is done with it (deferred). Resets `buffer`.
+    void destroyBuffer(Buffer& buffer);
+
+    /// @brief Create an image with a default view, and register it in the bindless heap
+    /// according to its usage flags.
+    [[nodiscard]] Expected<Image> createImage(const ImageDesc& desc);
+    /// @brief Destroy once the GPU is done with it (deferred), and free its bindless slots.
+    void destroyImage(Image& image);
+
+    [[nodiscard]] Expected<Sampler> createSampler(const SamplerDesc& desc);
+    void destroySampler(Sampler& sampler);
+
+    // -- Uploads (blocking; use at load time) ---------------------------------
+    /// @brief Copy CPU data into a buffer through a staging buffer, and wait for it.
+    Expected<void> uploadBuffer(const Buffer& dst, const void* data, u64 size, u64 dstOffset = 0);
+
+    /// @brief Upload mip 0 (all layers, tightly packed) and leave the image in
+    /// SHADER_READ_ONLY_OPTIMAL. With `generateMips`, the remaining levels are filled
+    /// by linear blits (the format must support linear blitting).
+    Expected<void> uploadImage(const Image& dst, const void* data, u64 size, bool generateMips = false);
+
+    /// @brief Record commands into a one-shot command buffer, submit it, and wait.
+    Expected<void> immediateSubmit(const std::function<void(VkCommandBuffer)>& record);
+
+    // -- Deferred destruction --------------------------------------------------
+    /// @brief Run `fn` once every frame recorded up to now has finished on the GPU.
+    void defer(DeletionQueue::Deleter fn);
+    [[nodiscard]] DeletionQueue& deletionQueue() { return deletionQueue_; }
+
+    // -- Frame timeline ----------------------------------------------------------
+    /// @brief Timeline semaphore signalled once per frame with currentFrameValue().
+    [[nodiscard]] VkSemaphore frameTimeline() const { return timeline_; }
+    /// @brief Value the frame now being recorded signals when its GPU work completes.
+    [[nodiscard]] u64 currentFrameValue() const { return currentValue_.load(); }
+    /// @brief Highest value the GPU has reached.
+    [[nodiscard]] u64 completedFrameValue() const;
+    /// @brief Block until the timeline reaches `value`.
+    void waitFrameValue(u64 value) const;
+    /// @brief Begin recording the next frame value (renderer internal).
+    void advanceFrameValue() { currentValue_.fetch_add(1); }
+    /// @brief Run the deletion entries whose frames have completed. Called by the renderer.
+    usize collectGarbage();
+
+    void waitIdle() const;
+
+    // -- Debugging -------------------------------------------------------------
+    void setDebugName(VkObjectType type, u64 handle, const char* name) const;
+    void beginLabel(VkCommandBuffer cmd, const char* name, glm::vec4 color = glm::vec4(1.f)) const;
+    void endLabel(VkCommandBuffer cmd) const;
+    /// @brief Validation-layer messages of ERROR severity seen so far.
+    [[nodiscard]] u32 validationErrorCount() const { return validationErrors_.load(); }
+
+private:
+    Device() = default;
+    Expected<void> init(const DeviceConfig& config, Window& window);
+    Expected<VkImageView> createView(VkImage image, const ImageDesc& desc, VkImageViewType type,
+                                     VkImageAspectFlags aspect, u32 baseMip, u32 mipCount);
+
+    static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                        VkDebugUtilsMessageTypeFlagsEXT types,
+                                                        const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                                        void* user);
+
+    VkInstance instance_ = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
+    VkSurfaceKHR surface_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueue graphicsQueue_ = VK_NULL_HANDLE;
+    u32 graphicsFamily_ = 0;
+    VmaAllocator allocator_ = nullptr;
+    GpuInfo info_;
+    BindlessHeap bindless_;
+    DeletionQueue deletionQueue_;
+
+    VkSemaphore timeline_ = VK_NULL_HANDLE;
+    std::atomic<u64> currentValue_{1};
+
+    VkCommandPool uploadPool_ = VK_NULL_HANDLE;
+    VkFence uploadFence_ = VK_NULL_HANDLE;
+
+    std::atomic<u64> nextResourceId_{1};
+    std::atomic<u32> validationErrors_{0};
+};
+
+} // namespace iroha

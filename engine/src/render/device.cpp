@@ -1,0 +1,614 @@
+#include "iroha/render/device.hpp"
+
+#include "iroha/core/log.hpp"
+#include "iroha/platform/window.hpp"
+
+#include <SDL3/SDL_vulkan.h>
+#include <VkBootstrap.h>
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace iroha {
+
+namespace {
+
+const char* deviceTypeName(VkPhysicalDeviceType t) {
+    switch (t) {
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "discrete";
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "integrated";
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "virtual";
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return "cpu";
+    default: return "other";
+    }
+}
+
+} // namespace
+
+VKAPI_ATTR VkBool32 VKAPI_CALL Device::debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                     VkDebugUtilsMessageTypeFlagsEXT /*types*/,
+                                                     const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                                     void* user) {
+    const char* msg = data && data->pMessage ? data->pMessage : "";
+    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+        if (auto* self = static_cast<Device*>(user)) self->validationErrors_.fetch_add(1);
+        log::error("[vulkan] {}", msg);
+    } else if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+        log::warn("[vulkan] {}", msg);
+    } else {
+        log::trace("[vulkan] {}", msg);
+    }
+    return VK_FALSE;
+}
+
+Expected<std::unique_ptr<Device>> Device::create(const DeviceConfig& config, Window& window) {
+    std::unique_ptr<Device> device(new Device());
+    if (auto r = device->init(config, window); !r) return Unexpected(r.error());
+    return device;
+}
+
+Expected<void> Device::init(const DeviceConfig& config, Window& window) {
+    IROHA_VK_TRY(volkInitialize());
+
+    auto sysInfo = vkb::SystemInfo::get_system_info(vkGetInstanceProcAddr);
+    if (!sysInfo) return makeError(ErrorCode::Unsupported, "Vulkan loader: {}", sysInfo.error().message());
+
+    bool validation = config.validation;
+    if (validation && !sysInfo->validation_layers_available) {
+        log::warn("Validation requested but VK_LAYER_KHRONOS_validation is not installed");
+        validation = false;
+    }
+    const bool debugUtils = sysInfo->debug_utils_available;
+
+    // -- Instance ------------------------------------------------------------
+    vkb::InstanceBuilder ib(vkGetInstanceProcAddr);
+    ib.set_app_name(config.applicationName.c_str())
+        .set_engine_name("iroha")
+        .require_api_version(1, 3, 0);
+
+    Uint32 sdlExtCount = 0;
+    const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&sdlExtCount);
+    if (!sdlExts) return makeError(ErrorCode::PlatformError, "SDL_Vulkan_GetInstanceExtensions: {}", SDL_GetError());
+    for (Uint32 i = 0; i < sdlExtCount; ++i) ib.enable_extension(sdlExts[i]);
+
+    if (debugUtils) ib.enable_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (validation) {
+        ib.request_validation_layers(true)
+            .set_debug_callback(&Device::debugCallback)
+            .set_debug_callback_user_data_pointer(this)
+            .set_debug_messenger_severity(VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                                          VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT)
+            .set_debug_messenger_type(VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                                      VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                                      VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT);
+    }
+
+    auto inst = ib.build();
+    if (!inst) return makeError(ErrorCode::Unsupported, "Vulkan instance: {}", inst.error().message());
+    instance_ = inst->instance;
+    messenger_ = inst->debug_messenger;
+    volkLoadInstance(instance_);
+
+    // -- Surface ---------------------------------------------------------------
+    if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window.nativeHandle()), instance_, nullptr, &surface_)) {
+        return makeError(ErrorCode::PlatformError, "SDL_Vulkan_CreateSurface: {}", SDL_GetError());
+    }
+
+    // -- Physical device -------------------------------------------------------
+    VkPhysicalDeviceFeatures core{};
+    core.samplerAnisotropy = VK_TRUE;
+    core.multiDrawIndirect = VK_TRUE;
+    core.drawIndirectFirstInstance = VK_TRUE;
+    core.fragmentStoresAndAtomics = VK_TRUE;
+    core.independentBlend = VK_TRUE; // weighted blended OIT writes two differently blended targets
+    core.imageCubeArray = VK_TRUE;
+    core.depthClamp = VK_TRUE;
+    core.shaderInt64 = VK_TRUE; // buffer device addresses in shaders
+    core.shaderStorageImageReadWithoutFormat = VK_TRUE;
+    core.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    core.shaderImageGatherExtended = VK_TRUE;
+
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    f11.shaderDrawParameters = VK_TRUE;
+
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.descriptorIndexing = VK_TRUE;
+    f12.runtimeDescriptorArray = VK_TRUE;
+    f12.descriptorBindingPartiallyBound = VK_TRUE;
+    f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    f12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+    f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+    f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    f12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+    f12.bufferDeviceAddress = VK_TRUE;
+    f12.timelineSemaphore = VK_TRUE;
+    f12.scalarBlockLayout = VK_TRUE;
+    f12.drawIndirectCount = VK_TRUE;
+    f12.samplerFilterMinmax = VK_TRUE;
+    f12.hostQueryReset = VK_TRUE;
+
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    f13.dynamicRendering = VK_TRUE;
+    f13.synchronization2 = VK_TRUE;
+    f13.maintenance4 = VK_TRUE;
+
+    vkb::PhysicalDeviceSelector selector(*inst);
+    selector.set_surface(surface_)
+        .set_minimum_version(1, 3)
+        .set_required_features(core)
+        .set_required_features_11(f11)
+        .set_required_features_12(f12)
+        .set_required_features_13(f13)
+        .prefer_gpu_device_type(config.preferDiscreteGpu ? vkb::PreferredDeviceType::discrete
+                                                         : vkb::PreferredDeviceType::integrated)
+        .allow_any_gpu_device_type(true);
+
+    auto phys = selector.select();
+    if (!phys) {
+        return makeError(ErrorCode::Unsupported, "No Vulkan 1.3 GPU with the required features: {}",
+                         phys.error().message());
+    }
+    const bool memoryBudget = phys->enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+
+    // -- Logical device ----------------------------------------------------------
+    vkb::DeviceBuilder db(*phys);
+    auto dev = db.build();
+    if (!dev) return makeError(ErrorCode::VulkanError, "Vulkan device: {}", dev.error().message());
+
+    physicalDevice_ = dev->physical_device.physical_device;
+    device_ = dev->device;
+    volkLoadDevice(device_);
+
+    auto q = dev->get_queue(vkb::QueueType::graphics);
+    auto qi = dev->get_queue_index(vkb::QueueType::graphics);
+    if (!q || !qi) return makeError(ErrorCode::Unsupported, "No graphics queue");
+    graphicsQueue_ = *q;
+    graphicsFamily_ = *qi;
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(physicalDevice_, &props);
+    info_.name = props.deviceName;
+    info_.vendorId = props.vendorID;
+    info_.deviceId = props.deviceID;
+    info_.apiVersion = props.apiVersion;
+    info_.driverVersion = props.driverVersion;
+    info_.type = props.deviceType;
+    info_.limits = props.limits;
+    info_.debugUtils = debugUtils && vkSetDebugUtilsObjectNameEXT != nullptr;
+    info_.memoryBudget = memoryBudget;
+
+    log::info("GPU: {} ({}, Vulkan {}.{}.{}){}", info_.name, deviceTypeName(info_.type),
+              VK_API_VERSION_MAJOR(info_.apiVersion), VK_API_VERSION_MINOR(info_.apiVersion),
+              VK_API_VERSION_PATCH(info_.apiVersion), validation ? ", validation on" : "");
+
+    // -- Memory allocator ------------------------------------------------------------
+    VmaVulkanFunctions vmaFns{};
+    vmaFns.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    vmaFns.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+
+    VmaAllocatorCreateInfo ai{};
+    ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    if (memoryBudget) ai.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    ai.physicalDevice = physicalDevice_;
+    ai.device = device_;
+    ai.instance = instance_;
+    ai.vulkanApiVersion = VK_API_VERSION_1_3;
+    ai.pVulkanFunctions = &vmaFns;
+    IROHA_VK_TRY(vmaCreateAllocator(&ai, &allocator_));
+
+    // -- Frame timeline ----------------------------------------------------------------
+    VkSemaphoreTypeCreateInfo typeInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    typeInfo.initialValue = 0;
+    VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    semInfo.pNext = &typeInfo;
+    IROHA_VK_TRY(vkCreateSemaphore(device_, &semInfo, nullptr, &timeline_));
+    setDebugName(VK_OBJECT_TYPE_SEMAPHORE, reinterpret_cast<u64>(timeline_), "frame timeline");
+
+    // -- Upload context ------------------------------------------------------------------
+    VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    poolInfo.queueFamilyIndex = graphicsFamily_;
+    IROHA_VK_TRY(vkCreateCommandPool(device_, &poolInfo, nullptr, &uploadPool_));
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    IROHA_VK_TRY(vkCreateFence(device_, &fenceInfo, nullptr, &uploadFence_));
+
+    // -- Bindless heap ---------------------------------------------------------------------
+    if (auto r = bindless_.init(device_, physicalDevice_, config.bindless); !r) return r;
+
+    return {};
+}
+
+Device::~Device() {
+    if (device_) {
+        vkDeviceWaitIdle(device_);
+        deletionQueue_.flush();
+        if (uploadFence_) vkDestroyFence(device_, uploadFence_, nullptr);
+        if (uploadPool_) vkDestroyCommandPool(device_, uploadPool_, nullptr);
+        if (timeline_) vkDestroySemaphore(device_, timeline_, nullptr);
+        bindless_.destroy();
+        if (allocator_) vmaDestroyAllocator(allocator_);
+        vkDestroyDevice(device_, nullptr);
+    }
+    if (instance_) {
+        if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        if (messenger_) vkb::destroy_debug_utils_messenger(instance_, messenger_);
+        vkDestroyInstance(instance_, nullptr);
+    }
+}
+
+// -- Buffers -----------------------------------------------------------------------------
+
+Expected<Buffer> Device::createBuffer(const BufferDesc& desc) {
+    if (desc.size == 0) return makeError(ErrorCode::InvalidArgument, "createBuffer: size is 0");
+
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = desc.size;
+    bi.usage = desc.usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO;
+    switch (desc.memory) {
+    case MemoryUsage::GpuOnly: ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE; break;
+    case MemoryUsage::CpuToGpu:
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        break;
+    case MemoryUsage::GpuToCpu:
+        ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        break;
+    }
+
+    Buffer buf;
+    VmaAllocationInfo info{};
+    IROHA_VK_TRY(vmaCreateBuffer(allocator_, &bi, &ai, &buf.buffer, &buf.allocation, &info));
+    buf.size = desc.size;
+    buf.mapped = info.pMappedData;
+    buf.id = nextResourceId_.fetch_add(1);
+
+    VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    addrInfo.buffer = buf.buffer;
+    buf.address = vkGetBufferDeviceAddress(device_, &addrInfo);
+
+    if (desc.debugName) {
+        setDebugName(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<u64>(buf.buffer), desc.debugName);
+        vmaSetAllocationName(allocator_, buf.allocation, desc.debugName);
+    }
+    return buf;
+}
+
+void Device::destroyBuffer(Buffer& buffer) {
+    if (!buffer.valid()) return;
+    defer([alloc = allocator_, b = buffer.buffer, a = buffer.allocation] { vmaDestroyBuffer(alloc, b, a); });
+    buffer = Buffer{};
+}
+
+// -- Images --------------------------------------------------------------------------------
+
+namespace {
+VkImageViewType defaultViewType(const ImageDesc& desc) {
+    switch (desc.dimension) {
+    case ImageDimension::Tex3D: return VK_IMAGE_VIEW_TYPE_3D;
+    case ImageDimension::Cube:
+        return desc.arrayLayers > 6 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+    case ImageDimension::Tex2D:
+    default: return desc.arrayLayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    }
+}
+} // namespace
+
+Expected<VkImageView> Device::createView(VkImage image, const ImageDesc& desc, VkImageViewType type,
+                                         VkImageAspectFlags aspect, u32 baseMip, u32 mipCount) {
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = image;
+    vi.format = desc.format;
+    vi.viewType = type;
+    vi.subresourceRange = {aspect, baseMip, mipCount, 0, desc.arrayLayers};
+    VkImageView view = VK_NULL_HANDLE;
+    IROHA_VK_TRY(vkCreateImageView(device_, &vi, nullptr, &view));
+    return view;
+}
+
+Expected<Image> Device::createImage(const ImageDesc& descIn) {
+    ImageDesc desc = descIn;
+    if (desc.width == 0 || desc.height == 0) return makeError(ErrorCode::InvalidArgument, "createImage: zero size");
+    if (desc.dimension == ImageDimension::Cube && desc.arrayLayers % 6 != 0) desc.arrayLayers = 6;
+    if (desc.dimension != ImageDimension::Tex3D) desc.depth = 1;
+    if (desc.mipLevels == 0) desc.mipLevels = fullMipCount(desc.width, desc.height, desc.depth);
+    // Mip generation (uploadImage) blits from level to level.
+    if (desc.mipLevels > 1 && (desc.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        desc.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = desc.dimension == ImageDimension::Tex3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    if (desc.dimension == ImageDimension::Cube) ii.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    ii.format = desc.format;
+    ii.extent = {desc.width, desc.height, desc.depth};
+    ii.mipLevels = desc.mipLevels;
+    ii.arrayLayers = desc.arrayLayers;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = desc.usage;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    if (desc.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // large render targets
+    }
+
+    Image img;
+    IROHA_VK_TRY(vmaCreateImage(allocator_, &ii, &ai, &img.image, &img.allocation, nullptr));
+    img.format = desc.format;
+    img.extent = ii.extent;
+    img.mipLevels = desc.mipLevels;
+    img.arrayLayers = desc.arrayLayers;
+    img.dimension = desc.dimension;
+    img.usage = desc.usage;
+    img.aspect = isDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (hasStencil(desc.format)) img.aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    img.id = nextResourceId_.fetch_add(1);
+
+    // Default view: depth aspect only, so depth-stencil images can be sampled.
+    const VkImageAspectFlags viewAspect =
+        isDepthFormat(desc.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    auto view = createView(img.image, desc, defaultViewType(desc), viewAspect, 0, desc.mipLevels);
+    if (!view) {
+        vmaDestroyImage(allocator_, img.image, img.allocation);
+        return Unexpected(view.error());
+    }
+    img.view = *view;
+
+    if (desc.usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
+        img.sampledIndex = bindless_.addSampledImage(img.view);
+    }
+    if (desc.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+        if (desc.mipLevels == 1 && desc.dimension != ImageDimension::Cube) {
+            img.storageView = img.view;
+        } else {
+            // Storage access to cube faces goes through a 2D-array view of mip 0.
+            const VkImageViewType type = desc.dimension == ImageDimension::Cube ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                                                                : defaultViewType(desc);
+            auto sv = createView(img.image, desc, type, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1);
+            if (sv) img.storageView = *sv;
+        }
+        if (img.storageView) img.storageIndex = bindless_.addStorageImage(img.storageView);
+    }
+
+    if (desc.debugName) {
+        setDebugName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<u64>(img.image), desc.debugName);
+        setDebugName(VK_OBJECT_TYPE_IMAGE_VIEW, reinterpret_cast<u64>(img.view), desc.debugName);
+        vmaSetAllocationName(allocator_, img.allocation, desc.debugName);
+    }
+    return img;
+}
+
+void Device::destroyImage(Image& image) {
+    if (!image.valid()) return;
+    defer([this, img = image] {
+        if (img.sampledIndex != kInvalidBindlessIndex) bindless_.releaseSampledImage(img.sampledIndex);
+        if (img.storageIndex != kInvalidBindlessIndex) bindless_.releaseStorageImage(img.storageIndex);
+        if (img.storageView && img.storageView != img.view) vkDestroyImageView(device_, img.storageView, nullptr);
+        vkDestroyImageView(device_, img.view, nullptr);
+        vmaDestroyImage(allocator_, img.image, img.allocation);
+    });
+    image = Image{};
+}
+
+// -- Samplers --------------------------------------------------------------------------------
+
+Expected<Sampler> Device::createSampler(const SamplerDesc& d) {
+    VkSamplerReductionModeCreateInfo reduction{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+    reduction.reductionMode = d.reduction;
+
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    if (d.reduction != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) si.pNext = &reduction;
+    si.magFilter = d.magFilter;
+    si.minFilter = d.minFilter;
+    si.mipmapMode = d.mipmapMode;
+    si.addressModeU = si.addressModeV = si.addressModeW = d.addressMode;
+    si.anisotropyEnable = d.maxAnisotropy > 1.f ? VK_TRUE : VK_FALSE;
+    si.maxAnisotropy = std::min(d.maxAnisotropy, info_.limits.maxSamplerAnisotropy);
+    si.compareEnable = d.compareEnable ? VK_TRUE : VK_FALSE;
+    si.compareOp = d.compareOp;
+    si.minLod = 0.f;
+    si.maxLod = VK_LOD_CLAMP_NONE;
+    si.borderColor = d.borderColor;
+
+    Sampler s;
+    IROHA_VK_TRY(vkCreateSampler(device_, &si, nullptr, &s.sampler));
+    s.index = bindless_.addSampler(s.sampler);
+    if (d.debugName) setDebugName(VK_OBJECT_TYPE_SAMPLER, reinterpret_cast<u64>(s.sampler), d.debugName);
+    return s;
+}
+
+void Device::destroySampler(Sampler& sampler) {
+    if (!sampler.valid()) return;
+    defer([this, s = sampler] {
+        bindless_.releaseSampler(s.index);
+        vkDestroySampler(device_, s.sampler, nullptr);
+    });
+    sampler = Sampler{};
+}
+
+// -- Uploads -----------------------------------------------------------------------------------
+
+Expected<void> Device::immediateSubmit(const std::function<void(VkCommandBuffer)>& record) {
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = uploadPool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    IROHA_VK_TRY(vkAllocateCommandBuffers(device_, &ai, &cmd));
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &bi);
+    record(cmd);
+    vkEndCommandBuffer(cmd);
+
+    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbi.commandBuffer = cmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbi;
+    vkResetFences(device_, 1, &uploadFence_);
+    const VkResult r = vkQueueSubmit2(graphicsQueue_, 1, &si, uploadFence_);
+    if (r == VK_SUCCESS) vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
+    vkFreeCommandBuffers(device_, uploadPool_, 1, &cmd);
+    if (r != VK_SUCCESS) return vkError(r, "vkQueueSubmit2 (immediate)");
+    return {};
+}
+
+Expected<void> Device::uploadBuffer(const Buffer& dst, const void* data, u64 size, u64 dstOffset) {
+    if (!dst.valid() || dstOffset + size > dst.size) {
+        return makeError(ErrorCode::InvalidArgument, "uploadBuffer: range out of bounds");
+    }
+    if (dst.mapped) {
+        std::memcpy(static_cast<u8*>(dst.mapped) + dstOffset, data, size);
+        vmaFlushAllocation(allocator_, dst.allocation, dstOffset, size);
+        return {};
+    }
+    auto staging = createBuffer({size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
+    if (!staging) return Unexpected(staging.error());
+    std::memcpy(staging->mapped, data, size);
+    vmaFlushAllocation(allocator_, staging->allocation, 0, size);
+
+    auto r = immediateSubmit([&](VkCommandBuffer cmd) {
+        VkBufferCopy region{0, dstOffset, size};
+        vkCmdCopyBuffer(cmd, staging->buffer, dst.buffer, 1, &region);
+    });
+    // The copy has completed, so the staging buffer can go immediately.
+    vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
+    return r;
+}
+
+Expected<void> Device::uploadImage(const Image& dst, const void* data, u64 size, bool generateMips) {
+    if (!dst.valid()) return makeError(ErrorCode::InvalidArgument, "uploadImage: invalid image");
+    auto staging = createBuffer({size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
+    if (!staging) return Unexpected(staging.error());
+    std::memcpy(staging->mapped, data, size);
+    vmaFlushAllocation(allocator_, staging->allocation, 0, size);
+
+    const bool mips = generateMips && dst.mipLevels > 1;
+    auto barrier = [&](VkCommandBuffer cmd, u32 baseMip, u32 mipCount, VkImageLayout from, VkImageLayout to,
+                       VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
+                       VkAccessFlags2 dstAccess) {
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = srcStage;
+        b.srcAccessMask = srcAccess;
+        b.dstStageMask = dstStage;
+        b.dstAccessMask = dstAccess;
+        b.oldLayout = from;
+        b.newLayout = to;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = dst.image;
+        b.subresourceRange = {dst.aspect, baseMip, mipCount, 0, dst.arrayLayers};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    };
+
+    auto r = immediateSubmit([&](VkCommandBuffer cmd) {
+        barrier(cmd, 0, dst.mipLevels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {dst.aspect, 0, 0, dst.arrayLayers};
+        copy.imageExtent = dst.extent;
+        vkCmdCopyBufferToImage(cmd, staging->buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+        if (mips) {
+            i32 w = static_cast<i32>(dst.extent.width);
+            i32 h = static_cast<i32>(dst.extent.height);
+            i32 d = static_cast<i32>(dst.extent.depth);
+            for (u32 m = 1; m < dst.mipLevels; ++m) {
+                barrier(cmd, m - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                const i32 nw = std::max(1, w / 2), nh = std::max(1, h / 2), nd = std::max(1, d / 2);
+                VkImageBlit blit{};
+                blit.srcSubresource = {dst.aspect, m - 1, 0, dst.arrayLayers};
+                blit.srcOffsets[1] = {w, h, d};
+                blit.dstSubresource = {dst.aspect, m, 0, dst.arrayLayers};
+                blit.dstOffsets[1] = {nw, nh, nd};
+                vkCmdBlitImage(cmd, dst.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                w = nw;
+                h = nh;
+                d = nd;
+            }
+            // All but the last level are TRANSFER_SRC now; the last is TRANSFER_DST.
+            barrier(cmd, 0, dst.mipLevels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            barrier(cmd, dst.mipLevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        } else {
+            barrier(cmd, 0, dst.mipLevels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+    });
+    vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
+    return r;
+}
+
+// -- Deferred destruction / timeline -------------------------------------------------------------
+
+void Device::defer(DeletionQueue::Deleter fn) { deletionQueue_.push(currentFrameValue(), std::move(fn)); }
+
+u64 Device::completedFrameValue() const {
+    u64 v = 0;
+    vkGetSemaphoreCounterValue(device_, timeline_, &v);
+    return v;
+}
+
+void Device::waitFrameValue(u64 value) const {
+    if (value == 0) return;
+    VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &timeline_;
+    wi.pValues = &value;
+    vkWaitSemaphores(device_, &wi, UINT64_MAX);
+}
+
+usize Device::collectGarbage() { return deletionQueue_.collect(completedFrameValue()); }
+
+void Device::waitIdle() const { vkDeviceWaitIdle(device_); }
+
+// -- Debug -----------------------------------------------------------------------------------------
+
+void Device::setDebugName(VkObjectType type, u64 handle, const char* name) const {
+    if (!info_.debugUtils || !name || !handle) return;
+    VkDebugUtilsObjectNameInfoEXT ni{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
+    ni.objectType = type;
+    ni.objectHandle = handle;
+    ni.pObjectName = name;
+    vkSetDebugUtilsObjectNameEXT(device_, &ni);
+}
+
+void Device::beginLabel(VkCommandBuffer cmd, const char* name, glm::vec4 color) const {
+    if (!info_.debugUtils) return;
+    VkDebugUtilsLabelEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+    label.pLabelName = name;
+    label.color[0] = color.r;
+    label.color[1] = color.g;
+    label.color[2] = color.b;
+    label.color[3] = color.a;
+    vkCmdBeginDebugUtilsLabelEXT(cmd, &label);
+}
+
+void Device::endLabel(VkCommandBuffer cmd) const {
+    if (!info_.debugUtils) return;
+    vkCmdEndDebugUtilsLabelEXT(cmd);
+}
+
+} // namespace iroha
