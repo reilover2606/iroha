@@ -15,6 +15,7 @@ inline constexpr u32 kNoTexture = 0xFFFFFFFFu;
 inline constexpr u32 kNoIndex = 0xFFFFFFFFu;
 inline constexpr u32 kMaterialDoubleSided = 1u << 0;
 inline constexpr u32 kMaterialUnlit = 1u << 1;
+inline constexpr u32 kMaterialTransmissive = 1u << 2; ///< transmission > 0 and not blended: own bucket
 
 // SceneGlobals::flags
 inline constexpr u32 kSceneOrthographic = 1u << 0;
@@ -67,13 +68,15 @@ struct Material {
     u32 emissiveTexture;
     u32 alphaMode;
     u32 flags;
-    u32 pad0;
+    u32 transmissionTexture;
     f32 ior;
     f32 transmission;
     f32 thickness;
-    f32 pad1;
+    f32 attenuationDistance; ///< 0 = no absorption
+    glm::vec3 attenuationColor;
+    u32 thicknessTexture;
 };
-static_assert(sizeof(Material) == 96);
+static_assert(sizeof(Material) == 112);
 
 struct Draw {
     glm::vec4 model[3];
@@ -211,14 +214,22 @@ struct SceneGlobals {
     u32 skyTexture;     ///< packed texture reference
     u32 shadowSampler;  ///< bindless index of the comparison sampler
     u32 sunLight;       ///< light drawn as the sun disk, kNoIndex = none
-    u32 bucketOffset[8];///< start of each bucket inside a view's command region; [6] = total
+    u32 bucketOffset[10];///< start of each bucket inside a view's command region; [8] = total
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 11 + 4 * 12 + 4 * 8);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 11 + 4 * 12 + 4 * 10);
 
 struct ScenePush {
     u64 globals;
     u32 bucket;
     u32 view;
+    u32 background; ///< sampled index of the refraction background (mipmapped), kNoIndex = none
+    u32 pad;
+};
+static_assert(sizeof(ScenePush) == 24);
+
+struct OitCompositePush {
+    u32 accum;  ///< sampled: sum of weighted premultiplied colors (rgb), revealage = product of (1 - alpha) (a)
+    u32 weight; ///< sampled: sum of the weights (r)
 };
 
 } // namespace iroha::gpu

@@ -2,17 +2,17 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M6 (froxel volumetric fog). On top of the Vulkan core from M1,
-the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
-physical exposure, tonemapping and TAA of M4 and the lens effects of M5 (depth of field,
-motion blur, bloom), the air now has volume: an exponential height fog plus local fog
-boxes and ellipsoids fill a 160 × 90 × 128 froxel grid, lit by the sun through its
-shadow cascades (light shafts), by the clustered point and spot lights and by the
-ambient, filtered over time with reprojection, and continued analytically to the
-horizon. Order-independent transparency and refraction arrive in M7.
+**Status:** milestone M7 (transparency and refraction); every planned milestone is done.
+The Vulkan core from M1, the GPU-driven glTF renderer from M2, the scene, Forward+
+lights and shadows from M3, the physical exposure, tonemapping and TAA of M4, the lens
+effects of M5 (depth of field, motion blur, bloom) and the froxel volumetric fog of M6
+are now joined by weighted blended order-independent transparency, so blended surfaces
+need no sorting, and screen-space refraction for glass, water and gems: the glTF
+transmission, ior and volume extensions bend the view through a mipmapped copy of the
+scene, blurred by roughness and tinted by absorption.
 See [docs/roadmap.md](docs/roadmap.md).
 
-## Planned feature set
+## Feature set
 
 - Clustered Forward+ lighting with sun, point and spot lights
 - Bindless descriptors, GPU-driven indirect drawing, and a deletion queue that never frees in-flight resources

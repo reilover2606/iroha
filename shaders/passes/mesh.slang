@@ -8,10 +8,20 @@
 // Target 1 receives screen-space velocity (UV units, current minus previous position)
 // for temporal anti-aliasing and motion blur.
 //
+// Transmissive materials (KHR_materials_transmission / volume) replace part of their
+// diffuse lobe with the opaque scene behind them: ScenePush.background is a mipmapped
+// copy of it, sampled where the refracted view ray leaves the volume (bent by the ior,
+// offset by the thickness), at a blurrier mip for rougher surfaces, and tinted by
+// Beer-Lambert absorption and the base color.
+//
 // Entry points:
-//   vsMesh      vertex shader for every bucket
-//   psOpaque    opaque and blended materials (blended ones output alpha)
-//   psMasked    alpha-tested materials (discard below alphaCutoff)
+//   vsMesh          vertex shader for every bucket
+//   psOpaque        opaque materials, and blended ones without OIT (they output alpha)
+//   psMasked        alpha-tested materials (discard below alphaCutoff)
+//   psTransmission  transmissive materials (alpha-tested if their alpha mode is mask)
+//   psOit           blended materials, weighted blended OIT: target 0 sums weighted
+//                   premultiplied colors (rgb) and multiplies the revealage (a),
+//                   target 1 sums the weights
 
 import iroha.common;
 import iroha.bindless;
@@ -82,6 +92,27 @@ float3 heatColor(float t) {
     return saturate(float3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)));
 }
 
+/// The opaque scene seen through a transmissive surface: the background sampled where
+/// the refracted ray leaves the volume, attenuated by absorption inside it.
+float3 refractedBackground(SceneGlobals* g, GpuDraw draw, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V,
+                           float2 uv) {
+    float ior = max(m.ior, 1.0);
+    float thickness = m.thickness * sampleOr(m.thicknessTexture, uv, float4(1.0)).g * maxScale(draw);
+    float3 rd = refract(-V, s.normal, 1.0 / ior);
+    if (dot(rd, rd) < 1e-6) rd = -V; // total internal reflection cannot happen entering; guard anyway
+    float3 exitPos = worldPos + normalize(rd) * thickness;
+    float4 clip = mul(g.viewProj, float4(exitPos, 1.0));
+    if (clip.w <= 1e-6) clip = mul(g.viewProj, float4(worldPos, 1.0));
+    float2 screen = clip.xy / clip.w * 0.5 + 0.5;
+    // Rough surfaces blur what is behind them (Khronos glTF sample viewer's mip choice).
+    float lod = log2(g.viewport.x) * s.roughness * saturate(ior * 2.0 - 2.0);
+    float3 behind = sampleTexture2DLevel(gPush.background, SAMPLER_LINEAR_CLAMP, screen, lod).rgb;
+    if (m.attenuationDistance > 0.0 && thickness > 0.0) {
+        behind *= pow(max(m.attenuationColor, float3(1e-4)), float3(thickness / m.attenuationDistance));
+    }
+    return behind;
+}
+
 float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[i.drawIndex];
@@ -97,6 +128,11 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     s.roughness = clamp(m.roughness * mr.g, 0.045, 1.0);
     s.occlusion = 1.0 + m.occlusionStrength * (sampleOr(m.occlusionTexture, i.uv, float4(1.0)).r - 1.0);
     s.emissive = m.emissive * sampleOr(m.emissiveTexture, i.uv, float4(1.0)).rgb;
+    s.f0 = dielectricF0(max(m.ior, 1.0));
+    s.transmission = 0.0;
+    if (gPush.background != NO_INDEX && m.transmission > 0.0 && (m.flags & MATERIAL_UNLIT) == 0) {
+        s.transmission = saturate(m.transmission * sampleOr(m.transmissionTexture, i.uv, float4(1.0)).r);
+    }
 
     // Normal: geometric, flipped for back faces of double-sided materials, then the normal map.
     float3 N = normalize(i.normal);
@@ -149,17 +185,28 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     }
 
     float3 color;
+    float3 V = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
+                                                   : normalize(g.cameraPosition.xyz - i.worldPos);
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
-        float3 V = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
-                                                       : normalize(g.cameraPosition.xyz - i.worldPos);
         color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth);
         color += evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
     }
     color += s.emissive * g.exposure.y;
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
     color = color * fog.a + fog.rgb;
+    if (s.transmission > 0.0) {
+        // Light from behind, through the surface: what the specular lobe does not reflect
+        // of the transmitted share, tinted by the base color. The background already holds
+        // the fog in front of it, so this part is not fogged again (and the fog's own light
+        // is counted once).
+        float NoV = max(dot(N, V), 1e-4);
+        float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
+        float3 share = s.transmission * (1.0 - s.metallic) * (1.0 - envBRDFApprox(f0, s.roughness, NoV));
+        color -= fog.rgb * share;
+        color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
+    }
     return float4(color, baseColor.a);
 }
 
@@ -168,6 +215,36 @@ SceneOutput psOpaque(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
     SceneOutput o;
     o.color = shade(i, frontFace, false);
     o.velocity = velocityOf(i);
+    return o;
+}
+
+[shader("fragment")]
+SceneOutput psTransmission(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    SceneGlobals* g = gPush.globals;
+    bool masked = g.materials[materialIndex(g.draws[i.drawIndex])].alphaMode == ALPHA_MASK;
+    SceneOutput o;
+    o.color = float4(shade(i, frontFace, masked).rgb, 1.0);
+    o.velocity = velocityOf(i);
+    return o;
+}
+
+struct OitOutput {
+    float4 accum : SV_Target0;  // rgb added: premultiplied color x weight; a multiplied by (1 - alpha)
+    float4 weight : SV_Target1; // r added: alpha x weight
+};
+
+[shader("fragment")]
+OitOutput psOit(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    SceneGlobals* g = gPush.globals;
+    float4 c = shade(i, frontFace, false);
+    float a = saturate(c.a);
+    // Depth weight of McGuire and Bavoil (2013), eq. 9, scaled by 1/100 so that bright
+    // pre-exposed colors stay inside FP16: nearer surfaces count more.
+    float z = abs(mul(g.view, float4(i.worldPos, 1.0)).z);
+    float w = a * clamp(10.0 / (1e-5 + pow(z / 5.0, 2.0) + pow(z / 200.0, 6.0)), 1e-2, 3e3) * 0.01;
+    OitOutput o;
+    o.accum = float4(min(c.rgb, float3(1000.0)) * a * w, a);
+    o.weight = float4(a * w);
     return o;
 }
 

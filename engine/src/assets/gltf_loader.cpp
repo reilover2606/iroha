@@ -221,9 +221,13 @@ void loadMaterials(const fg::Asset& asset, ModelData& model) {
         mat.doubleSided = m.doubleSided;
         mat.unlit = m.unlit;
         mat.ior = m.ior;
-        if (m.transmission) mat.transmissionFactor = m.transmission->transmissionFactor;
+        if (m.transmission) {
+            mat.transmissionFactor = m.transmission->transmissionFactor;
+            mat.transmissionTexture = optionalRef(m.transmission->transmissionTexture, model, "transmissionTexture");
+        }
         if (m.volume) {
             mat.thicknessFactor = m.volume->thicknessFactor;
+            mat.thicknessTexture = optionalRef(m.volume->thicknessTexture, model, "thicknessTexture");
             mat.attenuationColor = {m.volume->attenuationColor.x(), m.volume->attenuationColor.y(),
                                     m.volume->attenuationColor.z()};
             mat.attenuationDistance = std::isinf(m.volume->attenuationDistance) ? 0.f : m.volume->attenuationDistance;

@@ -111,9 +111,22 @@ struct Material {
     f32 alphaCutoff = 0.5f;
     bool doubleSided = false;
     bool unlit = false;
-    f32 ior = 1.5f;                          ///< used from M7
-    f32 transmissionFactor = 0.f;            ///< used from M7
-    f32 thicknessFactor = 0.f;               ///< used from M7
+    /// Index of refraction of the volume (KHR_materials_ior): bends refracted rays and sets
+    /// the reflectance at normal incidence ((ior - 1) / (ior + 1))^2 of transmissive surfaces.
+    f32 ior = 1.5f;
+    /// Fraction of light that passes through the surface instead of being diffused
+    /// (KHR_materials_transmission): glass, water, thin plastic. Above 0, the material
+    /// is drawn after the opaque scene and shows it, refracted, through itself.
+    f32 transmissionFactor = 0.f;
+    TextureBinding transmissionTexture;      ///< R channel, multiplies transmissionFactor
+    /// Thickness of the volume under the surface in mesh units, scaled by the instance
+    /// (KHR_materials_volume); 0 = thin-walled (no bending, no absorption).
+    f32 thicknessFactor = 0.f;
+    TextureBinding thicknessTexture;         ///< G channel, multiplies thicknessFactor
+    /// Light that travels attenuationDistance through the volume turns this color
+    /// (Beer-Lambert absorption). attenuationDistance 0 = no absorption.
+    glm::vec3 attenuationColor{1.f};
+    f32 attenuationDistance = 0.f;
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -243,8 +256,18 @@ enum class SceneDebugView : u32 {
     FogTransmittance, ///< fraction of the surface's light that reaches the camera through the fog
 };
 
-/// @brief Per-frame camera and options for GpuScene::addPasses. Scene::view builds one
-/// from the active camera.
+/// @brief How transparent surfaces are drawn, per frame.
+struct TransparencySettings {
+    /// Blended materials (AlphaMode::Blend): weighted blended order-independent
+    /// transparency (McGuire and Bavoil 2013), so they need no sorting. False = plain
+    /// alpha blending in draw order, which is only right for non-overlapping surfaces.
+    bool orderIndependent = true;
+    /// Transmissive materials (Material::transmissionFactor > 0) show the opaque scene
+    /// behind them, refracted by their ior and thickness and blurred by their roughness.
+    /// False = they are shaded as opaque.
+    bool refraction = true;
+};
+
 /// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
 /// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
 struct CameraLens {
@@ -255,6 +278,8 @@ struct CameraLens {
     f32 shutterSpeed = 1.f / 125.f;///< seconds the shutter is open
 };
 
+/// @brief Per-frame camera and options for GpuScene::addPasses. Scene::view builds one
+/// from the active camera.
 struct SceneView {
     glm::mat4 view{1.f};             ///< world to view (right-handed, looking down -Z)
     glm::mat4 proj{1.f};             ///< perspectiveReverseZ or orthographicReverseZ, no off-center terms
@@ -268,6 +293,7 @@ struct SceneView {
     SceneEnvironment environment;
     ShadowSettings shadows;
     VolumetricFogSettings fog;
+    TransparencySettings transparency;
     /// Clear the color target to this before drawing (nullopt = keep its contents). The
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
@@ -324,7 +350,7 @@ struct GpuSceneStats {
     u64 indicesUsed = 0, indexCapacity = 0;
     u64 textureBytes = 0;
     /// Draws that survived culling, per bucket, read back from the GPU two frames late.
-    std::array<u32, 6> visibleDraws{};
+    std::array<u32, 8> visibleDraws{};
     u32 totalVisibleDraws = 0;
     u32 lights = 0;              ///< all lights
     u32 visibleLights = 0;       ///< directional lights plus point / spot lights in the view
@@ -355,7 +381,8 @@ struct ModelInfo {
 class GpuScene {
 public:
     static constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
-    static constexpr u32 kBucketCount = 6;
+    /// Draw buckets: opaque, masked, blended and transmissive, each single- and double-sided.
+    static constexpr u32 kBucketCount = 8;
 
     [[nodiscard]] static Expected<std::unique_ptr<GpuScene>> create(Renderer& renderer, const GpuSceneConfig& config = {});
     ~GpuScene();

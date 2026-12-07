@@ -42,6 +42,7 @@ struct SceneSettings {
     SceneEnvironment environment;
     ShadowSettings shadows;
     VolumetricFogSettings fog;
+    TransparencySettings transparency;
 };
 
 class Scene {

@@ -4,7 +4,7 @@
 // counter (read by vkCmdDrawIndexedIndirectCount) is incremented atomically.
 //
 // Views: 0 is the camera; the others render shadow maps (sun cascades, spot lights) and
-// skip blended draws and draws that do not cast shadows.
+// skip blended and transmissive draws and draws that do not cast shadows.
 
 import iroha.scene;
 
@@ -33,7 +33,8 @@ void csCull(uint3 id: SV_DispatchThreadID) {
     if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
 
     GpuMaterial* material = g.materials + materialIndex(draw);
-    if (shadowView && material.alphaMode == ALPHA_BLEND) return;
+    bool transmissive = (material.flags & MATERIAL_TRANSMISSIVE) != 0;
+    if (shadowView && (material.alphaMode == ALPHA_BLEND || transmissive)) return;
 
     if ((view.flags & VIEW_NO_CULL) == 0) {
         float3 center = transformPoint(draw, draw.boundsSphere.xyz);
@@ -41,7 +42,8 @@ void csCull(uint3 id: SV_DispatchThreadID) {
         if (!sphereVisible(view, center, radius)) return;
     }
 
-    uint bucket = material.alphaMode * 2 + ((material.flags & MATERIAL_DOUBLE_SIDED) != 0 ? 1 : 0);
+    uint bucket = (transmissive ? BUCKET_TRANSMISSIVE : material.alphaMode * 2) +
+                  ((material.flags & MATERIAL_DOUBLE_SIDED) != 0 ? 1 : 0);
     uint slot;
     InterlockedAdd(g.counts[view.countBase + bucket], 1u, slot);
     // Each draw lands in a bucket at most once per view, so slot < bucket size always holds.
