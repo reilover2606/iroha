@@ -1,5 +1,6 @@
 #include "iroha/render/post_process.hpp"
 
+#include "iroha/assets/palette.hpp"
 #include "iroha/core/log.hpp"
 #include "iroha/core/math.hpp"
 #include "iroha/render/device.hpp"
@@ -165,6 +166,19 @@ struct SpikePush {
 };
 static_assert(offsetof(SpikePush, decay) == 48 && sizeof(SpikePush) == 96);
 
+// passes/post_quantize.slang
+struct QuantizePush {
+    VkDeviceAddress palette;
+    u32 source, target;
+    glm::uvec2 size;
+    u32 mode, count, dither, display, metric, bayerBits;
+    glm::vec4 levels; // xyz: levels - 1, w: dither strength
+    f32 spread, paperWhiteNits;
+    u32 noise, noiseSize;
+    glm::uvec2 noiseOffset;
+};
+static_assert(offsetof(QuantizePush, levels) == 48 && sizeof(QuantizePush) == 88);
+
 struct FxaaPush {
     u32 source, target, linearClamp, display;
     glm::uvec2 size;
@@ -187,6 +201,119 @@ constexpr u64 kHistogramBytes = PostProcess::kHistogramBins * sizeof(u32);
 constexpr u64 kHistogramOffset = kStateBytes;
 constexpr u64 kLastHistogramOffset = kStateBytes + kHistogramBytes;
 constexpr u64 kExposureBytes = kStateBytes + 2 * kHistogramBytes;
+
+constexpr u32 kNoiseSize = 64;
+constexpr u64 kPaletteEntryBytes = 32; // PaletteEntry: sRGB and Oklab, as float4s
+
+/// A blue-noise threshold map by Ulichney's void-and-cluster method: every pixel gets a
+/// rank, such that the pixels below any rank are spread as evenly as possible (no
+/// clumps, no regular grid). Returns thresholds (rank + 0.5) / n² as UNORM16, toroidal.
+std::vector<u16> makeVoidAndCluster(u32 n) {
+    const u32 total = n * n;
+    constexpr f32 kSigma = 1.5f;
+    constexpr i32 kRadius = 6; // the Gaussian is negligible beyond 4 sigma
+    std::vector<f32> kernel((2 * kRadius + 1) * (2 * kRadius + 1));
+    for (i32 y = -kRadius; y <= kRadius; ++y) {
+        for (i32 x = -kRadius; x <= kRadius; ++x) {
+            kernel[(y + kRadius) * (2 * kRadius + 1) + (x + kRadius)] =
+                std::exp(-static_cast<f32>(x * x + y * y) / (2.f * kSigma * kSigma));
+        }
+    }
+    std::vector<f32> energy(total, 0.f);
+    std::vector<u8> bits(total, 0);
+    auto splat = [&](u32 index, f32 sign) {
+        const i32 cx = static_cast<i32>(index % n), cy = static_cast<i32>(index / n);
+        const i32 size = static_cast<i32>(n);
+        for (i32 y = -kRadius; y <= kRadius; ++y) {
+            const i32 py = ((cy + y) % size + size) % size;
+            for (i32 x = -kRadius; x <= kRadius; ++x) {
+                const i32 px = ((cx + x) % size + size) % size;
+                energy[static_cast<u32>(py) * n + static_cast<u32>(px)] +=
+                    sign * kernel[(y + kRadius) * (2 * kRadius + 1) + (x + kRadius)];
+            }
+        }
+    };
+    // Tightest cluster: the set pixel with the most energy; largest void: the empty pixel
+    // with the least.
+    auto tightest = [&] {
+        u32 best = 0;
+        f32 e = -1e30f;
+        for (u32 i = 0; i < total; ++i) {
+            if (bits[i] && energy[i] > e) e = energy[i], best = i;
+        }
+        return best;
+    };
+    auto largestVoid = [&] {
+        u32 best = 0;
+        f32 e = 1e30f;
+        for (u32 i = 0; i < total; ++i) {
+            if (!bits[i] && energy[i] < e) e = energy[i], best = i;
+        }
+        return best;
+    };
+
+    // Initial pattern: 10% of the pixels at random, then relaxed by moving the tightest
+    // cluster into the largest void until that changes nothing.
+    u32 state = 0x2545f491u;
+    u32 ones = 0;
+    while (ones < total / 10) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        const u32 i = state % total;
+        if (bits[i]) continue;
+        bits[i] = 1;
+        splat(i, 1.f);
+        ++ones;
+    }
+    for (u32 iteration = 0; iteration < total; ++iteration) {
+        const u32 cluster = tightest();
+        bits[cluster] = 0;
+        splat(cluster, -1.f);
+        const u32 hole = largestVoid();
+        bits[hole] = 1;
+        splat(hole, 1.f);
+        if (hole == cluster) break;
+    }
+    const std::vector<u8> prototype = bits;
+    const std::vector<f32> prototypeEnergy = energy;
+
+    std::vector<u32> rank(total, 0);
+    // Ranks below the prototype's count: remove the tightest clusters one by one.
+    for (u32 r = ones; r > 0; --r) {
+        const u32 cluster = tightest();
+        bits[cluster] = 0;
+        splat(cluster, -1.f);
+        rank[cluster] = r - 1;
+    }
+    // Ranks above: fill the largest voids (past half full, the largest void of the set
+    // pixels is the tightest cluster of the empty ones, so one rule covers both phases).
+    bits = prototype;
+    energy = prototypeEnergy;
+    for (u32 r = ones; r < total; ++r) {
+        const u32 hole = largestVoid();
+        bits[hole] = 1;
+        splat(hole, 1.f);
+        rank[hole] = r;
+    }
+    std::vector<u16> out(total);
+    for (u32 i = 0; i < total; ++i) {
+        out[i] = static_cast<u16>(std::lround((static_cast<f32>(rank[i]) + 0.5f) / static_cast<f32>(total) * 65535.f));
+    }
+    return out;
+}
+
+f32 srgbToLinear(f32 c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+
+/// CPU twin of linearSrgbToOklab in shaders/iroha/oklab.slang.
+glm::vec3 linearSrgbToOklab(glm::vec3 c) {
+    const f32 l = std::cbrt(0.4122214708f * c.r + 0.5363325363f * c.g + 0.0514459929f * c.b);
+    const f32 m = std::cbrt(0.2119034982f * c.r + 0.6806995451f * c.g + 0.1073969566f * c.b);
+    const f32 s = std::cbrt(0.0883024619f * c.r + 0.2817188376f * c.g + 0.6299787005f * c.b);
+    return {0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
+            1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
+            0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s};
+}
 
 constexpr u32 kDirtWidth = 640;
 constexpr u32 kDirtHeight = 360;
@@ -266,6 +393,9 @@ struct PostProcess::Impl {
     PipelineHandle bloomDownPso, bloomUpPso;
     PipelineHandle flareDownPso, flareGhostsPso, flareBlurPso;
     PipelineHandle spikeDownPso, spikeStreakPso, spikeCombinePso;
+    PipelineHandle quantizePso;
+    Image ditherNoise;                                // void-and-cluster map, made on first use
+    Buffer palette[Renderer::kFramesInFlight];        // PaletteEntry per color, per frame slot
     Image dirt;                                       // built-in lens dirt mask
     Buffer exposure;                                  // GPU state + histograms
     Buffer readback[Renderer::kFramesInFlight];       // host copies of `exposure`
@@ -294,10 +424,12 @@ struct PostProcess::Impl {
         for (PipelineHandle h : {taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso, focusPso, cocPso, dofTilesPso,
                                  dofDilatePso, gatherPso, compositePso, motionTilesPso, motionNeighborPso,
                                  motionBlurPso, bloomDownPso, bloomUpPso, flareDownPso, flareGhostsPso,
-                                 flareBlurPso, spikeDownPso, spikeStreakPso, spikeCombinePso}) {
+                                 flareBlurPso, spikeDownPso, spikeStreakPso, spikeCombinePso, quantizePso}) {
             if (h.valid()) pm.destroy(h);
         }
         device.destroyImage(dirt);
+        device.destroyImage(ditherNoise);
+        for (Buffer& b : palette) device.destroyBuffer(b);
         device.destroyBuffer(exposure);
         for (Buffer& b : readback) device.destroyBuffer(b);
         for (Image& img : history) device.destroyImage(img);
@@ -334,6 +466,7 @@ struct PostProcess::Impl {
             {&spikeDownPso, "passes/post_spikes", "csDownsample", "post spike down"},
             {&spikeStreakPso, "passes/post_spikes", "csStreak", "post spike streak"},
             {&spikeCombinePso, "passes/post_spikes", "csCombine", "post spike combine"},
+            {&quantizePso, "passes/post_quantize", "csQuantize", "post quantize"},
         };
         for (const Entry& e : entries) {
             auto p = pm.createCompute({.compute = {e.module, e.entry}, .debugName = e.name});
@@ -350,6 +483,12 @@ struct PostProcess::Impl {
                 {kExposureBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuToCpu, "post exposure readback"});
             if (!r) return Unexpected(r.error());
             rb = *r;
+        }
+        for (Buffer& pb : palette) {
+            auto r = device.createBuffer({kMaxPaletteColors * kPaletteEntryBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          MemoryUsage::CpuToGpu, "post palette"});
+            if (!r) return Unexpected(r.error());
+            pb = *r;
         }
         auto img = device.createImage({.format = VK_FORMAT_R8_UNORM,
                                        .width = kDirtWidth,
@@ -377,6 +516,42 @@ struct PostProcess::Impl {
         historySize = size;
         historyValid = false;
         return {};
+    }
+
+    /// The void-and-cluster threshold map, generated and uploaded the first time it is needed.
+    bool ensureDitherNoise() {
+        if (ditherNoise.valid()) return true;
+        const auto start = std::chrono::steady_clock::now();
+        const std::vector<u16> noise = makeVoidAndCluster(kNoiseSize);
+        auto img = device.createImage(
+            {.format = VK_FORMAT_R16_UNORM, .width = kNoiseSize, .height = kNoiseSize, .debugName = "post dither noise"});
+        if (!img) {
+            log::error("PostProcess: {}", img.error().message);
+            return false;
+        }
+        if (auto r = device.uploadImage(*img, noise.data(), noise.size() * sizeof(u16)); !r) {
+            log::error("PostProcess: {}", r.error().message);
+            device.destroyImage(*img);
+            return false;
+        }
+        ditherNoise = *img;
+        log::info("PostProcess: void-and-cluster dither map ({0}x{0}) in {1:.0f} ms", kNoiseSize,
+                  std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count());
+        return true;
+    }
+
+    /// Write the palette (sRGB and Oklab per color) into this frame slot's buffer.
+    u32 writePalette(u32 slot, const std::vector<glm::vec3>& colors) {
+        const u32 count = static_cast<u32>(std::min<usize>(colors.size(), kMaxPaletteColors));
+        auto* out = static_cast<f32*>(palette[slot].mapped);
+        for (u32 i = 0; i < count; ++i) {
+            const glm::vec3 s = glm::clamp(colors[i], glm::vec3(0.f), glm::vec3(1.f));
+            const glm::vec3 lab = linearSrgbToOklab({srgbToLinear(s.r), srgbToLinear(s.g), srgbToLinear(s.b)});
+            const f32 entry[8] = {s.r, s.g, s.b, 1.f, lab.x, lab.y, lab.z, 0.f};
+            std::memcpy(out + i * 8, entry, sizeof(entry));
+        }
+        vmaFlushAllocation(device.allocator(), palette[slot].allocation, 0, VK_WHOLE_SIZE);
+        return count;
     }
 
     void readStats(u32 slot) {
@@ -603,14 +778,24 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
 
     // -- Tonemap (into `output`, or into an intermediate image when FXAA follows).
     const bool fxaa = ps.antiAliasing == AntiAliasing::Fxaa;
+    const ColorQuantizationSettings& qs = ps.quantization;
+    const bool quantize = lit && ((qs.mode == QuantizeMode::Levels) ||
+                                  (qs.mode == QuantizeMode::Palette && !qs.palette.empty()));
     const GraphImageDesc& od = graph.desc(output);
-    const GraphImage ldr =
-        fxaa ? graph.createImage("post ldr", {.format = od.format, .width = od.width, .height = od.height}) : output;
+    const GraphImage ldr = (fxaa || quantize)
+                               ? graph.createImage("post ldr", {.format = od.format, .width = od.width, .height = od.height})
+                               : output;
+    // The image FXAA writes: the output, or the quantization pass's input.
+    const GraphImage antiAliased =
+        fxaa && quantize ? graph.createImage("post ldr fxaa", {.format = od.format, .width = od.width, .height = od.height})
+        : fxaa           ? output
+                         : ldr;
     TonemapPush tp{};
     tp.state = base;
     tp.invPreExposure = 1.f / pre;
     tp.tonemapper = static_cast<u32>(ps.tonemapper);
-    tp.flags = (ps.dither ? kFlagDither : 0u) | (lit ? 0u : kFlagPassthrough);
+    // Quantization replaces the anti-banding dither with its own.
+    tp.flags = (ps.dither && !quantize ? kFlagDither : 0u) | (lit ? 0u : kFlagPassthrough);
     tp.frame = static_cast<u32>(frame.frameIndex);
     tp.size = size;
     tp.linearClamp = kLinearClamp;
@@ -665,16 +850,67 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             "post: fxaa",
             [&](PassBuilder& b) {
                 b.sampled(ldr, ShaderStages::Compute);
-                b.storageWrite(output, ShaderStages::Compute);
+                b.storageWrite(antiAliased, ShaderStages::Compute);
             },
             [=](PassContext& ctx) {
                 FxaaPush p{};
                 p.source = ctx.sampledIndex(ldr);
-                p.target = ctx.storageIndex(output);
+                p.target = ctx.storageIndex(antiAliased);
                 p.linearClamp = kLinearClamp;
                 p.display = static_cast<u32>(display.mode);
                 p.size = size;
                 ctx.bindPipeline(fxaaPso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(size.x, size.y);
+            });
+    }
+
+    if (quantize) {
+        QuantizePush qp{};
+        qp.size = size;
+        qp.mode = qs.mode == QuantizeMode::Levels ? 1u : 2u;
+        qp.display = static_cast<u32>(display.mode);
+        qp.paperWhiteNits = std::max(display.settings.paperWhiteNits, 1.f);
+        qp.metric = qs.metric == PaletteMetric::Oklab ? 0u : 1u;
+        const glm::uvec3 levels = glm::clamp(qs.levels, glm::uvec3(2u), glm::uvec3(256u));
+        const f32 strength = std::max(qs.ditherStrength, 0.f);
+        qp.levels = glm::vec4(glm::vec3(levels - 1u), strength);
+        if (qs.mode == QuantizeMode::Palette) {
+            qp.count = s.writePalette(frame.frameSlot, qs.palette);
+            qp.palette = s.palette[frame.frameSlot].address;
+            const f32 spread = qs.paletteSpread > 0.f
+                                   ? qs.paletteSpread
+                                   : std::min(1.f / std::max(std::cbrt(static_cast<f32>(qp.count)) - 1.f, 1e-3f), 1.f);
+            qp.spread = spread * strength;
+        }
+        qp.dither = qs.dither == DitherPattern::Bayer ? 1u : qs.dither == DitherPattern::VoidAndCluster ? 2u : 0u;
+        if (strength <= 0.f) qp.dither = 0u;
+        u32 bayer = 3;
+        while (bayer > 1 && (1u << bayer) > qs.bayerSize) --bayer;
+        qp.bayerBits = bayer;
+        if (qp.dither == 2u && !s.ensureDitherNoise()) qp.dither = 1u;
+        if (qp.dither == 2u) {
+            qp.noise = s.ditherNoise.sampledIndex;
+            qp.noiseSize = kNoiseSize;
+            if (qs.animateDither) {
+                // R2 low-discrepancy offsets: every frame lands on a fresh part of the map.
+                const u64 f = frame.frameIndex;
+                qp.noiseOffset = {static_cast<u32>(static_cast<f64>(f) * 0.7548776662 * kNoiseSize) % kNoiseSize,
+                                  static_cast<u32>(static_cast<f64>(f) * 0.5698402910 * kNoiseSize) % kNoiseSize};
+            }
+        }
+        const GraphImage input = antiAliased;
+        graph.addComputePass(
+            "post: quantize",
+            [&](PassBuilder& b) {
+                b.sampled(input, ShaderStages::Compute);
+                b.storageWrite(output, ShaderStages::Compute);
+            },
+            [=, pso = s.quantizePso](PassContext& ctx) {
+                QuantizePush p = qp;
+                p.source = ctx.sampledIndex(input);
+                p.target = ctx.storageIndex(output);
+                ctx.bindPipeline(pso);
                 ctx.pushConstants(p);
                 ctx.dispatchFor(size.x, size.y);
             });

@@ -111,6 +111,10 @@ jobs:
           # Diffraction spikes: 4 points on a sun half behind a sphere, then bulbs at night.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,5 --view 0,0.5,7,0,1.2,-10 --spike-points 4
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --light-source-radius 0.1
+          # Color quantization: 3-3-2 levels with blue-noise dither, then the test palette
+          # with a Bayer matrix through the HDR10 encoding.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --quantize levels --dither blue-noise
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --quantize palette --dither bayer --hdr-preview hdr10
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

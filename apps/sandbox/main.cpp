@@ -1,6 +1,6 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M15 frame:
+// M16 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
@@ -18,8 +18,9 @@
 //     toward the sun, added as lit haze)
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> lens flare
 //     (ghosts and halo at quarter resolution) -> diffraction spikes (half-resolution
-//     streaks) -> histogram -> exposure -> tonemap (with lens dirt) -> FXAA -> readback,
-//     into an image encoded for the display:
+//     streaks) -> histogram -> exposure -> tonemap (with lens dirt) -> FXAA -> color
+//     quantization (levels or palette, dithered) -> readback, into an image encoded for
+//     the display:
 //     RGBA8 sRGB (SDR), A2B10G10R10 PQ / BT.2020 (HDR10) or RGBA16F linear (scRGB)
 //   hdr preview (compute, app shader, --hdr-preview or captures in HDR)  HDR10/scRGB ->
 //     RGBA8 sRGB, an SDR view of the HDR signal
@@ -78,6 +79,13 @@
 //   --no-dof, --no-motion-blur, --no-bloom   turn an effect off
 //   --no-lens-flare, --no-lens-dirt          turn lens flare (ghosts, halo) or lens dirt off
 //   --flare-intensity X  share of a source's light per ghost (default 2e-4)
+//   --quantize MODE color quantization: off (default), levels, palette
+//   --levels R,G,B  levels per channel for --quantize levels (default 8,8,4: 256 colors)
+//   --palette FILE  quantize to a palette (.hex, .gpl, Paint.NET .txt or an image of up to
+//                   256 colors; default with --quantize palette: assets/test_palette.hex)
+//   --dither NAME   quantization dither: none (keep banding), bayer (default), blue-noise
+//                   (void-and-cluster)
+//   --bayer-size N  Bayer matrix size: 2, 4 or 8 (default)
 //   --no-spikes     start with diffraction spikes off
 //   --spike-points N     4 or 6 point diffraction spikes (default 6)
 //   --light-source-radius X  radius of the visible bulb of point and spot lights in meters
@@ -181,6 +189,9 @@ constexpr const char* kTonemapperArgs[] = {"none", "reinhard", "aces", "agx", "n
 constexpr const char* kAntiAliasing[] = {"none", "FXAA", "TAA"};
 constexpr const char* kAntiAliasingArgs[] = {"none", "fxaa", "taa"};
 constexpr const char* kPresets[] = {"day", "sunset", "night"};
+constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
+constexpr const char* kDitherArgs[] = {"none", "bayer", "blue-noise"};
+constexpr const char* kDitherNames[] = {"none (keep banding)", "Bayer", "void-and-cluster (blue noise)"};
 
 /// Lighting and camera settings for a time of day, in physical units.
 struct LightingPreset {
@@ -230,6 +241,11 @@ struct SandboxOptions {
     bool bloom = true;
     bool lensFlare = true;
     bool spikes = true;
+    QuantizeMode quantize = QuantizeMode::Off;
+    std::optional<glm::uvec3> levels;
+    std::filesystem::path palette;
+    DitherPattern dither = DitherPattern::Bayer;
+    u32 bayerSize = 8;
     std::optional<u32> spikePoints;
     f32 lightSourceRadius = 0.03f;
     bool lensDirt = true;
@@ -325,6 +341,19 @@ protected:
         post_ = std::move(*post);
         post_->settings.tonemapper = options_.tonemapper;
         post_->settings.antiAliasing = options_.antiAliasing;
+        // The palette for --quantize palette (and the GUI): --palette, else the test palette.
+        std::filesystem::path palettePath = options_.palette;
+#ifdef SANDBOX_ASSET_DIR
+        if (palettePath.empty()) palettePath = std::filesystem::path(SANDBOX_ASSET_DIR) / "test_palette.hex";
+#endif
+        if (!palettePath.empty()) {
+            if (auto colors = assets::loadPalette(palettePath)) {
+                palette_ = std::move(*colors);
+                log::info("Palette '{}': {} colors", palettePath.filename().string(), palette_.size());
+            } else {
+                log::error("Palette: {}", colors.error().message);
+            }
+        }
         applyOptionSettings(post_->settings);
         falseColor_ = options_.falseColor;
 
@@ -915,6 +944,11 @@ private:
         if (!options_.lensDirt) post.lensFlare.dirtIntensity = 0.f;
         if (options_.flareIntensity) post.lensFlare.ghostIntensity = *options_.flareIntensity;
         post.spikes.enabled = options_.spikes;
+        post.quantization.mode = options_.quantize;
+        if (options_.levels) post.quantization.levels = *options_.levels;
+        post.quantization.palette = palette_;
+        post.quantization.dither = options_.dither;
+        post.quantization.bayerSize = options_.bayerSize;
         if (options_.spikePoints) post.spikes.points = *options_.spikePoints;
     }
 
@@ -1059,6 +1093,12 @@ private:
                 selected_ = selected;
             }
             post.antiAliasing = AntiAliasing::Fxaa;
+            // Color quantization: 3-3-2 levels with blue-noise dithering, after FXAA and
+            // through the HDR10 encoding.
+            post.quantization.mode = QuantizeMode::Levels;
+            post.quantization.levels = {8, 8, 4};
+            post.quantization.dither = DitherPattern::VoidAndCluster;
+            post.quantization.animateDither = true;
             break;
         case 17: {
             Renderer& r = *renderer();
@@ -1072,6 +1112,24 @@ private:
             post.lensFlare.haloIntensity = 0.f;
             post.lensFlare.chromaticAberration = 0.f;
             check(gpu_->stats().lightSources >= 1, "light source drawn");
+            // Palettes: every text format, and errors.
+            {
+                auto hex = assets::parsePalette("#ff0000\n00FF00\n\n", assets::PaletteFormat::Hex);
+                check(hex && hex->size() == 2 && (*hex)[0] == glm::vec3(1.f, 0.f, 0.f), "hex palette parsed");
+                auto gpl = assets::parsePalette("GIMP Palette\nName: test\nColumns: 4\n# comment\n255 0 0 red\n0 0 255\n",
+                                                assets::PaletteFormat::Gpl);
+                check(gpl && gpl->size() == 2 && (*gpl)[1] == glm::vec3(0.f, 0.f, 1.f), "GIMP palette parsed");
+                auto pdn = assets::parsePalette("; Paint.NET\nFF00FF00\n", assets::PaletteFormat::PaintNet);
+                check(pdn && pdn->size() == 1 && (*pdn)[0] == glm::vec3(0.f, 1.f, 0.f), "Paint.NET palette parsed");
+                check(!assets::parsePalette("12345\n", assets::PaletteFormat::Hex), "bad hex palette refused");
+                check(!assets::parsePalette("255 0 0\n", assets::PaletteFormat::Gpl), "GIMP palette without header refused");
+            }
+            // Quantize to the test palette, nearest in sRGB, with a 4x4 Bayer matrix.
+            post.quantization.mode = QuantizeMode::Palette;
+            post.quantization.palette = palette_.empty() ? std::vector<glm::vec3>{{0.f, 0.f, 0.f}, {1.f, 1.f, 1.f}} : palette_;
+            post.quantization.metric = PaletteMetric::Srgb;
+            post.quantization.dither = DitherPattern::Bayer;
+            post.quantization.bayerSize = 4;
             // Four rotated spikes of a fixed share, without the aperture.
             post.spikes.points = 4;
             post.spikes.rotation = 0.3f;
@@ -1089,6 +1147,10 @@ private:
                   "scRGB swapchain or SDR fallback");
             post.tonemapper = Tonemapper::Reinhard;
             r.setDisplaySettings({.paperWhiteNits = 100.f, .peakNits = 50.f}); // peak below white: clamped
+            // Two colors in Oklab, no dithering (banding kept).
+            post.quantization.palette = {{0.1f, 0.1f, 0.2f}, {0.9f, 0.85f, 0.7f}};
+            post.quantization.metric = PaletteMetric::Oklab;
+            post.quantization.dither = DitherPattern::None;
             // Eight long spikes without color, a spot light seen from behind (dark bulb).
             post.spikes.points = 8;
             post.spikes.length = 0.3f;
@@ -1133,6 +1195,7 @@ private:
             post.tonemapper = options_.tonemapper;
             post.lensFlare = LensFlareSettings{};
             post.spikes = DiffractionSpikeSettings{};
+            post.quantization = ColorQuantizationSettings{};
             applyOptionSettings(post);
             if (scene_->valid(testLight_)) scene_->destroyEntity(testLight_);
             renderer()->device().destroyImage(testDirt_);
@@ -1475,6 +1538,47 @@ private:
             ImGui::SliderFloat("chromatic aberration", &lf.chromaticAberration, 0.f, 0.2f, "%.3f");
             ImGui::SliderFloat("lens dirt", &lf.dirtIntensity, 0.f, 4.f, "%.2f");
             ImGui::SliderFloat("dirt threshold", &lf.dirtThreshold, 0.f, 8.f, "%.2f");
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Color quantization")) {
+            ColorQuantizationSettings& q = ps.quantization;
+            int mode = static_cast<int>(q.mode);
+            if (ImGui::Combo("mode##quantize", &mode, kQuantizeModes, IM_ARRAYSIZE(kQuantizeModes))) {
+                q.mode = static_cast<QuantizeMode>(mode);
+                if (q.mode == QuantizeMode::Palette && q.palette.empty()) q.palette = palette_;
+            }
+            if (q.mode == QuantizeMode::Levels) {
+                int levels[3] = {static_cast<int>(q.levels.r), static_cast<int>(q.levels.g), static_cast<int>(q.levels.b)};
+                if (ImGui::SliderInt3("levels (R, G, B)", levels, 2, 64)) {
+                    q.levels = glm::uvec3(levels[0], levels[1], levels[2]);
+                }
+                ImGui::TextDisabled("%u colors", q.levels.r * q.levels.g * q.levels.b);
+            } else if (q.mode == QuantizeMode::Palette) {
+                ImGui::Text("%zu colors", q.palette.size());
+                for (usize i = 0; i < q.palette.size(); ++i) {
+                    if (i % 16 != 0) ImGui::SameLine(0.f, 2.f);
+                    const glm::vec3& c = q.palette[i];
+                    ImGui::ColorButton(("##pal" + std::to_string(i)).c_str(), ImVec4(c.r, c.g, c.b, 1.f),
+                                       ImGuiColorEditFlags_NoTooltip, ImVec2(12.f, 12.f));
+                }
+                static constexpr const char* kMetrics[] = {"Oklab (perceptual)", "sRGB"};
+                int metric = static_cast<int>(q.metric);
+                if (ImGui::Combo("nearest color in", &metric, kMetrics, 2)) q.metric = static_cast<PaletteMetric>(metric);
+                ImGui::SliderFloat("spread", &q.paletteSpread, 0.f, 1.f, q.paletteSpread <= 0.f ? "auto" : "%.2f");
+            }
+            int dither = static_cast<int>(q.dither);
+            if (ImGui::Combo("dither", &dither, kDitherNames, IM_ARRAYSIZE(kDitherNames))) {
+                q.dither = static_cast<DitherPattern>(dither);
+            }
+            if (q.dither == DitherPattern::Bayer) {
+                static constexpr const char* kSizes[] = {"2x2", "4x4", "8x8"};
+                int size = q.bayerSize >= 8 ? 2 : q.bayerSize >= 4 ? 1 : 0;
+                if (ImGui::Combo("matrix", &size, kSizes, 3)) q.bayerSize = 2u << size;
+            }
+            if (q.dither != DitherPattern::None) {
+                ImGui::SliderFloat("dither strength", &q.ditherStrength, 0.f, 2.f, "%.2f");
+            }
+            if (q.dither == DitherPattern::VoidAndCluster) ImGui::Checkbox("animate", &q.animateDither);
             ImGui::TreePop();
         }
         if (ImGui::TreeNode("Diffraction spikes")) {
@@ -2092,6 +2196,7 @@ private:
 
     PipelineHandle hdrPreviewPso_;
     glm::vec2 testSunAngles_{0.f};
+    std::vector<glm::vec3> palette_; // loaded palette (--palette or the test palette)
     Image testDirt_;      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
     glm::mat4 testCameraMatrix_{1.f};
@@ -2222,6 +2327,29 @@ int main(int argc, char** argv) {
             options.motionBlur = false;
         } else if (arg == "--no-bloom") {
             options.bloom = false;
+        } else if (arg == "--quantize" && i + 1 < argc) {
+            u32 m = 0;
+            if (pick(argv[++i], kQuantizeModes, m)) options.quantize = static_cast<QuantizeMode>(m);
+            else log::warn("Unknown quantization '{}'", argv[i]);
+        } else if (arg == "--levels" && i + 1 < argc) {
+            glm::uvec3 v(8u);
+            std::string_view rest = argv[++i];
+            for (u32 n = 0; n < 3 && !rest.empty(); ++n) {
+                const usize comma = rest.find(',');
+                std::from_chars(rest.data(), rest.data() + std::min(comma, rest.size()), v[n]);
+                rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            }
+            options.levels = v;
+            if (options.quantize == QuantizeMode::Off) options.quantize = QuantizeMode::Levels;
+        } else if (arg == "--palette" && i + 1 < argc) {
+            options.palette = argv[++i];
+            options.quantize = QuantizeMode::Palette;
+        } else if (arg == "--dither" && i + 1 < argc) {
+            u32 d = 0;
+            if (pick(argv[++i], kDitherArgs, d)) options.dither = static_cast<DitherPattern>(d);
+            else log::warn("Unknown dither '{}'", argv[i]);
+        } else if (arg == "--bayer-size" && i + 1 < argc) {
+            parseNumber(argv[++i], options.bayerSize);
         } else if (arg == "--no-spikes") {
             options.spikes = false;
         } else if (arg == "--spike-points" && i + 1 < argc) {
