@@ -20,6 +20,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `GpuView`, `GpuLight`, `GpuShadow`, `SceneGlobals`, `ScenePush`; bucket, alpha-mode, view, light, cluster and sky constants; `materialIndex(draw)`, `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
 | `iroha.pbr` | `SurfaceData`, `D_GGX`, `V_SmithGGXCorrelated`, `F_Schlick`, `evaluateLight` (one light, GGX + Lambert), `envBRDFApprox`, `evaluateAmbient` (hemispheric) |
 | `iroha.tonemap` | `TONEMAP_*` constants matching `iroha::Tonemapper`; `tonemapReinhard`, `tonemapAces`, `tonemapAgx`, `tonemapKhronosNeutral`, `tonemap(color, op)`; `interleavedGradientNoise(pixel, frame)` |
+| `iroha.postfx` | `PostState` (the `PostProcess` GPU state: exposure, auto focus); `viewDistance(depth, p22, p32)` from reverse-Z depth; `circleOfConfusion` (thin lens, signed, in pixels); `karisWeight` |
 | `iroha.lighting` | `distanceAttenuation`, `spotAttenuation`, `lightBounds`; clusters: `clusterSlice`, `sliceDepth`, `clusterIndex`; shadows: `sampleShadow` (3 × 3 tent PCF), `cascadeIndex`, `sunShadow`, `spotShadow`; `evaluateLights` (directional lights plus the fragment's cluster); `skyRadiance` |
 
 | Pass module | Entry points |
@@ -32,6 +33,9 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque`, `psMasked` (alpha test); lighting and debug views |
 | `passes/sky` | `vsSky` (fullscreen triangle at the far plane), `psSky` (procedural or panorama sky, with velocity from camera rotation) |
 | `passes/post` | `csTaa`, `csHistogram` (16 × 16), `csExposure` (one group of 256), `csTonemap`, `csFxaa`: the `PostProcess` passes |
+| `passes/post_dof` | `csFocus` (one thread), `csPrefilter`, `csTiles`, `csDilate`, `csGather`, `csComposite`: depth of field |
+| `passes/post_motion_blur` | `csTiles`, `csNeighbor`, `csBlur`: motion blur |
+| `passes/post_bloom` | `csDownsample`, `csUpsample`: bloom |
 
 ## Conventions
 
@@ -61,8 +65,12 @@ Library modules are imported by dotted path: `import iroha.common;`.
 - **Resources are bindless.** Import `iroha.bindless`, take indices from push constants,
   and never declare your own descriptor bindings: every pipeline shares one layout.
 - **Push constants** are a single `[[vk::push_constant]] ConstantBuffer<T> gPush;` of at
-  most 128 bytes, visible to every stage. Lay `T` out to match the C++ struct (scalar
-  layout: 4-byte `uint`/`float`, 8-byte `uint64_t` buffer addresses).
+  most 128 bytes, visible to every stage. Lay `T` out to match the C++ struct. Push
+  constants follow **std430** rules, not scalar ones: `uint`/`float` are 4-byte aligned,
+  pointers and two-component vectors (`uint2`, `float2`) 8-byte aligned, and three- and
+  four-component vectors 16-byte aligned. glm vectors are only 4-byte aligned in C++, so
+  add explicit `pad` members where needed and `static_assert` the offsets (see
+  `engine/src/render/post_process.cpp`). Memory read through pointers is scalar.
 - **`operator` is a reserved word** in Slang; don't use it as a field name.
 - Warnings 39001 (bindless arrays overlap a binding on purpose) and 41012 (profile
   upgraded for an extension) are disabled.

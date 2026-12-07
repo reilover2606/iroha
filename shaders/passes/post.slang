@@ -4,21 +4,17 @@
 //   csTaa        temporal anti-aliasing resolve (8x8)
 //   csHistogram  log2-luminance histogram of the HDR image (16x16)
 //   csExposure   percentile-filtered average, auto-exposure adaptation (1 group of 256)
-//   csTonemap    exposure, tonemapping curve, sRGB encoding, dithering (8x8)
+//   csTonemap    bloom blend, exposure, tonemapping curve, sRGB encoding, dithering (8x8)
 //   csFxaa       FXAA 3.11-style edge anti-aliasing on the sRGB image (8x8)
 
 import iroha.common;
 import iroha.bindless;
 import iroha.tonemap;
+import iroha.postfx;
 
 static const uint HISTOGRAM_BINS = 256;
 
-struct ExposureState {
-    float exposure;         // factor applied to absolute luminance
-    float ev100;            // exposure value in use (after compensation)
-    float averageLuminance; // cd/m^2
-    uint initialized;
-};
+typealias ExposureState = PostState;
 
 // -- TAA ------------------------------------------------------------------------------
 
@@ -253,6 +249,7 @@ void csExposure(uint index: SV_GroupIndex) {
 
 static const uint TONEMAP_FLAG_DITHER = 1u;
 static const uint TONEMAP_FLAG_PASSTHROUGH = 2u; // debug views: no exposure, no curve
+static const uint TONEMAP_FLAG_BLOOM = 4u;
 
 struct TonemapPush {
     ExposureState* state;
@@ -263,6 +260,10 @@ struct TonemapPush {
     uint flags;
     uint frame;
     uint2 size;
+    uint bloom;          // sampled: half-res bloom (sum of bloomLevels blurred levels)
+    uint linearClamp;
+    float bloomWeight;   // intensity / bloomLevels
+    float bloomIntensity;
 };
 
 [[vk::push_constant]] ConstantBuffer<TonemapPush> gTonemap;
@@ -276,6 +277,12 @@ void csTonemap(uint3 id: SV_DispatchThreadID) {
     if ((pc.flags & TONEMAP_FLAG_PASSTHROUGH) != 0u) {
         c = saturate(c);
     } else {
+        if ((pc.flags & TONEMAP_FLAG_BLOOM) != 0u) {
+            // Energy-conserving blend: a little of every pixel's light is spread around.
+            float2 uv = (float2(id.xy) + 0.5) / float2(pc.size);
+            float3 bloom = sampleTexture2DLevel(pc.bloom, pc.linearClamp, uv, 0.0).rgb;
+            c = c * (1.0 - pc.bloomIntensity) + bloom * pc.bloomWeight;
+        }
         c = tonemap(c * (pc.state.exposure * pc.invPreExposure), pc.tonemapper);
     }
     float3 srgb = linearToSrgb(c);

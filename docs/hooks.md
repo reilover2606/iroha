@@ -27,7 +27,7 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [20. Assets: images and glTF models](#20-assets-images-and-gltf-models)
 - [21. GPU scene: meshes, textures, materials, instances](#21-gpu-scene-meshes-textures-materials-instances)
 - [22. Scene (ECS): entities, transforms, lights, cameras](#22-scene-ecs-entities-transforms-lights-cameras)
-- [23. Post-processing: exposure, tonemapping, anti-aliasing](#23-post-processing-exposure-tonemapping-anti-aliasing)
+- [23. Post-processing: lens effects, exposure, tonemapping, anti-aliasing](#23-post-processing-lens-effects-exposure-tonemapping-anti-aliasing)
 - [24. Build hooks (CMake)](#24-build-hooks-cmake)
 - [25. Planned hooks](#25-planned-hooks)
 
@@ -890,6 +890,7 @@ Per-frame input to `addPasses`:
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
+| `lens` | `CameraLens{focalLength (m, 0.05), aperture (f-number, 16; 0 = pinhole), focusDistance (m, 10), sensorHeight (m, 0.024), shutterSpeed (s, 1/125)}`: depth of field and motion blur in `PostProcess`. `Scene::view` fills it from `Camera::lens()`; `GpuScene` ignores it. |
 | `preExposure` | Factor applied to all radiance written to `color` (1 = absolute cd/m²). `PostProcess::prepare` sets it. |
 | `jitter` | Sub-pixel projection offset in pixels, for TAA (`PostProcess::prepare` sets it). Applied to rasterization only: velocity and light clusters ignore it. |
 | `resetHistory` | This frame is a cut (camera switch, teleport): the previous camera and instance transforms are taken to equal the current ones, so velocity is zero. `PostProcess` also drops its TAA history and snaps auto exposure. |
@@ -1013,7 +1014,7 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows` | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
-| `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); `sensorHeight` (0.024 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. Aperture and shutter speed will also drive depth of field and motion blur (M5). |
+| `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); lens: `sensorHeight` (0.024 m), `focusDistance` (10 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. `lens()` gives the `CameraLens` for depth of field (aperture, focal length, focus distance) and motion blur (shutter speed); an orthographic camera's lens has no depth of field. |
 
 Change engine components through the Scene (setters, or `scene.patch<T>(entity, fn)`), so
 the change is tracked. Writing through `registry().get<T>()` skips the tracking. Your own
@@ -1044,10 +1045,11 @@ components can live in the same registry (`scene.registry()`).
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
 
-## 23. Post-processing: exposure, tonemapping, anti-aliasing
+## 23. Post-processing: lens effects, exposure, tonemapping, anti-aliasing
 
 `iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
-temporal anti-aliasing, manual (camera) or histogram-based auto exposure, a tonemapping
+depth of field and motion blur from the camera's lens and shutter, temporal
+anti-aliasing, bloom, manual (camera) or histogram-based auto exposure, a tonemapping
 curve, FXAA and dithering. It writes sRGB-encoded values into an `RGBA8_UNORM` image.
 
 ```cpp
@@ -1084,8 +1086,8 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `create(renderer, PostProcessConfig)` | Builds the pipelines and the exposure buffers. |
 | `prepare(frame, SceneView&, renderSize)` | Call once per frame before `GpuScene::addPasses`. Sets `view.jitter` (TAA only, Lit view only) and `view.preExposure`. |
 | `addPasses(frame, view, hdr, depth, velocity, output)` | The passes below. `hdr`, `depth` and `velocity` as rendered by `GpuScene::addPasses` with the prepared view; `output` is `RGBA8_UNORM` (storage usage is added by the graph), the size of `hdr`. |
-| `resetHistory()` | Drop the TAA history and snap auto exposure to its target on the next frame. `SceneView::resetHistory` does the same for one frame. |
-| `stats()` | `PostStats`: `ev100`, `exposure`, `averageLuminance` (cd/m²), the 256-bin `histogram`, `valid`. Read back from the GPU two frames late. |
+| `resetHistory()` | Drop the TAA history and snap auto exposure and auto focus to their targets on the next frame. `SceneView::resetHistory` does the same for one frame. |
+| `stats()` | `PostStats`: `ev100`, `exposure`, `averageLuminance` (cd/m²), `focusDistance` (m, the focus in use), the 256-bin `histogram`, `valid`. Read back from the GPU two frames late. |
 | `settings` | `PostSettings`, below; read every frame. |
 
 `PostSettings`:
@@ -1103,6 +1105,19 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `exposure.minEv100`, `maxEv100` | -6, 18 | Range auto exposure adapts within. |
 | `exposure.lowPercentile`, `highPercentile` | 0.5, 0.95 | Auto exposure averages the log luminance of the pixels between these fractions of the histogram, ignoring the darkest and the brightest. |
 | `exposure.speedBrighter`, `speedDarker` | 3, 1 | Adaptation rates (1/s) toward a brighter or a darker scene. |
+| `depthOfField.enabled` | true | Thin-lens depth of field from `SceneView::lens`. A pinhole lens (`aperture` 0) or an orthographic view has none. |
+| `depthOfField.focus` | `Manual` | `Manual`: `lens.focusDistance`. `Auto`: the nearest depth around `focusPoint`, measured on the GPU each frame. |
+| `depthOfField.focusPoint` | (0.5, 0.5) | Auto focus: where to measure, in UV. |
+| `depthOfField.focusSpeed` | 6 | Auto focus adaptation rate (1/s), in log distance. |
+| `depthOfField.maxCocRadius` | 16 | Largest blur radius in output pixels; stronger blur is clamped. |
+| `motionBlur.enabled` | true | Smear moving pixels by their motion while the shutter is open. |
+| `motionBlur.shutterScale` | 1 | Multiplies `lens.shutterSpeed` for the blur only (0 = no blur, 2 = twice as long), without touching exposure. |
+| `motionBlur.maxRadius` | 32 | Largest half-length of a blur in pixels. |
+| `motionBlur.samples` | 12 | Taps per pixel (rounded up to even). |
+| `bloom.enabled` | true | Lens glow: the image is blended toward a wide blur of itself. |
+| `bloom.intensity` | 0.04 | Fraction of the light that is spread out. Energy-conserving: `color × (1 - intensity) + blur × intensity`, so there is no threshold and nothing gets brighter overall. |
+| `bloom.filterRadius` | 1 | Radius of the upsampling tent filter, in texels of the smaller level. |
+| `bloom.levels` | 6 | Half-size levels in the chain; each doubles the reach. Fewer are used on small targets. |
 
 `PostProcessConfig`: `hdrFormat` (`R16G16B16A16_SFLOAT`; also the TAA history format),
 `histogramMinLog2` and `histogramMaxLog2` (-12 and 18: the log2 luminance range of the
@@ -1113,10 +1128,19 @@ Passes:
 | Pass | Work |
 |---|---|
 | `post: clear exposure` | Transfer, first frame only: zero the exposure state and histogram. |
+| `post: dof focus` | Compute, one thread: the focus distance in use (manual, or auto focus with adaptation), kept in the GPU state buffer. |
+| `post: dof prefilter` | Compute, half resolution: Karis-weighted color and the signed circle of confusion (negative in front of the focus plane). |
+| `post: dof tiles`, `post: dof dilate` | Compute: the largest near and far CoC per 16 × 16-pixel tile, then the 3 × 3 tile maximum, so near blur spills over sharp neighbors. |
+| `post: dof gather` | Compute, half resolution: 80 taps on four rings (rotated per pixel and frame; TAA removes the noise), into a far layer and a near layer with coverage. |
+| `post: dof composite` | Compute: sharp image, far layer by CoC, near layer by coverage. |
 | `post: taa` | Compute, TAA only. Reprojects last frame's output with the velocity of the closest depth in the 3 × 3 neighborhood, samples it with a 5-tap Catmull-Rom filter, clips it to the neighborhood's variance box in YCoCg (on reversibly tonemapped colors), and blends. The history lives in two persistent images that swap each frame, recreated on resize. |
+| `post: motion blur tiles`, `post: motion blur neighbors` | Compute: the longest blur vector per 16 × 16 tile, then the 3 × 3 maximum. |
+| `post: motion blur` | Compute: McGuire-style reconstruction along the neighborhood's dominant direction, weighing samples by depth order and blur length, so moving objects smear over the background and not the other way round. |
+| `post: bloom downsample` × levels | Compute: 13-tap filter (Call of Duty: Advanced Warfare), with a Karis average on the first level against fireflies. |
+| `post: bloom upsample` × (levels - 1) | Compute: 3 × 3 tent of the smaller level plus the level's own downsample. |
 | `post: histogram` | Compute: 256-bin histogram of log2 luminance (shared-memory atomics, then global). |
 | `post: exposure` | Compute, one group: percentile-filtered average, target EV100, exponential adaptation (auto) or the camera EV100 (manual). Writes the exposure into a GPU buffer. |
-| `post: tonemap` | Compute: `hdr × exposure / preExposure`, the curve, sRGB encoding, dithering. |
+| `post: tonemap` | Compute: bloom blend, `× exposure / preExposure`, the curve, sRGB encoding, dithering. |
 | `post: fxaa` | Compute, FXAA only. |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
 
@@ -1126,8 +1150,24 @@ before rendering, from the camera (manual) or from the last value read back (aut
 frames old); the tonemap pass corrects the small difference, and TAA rescales its history
 by the ratio of this frame's pre-exposure to the last.
 
-With a debug view other than `Lit`, the image is shown as is: no TAA, no exposure, no
-curve, and auto exposure keeps its last state. Main thread only.
+Lens effects in physical terms:
+
+- **Depth of field.** The circle of confusion of a point at distance z is
+  `A · f · |z - S| / (z · (S - f))` on the sensor, with the aperture diameter `A = f / N`
+  (focal length over f-number), the focal length `f` and the focus distance `S`, and it
+  is scaled to pixels by `image height / sensor height`. Long lenses, wide apertures and
+  close focus blur the most. Changing the f-stop also changes the exposure, as on a real
+  camera: to keep the brightness, change the shutter speed by the same number of stops.
+- **Motion blur.** A pixel's blur is its motion during the shutter time:
+  `velocity × shutterSpeed / frame time` (capped at 4 frames of motion), centered on the
+  pixel. At 60 fps a 1/120 s shutter blurs half a frame of motion, like a film camera's
+  180° shutter.
+- **Limitations.** Blended surfaces do not write depth, so depth of field and motion
+  blur see the surface behind glass. The near-field blur of depth of field is an
+  approximation at half resolution.
+
+With a debug view other than `Lit`, the image is shown as is: no lens effects, TAA,
+bloom, exposure or curve, and auto exposure keeps its last state. Main thread only.
 
 ## 24. Build hooks (CMake)
 
@@ -1157,8 +1197,5 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M5:** `PostSettings` gains bloom, depth of field (driven by `Camera::aperture` and
-  focus distance) and motion blur (driven by `Camera::shutterSpeed` and the velocity
-  target).
 - **M6–M7:** settings structs for froxel fog, OIT and refraction, plus custom render-pass
   registration in the render graph.

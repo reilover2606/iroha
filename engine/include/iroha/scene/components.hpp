@@ -107,6 +107,7 @@ struct Camera {
     f32 shutterSpeed = 1.f / 125.f;   ///< exposure time, seconds
     f32 iso = 100.f;                  ///< sensor sensitivity
     f32 sensorHeight = 0.024f;        ///< meters (24 mm: full frame); links fovY and focal length
+    f32 focusDistance = 10.f;         ///< meters: the plane in focus (depth of field)
 
     /// @brief Reverse-Z projection for a target with this aspect ratio.
     [[nodiscard]] glm::mat4 projectionMatrix(f32 targetAspect) const;
@@ -116,6 +117,9 @@ struct Camera {
     [[nodiscard]] f32 focalLength() const;
     /// @brief Set fovY from a focal length in meters (e.g. 0.05 for a 50 mm lens).
     void setFocalLength(f32 meters);
+    /// @brief Lens parameters for SceneView::lens (focal length from fovY, f-stop, focus,
+    /// sensor, shutter). Orthographic cameras get a lens with no depth of field.
+    [[nodiscard]] CameraLens lens() const;
 };
 
 } // namespace iroha

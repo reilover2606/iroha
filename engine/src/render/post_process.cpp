@@ -11,6 +11,9 @@
 #include <chrono>
 #include <cstring>
 #include <optional>
+#include <vector>
+
+#include <glm/common.hpp>
 
 namespace iroha {
 
@@ -47,8 +50,88 @@ struct TonemapPush {
     f32 invPreExposure;
     u32 tonemapper, flags, frame;
     glm::uvec2 size;
+    u32 bloom, linearClamp;
+    f32 bloomWeight, bloomIntensity;
 };
-static_assert(sizeof(TonemapPush) == 40);
+static_assert(sizeof(TonemapPush) == 56);
+
+// passes/post_dof.slang
+struct FocusPush {
+    VkDeviceAddress state;
+    u32 depth, autoFocus;
+    glm::uvec2 size;
+    glm::vec2 focusPoint;
+    f32 p22, p32, manualFocus, deltaTime, speed;
+    u32 reset;
+};
+static_assert(sizeof(FocusPush) == 56);
+
+struct CocPush {
+    VkDeviceAddress state;
+    u32 color, depth, target;
+    f32 p22, p32, focalLength, aperture, pixelsPerMeter, maxCoc;
+    u32 pad; // push constants follow std430: vectors of two are 8-byte aligned
+    glm::uvec2 fullSize, halfSize;
+};
+static_assert(offsetof(CocPush, fullSize) == 48 && sizeof(CocPush) == 64);
+
+struct DofTilePush {
+    u32 source, target;
+    glm::uvec2 sourceSize, tileCount;
+};
+static_assert(sizeof(DofTilePush) == 24);
+
+struct GatherPush {
+    u32 source, tiles, far, near;
+    glm::uvec2 size;
+    u32 frame, pad;
+};
+static_assert(sizeof(GatherPush) == 32);
+
+struct CompositePush {
+    VkDeviceAddress state;
+    u32 color, depth, far, near, target, linearClamp;
+    f32 p22, p32, focalLength, aperture, pixelsPerMeter, maxCoc;
+    glm::uvec2 size;
+};
+static_assert(sizeof(CompositePush) == 64);
+
+// passes/post_motion_blur.slang
+struct MotionTilePush {
+    u32 velocity, source, target, pad;
+    glm::vec2 scale;
+    f32 maxRadius, pad2;
+    glm::uvec2 size, tileCount;
+};
+static_assert(sizeof(MotionTilePush) == 48);
+
+struct BlurPush {
+    u32 color, velocity, depth, neighbor, target, samples;
+    glm::vec2 scale;
+    f32 maxRadius, p22, p32;
+    u32 frame;
+    glm::uvec2 size;
+};
+static_assert(sizeof(BlurPush) == 56);
+
+// passes/post_bloom.slang
+struct DownPush {
+    u32 source, target, linearClamp, karis;
+    glm::vec2 sourceTexel;
+    glm::uvec2 size;
+};
+static_assert(sizeof(DownPush) == 32);
+
+struct UpPush {
+    u32 lower, current, target, linearClamp;
+    glm::vec2 lowerTexel;
+    f32 radius, pad;
+    glm::uvec2 size;
+};
+static_assert(sizeof(UpPush) == 40);
+
+constexpr u32 kDofTile = 8;     // half-res pixels (post_dof.slang TILE)
+constexpr u32 kMotionTile = 16; // full-res pixels (post_motion_blur.slang TILE)
 
 struct FxaaPush {
     u32 source, target, linearClamp, pad;
@@ -58,10 +141,13 @@ static_assert(sizeof(FxaaPush) == 24);
 
 constexpr u32 kFlagDither = 1;
 constexpr u32 kFlagPassthrough = 2;
+constexpr u32 kFlagBloom = 4;
 constexpr u32 kLinearClamp = 1; // DefaultSampler::LinearClamp
 
-// GPU exposure buffer: ExposureState, the accumulating histogram, the last frame's copy.
-constexpr u64 kStateBytes = 16;
+// GPU state buffer: PostState (iroha/postfx.slang), the accumulating histogram, the last
+// frame's copy.
+constexpr u64 kStateBytes = 32;
+constexpr u64 kFocusOffset = 16;
 constexpr u64 kHistogramBytes = PostProcess::kHistogramBins * sizeof(u32);
 constexpr u64 kHistogramOffset = kStateBytes;
 constexpr u64 kLastHistogramOffset = kStateBytes + kHistogramBytes;
@@ -86,6 +172,9 @@ struct PostProcess::Impl {
     PostProcessConfig config;
 
     PipelineHandle taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso;
+    PipelineHandle focusPso, cocPso, dofTilesPso, dofDilatePso, gatherPso, compositePso;
+    PipelineHandle motionTilesPso, motionNeighborPso, motionBlurPso;
+    PipelineHandle bloomDownPso, bloomUpPso;
     Buffer exposure;                                  // GPU state + histograms
     Buffer readback[Renderer::kFramesInFlight];       // host copies of `exposure`
     bool readbackPending[Renderer::kFramesInFlight]{};
@@ -110,7 +199,9 @@ struct PostProcess::Impl {
 
     ~Impl() {
         PipelineManager& pm = renderer.pipelines();
-        for (PipelineHandle h : {taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso}) {
+        for (PipelineHandle h : {taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso, focusPso, cocPso, dofTilesPso,
+                                 dofDilatePso, gatherPso, compositePso, motionTilesPso, motionNeighborPso,
+                                 motionBlurPso, bloomDownPso, bloomUpPso}) {
             if (h.valid()) pm.destroy(h);
         }
         device.destroyBuffer(exposure);
@@ -122,13 +213,30 @@ struct PostProcess::Impl {
         PipelineManager& pm = renderer.pipelines();
         struct Entry {
             PipelineHandle* handle;
+            const char* module;
             const char* entry;
             const char* name;
         };
-        for (const Entry& e : {Entry{&taaPso, "csTaa", "post taa"}, Entry{&histogramPso, "csHistogram", "post histogram"},
-                               Entry{&exposurePso, "csExposure", "post exposure"},
-                               Entry{&tonemapPso, "csTonemap", "post tonemap"}, Entry{&fxaaPso, "csFxaa", "post fxaa"}}) {
-            auto p = pm.createCompute({.compute = {"passes/post", e.entry}, .debugName = e.name});
+        const Entry entries[] = {
+            {&taaPso, "passes/post", "csTaa", "post taa"},
+            {&histogramPso, "passes/post", "csHistogram", "post histogram"},
+            {&exposurePso, "passes/post", "csExposure", "post exposure"},
+            {&tonemapPso, "passes/post", "csTonemap", "post tonemap"},
+            {&fxaaPso, "passes/post", "csFxaa", "post fxaa"},
+            {&focusPso, "passes/post_dof", "csFocus", "post dof focus"},
+            {&cocPso, "passes/post_dof", "csPrefilter", "post dof prefilter"},
+            {&dofTilesPso, "passes/post_dof", "csTiles", "post dof tiles"},
+            {&dofDilatePso, "passes/post_dof", "csDilate", "post dof dilate"},
+            {&gatherPso, "passes/post_dof", "csGather", "post dof gather"},
+            {&compositePso, "passes/post_dof", "csComposite", "post dof composite"},
+            {&motionTilesPso, "passes/post_motion_blur", "csTiles", "post motion tiles"},
+            {&motionNeighborPso, "passes/post_motion_blur", "csNeighbor", "post motion neighbor"},
+            {&motionBlurPso, "passes/post_motion_blur", "csBlur", "post motion blur"},
+            {&bloomDownPso, "passes/post_bloom", "csDownsample", "post bloom down"},
+            {&bloomUpPso, "passes/post_bloom", "csUpsample", "post bloom up"},
+        };
+        for (const Entry& e : entries) {
+            auto p = pm.createCompute({.compute = {e.module, e.entry}, .debugName = e.name});
             if (!p) return Unexpected(p.error());
             *e.handle = *p;
         }
@@ -174,6 +282,7 @@ struct PostProcess::Impl {
         stats.exposure = st[0];
         stats.ev100 = st[1];
         stats.averageLuminance = st[2];
+        std::memcpy(&stats.focusDistance, bytes + kFocusOffset, sizeof(f32));
         std::memcpy(stats.histogram.data(), bytes + kLastHistogramOffset, kHistogramBytes);
         stats.valid = true;
     }
@@ -247,8 +356,21 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
         s.exposureCleared = true;
     }
 
-    // -- TAA.
+    const bool snap = view.resetHistory || s.snapExposure;
+    s.snapExposure = false;
+    // Perspective projections only: depth of field and motion blur need view distances.
+    const bool perspective = view.proj[3][3] == 0.f;
+    const f32 p22 = view.proj[2][2];
+    const f32 p32 = view.proj[3][2];
+
+    // -- Depth of field.
     GraphImage resolved = hdr;
+    if (lit && perspective && ps.depthOfField.enabled && view.lens.aperture > 0.f) {
+        resolved = addDepthOfField(s, frame, view, hdr, depth, exposure, size, p22, p32, snap);
+    }
+
+    // -- TAA.
+    const GraphImage taaInput = resolved;
     if (s.taaActive && lit) {
         if (auto r = s.ensureHistory(size); !r) {
             log::error("PostProcess: {}", r.error().message);
@@ -268,7 +390,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             graph.addComputePass(
                 "post: taa",
                 [&](PassBuilder& b) {
-                    b.sampled(hdr, ShaderStages::Compute);
+                    b.sampled(taaInput, ShaderStages::Compute);
                     b.sampled(velocity, ShaderStages::Compute);
                     b.sampled(depth, ShaderStages::Compute);
                     b.sampled(historyIn, ShaderStages::Compute);
@@ -276,7 +398,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
                 },
                 [=](PassContext& ctx) {
                     TaaPush p = push;
-                    p.color = ctx.sampledIndex(hdr);
+                    p.color = ctx.sampledIndex(taaInput);
                     p.velocity = ctx.sampledIndex(velocity);
                     p.depth = ctx.sampledIndex(depth);
                     p.history = ctx.sampledIndex(historyIn);
@@ -290,6 +412,20 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             s.historyValid = true;
             s.resetRequested = false;
         }
+    }
+
+    // -- Motion blur and bloom.
+    const f32 shutter = view.lens.shutterSpeed * std::max(ps.motionBlur.shutterScale, 0.f);
+    if (lit && perspective && ps.motionBlur.enabled && shutter > 0.f) {
+        // The blur covers the motion during the exposure: velocity (per frame) times
+        // shutter time over frame time.
+        const f32 fraction = std::min(shutter / std::max(s.deltaTime, 1.f / 1000.f), 4.f);
+        resolved = addMotionBlur(s, frame, resolved, depth, velocity, size, fraction, p22, p32);
+    }
+    GraphImage bloom{};
+    u32 bloomLevels = 0;
+    if (lit && ps.bloom.enabled && ps.bloom.intensity > 0.f) {
+        bloom = addBloom(s, frame, resolved, size, bloomLevels);
     }
 
     // -- Histogram and exposure (skipped for debug views: the state keeps its last value).
@@ -334,8 +470,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
         ep.speedBrighter = std::max(e.speedBrighter, 0.f);
         ep.speedDarker = std::max(e.speedDarker, 0.f);
         ep.mode = e.mode == ExposureMode::Auto ? 1u : 0u;
-        ep.reset = (view.resetHistory || s.snapExposure) ? 1u : 0u;
-        s.snapExposure = false;
+        ep.reset = snap ? 1u : 0u;
         const PipelineHandle exposurePso = s.exposurePso;
         graph.addComputePass(
             "post: exposure",
@@ -359,17 +494,25 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
     tp.flags = (ps.dither ? kFlagDither : 0u) | (lit ? 0u : kFlagPassthrough);
     tp.frame = static_cast<u32>(frame.frameIndex);
     tp.size = size;
+    tp.linearClamp = kLinearClamp;
+    if (bloom.valid()) {
+        tp.flags |= kFlagBloom;
+        tp.bloomIntensity = std::clamp(ps.bloom.intensity, 0.f, 1.f);
+        tp.bloomWeight = tp.bloomIntensity / static_cast<f32>(bloomLevels);
+    }
     const PipelineHandle tonemapPso = s.tonemapPso;
     graph.addComputePass(
         "post: tonemap",
         [&](PassBuilder& b) {
             b.sampled(resolved, ShaderStages::Compute);
+            if (bloom.valid()) b.sampled(bloom, ShaderStages::Compute);
             b.buffer(exposure, BufferAccess::StorageRead, ShaderStages::Compute);
             b.storageWrite(ldr, ShaderStages::Compute);
         },
         [=](PassContext& ctx) {
             TonemapPush p = tp;
             p.source = ctx.sampledIndex(resolved);
+            p.bloom = bloom.valid() ? ctx.sampledIndex(bloom) : 0u;
             p.target = ctx.storageIndex(ldr);
             ctx.bindPipeline(tonemapPso);
             ctx.pushConstants(p);
@@ -422,6 +565,289 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             });
         s.readbackPending[slot] = true;
     }
+}
+
+// -- Effect pass chains ---------------------------------------------------------------------
+
+namespace {
+
+constexpr VkFormat kWorkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+glm::uvec2 divideUp(glm::uvec2 v, u32 d) { return (v + (d - 1)) / d; }
+
+} // namespace
+
+GraphImage PostProcess::addDepthOfField(Impl& s, FrameContext& frame, const SceneView& view, GraphImage color,
+                                        GraphImage depth, GraphBuffer state, glm::uvec2 size, f32 p22, f32 p32,
+                                        bool snap) {
+    RenderGraph& graph = frame.graph;
+    const DepthOfFieldSettings& dof = settings.depthOfField;
+    const CameraLens& lens = view.lens;
+    const VkDeviceAddress base = s.exposure.address;
+    const glm::uvec2 half = divideUp(size, 2);
+    const glm::uvec2 tiles = divideUp(half, kDofTile);
+    const f32 focal = std::max(lens.focalLength, 1e-3f);
+    const f32 aperture = focal / std::max(lens.aperture, 0.1f); // diameter = f / N
+    const f32 pixelsPerMeter = static_cast<f32>(size.y) / std::max(lens.sensorHeight, 1e-4f);
+    const f32 maxCoc = std::max(dof.maxCocRadius, 0.5f);
+
+    FocusPush fp{};
+    fp.state = base;
+    fp.autoFocus = dof.focus == FocusMode::Auto ? 1u : 0u;
+    fp.size = size;
+    fp.focusPoint = glm::clamp(dof.focusPoint, glm::vec2(0.f), glm::vec2(1.f));
+    fp.p22 = p22;
+    fp.p32 = p32;
+    fp.manualFocus = std::max(lens.focusDistance, focal * 1.01f);
+    fp.deltaTime = s.deltaTime;
+    fp.speed = std::max(dof.focusSpeed, 0.f);
+    fp.reset = snap ? 1u : 0u;
+    graph.addComputePass(
+        "post: dof focus",
+        [&](PassBuilder& b) {
+            b.sampled(depth, ShaderStages::Compute);
+            b.buffer(state, BufferAccess::StorageReadWrite, ShaderStages::Compute);
+        },
+        [=, pso = s.focusPso](PassContext& ctx) {
+            FocusPush p = fp;
+            p.depth = ctx.sampledIndex(depth);
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatch(1);
+        });
+
+    const GraphImage prefiltered =
+        graph.createImage("post dof prefilter", {.format = kWorkFormat, .width = half.x, .height = half.y});
+    CocPush cp{};
+    cp.state = base;
+    cp.p22 = p22;
+    cp.p32 = p32;
+    cp.focalLength = focal;
+    cp.aperture = aperture;
+    cp.pixelsPerMeter = pixelsPerMeter;
+    cp.maxCoc = maxCoc;
+    cp.fullSize = size;
+    cp.halfSize = half;
+    graph.addComputePass(
+        "post: dof prefilter",
+        [&](PassBuilder& b) {
+            b.sampled(color, ShaderStages::Compute);
+            b.sampled(depth, ShaderStages::Compute);
+            b.buffer(state, BufferAccess::StorageRead, ShaderStages::Compute);
+            b.storageWrite(prefiltered, ShaderStages::Compute);
+        },
+        [=, pso = s.cocPso](PassContext& ctx) {
+            CocPush p = cp;
+            p.color = ctx.sampledIndex(color);
+            p.depth = ctx.sampledIndex(depth);
+            p.target = ctx.storageIndex(prefiltered);
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(half.x, half.y);
+        });
+
+    const GraphImage tileMax =
+        graph.createImage("post dof tiles", {.format = kWorkFormat, .width = tiles.x, .height = tiles.y});
+    const GraphImage tileDilated =
+        graph.createImage("post dof tiles dilated", {.format = kWorkFormat, .width = tiles.x, .height = tiles.y});
+    auto tilePass = [&](const char* name, PipelineHandle pso, GraphImage src, GraphImage dst, glm::uvec2 srcSize) {
+        graph.addComputePass(
+            name,
+            [&](PassBuilder& b) {
+                b.sampled(src, ShaderStages::Compute);
+                b.storageWrite(dst, ShaderStages::Compute);
+            },
+            [=](PassContext& ctx) {
+                const DofTilePush p{ctx.sampledIndex(src), ctx.storageIndex(dst), srcSize, tiles};
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(tiles.x, tiles.y);
+            });
+    };
+    tilePass("post: dof tiles", s.dofTilesPso, prefiltered, tileMax, half);
+    tilePass("post: dof dilate", s.dofDilatePso, tileMax, tileDilated, tiles);
+
+    const GraphImage far = graph.createImage("post dof far", {.format = kWorkFormat, .width = half.x, .height = half.y});
+    const GraphImage near =
+        graph.createImage("post dof near", {.format = kWorkFormat, .width = half.x, .height = half.y});
+    const u32 frameIndex = static_cast<u32>(frame.frameIndex);
+    graph.addComputePass(
+        "post: dof gather",
+        [&](PassBuilder& b) {
+            b.sampled(prefiltered, ShaderStages::Compute);
+            b.sampled(tileDilated, ShaderStages::Compute);
+            b.storageWrite(far, ShaderStages::Compute);
+            b.storageWrite(near, ShaderStages::Compute);
+        },
+        [=, pso = s.gatherPso](PassContext& ctx) {
+            const GatherPush p{ctx.sampledIndex(prefiltered), ctx.sampledIndex(tileDilated), ctx.storageIndex(far),
+                               ctx.storageIndex(near), half, frameIndex, 0};
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(half.x, half.y);
+        });
+
+    const GraphImage result =
+        graph.createImage("post dof", {.format = s.config.hdrFormat, .width = size.x, .height = size.y});
+    CompositePush op{};
+    op.state = base;
+    op.linearClamp = kLinearClamp;
+    op.p22 = p22;
+    op.p32 = p32;
+    op.focalLength = focal;
+    op.aperture = aperture;
+    op.pixelsPerMeter = pixelsPerMeter;
+    op.maxCoc = maxCoc;
+    op.size = size;
+    graph.addComputePass(
+        "post: dof composite",
+        [&](PassBuilder& b) {
+            b.sampled(color, ShaderStages::Compute);
+            b.sampled(depth, ShaderStages::Compute);
+            b.sampled(far, ShaderStages::Compute);
+            b.sampled(near, ShaderStages::Compute);
+            b.buffer(state, BufferAccess::StorageRead, ShaderStages::Compute);
+            b.storageWrite(result, ShaderStages::Compute);
+        },
+        [=, pso = s.compositePso](PassContext& ctx) {
+            CompositePush p = op;
+            p.color = ctx.sampledIndex(color);
+            p.depth = ctx.sampledIndex(depth);
+            p.far = ctx.sampledIndex(far);
+            p.near = ctx.sampledIndex(near);
+            p.target = ctx.storageIndex(result);
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(size.x, size.y);
+        });
+    return result;
+}
+
+GraphImage PostProcess::addMotionBlur(Impl& s, FrameContext& frame, GraphImage color, GraphImage depth,
+                                      GraphImage velocity, glm::uvec2 size, f32 shutterFraction, f32 p22, f32 p32) {
+    RenderGraph& graph = frame.graph;
+    const MotionBlurSettings& mb = settings.motionBlur;
+    const glm::uvec2 tiles = divideUp(size, kMotionTile);
+    // Velocity is in UV units; half of the blur goes each way from the pixel.
+    const glm::vec2 scale = glm::vec2(size) * shutterFraction * 0.5f;
+    const f32 maxRadius = std::max(mb.maxRadius, 1.f);
+
+    const GraphImage tileMax =
+        graph.createImage("post motion tiles", {.format = kWorkFormat, .width = tiles.x, .height = tiles.y});
+    const GraphImage neighborMax =
+        graph.createImage("post motion neighbors", {.format = kWorkFormat, .width = tiles.x, .height = tiles.y});
+    graph.addComputePass(
+        "post: motion blur tiles",
+        [&](PassBuilder& b) {
+            b.sampled(velocity, ShaderStages::Compute);
+            b.storageWrite(tileMax, ShaderStages::Compute);
+        },
+        [=, pso = s.motionTilesPso](PassContext& ctx) {
+            const MotionTilePush p{ctx.sampledIndex(velocity), 0, ctx.storageIndex(tileMax), 0, scale, maxRadius, 0.f,
+                                   size, tiles};
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(tiles.x, tiles.y);
+        });
+    graph.addComputePass(
+        "post: motion blur neighbors",
+        [&](PassBuilder& b) {
+            b.sampled(tileMax, ShaderStages::Compute);
+            b.storageWrite(neighborMax, ShaderStages::Compute);
+        },
+        [=, pso = s.motionNeighborPso](PassContext& ctx) {
+            const MotionTilePush p{0, ctx.sampledIndex(tileMax), ctx.storageIndex(neighborMax), 0, scale, maxRadius,
+                                   0.f, size, tiles};
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(tiles.x, tiles.y);
+        });
+
+    const GraphImage result =
+        graph.createImage("post motion blur", {.format = s.config.hdrFormat, .width = size.x, .height = size.y});
+    const u32 samples = std::clamp(mb.samples + (mb.samples & 1u), 2u, 64u);
+    const u32 frameIndex = static_cast<u32>(frame.frameIndex);
+    graph.addComputePass(
+        "post: motion blur",
+        [&](PassBuilder& b) {
+            b.sampled(color, ShaderStages::Compute);
+            b.sampled(velocity, ShaderStages::Compute);
+            b.sampled(depth, ShaderStages::Compute);
+            b.sampled(neighborMax, ShaderStages::Compute);
+            b.storageWrite(result, ShaderStages::Compute);
+        },
+        [=, pso = s.motionBlurPso](PassContext& ctx) {
+            const BlurPush p{ctx.sampledIndex(color),       ctx.sampledIndex(velocity), ctx.sampledIndex(depth),
+                             ctx.sampledIndex(neighborMax), ctx.storageIndex(result),   samples,
+                             scale,                         maxRadius,                  p22,
+                             p32,                           frameIndex,                 size};
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(size.x, size.y);
+        });
+    return result;
+}
+
+GraphImage PostProcess::addBloom(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size, u32& levelsOut) {
+    RenderGraph& graph = frame.graph;
+    const BloomSettings& bs = settings.bloom;
+    // Stop before a level would be smaller than 2 pixels.
+    u32 levels = std::clamp(bs.levels, 1u, 12u);
+    while (levels > 1 && std::min(size.x, size.y) >> levels < 2) --levels;
+    levelsOut = levels;
+
+    std::vector<GraphImage> down(levels + 1);
+    std::vector<glm::uvec2> sizes(levels + 1);
+    down[0] = color;
+    sizes[0] = size;
+    for (u32 i = 1; i <= levels; ++i) {
+        sizes[i] = glm::max(divideUp(sizes[i - 1], 2), glm::uvec2(1));
+        down[i] = graph.createImage("post bloom down", {.format = kWorkFormat, .width = sizes[i].x, .height = sizes[i].y});
+        const GraphImage src = down[i - 1];
+        const GraphImage dst = down[i];
+        const glm::vec2 texel = 1.f / glm::vec2(sizes[i - 1]);
+        const glm::uvec2 dstSize = sizes[i];
+        const u32 karis = i == 1 ? 1u : 0u;
+        graph.addComputePass(
+            "post: bloom downsample",
+            [&](PassBuilder& b) {
+                b.sampled(src, ShaderStages::Compute);
+                b.storageWrite(dst, ShaderStages::Compute);
+            },
+            [=, pso = s.bloomDownPso](PassContext& ctx) {
+                const DownPush p{ctx.sampledIndex(src), ctx.storageIndex(dst), kLinearClamp, karis, texel, dstSize};
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(dstSize.x, dstSize.y);
+            });
+    }
+    // Up: each level = tent(next smaller level) + its own down level.
+    GraphImage lower = down[levels];
+    const f32 radius = std::max(bs.filterRadius, 0.f);
+    for (u32 i = levels - 1; i >= 1; --i) {
+        const GraphImage up =
+            graph.createImage("post bloom up", {.format = kWorkFormat, .width = sizes[i].x, .height = sizes[i].y});
+        const GraphImage current = down[i];
+        const GraphImage low = lower;
+        const glm::vec2 texel = 1.f / glm::vec2(sizes[i + 1]);
+        const glm::uvec2 dstSize = sizes[i];
+        graph.addComputePass(
+            "post: bloom upsample",
+            [&](PassBuilder& b) {
+                b.sampled(low, ShaderStages::Compute);
+                b.sampled(current, ShaderStages::Compute);
+                b.storageWrite(up, ShaderStages::Compute);
+            },
+            [=, pso = s.bloomUpPso](PassContext& ctx) {
+                const UpPush p{ctx.sampledIndex(low), ctx.sampledIndex(current), ctx.storageIndex(up), kLinearClamp,
+                               texel, radius, 0.f, dstSize};
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(dstSize.x, dstSize.y);
+            });
+        lower = up;
+    }
+    return lower; // half resolution: the sum of `levels` blurred levels
 }
 
 void PostProcess::resetHistory() {
