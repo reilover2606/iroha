@@ -126,11 +126,11 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--lights N` | Add N random point lights over the scene (clustered lighting stress test). |
 | `--sky PATH` | Use an equirectangular image (`.hdr` or LDR) as the sky. |
 | `--sun AZ,EL` | Sun azimuth and elevation in degrees (default `50,50`). |
-| `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters. |
+| `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters, 13 fog transmittance. |
 | `--no-cull` | Start with GPU frustum culling off. |
 | `--no-shadows` | Start with shadows off. |
 | `--paused` | Start with simulation time paused, so animated objects hold still (deterministic captures). |
-| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights and cameras, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, and a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off). Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
+| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights, fog volumes and cameras, an orthographic camera, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off), the fog transmittance view, and fog volume edits with the fog's shadows, local lights and the fog itself toggled. Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
 | `--preset NAME` | Lighting and camera preset: `day` (default: 110 000 lux sun, f/16 1/125 s ISO 100), `sunset`, `night` (moonlight, f/1.4 1/8 s ISO 3200). |
 | `--tonemapper T` | `none`, `reinhard`, `aces`, `agx` (default), `neutral`. |
 | `--aa MODE` | `none`, `fxaa`, `taa` (default). |
@@ -141,6 +141,9 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--shutter S` | Shutter speed in seconds (changes the exposure and the motion blur). |
 | `--auto-focus` | Focus on whatever is at the center of the image. |
 | `--no-dof`, `--no-motion-blur`, `--no-bloom` | Start with that effect off. |
+| `--no-fog` | Start with volumetric fog off (it is on by default in the sandbox). |
+| `--fog-density D` | Height fog extinction in 1/m, instead of the preset's (day 0.004, sunset 0.01, night 0.015). Visibility is about 3 / D meters. |
+| `--fog-volume` | Add a box of fog over the loaded models, glowing faintly blue. |
 | `--false-color` | Start with the exposure false-color view (stops from middle grey; an app-side shader). |
 
 Sandbox controls: hold the **right mouse button** and use **W A S D** (and **Q E** for
@@ -157,10 +160,10 @@ settings, tonemapper, exposure mode and auto-exposure parameters, with a live lu
 histogram; lens effects: depth of field with manual or auto focus, motion blur and
 bloom), cameras (switch, add, delete, projection, FOV or focal length, aperture with an
 option to keep the exposure, shutter speed, ISO and focus distance), lighting
-(add point, spot and directional lights, random light sets, the sun, sky, ambient and
-shadow settings), models and materials, and an **Outliner** window: the entity tree
+(add point, spot and directional lights, random light sets, the sun, sky, ambient,
+shadow and volumetric fog settings, and a button that adds a fog volume), models and materials, and an **Outliner** window: the entity tree
 (drag an entity onto another to re-parent it) with an inspector for the transform, mesh,
-light and camera of the selected entity.
+light, fog volume and camera of the selected entity.
 
 Edit any `.slang` file under `shaders/` or `apps/sandbox/shaders/` while the sandbox
 runs and the affected pipelines are rebuilt within a quarter of a second.
@@ -206,6 +209,8 @@ On Windows it ships with the Vulkan SDK.
 (MSVC), and runs the headless smoke test on Linux with lavapipe and the validation layers
 (`--strict`): a 120-frame run with a frame capture, the `--self-test` runtime run, a
 `--grid 10` culling run, a `--lights 1000 --preset night` clustered lighting run, FXAA and
-auto-exposure runs, and a lens run (85 mm f/1.4, auto focus, 1/20 s shutter). The captured frame is uploaded as a build
+auto-exposure runs, a lens run (85 mm f/1.4, auto focus, 1/20 s shutter), and a
+night fog run with a fog volume and 200 lights. Volumetric fog is on in every run but
+the `--no-fog` one. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.

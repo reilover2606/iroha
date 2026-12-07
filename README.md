@@ -2,12 +2,14 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M5 (bloom, depth of field, motion blur). On top of the Vulkan
-core from M1, the GPU-driven glTF renderer from M2, the scene, Forward+ lights and
-shadows from M3 and the physical exposure, tonemapping and TAA of M4, cameras now behave
-like lenses: the f-stop, focal length and focus distance give thin-lens depth of field
-(manual or auto focus), the shutter speed gives motion blur from the velocity buffer,
-and a compute mip-pyramid bloom adds lens glow. Froxel volumetric fog arrives in M6.
+**Status:** milestone M6 (froxel volumetric fog). On top of the Vulkan core from M1,
+the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
+physical exposure, tonemapping and TAA of M4 and the lens effects of M5 (depth of field,
+motion blur, bloom), the air now has volume: an exponential height fog plus local fog
+boxes and ellipsoids fill a 160 × 90 × 128 froxel grid, lit by the sun through its
+shadow cascades (light shafts), by the clustered point and spot lights and by the
+ambient, filtered over time with reprojection, and continued analytically to the
+horizon. Order-independent transparency and refraction arrive in M7.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Planned feature set

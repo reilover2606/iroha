@@ -44,6 +44,14 @@ inline constexpr u32 kSkyTexture = 2;
 
 inline constexpr u32 kCountStride = 8; ///< counters per view (6 buckets, padded)
 
+// Fog::flags
+inline constexpr u32 kFogEnabled = 1u << 0;
+inline constexpr u32 kFogShadows = 1u << 1;
+inline constexpr u32 kFogLocalLights = 1u << 2;
+
+inline constexpr u32 kFogVolumeBox = 0;
+inline constexpr u32 kFogVolumeEllipsoid = 1;
+
 struct Material {
     glm::vec4 baseColorFactor;
     glm::vec3 emissive;
@@ -121,6 +129,46 @@ struct Shadow {
 };
 static_assert(sizeof(Shadow) == 80);
 
+struct FogVolume {
+    glm::vec4 worldToLocal[3]; ///< rows: world to the unit shape ([-1, 1]^3 or the unit sphere)
+    glm::vec3 scattering;      ///< albedo * density (1/m)
+    f32 extinction;            ///< density (1/m)
+    glm::vec3 emission;        ///< pre-exposed radiance added per meter
+    u32 shape;
+    f32 edgeFade;
+    f32 pad[3];
+};
+static_assert(sizeof(FogVolume) == 96);
+
+struct Fog {
+    glm::mat4 invView;
+    glm::mat4 prevView;       ///< last frame's view (reprojection)
+    glm::vec3 albedo;
+    f32 density;
+    f32 baseHeight;
+    f32 heightFalloff;
+    f32 anisotropy;
+    f32 ambientScale;
+    glm::vec3 jitter;         ///< this frame's sample offset inside each froxel, 0..1
+    f32 range;
+    f32 prevRange;
+    f32 historyWeight;        ///< 0 = no usable history
+    f32 historyScale;         ///< this frame's pre-exposure / last frame's
+    f32 maxDistance;
+    glm::uvec3 grid;
+    u32 flags;
+    u32 scatterOut;           ///< storage index: this frame's lit froxels
+    u32 historyIn;            ///< sampled index: last frame's lit froxels
+    u32 scatterIn;            ///< sampled index: this frame's lit froxels (integration)
+    u32 integratedOut;        ///< storage index: integrated fog
+    u32 integrated;           ///< sampled index: integrated fog
+    u32 volumeCount;
+    u32 pad0, pad1;
+    u64 volumes;              ///< FogVolume array
+    u64 pad2;
+};
+static_assert(sizeof(Fog) == 256);
+
 struct SceneGlobals {
     glm::mat4 viewProj;
     glm::mat4 view;
@@ -150,6 +198,7 @@ struct SceneGlobals {
     u64 shadows;
     u64 clusterLights;
     u64 clusterCounts;
+    u64 fog;                ///< Fog
     u32 drawCount;
     u32 viewCount;
     u32 lightCount;
@@ -164,7 +213,7 @@ struct SceneGlobals {
     u32 sunLight;       ///< light drawn as the sun disk, kNoIndex = none
     u32 bucketOffset[8];///< start of each bucket inside a view's command region; [6] = total
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 10 + 4 * 12 + 4 * 8);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 11 + 4 * 12 + 4 * 8);
 
 struct ScenePush {
     u64 globals;

@@ -20,6 +20,7 @@ namespace {
 struct TransformDirty {};
 struct MeshDirty {};
 struct LightDirty {};
+struct FogDirty {};
 
 const std::string kEmptyName;
 
@@ -115,6 +116,9 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_construct<Light>().connect<&Scene::onLightChanged>(*this);
     registry_.on_update<Light>().connect<&Scene::onLightChanged>(*this);
     registry_.on_destroy<Light>().connect<&Scene::onLightDestroyed>(*this);
+    registry_.on_construct<FogVolume>().connect<&Scene::onFogChanged>(*this);
+    registry_.on_update<FogVolume>().connect<&Scene::onFogChanged>(*this);
+    registry_.on_destroy<FogVolume>().connect<&Scene::onFogDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -127,6 +131,10 @@ Scene::~Scene() {
     for (auto [e, l] : registry_.view<Light>().each()) {
         if (l.handle.valid()) gpu_.removeLight(l.handle);
     }
+    for (auto [e, f] : registry_.view<FogVolume>().each()) {
+        if (f.handle.valid()) gpu_.removeFogVolume(f.handle);
+    }
+    registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
     registry_.on_destroy<MeshRenderer>().disconnect<&Scene::onMeshDestroyed>(*this);
     registry_.on_destroy<Light>().disconnect<&Scene::onLightDestroyed>(*this);
     registry_.on_destroy<Camera>().disconnect<&Scene::onCameraDestroyed>(*this);
@@ -137,6 +145,12 @@ Scene::~Scene() {
 void Scene::onTransformChanged(entt::registry& r, Entity e) { r.emplace_or_replace<TransformDirty>(e); }
 void Scene::onMeshChanged(entt::registry& r, Entity e) { r.emplace_or_replace<MeshDirty>(e); }
 void Scene::onLightChanged(entt::registry& r, Entity e) { r.emplace_or_replace<LightDirty>(e); }
+void Scene::onFogChanged(entt::registry& r, Entity e) { r.emplace_or_replace<FogDirty>(e); }
+
+void Scene::onFogDestroyed(entt::registry& r, Entity e) {
+    const FogVolume& f = r.get<FogVolume>(e);
+    if (f.handle.valid()) gpu_.removeFogVolume(f.handle);
+}
 
 void Scene::onMeshDestroyed(entt::registry& r, Entity e) {
     const MeshRenderer& mr = r.get<MeshRenderer>(e);
@@ -344,6 +358,32 @@ Entity Scene::createLight(std::string_view name, const Light& light, const Trans
     return e;
 }
 
+void Scene::setFogVolume(Entity entity, const FogVolume& volume) {
+    if (!valid(entity)) return;
+    if (registry_.all_of<FogVolume>(entity)) {
+        registry_.patch<FogVolume>(entity, [&](FogVolume& f) {
+            const FogVolumeHandle handle = f.handle;
+            f = volume;
+            f.handle = handle;
+        });
+    } else {
+        FogVolume f = volume;
+        f.handle = {};
+        registry_.emplace<FogVolume>(entity, f);
+    }
+}
+
+void Scene::removeFogVolume(Entity entity) {
+    if (valid(entity)) registry_.remove<FogVolume>(entity);
+}
+
+Entity Scene::createFogVolume(std::string_view name, const FogVolume& volume, const Transform& transform,
+                              Entity parent) {
+    const Entity e = createEntity(name, parent, transform);
+    setFogVolume(e, volume);
+    return e;
+}
+
 // -- Cameras ---------------------------------------------------------------------------------
 
 Entity Scene::createCamera(std::string_view name, const Camera& camera, const Transform& transform, Entity parent) {
@@ -413,6 +453,7 @@ void Scene::refreshWorld(Entity e, const glm::mat4& parentWorld) {
         gpu_.setTransform(mr->instance, world);
     }
     if (registry_.all_of<Light>(e)) registry_.emplace_or_replace<LightDirty>(e);
+    if (registry_.all_of<FogVolume>(e)) registry_.emplace_or_replace<FogDirty>(e);
     for (Entity child : registry_.get<Hierarchy>(e).children) refreshWorld(child, world);
 }
 
@@ -464,6 +505,27 @@ void Scene::syncLight(Entity e) {
     l.handle = *handle;
 }
 
+void Scene::syncFogVolume(Entity e) {
+    if (!registry_.all_of<FogVolume>(e)) return;
+    FogVolume& f = registry_.get<FogVolume>(e);
+    if (!f.visible) {
+        if (f.handle.valid()) gpu_.removeFogVolume(f.handle);
+        f.handle = {};
+        return;
+    }
+    // Size 1 at scale 1: the unit shapes span [-1, 1], so halve them.
+    const glm::mat4 world = registry_.get<WorldTransform>(e).matrix * glm::scale(glm::mat4(1.f), glm::vec3(0.5f));
+    const FogVolumeDesc desc{.shape = f.shape,
+                             .transform = world,
+                             .density = f.density,
+                             .albedo = f.albedo,
+                             .emission = f.emission,
+                             .edgeFade = f.edgeFade};
+    if (f.handle.valid() && gpu_.updateFogVolume(f.handle, desc)) return;
+    auto handle = gpu_.addFogVolume(desc);
+    f.handle = handle ? *handle : FogVolumeHandle{};
+}
+
 void Scene::update() {
     // 1. Transforms: recompute each dirty subtree once, from its topmost dirty entity.
     std::vector<Entity> dirtyRoots;
@@ -490,6 +552,9 @@ void Scene::update() {
     pending.assign(registry_.view<LightDirty>().begin(), registry_.view<LightDirty>().end());
     for (Entity e : pending) syncLight(e);
     registry_.clear<LightDirty>();
+    pending.assign(registry_.view<FogDirty>().begin(), registry_.view<FogDirty>().end());
+    for (Entity e : pending) syncFogVolume(e);
+    registry_.clear<FogDirty>();
 }
 
 SceneView Scene::view(f32 aspect) const { return view(activeCamera_, aspect); }
@@ -498,6 +563,7 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     SceneView v;
     v.environment = settings.environment;
     v.shadows = settings.shadows;
+    v.fog = settings.fog;
     if (!valid(camera) || !registry_.all_of<Camera>(camera)) {
         v.proj = perspectiveReverseZ(glm::radians(60.f), aspect, v.zNear);
         return v;

@@ -2,10 +2,10 @@
 
 /// @file components.hpp
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
-/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer and Light
-/// in sync with the GpuScene.
+/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Light and
+/// FogVolume in sync with the GpuScene.
 ///
-/// Edit Transform, MeshRenderer, Light and Camera through Scene's setters or
+/// Edit Transform, MeshRenderer, Light, FogVolume and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
 /// reference from `registry().get<T>()` bypasses change tracking.
 
@@ -86,14 +86,29 @@ struct Light {
     LightHandle handle;
 };
 
+/// @brief A local fog volume (see FogVolumeDesc): a box or ellipsoid of size 1 m at the
+/// entity's world transform, so the entity's scale is the volume's size in meters.
+/// Drawn while the view's volumetric fog (SceneSettings::fog) is enabled.
+struct FogVolume {
+    FogVolumeShape shape = FogVolumeShape::Box;
+    f32 density = 0.5f;       ///< extinction coefficient (1/m)
+    glm::vec3 albedo{1.f};
+    glm::vec3 emission{0.f};  ///< cd/m² added per meter
+    f32 edgeFade = 0.25f;     ///< fraction of the size over which density fades out
+    bool visible = true;
+
+    // Managed by Scene.
+    FogVolumeHandle handle;
+};
+
 enum class Projection : u8 { Perspective, Orthographic };
 
 /// @brief A camera looking down the entity's -Z axis. Scene::setActiveCamera picks the
 /// one Scene::view renders from.
 ///
 /// It is a physical camera: aperture, shutter speed and ISO give its exposure (EV100),
-/// which PostProcess uses in manual exposure mode, and which depth of field (aperture)
-/// and motion blur (shutter speed) use from M5. The defaults are the "sunny 16" rule:
+/// which PostProcess uses in manual exposure mode; aperture, focal length and focus
+/// distance also drive its depth of field, and the shutter speed its motion blur. The defaults are the "sunny 16" rule:
 /// f/16, 1/125 s, ISO 100 (EV100 ~ 15), right for a sunlit scene.
 struct Camera {
     Projection projection = Projection::Perspective;
