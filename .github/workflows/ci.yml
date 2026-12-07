@@ -122,6 +122,10 @@ jobs:
           # Shallow water: the pond with rain, then a coarse pond with open edges.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shallow-water --water-rain
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --water-cells 64 --water-open
+          # FFT ocean: following a 10 m/s wind toward 30 degrees, then small cascades from above
+          # with the hemispheric ambient (the sea's far part beyond the shadow cascades).
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --ocean --wind 10,30
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --ocean-resolution 64 --wind 16,200 --view 0,30,0,0,0,1 --hemisphere-ambient
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

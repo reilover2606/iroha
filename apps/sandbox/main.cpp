@@ -61,8 +61,8 @@
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
 //                   material edits, light, fog volume and camera add / remove,
 //                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode,
-//                   environment refiltering, the ambient fallbacks and a KTX2 (Basis
-//                   Universal) sky. Exits with code 4
+//                   environment refiltering, the ambient fallbacks, a KTX2 (Basis
+//                   Universal) sky, shallow water and the FFT ocean. Exits with code 4
 //                   if a check fails. Use with --strict and --frames 40.
 //   --preset NAME   lighting and camera preset: day (default), sunset, night
 //   --tonemapper T  none, reinhard, aces, agx (default), neutral
@@ -100,6 +100,11 @@
 //   --water-cells N pond resolution, N x N cells (default 128)
 //   --water-open    the pond's edges let water out instead of reflecting it
 //   --water-rain    raindrops on the pond
+//   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
+//                   out to sea
+//   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
+//   --wind S,DEG    global wind: speed in m/s and the direction it blows toward in degrees
+//                   (0 = +X, 90 = +Z; default 5,0); drives the ocean's waves
 //   --no-spikes     start with diffraction spikes off
 //   --spike-points N     4 or 6 point diffraction spikes (default 6)
 //   --light-source-radius X  radius of the visible bulb of point and spot lights in meters
@@ -128,6 +133,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cctype>
 #include <chrono>
@@ -206,6 +212,8 @@ constexpr const char* kPresets[] = {"day", "sunset", "night"};
 constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
 /// Center of the --shallow-water pond: behind the test scene's spheres.
 const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
+// Sea level with --ocean: under the 24 m platform, clear of its waves.
+constexpr f32 kOceanLevel = -3.f;
 constexpr const char* kDitherArgs[] = {"none", "bayer", "blue-noise"};
 constexpr const char* kDitherNames[] = {"none (keep banding)", "Bayer", "void-and-cluster (blue noise)"};
 
@@ -267,6 +275,9 @@ struct SandboxOptions {
     u32 waterCells = 128;
     bool waterOpen = false;
     bool waterRain = false;
+    bool ocean = false;
+    u32 oceanResolution = 256;
+    std::optional<Wind> wind;
     std::optional<u32> spikePoints;
     f32 lightSourceRadius = 0.03f;
     bool lensDirt = true;
@@ -476,6 +487,17 @@ protected:
         }
         if (options_.lights > 0) addRandomLights(options_.lights);
         if (!options_.sky.empty()) (void)loadSky(options_.sky);
+        if (options_.wind) scene_->settings.wind = *options_.wind;
+        if (options_.ocean) {
+            createOcean(options_.oceanResolution);
+            if (!options_.view) {
+                // From the edge of the platform, out to sea toward the sun.
+                const glm::vec3 eye(-11.f, 2.5f, 11.f), target(-40.f, -2.f, 40.f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
         if (options_.shallowWater) {
             createWater(options_.waterCells, kWaterPondPosition);
             if (!options_.view) {
@@ -550,6 +572,7 @@ protected:
         guiLighting();
         guiScene();
         guiWater();
+        guiOcean();
         guiMaterials();
         guiShaders();
         ImGui::End();
@@ -572,6 +595,10 @@ protected:
         const GraphImage velocity =
             g.createImage("velocity", {.format = VK_FORMAT_R16G16_SFLOAT, .width = w, .height = h});
 
+        // The ocean's grid follows the camera (it set its matrix in onUpdate).
+        if (ocean_ && scene_->valid(oceanEntity_) && scene_->valid(scene_->activeCamera()))
+            scene_->setWorldMatrix(oceanEntity_,
+                                   ocean_->meshTransform(glm::vec3(scene_->worldMatrix(scene_->activeCamera())[3])));
         scene_->update();
         const Light* sun = scene_->valid(sun_) ? scene_->registry().try_get<Light>(sun_) : nullptr;
         scene_->settings.environment.sunLight = sun && sun->type == LightType::Directional ? sun->handle : LightHandle{};
@@ -616,6 +643,7 @@ protected:
             water_->addPasses(f, static_cast<f32>(time().delta)); // before the scene draws its meshes
         }
         if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
+        if (ocean_) ocean_->addPasses(f, static_cast<f32>(time().delta), view.wind); // before the scene draws it
         gpu_->addPasses(f, view, hdr, depth, velocity);
         post_->addPasses(f, view, hdr, depth, velocity, display, out);
 
@@ -686,6 +714,13 @@ protected:
                       ws.timeStep * 1000.f);
         }
         destroyWater();
+        if (ocean_) {
+            const OceanStats& os = ocean_->stats();
+            log::info("Ocean: wind {:.1f} m/s, significant wave height {:.2f} m, peak {:.1f} m / {:.1f} s, "
+                      "{:.1f} s simulated",
+                      glm::length(os.wind), os.significantHeight, os.peakWavelength, os.peakPeriod, os.time);
+        }
+        destroyOcean();
         scene_.reset(); // removes its instances and lights from the GpuScene
         gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
         log::info("Sandbox ran {:.2f} s of simulation time", simulatedSeconds_);
@@ -997,6 +1032,34 @@ private:
         waterRain_ = false;
     }
 
+    /// An ocean at kOceanLevel, drawn as one entity whose grid follows the camera.
+    bool createOcean(u32 resolution, u32 cascades = 3, u32 meshResolution = 256) {
+        destroyOcean();
+        OceanDesc desc;
+        desc.resolution = resolution;
+        desc.cascadeCount = cascades;
+        desc.meshResolution = meshResolution;
+        desc.level = kOceanLevel;
+        auto ocean = Ocean::create(*renderer(), *gpu_, desc);
+        if (!ocean) {
+            log::error("Ocean: {}", ocean.error().message);
+            return false;
+        }
+        ocean_ = std::move(*ocean);
+        oceanEntity_ = scene_->createEntity("ocean");
+        scene_->setMesh(oceanEntity_, ocean_->mesh(), ocean_->material());
+        log::info("Ocean: {} cascades of {}x{} texels, wind {:.1f} m/s toward {:.0f}°", cascades, resolution,
+                  resolution, scene_->settings.wind.speed, scene_->settings.wind.direction);
+        return true;
+    }
+
+    void destroyOcean() {
+        if (!ocean_) return;
+        if (scene_ && scene_->valid(oceanEntity_)) scene_->destroyEntity(oceanEntity_);
+        oceanEntity_ = kNullEntity;
+        ocean_.reset(); // frees its mesh, material and textures and clears the scene's waves
+    }
+
     /// About 40 drops per second over the pond, each a cosine bump of water.
     void addRaindrops(f32 dt) {
         const glm::vec2 size = water_->size();
@@ -1165,10 +1228,11 @@ private:
 
     // -- Self test --------------------------------------------------------------------
 
-    void check(bool ok, std::string_view what) {
-        if (ok) return;
+    bool check(bool ok, std::string_view what) {
+        if (ok) return true;
         log::error("Self-test failed: {}", what);
         requestQuit(4);
+        return false;
     }
 
     /// --self-test: exercise the runtime paths a static scene never hits. Run it with
@@ -1568,6 +1632,45 @@ private:
                       st.vertexCapacity);
             break;
         }
+        case 31:
+            // FFT ocean: small cascades and mesh, a 10 m/s wind toward 30°, followed at once.
+            check(!Ocean::create(*renderer(), *gpu_, {.resolution = 100}).has_value(), "bad ocean resolution refused");
+            check(!Ocean::create(*renderer(), *gpu_, {.cascadeCount = 5}).has_value(), "bad cascade count refused");
+            check(!Ocean::create(*renderer(), *gpu_, {.patchSizes = {10.f, 20.f, 5.f, 1.f}}).has_value(),
+                  "increasing patch sizes refused");
+            check(!Ocean::create(*renderer(), *gpu_, {.meshResolution = 1}).has_value(), "bad mesh resolution refused");
+            scene_->settings.wind = {.speed = 10.f, .direction = 30.f};
+            if (check(createOcean(64, 2, 64), "ocean created")) ocean_->settings.windResponse = 0.f;
+            break;
+        case 33:
+            if (ocean_) {
+                const OceanStats& os = ocean_->stats();
+                const glm::vec2 expected = scene_->settings.wind.vector() * 10.f;
+                check(os.spectrumUpdates >= 1 && os.time > 0.0, "ocean spectrum generated and advanced");
+                check(glm::length(os.wind - expected) < 1e-3f, "ocean follows the global wind");
+                // Fully developed sea at 10 m/s: Hs about 2 m (Pierson-Moskowitz: 0.21 U²/g).
+                check(os.significantHeight > 0.5f && os.significantHeight < 5.f, "ocean wave height plausible");
+                check(gpu_->oceanWaves().cascadeCount == 2, "ocean waves handed to the scene");
+                testSignificantHeight_ = os.significantHeight;
+                testSpectrumUpdates_ = os.spectrumUpdates;
+                scene_->settings.wind = {.speed = 15.f, .direction = 120.f};
+            }
+            break;
+        case 35:
+            if (ocean_) {
+                const OceanStats& os = ocean_->stats();
+                check(os.spectrumUpdates > testSpectrumUpdates_, "wind change regenerates the spectrum");
+                check(os.significantHeight > 1.2f * testSignificantHeight_, "stronger wind, higher waves");
+                check(glm::length(os.wind - scene_->settings.wind.vector() * 15.f) < 1e-3f, "ocean turned with the wind");
+                log::info("Ocean self-test: Hs {:.2f} m at 10 m/s, {:.2f} m at 15 m/s", testSignificantHeight_,
+                          os.significantHeight);
+                const u32 instances = gpu_->stats().instances;
+                destroyOcean();
+                check(gpu_->stats().instances + 1 == instances, "ocean instance removed");
+                check(gpu_->oceanWaves().cascadeCount == 0, "ocean waves cleared");
+                scene_->settings.wind = options_.wind.value_or(Wind{});
+            }
+            break;
         case 34:
             if (testOpenWater_) {
                 const ShallowWaterStats& os = testOpenWater_->stats();
@@ -2131,6 +2234,46 @@ private:
         if (ImGui::Button("remove pond")) destroyWater();
     }
 
+    void guiOcean() {
+        if (!ImGui::CollapsingHeader("Wind and ocean")) return;
+        Wind& wind = scene_->settings.wind;
+        ImGui::SliderFloat("wind speed (m/s)", &wind.speed, 0.f, 30.f, "%.1f");
+        ImGui::SliderFloat("wind direction", &wind.direction, -180.f, 180.f, "%.0f deg");
+        if (!ocean_) {
+            static int resolution = 256;
+            ImGui::SliderInt("cascade texels", &resolution, 64, 512);
+            if (ImGui::Button("create ocean")) createOcean(std::bit_ceil(static_cast<u32>(resolution)));
+            return;
+        }
+        OceanSettings& os = ocean_->settings;
+        const OceanStats& st = ocean_->stats();
+        ImGui::Text("%u cascades of %u texels, %.1f s", ocean_->desc().cascadeCount, ocean_->desc().resolution,
+                    st.time);
+        ImGui::Text("sea wind %.1f m/s: Hs %.2f m, peak %.1f m / %.1f s", glm::length(st.wind), st.significantHeight,
+                    st.peakWavelength, st.peakPeriod);
+        ImGui::Checkbox("paused##ocean", &os.paused);
+        ImGui::SliderFloat("time scale##ocean", &os.timeScale, 0.f, 4.f, "%.2f");
+        ImGui::SliderFloat("wind response (s)", &os.windResponse, 0.f, 20.f, "%.1f");
+        f32 fetchKm = os.fetch / 1000.f;
+        if (ImGui::SliderFloat("fetch (km)", &fetchKm, 0.1f, 1000.f, "%.1f", ImGuiSliderFlags_Logarithmic))
+            os.fetch = std::max(fetchKm, 0.1f) * 1000.f;
+        ImGui::SliderFloat("depth (m)", &os.depth, 1.f, 1000.f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("amplitude", &os.amplitude, 0.f, 3.f, "%.2f");
+        ImGui::SliderFloat("choppiness", &os.choppiness, 0.f, 2.f, "%.2f");
+        ImGui::SliderFloat("swell", &os.swell, 0.f, 2.f, "%.2f");
+        ImGui::SliderFloat("peak enhancement", &os.peakEnhancement, 1.f, 7.f, "%.1f");
+        ImGui::SliderFloat("foam threshold", &os.foamThreshold, 0.f, 1.5f, "%.2f");
+        ImGui::SliderFloat("foam decay", &os.foamDecay, 0.05f, 5.f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("foam intensity", &os.foamIntensity, 0.f, 2.f, "%.2f");
+        ImGui::ColorEdit3("foam color", &os.foamColor.x);
+        ImGui::SliderFloat3("absorption (1/m)", &os.absorption.x, 0.f, 1.f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat3("scattering (1/m)", &os.scattering.x, 0.f, 0.2f, "%.4f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("crest glow", &os.crestGlow, 0.f, 3.f, "%.2f");
+        f32 level = ocean_->level();
+        if (ImGui::SliderFloat("sea level", &level, -20.f, 5.f, "%.2f m")) ocean_->setLevel(level);
+        if (ImGui::Button("remove ocean")) destroyOcean();
+    }
+
     void guiScene() {
         if (!ImGui::CollapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen)) return;
         const GpuSceneStats st = gpu_->stats();
@@ -2529,6 +2672,11 @@ private:
     std::vector<f32> waterStartDepth_;
     u32 waterRng_ = 12345;
     TextureHandle waterBedTexture_;
+    // FFT ocean (--ocean, the GUI or the self-test).
+    std::unique_ptr<Ocean> ocean_;
+    Entity oceanEntity_ = kNullEntity;
+    f32 testSignificantHeight_ = 0.f;
+    u32 testSpectrumUpdates_ = 0;
     PipelineHandle falseColorPso_;
     bool falseColor_ = false;
     Entity lastViewCamera_ = kNullEntity;
@@ -2695,6 +2843,18 @@ int main(int argc, char** argv) {
         } else if (arg == "--water-open") {
             options.waterOpen = true;
             options.shallowWater = true;
+        } else if (arg == "--ocean") {
+            options.ocean = true;
+        } else if (arg == "--ocean-resolution" && i + 1 < argc) {
+            parseNumber(argv[++i], options.oceanResolution);
+            options.ocean = true;
+        } else if (arg == "--wind" && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            const usize comma = v.find(',');
+            Wind wind;
+            parseNumber(v.substr(0, comma), wind.speed);
+            if (comma != std::string_view::npos) parseNumber(v.substr(comma + 1), wind.direction);
+            options.wind = wind;
         } else if (arg == "--no-spikes") {
             options.spikes = false;
         } else if (arg == "--spike-points" && i + 1 < argc) {
