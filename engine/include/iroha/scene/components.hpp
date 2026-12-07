@@ -90,6 +90,11 @@ enum class Projection : u8 { Perspective, Orthographic };
 
 /// @brief A camera looking down the entity's -Z axis. Scene::setActiveCamera picks the
 /// one Scene::view renders from.
+///
+/// It is a physical camera: aperture, shutter speed and ISO give its exposure (EV100),
+/// which PostProcess uses in manual exposure mode, and which depth of field (aperture)
+/// and motion blur (shutter speed) use from M5. The defaults are the "sunny 16" rule:
+/// f/16, 1/125 s, ISO 100 (EV100 ~ 15), right for a sunlit scene.
 struct Camera {
     Projection projection = Projection::Perspective;
     f32 fovY = 1.0471976f;  ///< vertical field of view, radians (perspective)
@@ -98,8 +103,19 @@ struct Camera {
     f32 zFar = 0.f;         ///< 0 = infinite (perspective); orthographic uses 1000 when 0
     f32 aspect = 0.f;       ///< 0 = the render target's
 
+    f32 aperture = 16.f;              ///< f-stop (N)
+    f32 shutterSpeed = 1.f / 125.f;   ///< exposure time, seconds
+    f32 iso = 100.f;                  ///< sensor sensitivity
+    f32 sensorHeight = 0.024f;        ///< meters (24 mm: full frame); links fovY and focal length
+
     /// @brief Reverse-Z projection for a target with this aspect ratio.
     [[nodiscard]] glm::mat4 projectionMatrix(f32 targetAspect) const;
+    /// @brief Exposure value at ISO 100 from aperture, shutter speed and ISO.
+    [[nodiscard]] f32 ev100() const;
+    /// @brief Focal length in meters for the current fovY and sensorHeight.
+    [[nodiscard]] f32 focalLength() const;
+    /// @brief Set fovY from a focal length in meters (e.g. 0.05 for a 50 mm lens).
+    void setFocalLength(f32 meters);
 };
 
 } // namespace iroha

@@ -19,6 +19,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `iroha.bindless` | The bindless arrays, default sampler indices and access helpers (see [hooks.md](hooks.md#16-bindless-resources)). `gDepthTextures2D` and `gComparisonSamplers` alias the sampled-image and sampler arrays for depth comparisons; `sampleDepthCompare(texture, sampler, uv, reference)` |
 | `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `GpuView`, `GpuLight`, `GpuShadow`, `SceneGlobals`, `ScenePush`; bucket, alpha-mode, view, light, cluster and sky constants; `materialIndex(draw)`, `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
 | `iroha.pbr` | `SurfaceData`, `D_GGX`, `V_SmithGGXCorrelated`, `F_Schlick`, `evaluateLight` (one light, GGX + Lambert), `envBRDFApprox`, `evaluateAmbient` (hemispheric) |
+| `iroha.tonemap` | `TONEMAP_*` constants matching `iroha::Tonemapper`; `tonemapReinhard`, `tonemapAces`, `tonemapAgx`, `tonemapKhronosNeutral`, `tonemap(color, op)`; `interleavedGradientNoise(pixel, frame)` |
 | `iroha.lighting` | `distanceAttenuation`, `spotAttenuation`, `lightBounds`; clusters: `clusterSlice`, `sliceDepth`, `clusterIndex`; shadows: `sampleShadow` (3 × 3 tent PCF), `cascadeIndex`, `sunShadow`, `spotShadow`; `evaluateLights` (directional lights plus the fragment's cluster); `skyRadiance` |
 
 | Pass module | Entry points |
@@ -29,7 +30,8 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/clusters` | `csClusterLights`: assigns point and spot lights to the light clusters (one thread per cluster) |
 | `passes/shadow` | `vsShadow`, `vsShadowMasked`, `psShadowMasked` (alpha test): depth-only shadow-map rendering of `ScenePush::view` |
 | `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque`, `psMasked` (alpha test); lighting and debug views |
-| `passes/sky` | `vsSky` (fullscreen triangle at the far plane), `psSky` (procedural or panorama sky) |
+| `passes/sky` | `vsSky` (fullscreen triangle at the far plane), `psSky` (procedural or panorama sky, with velocity from camera rotation) |
+| `passes/post` | `csTaa`, `csHistogram` (16 × 16), `csExposure` (one group of 256), `csTonemap`, `csFxaa`: the `PostProcess` passes |
 
 ## Conventions
 

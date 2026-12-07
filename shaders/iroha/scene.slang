@@ -78,6 +78,7 @@ public struct GpuDraw {
     public uint firstIndex;
     public uint indexCount;
     public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW
+    public float4 prevModel[3];   // rows of the previous frame's object-to-world matrix
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand
@@ -124,6 +125,8 @@ public struct SceneGlobals {
     public float4x4 view;
     public float4x4 proj;
     public float4x4 invViewProj;
+    public float4x4 viewProjNoJitter; // viewProj without the TAA jitter
+    public float4x4 prevViewProj;  // last frame's viewProjNoJitter
     public float4 cameraPosition;  // xyz world position
     public float4 viewport;        // width, height, 1 / width, 1 / height
     public float4 clusterParams;   // near, far, slice scale, slice bias
@@ -135,6 +138,7 @@ public struct SceneGlobals {
     public float4 ambientSky;      // hemispheric ambient (already scaled)
     public float4 ambientGround;
     public float4 shadowParams;    // normal bias (texels), filter radius (texels), cascade fade, unused
+    public float4 exposure;        // pre-exposure, emissive scale, unused, unused
     public Vertex* vertices;
     public GpuDraw* draws;
     public GpuMaterial* materials;
@@ -169,6 +173,11 @@ public struct ScenePush {
 public float3 transformPoint(GpuDraw d, float3 p) {
     float4 h = float4(p, 1.0);
     return float3(dot(d.model[0], h), dot(d.model[1], h), dot(d.model[2], h));
+}
+
+public float3 transformPointPrev(GpuDraw d, float3 p) {
+    float4 h = float4(p, 1.0);
+    return float3(dot(d.prevModel[0], h), dot(d.prevModel[1], h), dot(d.prevModel[2], h));
 }
 
 public float3 transformNormal(GpuDraw d, float3 n) {

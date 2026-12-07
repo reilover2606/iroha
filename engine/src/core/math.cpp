@@ -91,4 +91,17 @@ f32 maxScale(const glm::mat4& m) {
                                glm::dot(glm::vec3(m[2]), glm::vec3(m[2]))}));
 }
 
+f32 ev100FromCamera(f32 aperture, f32 shutterSeconds, f32 iso) {
+    const f32 n = std::max(aperture, 1e-3f);
+    const f32 t = std::max(shutterSeconds, 1e-6f);
+    const f32 sensitivity = std::max(iso, 1e-3f);
+    return std::log2(n * n / t * 100.f / sensitivity);
+}
+
+f32 ev100FromLuminance(f32 averageLuminance) {
+    return std::log2(std::max(averageLuminance, 1e-6f) * 100.f / 12.5f);
+}
+
+f32 exposureFromEv100(f32 ev100) { return 1.f / (1.2f * std::exp2(ev100)); }
+
 } // namespace iroha

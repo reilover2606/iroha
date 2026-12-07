@@ -75,8 +75,9 @@ struct Draw {
     u32 firstIndex;
     u32 indexCount;
     u32 material; ///< material index | kDrawNoShadow
+    glm::vec4 prevModel[3]; ///< model matrix rows of the previous frame (velocity)
 };
-static_assert(sizeof(Draw) == 128);
+static_assert(sizeof(Draw) == 176);
 
 struct DrawCommand {
     u32 indexCount;
@@ -125,6 +126,8 @@ struct SceneGlobals {
     glm::mat4 view;
     glm::mat4 proj;
     glm::mat4 invViewProj;
+    glm::mat4 viewProjNoJitter; ///< viewProj without the TAA jitter
+    glm::mat4 prevViewProj;     ///< last frame's viewProjNoJitter
     glm::vec4 cameraPosition;
     glm::vec4 viewport;      ///< width, height, 1 / width, 1 / height
     glm::vec4 clusterParams; ///< near, far, slice scale, slice bias
@@ -136,6 +139,7 @@ struct SceneGlobals {
     glm::vec4 ambientSky;
     glm::vec4 ambientGround;
     glm::vec4 shadowParams;  ///< normal bias (texels), filter radius (texels), cascade fade fraction, unused
+    glm::vec4 exposure;      ///< pre-exposure, emissive scale (luminance per unit * pre-exposure), unused, unused
     u64 vertices;
     u64 draws;
     u64 materials;
@@ -160,7 +164,7 @@ struct SceneGlobals {
     u32 sunLight;       ///< light drawn as the sun disk, kNoIndex = none
     u32 bucketOffset[8];///< start of each bucket inside a view's command region; [6] = total
 };
-static_assert(sizeof(SceneGlobals) == 64 * 4 + 16 * 11 + 8 * 10 + 4 * 12 + 4 * 8);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 10 + 4 * 12 + 4 * 8);
 
 struct ScenePush {
     u64 globals;

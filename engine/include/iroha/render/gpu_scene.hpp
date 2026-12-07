@@ -16,7 +16,8 @@
 ///      of view-space clusters;
 ///   3. each shadow map is drawn with indirect-count draws from its view's commands;
 ///   4. the camera view draws opaque and masked buckets, the sky, then blended buckets,
-///      each fragment shading the lights of its cluster.
+///      each fragment shading the lights of its cluster, into an HDR color target
+///      (pre-exposed radiance) and a velocity target (for TAA and motion blur).
 ///
 /// The CPU never issues per-object draw calls: 10 or 100 000 instances cost the same
 /// few draws per view.
@@ -111,17 +112,19 @@ struct Material {
 
 /// @brief A light in the GPU scene. Position and direction are world space.
 ///
-/// Units follow glTF KHR_lights_punctual: `intensity` is candela for point and spot
-/// lights (inverse-square falloff) and lux for directional lights. Until physical camera
-/// exposure arrives (M4), scale intensities to the tonemapper's manual exposure.
+/// Units are physical and follow glTF KHR_lights_punctual: `intensity` is candela for
+/// point and spot lights (inverse-square falloff) and lux for directional lights (direct
+/// sunlight is about 100 000 lux, an overcast day about 1 000, a 60 W bulb about 70 cd).
+/// The camera's exposure (see PostProcess) maps them to the display.
 struct LightDesc {
     LightType type = LightType::Point;
     glm::vec3 position{0.f};
     glm::vec3 direction{0.f, 0.f, -1.f}; ///< the direction the light travels (spot, directional)
     glm::vec3 color{1.f};                ///< linear RGB
     f32 intensity = 1.f;
-    /// Influence radius of point and spot lights. 0 = derived from intensity (where the
-    /// falloff drops below 1/50). A tight range makes clustering cheaper.
+    /// Influence radius of point and spot lights. 0 = derived each frame from intensity and
+    /// SceneView::preExposure (where the exposed falloff drops below 1/50). A tight range
+    /// makes clustering cheaper.
     f32 range = 0.f;
     f32 innerConeAngle = 0.f;            ///< spot: full intensity inside this half-angle (radians)
     f32 outerConeAngle = 0.785398f;      ///< spot: zero intensity outside this half-angle
@@ -137,13 +140,16 @@ enum class SkyMode : u8 {
     Texture,    ///< equirectangular (latitude-longitude) texture, e.g. an .hdr panorama
 };
 
-/// @brief Sky and ambient light.
+/// @brief Sky, ambient and emissive light, in physical units (cd/m²) so they sit
+/// correctly next to the lights. The defaults suit a sunny day (a sun of ~100 000 lux,
+/// EV100 around 15).
 struct SceneEnvironment {
     SkyMode sky = SkyMode::Procedural;
     glm::vec3 zenithColor{0.25f, 0.45f, 0.85f};
     glm::vec3 horizonColor{0.7f, 0.8f, 0.92f};
     glm::vec3 groundColor{0.28f, 0.25f, 0.22f};
-    f32 skyIntensity = 1.f;        ///< scales the procedural colors or the texture
+    /// Luminance (cd/m²) of a sky color of 1, or of a texture texel of 1.
+    f32 skyIntensity = 35000.f;
     TextureHandle skyTexture;      ///< for SkyMode::Texture (upload it with srgb = false for .hdr)
     /// Light drawn as the sun disk: the first directional light when invalid.
     LightHandle sunLight;
@@ -151,7 +157,9 @@ struct SceneEnvironment {
     /// Hemispheric ambient: sky color from above, ground color from below.
     glm::vec3 ambientSkyColor{0.45f, 0.6f, 0.85f};
     glm::vec3 ambientGroundColor{0.25f, 0.22f, 0.2f};
-    f32 ambientIntensity = 0.4f;
+    f32 ambientIntensity = 15000.f; ///< luminance (cd/m²) of an ambient color of 1
+    /// Luminance (cd/m²) of a material emissive value of 1 (emissiveFactor x strength).
+    f32 emissiveLuminance = 10000.f;
 };
 
 /// @brief Shadow quality settings, per frame.
@@ -199,11 +207,27 @@ struct SceneView {
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
     bool clearDepth = true;
+
+    /// Exposure value of the camera at ISO 100 (Camera::ev100). Used by PostProcess in
+    /// manual exposure mode; GpuScene ignores it.
+    f32 ev100 = 14.97f;
+    /// Factor applied to all radiance written to the color target, so that bright scenes
+    /// stay inside FP16 range. Use the exposure the frame will be displayed with (or one
+    /// close to it); PostProcess::prepare sets it. 1 = absolute luminance.
+    f32 preExposure = 1.f;
+    /// Sub-pixel offset of the projection, in pixels (TAA jitter). Set by
+    /// PostProcess::prepare; velocity ignores it.
+    glm::vec2 jitter{0.f};
+    /// Treat this frame as a cut: previous-frame camera and object positions equal the
+    /// current ones, so velocity is zero (camera switches, teleports).
+    bool resetHistory = false;
 };
 
 struct GpuSceneConfig {
     /// Color attachment format of the targets passed to addPasses.
     VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    /// Format of the velocity target (two channels: UV-space motion since last frame).
+    VkFormat velocityFormat = VK_FORMAT_R16G16_SFLOAT;
     u32 maxInstances = 65536;
     u32 maxMaterials = 8192;
     u64 initialVertexCapacity = 1u << 20; ///< vertices (48 bytes each); grows as needed
@@ -329,8 +353,12 @@ public:
     // -- Rendering ------------------------------------------------------------------
     /// @brief Add the scene passes to this frame's graph: reset counters, cull, assign
     /// lights to clusters, render shadow maps, draw (opaque, masked, sky, then blended),
-    /// and read back statistics. `color` must have GpuSceneConfig::colorFormat and
-    /// `depth` kDepthFormat, both the same size.
+    /// and read back statistics. `color` must have GpuSceneConfig::colorFormat, `depth`
+    /// kDepthFormat and `velocity` GpuSceneConfig::velocityFormat, all the same size.
+    /// Velocity is cleared to 0 and written by opaque and masked geometry and the sky.
+    void addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth,
+                   GraphImage velocity);
+    /// @brief addPasses with a transient velocity target, for when nothing needs velocity.
     void addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth);
 
     [[nodiscard]] GpuSceneStats stats() const;

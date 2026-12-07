@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#24-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#25-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -27,8 +27,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [20. Assets: images and glTF models](#20-assets-images-and-gltf-models)
 - [21. GPU scene: meshes, textures, materials, instances](#21-gpu-scene-meshes-textures-materials-instances)
 - [22. Scene (ECS): entities, transforms, lights, cameras](#22-scene-ecs-entities-transforms-lights-cameras)
-- [23. Build hooks (CMake)](#23-build-hooks-cmake)
-- [24. Planned hooks](#24-planned-hooks)
+- [23. Post-processing: exposure, tonemapping, anti-aliasing](#23-post-processing-exposure-tonemapping-anti-aliasing)
+- [24. Build hooks (CMake)](#24-build-hooks-cmake)
+- [25. Planned hooks](#25-planned-hooks)
 
 ---
 
@@ -651,6 +652,9 @@ cameras looking down -Z.
 | `frustumPlanes(viewProj)` | Six normalized planes (left, right, top, bottom, near, far) with normals pointing inside. An infinite far plane comes back as `(0,0,0,1)`, which never culls. |
 | `sphereInFrustum(planes, sphere)` | The CPU version of the GPU cull test. |
 | `maxScale(mat4)` | Largest axis scale, to scale a bounding radius. |
+| `ev100FromCamera(aperture, shutterSeconds, iso)` | Exposure value at ISO 100: `log2(N² / t · 100 / ISO)`. f/16, 1/125 s, ISO 100 gives 14.97 ("sunny 16"). |
+| `ev100FromLuminance(averageLuminance)` | The EV100 a reflected-light meter (K = 12.5) picks for this average luminance (cd/m²): `log2(L · 100 / 12.5)`. |
+| `exposureFromEv100(ev100)` | Factor from luminance (cd/m²) to display-referred values: `1 / (1.2 · 2^EV100)` (saturation-based, as in Frostbite and Filament). |
 
 ## 20. Assets: images and glTF models
 
@@ -768,8 +772,9 @@ class Game : public iroha::Application {
         iroha::SceneView view;
         view.view = camera_.view();
         view.proj = iroha::perspectiveReverseZ(glm::radians(60.f), aspect, 0.05f);
+        view.preExposure = iroha::exposureFromEv100(15.f); // or let PostProcess::prepare pick it
         scene_->addPasses(f, view, hdr, depth);
-        // ... tonemap hdr and blit to f.backbuffer
+        // ... tonemap hdr (PostProcess, section 23) and blit to f.backbuffer
     }
 
     void onShutdown() override { scene_.reset(); } // before the renderer goes away
@@ -783,6 +788,7 @@ class Game : public iroha::Application {
 | `GpuSceneConfig` | Default | Meaning |
 |---|---|---|
 | `colorFormat` | `R16G16B16A16_SFLOAT` | Format of the color target given to `addPasses`. |
+| `velocityFormat` | `R16G16_SFLOAT` | Format of the velocity target given to `addPasses`. |
 | `maxInstances` | 65536 | Visible instances (draw records). Sizes the draw table and the command buffers. |
 | `maxMaterials` | 8192 | Live materials. |
 | `initialVertexCapacity` | 1 Mi | Vertices in the shared vertex buffer; it doubles when full. |
@@ -824,7 +830,8 @@ returns false.
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. Lights and cameras are not created: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
-| `addPasses(frame, SceneView, color, depth)` | Adds the scene passes to this frame's graph (see below). |
+| `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and, later, motion blur. |
+| `addPasses(frame, SceneView, color, depth)` | The same with a transient velocity target, for when nothing reads it. |
 | `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and visible draws per bucket (from the GPU, two frames late). |
 
 `Material` mirrors `MaterialData` with handles instead of indices: each texture slot is a
@@ -841,8 +848,8 @@ returns false.
 | `position` | 0 | World position (point, spot). |
 | `direction` | (0, 0, -1) | Direction the light travels (spot, directional). Normalized for you. |
 | `color` | white | Linear RGB. |
-| `intensity` | 1 | Candela (point, spot) or lux (directional), as in glTF `KHR_lights_punctual`. Until physical exposure (M4) arrives, scale intensities to the tonemapper's manual exposure. |
-| `range` | 0 | Distance where the light reaches zero (point, spot). 0 derives it from the intensity: the distance where it falls to 0.02. Smaller ranges mean fewer lights per cluster. |
+| `intensity` | 1 | Candela (point, spot) or lux (directional), as in glTF `KHR_lights_punctual`. See [physical units](#physical-units). |
+| `range` | 0 | Distance where the light reaches zero (point, spot). 0 derives it each frame from the intensity and `SceneView::preExposure`: the distance where the exposed light falls to 0.02. A lamp therefore reaches farther at night than in daylight. Smaller ranges mean fewer lights per cluster. |
 | `innerConeAngle`, `outerConeAngle` | 0, π/4 | Spot cone half-angles in radians; full intensity inside the inner one, zero outside the outer one. |
 | `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point light shadows are not supported yet. |
 
@@ -850,6 +857,22 @@ Falloff follows the glTF recommendation: inverse square with a smooth window to 
 `range`. Before each frame the CPU drops point and spot lights whose bounds are outside
 the camera frustum, and the cluster pass assigns the rest to a 16 × 9 × 24 grid of
 view-space clusters (at most 128 lights per cluster).
+
+### Physical units
+
+Light is specified in photometric units, and a camera exposure maps it to the display:
+
+| Quantity | Unit | Typical values |
+|---|---|---|
+| Directional light | lux | direct sun 100 000–120 000, overcast 1 000–10 000, full moon 0.1–0.3 |
+| Point and spot lights | candela | candle 1, 60 W bulb 70, 100 W bulb 140, car headlight 10 000+ |
+| Sky, ambient, emissive | cd/m² | clear sky 5 000–35 000, night sky 0.001–0.05, monitor 100–300 |
+
+`SceneView::preExposure` multiplies every light, sky and ambient value on the CPU (and
+emissive through `emissiveLuminance`) so the color target holds exposed values that fit
+in FP16. Unlit materials are written as is: their base color is a display value. Use
+`PostProcess` (section 23), which picks the pre-exposure from the camera
+(`SceneView::ev100`) or from auto exposure.
 
 ### SceneView
 
@@ -866,6 +889,10 @@ Per-frame input to `addPasses`:
 | `shadows` | `ShadowSettings`, below. |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
+| `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
+| `preExposure` | Factor applied to all radiance written to `color` (1 = absolute cd/m²). `PostProcess::prepare` sets it. |
+| `jitter` | Sub-pixel projection offset in pixels, for TAA (`PostProcess::prepare` sets it). Applied to rasterization only: velocity and light clusters ignore it. |
+| `resetHistory` | This frame is a cut (camera switch, teleport): the previous camera and instance transforms are taken to equal the current ones, so velocity is zero. `PostProcess` also drops its TAA history and snaps auto exposure. |
 
 `SceneEnvironment`:
 
@@ -873,11 +900,12 @@ Per-frame input to `addPasses`:
 |---|---|---|
 | `sky` | `SkyMode::Procedural` | `None` (keep the clear color), `Procedural` (zenith, horizon and ground gradient) or `Texture` (equirectangular panorama). |
 | `zenithColor`, `horizonColor`, `groundColor` | blue, pale blue, brown | Procedural sky colors (linear). |
-| `skyIntensity` | 1 | Scales the procedural colors or the texture. |
+| `skyIntensity` | 35000 | Sky luminance in cd/m²: scales the procedural colors or the texture. |
 | `skyTexture` | none | Panorama for `SkyMode::Texture`. Create it with `createTexture(image, srgb = false)` for `.hdr` files. Sampled at mip 0: +Y is up, the image's center column looks down -Z. |
 | `sunLight` | none | A directional light: it gets the cascaded shadows and is drawn as a disk in the sky. Without one, no directional light casts shadows. |
 | `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. |
-| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 0.4 | Hemispherical ambient light (sky from above, ground from below). Image-based lighting replaces it in a later milestone. |
+| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 15000 | Hemispherical ambient light in cd/m² (sky from above, ground from below). Image-based lighting replaces it in a later milestone. |
+| `emissiveLuminance` | 10000 | Luminance (cd/m²) of an emissive value of 1 (glTF emissive factor × texture × `KHR_materials_emissive_strength`). |
 
 `ShadowSettings`:
 
@@ -899,11 +927,17 @@ Per-frame input to `addPasses`:
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended materials and instances that do not cast shadows. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
-| `scene: draw` | Graphics into `color` + `depth`, sampling the shadow maps: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane), then blend, blend double-sided. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane), then blend, blend double-sided. |
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
 lights), `shadowMaps` and `shadowDraws`.
+
+The velocity target holds, per pixel, the UV-space motion since the last frame (current
+UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
+(cleared to 0); blended draws do not. The previous transforms come from the last frame's
+camera and from each instance's last `setTransform`, so call `setTransform` once per
+frame for moving instances.
 
 Shadow maps are persistent `D32_SFLOAT` images, created the first time they are needed
 and kept for later frames.
@@ -936,7 +970,7 @@ class Game : public iroha::Application {
         scene_->instantiate(*level);                 // entities for nodes, lights, cameras
 
         sun_ = scene_->createLight("sun", {.type = iroha::LightType::Directional,
-                                           .intensity = 3.f, .castShadows = true});
+                                           .intensity = 110000.f, .castShadows = true}); // lux
         scene_->lookAt(sun_, {-0.4f, -1.f, -0.3f});  // aim -Z (from the origin)
 
         player_ = scene_->createEntity("player");
@@ -954,7 +988,9 @@ class Game : public iroha::Application {
         scene_->update();                            // push changes to the GPU scene
         scene_->settings.environment.sunLight = scene_->registry().get<iroha::Light>(sun_).handle;
         iroha::SceneView view = scene_->view(float(f.extent.x) / float(f.extent.y));
-        gpu_->addPasses(f, view, hdr, depth);        // hdr and depth as in section 21
+        post_->prepare(f, view, {f.extent.x, f.extent.y}); // exposure from the camera
+        gpu_->addPasses(f, view, hdr, depth, velocity); // targets as in sections 21 and 23
+        post_->addPasses(f, view, hdr, depth, velocity, ldr);
     }
 
     void onShutdown() override {
@@ -977,7 +1013,7 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows` | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
-| `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. |
+| `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); `sensorHeight` (0.024 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. Aperture and shutter speed will also drive depth of field and motion blur (M5). |
 
 Change engine components through the Scene (setters, or `scene.patch<T>(entity, fn)`), so
 the change is tracked. Writing through `registry().get<T>()` skips the tracking. Your own
@@ -1002,13 +1038,98 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes and lights to the `GpuScene`. |
-| `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, and the scene's `settings`. Adjust it (debug view, culling) before `addPasses`. |
+| `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
 
-## 23. Build hooks (CMake)
+## 23. Post-processing: exposure, tonemapping, anti-aliasing
+
+`iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
+temporal anti-aliasing, manual (camera) or histogram-based auto exposure, a tonemapping
+curve, FXAA and dithering. It writes sRGB-encoded values into an `RGBA8_UNORM` image.
+
+```cpp
+std::unique_ptr<iroha::PostProcess> post_;
+
+bool onInit() override {
+    post_ = std::move(*iroha::PostProcess::create(*renderer()));
+    post_->settings.tonemapper = iroha::Tonemapper::AgX;
+    post_->settings.antiAliasing = iroha::AntiAliasing::Taa;
+    post_->settings.exposure.mode = iroha::ExposureMode::Manual; // from the camera
+    return true;
+}
+
+void onRender(iroha::FrameContext& f) override {
+    const glm::uvec2 size = f.extent;
+    auto hdr = f.graph.createImage("hdr", {.format = VK_FORMAT_R16G16B16A16_SFLOAT, .width = size.x, .height = size.y});
+    auto depth = f.graph.createImage("depth", {.format = iroha::GpuScene::kDepthFormat, .width = size.x, .height = size.y});
+    auto velocity = f.graph.createImage("velocity", {.format = VK_FORMAT_R16G16_SFLOAT, .width = size.x, .height = size.y});
+    auto ldr = f.graph.createImage("ldr", {.format = VK_FORMAT_R8G8B8A8_UNORM, .width = size.x, .height = size.y});
+
+    scene_->update();
+    iroha::SceneView view = scene_->view(float(size.x) / float(size.y));
+    post_->prepare(f, view, size);                      // jitter and pre-exposure
+    gpu_->addPasses(f, view, hdr, depth, velocity);
+    post_->addPasses(f, view, hdr, depth, velocity, ldr);
+    f.renderer.addBlitPass(f.graph, "present", ldr, f.backbuffer);
+}
+
+void onShutdown() override { post_.reset(); /* then the scene */ }
+```
+
+| Method | Notes |
+|---|---|
+| `create(renderer, PostProcessConfig)` | Builds the pipelines and the exposure buffers. |
+| `prepare(frame, SceneView&, renderSize)` | Call once per frame before `GpuScene::addPasses`. Sets `view.jitter` (TAA only, Lit view only) and `view.preExposure`. |
+| `addPasses(frame, view, hdr, depth, velocity, output)` | The passes below. `hdr`, `depth` and `velocity` as rendered by `GpuScene::addPasses` with the prepared view; `output` is `RGBA8_UNORM` (storage usage is added by the graph), the size of `hdr`. |
+| `resetHistory()` | Drop the TAA history and snap auto exposure to its target on the next frame. `SceneView::resetHistory` does the same for one frame. |
+| `stats()` | `PostStats`: `ev100`, `exposure`, `averageLuminance` (cd/m²), the 256-bin `histogram`, `valid`. Read back from the GPU two frames late. |
+| `settings` | `PostSettings`, below; read every frame. |
+
+`PostSettings`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `tonemapper` | `AgX` | `None` (clamp), `Reinhard` (on luminance), `Aces` (Stephen Hill's fit of the RRT + sRGB ODT), `AgX` (Troy Sobotka's AgX, base look, Benjamin Wrensch's fit), `KhronosNeutral` (Khronos PBR Neutral: keeps base colors up to the highlights). |
+| `antiAliasing` | `Taa` | `None`, `Fxaa` (FXAA 3.11 quality-style on the tonemapped image) or `Taa`. |
+| `taa.feedback` | 0.9 | Weight of the history. Higher is smoother and more stable, lower reacts faster. |
+| `taa.jitterSamples` | 8 | Length of the Halton(2, 3) jitter sequence. |
+| `taa.clipGamma` | 1.25 | Width of the variance box the history is clipped to, in standard deviations of the 3 × 3 neighborhood. Lower ghosts less and flickers more. |
+| `dither` | true | ±0.5 LSB interleaved-gradient noise before 8-bit quantization, against banding. |
+| `exposure.mode` | `Manual` | `Manual`: `SceneView::ev100` (the camera's aperture, shutter speed and ISO). `Auto`: metered from a luminance histogram of the frame. |
+| `exposure.compensation` | 0 | Stops added in both modes (+1 is twice as bright). |
+| `exposure.minEv100`, `maxEv100` | -6, 18 | Range auto exposure adapts within. |
+| `exposure.lowPercentile`, `highPercentile` | 0.5, 0.95 | Auto exposure averages the log luminance of the pixels between these fractions of the histogram, ignoring the darkest and the brightest. |
+| `exposure.speedBrighter`, `speedDarker` | 3, 1 | Adaptation rates (1/s) toward a brighter or a darker scene. |
+
+`PostProcessConfig`: `hdrFormat` (`R16G16B16A16_SFLOAT`; also the TAA history format),
+`histogramMinLog2` and `histogramMaxLog2` (-12 and 18: the log2 luminance range of the
+histogram, starlight to sunlit snow).
+
+Passes:
+
+| Pass | Work |
+|---|---|
+| `post: clear exposure` | Transfer, first frame only: zero the exposure state and histogram. |
+| `post: taa` | Compute, TAA only. Reprojects last frame's output with the velocity of the closest depth in the 3 × 3 neighborhood, samples it with a 5-tap Catmull-Rom filter, clips it to the neighborhood's variance box in YCoCg (on reversibly tonemapped colors), and blends. The history lives in two persistent images that swap each frame, recreated on resize. |
+| `post: histogram` | Compute: 256-bin histogram of log2 luminance (shared-memory atomics, then global). |
+| `post: exposure` | Compute, one group: percentile-filtered average, target EV100, exponential adaptation (auto) or the camera EV100 (manual). Writes the exposure into a GPU buffer. |
+| `post: tonemap` | Compute: `hdr × exposure / preExposure`, the curve, sRGB encoding, dithering. |
+| `post: fxaa` | Compute, FXAA only. |
+| `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
+
+How it fits together: the exposure the tonemap applies is computed on the GPU in the same
+frame, so auto exposure has no readback latency. The pre-exposure is chosen on the CPU
+before rendering, from the camera (manual) or from the last value read back (auto, two
+frames old); the tonemap pass corrects the small difference, and TAA rescales its history
+by the ratio of this frame's pre-exposure to the last.
+
+With a debug view other than `Lit`, the image is shown as is: no TAA, no exposure, no
+curve, and auto exposure keeps its last state. Main thread only.
+
+## 24. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -1032,11 +1153,12 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 24. Planned hooks
+## 25. Planned hooks
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M4:** physical camera settings on `Camera` (f-stop, shutter speed, ISO) driving
-  exposure, auto-exposure, tonemapper selection, anti-aliasing settings.
-- **M5–M7:** settings structs for bloom, depth of field, motion blur, froxel fog, OIT and
-  refraction, plus custom render-pass registration in the render graph.
+- **M5:** `PostSettings` gains bloom, depth of field (driven by `Camera::aperture` and
+  focus distance) and motion blur (driven by `Camera::shutterSpeed` and the velocity
+  target).
+- **M6–M7:** settings structs for froxel fog, OIT and refraction, plus custom render-pass
+  registration in the render graph.

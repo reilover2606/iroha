@@ -64,6 +64,14 @@ glm::quat Transform::fromEuler(const glm::vec3& pitchYawRoll) {
     return glm::normalize(yaw * pitch * roll);
 }
 
+f32 Camera::ev100() const { return ev100FromCamera(aperture, shutterSpeed, iso); }
+
+f32 Camera::focalLength() const { return sensorHeight / (2.f * std::tan(std::max(fovY, 1e-4f) * 0.5f)); }
+
+void Camera::setFocalLength(f32 meters) {
+    fovY = 2.f * std::atan(sensorHeight / (2.f * std::max(meters, 1e-5f)));
+}
+
 glm::vec3 Transform::toEuler(const glm::quat& rotation) {
     // R = Ry(yaw) * Rx(pitch) * Rz(roll); m[col][row].
     const glm::mat3 m = glm::mat3_cast(glm::normalize(rotation));
@@ -486,6 +494,7 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     }
     const Camera& c = registry_.get<Camera>(camera);
     v.view = glm::inverse(rigid(worldMatrix(camera)));
+    v.ev100 = c.ev100();
     v.proj = c.projectionMatrix(aspect);
     v.zNear = std::max(c.zNear, 1e-4f);
     v.zFar = c.projection == Projection::Orthographic ? (c.zFar > v.zNear ? c.zFar : 1000.f) : c.zFar;

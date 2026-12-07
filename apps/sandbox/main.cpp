@@ -1,12 +1,19 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M3 frame:
+// M4 frame:
 //   Scene::update() pushes changed transforms, meshes and lights to the GpuScene, then
+//   PostProcess::prepare picks the TAA jitter and pre-exposure of the view, and
 //   GpuScene::addPasses records:
 //     reset counts -> cull (camera + shadow views) -> light clusters -> sun cascades and
 //     spot shadow maps -> draw (opaque, masked, sky, blended) into an RGBA16F HDR target
-//   tonemap (compute)  HDR -> RGBA8
+//     (pre-exposed radiance) and an RG16F velocity target
+//   PostProcess::addPasses: TAA -> histogram -> exposure -> tonemap -> FXAA -> readback,
+//     into an RGBA8 image (sRGB-encoded)
+//   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
 //   present (blit)     RGBA8 -> swapchain, then the engine draws the debug UI on top
+//
+// Light is in physical units: the sun is ~110 000 lux, the sky ~35 000 cd/m², and the
+// camera (aperture, shutter, ISO) or auto exposure maps them to the display.
 //
 // Controls:
 //   right mouse + WASD/QE   fly the active camera (Shift = faster, wheel = speed)
@@ -36,8 +43,14 @@
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
-//                   material edits, light and camera add / remove, re-parenting. Exits
-//                   with code 4 if a check fails. Use with --strict and --frames 40.
+//                   material edits, light and camera add / remove, re-parenting, every
+//                   anti-aliasing mode, tonemapper and exposure mode. Exits with code 4
+//                   if a check fails. Use with --strict and --frames 40.
+//   --preset NAME   lighting and camera preset: day (default), sunset, night
+//   --tonemapper T  none, reinhard, aces, agx (default), neutral
+//   --aa MODE       none, fxaa, taa (default)
+//   --auto-exposure histogram-based exposure instead of the camera's settings
+//   --false-color   start with the exposure false-color view
 
 #include "fly_camera.hpp"
 
@@ -70,11 +83,12 @@ namespace {
 constexpr VkFormat kHdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kLdrFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
-struct TonemapParams {
+struct FalseColorParams {
     BindlessIndex source;
     BindlessIndex target;
-    f32 exposure;
-    u32 op;
+    f32 exposureScale;
+    u32 pad;
+    glm::uvec2 size;
 };
 
 const char* presentModeName(PresentMode m) {
@@ -103,6 +117,31 @@ constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",
                                     "masked 2-sided", "blend",          "blend 2-sided"};
 constexpr const char* kLightTypes[] = {"directional", "point", "spot"};
+constexpr const char* kTonemappers[] = {"none (clamp)", "Reinhard", "ACES (Hill fit)", "AgX", "Khronos PBR Neutral"};
+constexpr const char* kTonemapperArgs[] = {"none", "reinhard", "aces", "agx", "neutral"};
+constexpr const char* kAntiAliasing[] = {"none", "FXAA", "TAA"};
+constexpr const char* kAntiAliasingArgs[] = {"none", "fxaa", "taa"};
+constexpr const char* kPresets[] = {"day", "sunset", "night"};
+
+/// Lighting and camera settings for a time of day, in physical units.
+struct LightingPreset {
+    f32 sunElevation;      ///< degrees
+    glm::vec3 sunColor;
+    f32 sunLux;
+    f32 skyIntensity;      ///< cd/m²
+    f32 ambientIntensity;  ///< cd/m²
+    f32 emissiveLuminance; ///< cd/m²
+    f32 aperture, shutter, iso;
+};
+
+constexpr LightingPreset kPresetValues[] = {
+    // Sunny 16: f/16, 1/125 s, ISO 100 (EV100 15).
+    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 35000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f},
+    // Low sun, warm light: f/5.6, 1/125 s, ISO 100 (EV100 12).
+    {4.f, {1.f, 0.55f, 0.3f}, 12000.f, 2500.f, 1200.f, 3000.f, 5.6f, 1.f / 125.f, 100.f},
+    // Moonlight: f/1.4, 1/8 s, ISO 3200 (EV100 -1). Lamps and emissives dominate.
+    {40.f, {0.65f, 0.75f, 1.f}, 0.25f, 0.03f, 0.02f, 150.f, 1.4f, 1.f / 8.f, 3200.f},
+};
 
 struct SandboxOptions {
     std::vector<std::filesystem::path> models;
@@ -116,6 +155,11 @@ struct SandboxOptions {
     bool shadows = true;
     bool paused = false;
     bool selfTest = false;
+    u32 preset = 0;
+    Tonemapper tonemapper = Tonemapper::AgX;
+    AntiAliasing antiAliasing = AntiAliasing::Taa;
+    bool autoExposure = false;
+    bool falseColor = false;
 };
 
 struct LoadedModel {
@@ -176,15 +220,27 @@ protected:
         gpu_ = std::move(*gpuScene);
         scene_ = std::make_unique<Scene>(*gpu_);
 
-        auto tonemap = r.pipelines().createCompute({
-            .compute = {"sandbox/tonemap", "csTonemap"},
-            .debugName = "sandbox tonemap",
-        });
-        if (!tonemap) {
-            log::error("Pipeline creation failed: {}", tonemap.error().message);
+        auto post = PostProcess::create(r, PostProcessConfig{.hdrFormat = kHdrFormat});
+        if (!post) {
+            log::error("PostProcess: {}", post.error().message);
             return false;
         }
-        tonemapPso_ = *tonemap;
+        post_ = std::move(*post);
+        post_->settings.tonemapper = options_.tonemapper;
+        post_->settings.antiAliasing = options_.antiAliasing;
+        post_->settings.exposure.mode = options_.autoExposure ? ExposureMode::Auto : ExposureMode::Manual;
+        falseColor_ = options_.falseColor;
+
+        // An app-side shader (apps/sandbox/shaders) running on the engine's bindless set.
+        auto falseColor = r.pipelines().createCompute({
+            .compute = {"sandbox/false_color", "csFalseColor"},
+            .debugName = "sandbox false color",
+        });
+        if (!falseColor) {
+            log::error("Pipeline creation failed: {}", falseColor.error().message);
+            return false;
+        }
+        falseColorPso_ = *falseColor;
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
         scene_->settings.shadows.enabled = options_.shadows;
@@ -196,8 +252,13 @@ protected:
         editorCamera_ = scene_->createCamera("editor camera");
         sun_ = scene_->createLight("sun", Light{.type = LightType::Directional,
                                                 .color = {1.f, 0.95f, 0.88f},
-                                                .intensity = 3.f,
+                                                .intensity = 110000.f,
                                                 .castShadows = true});
+        applyPreset(std::min<u32>(options_.preset, IM_ARRAYSIZE(kPresets) - 1), false);
+        if (options_.sun != glm::vec2(50.f, 50.f)) {
+            sunAzimuth_ = options_.sun.x;
+            sunElevation_ = options_.sun.y;
+        }
         aimSun();
 
         // Load the requested models synchronously so the first frame shows them.
@@ -221,6 +282,8 @@ protected:
             fly_.setFromTransform(scene_->worldMatrix(gltfCamera));
             const Camera src = scene_->registry().get<Camera>(gltfCamera);
             scene_->patch<Camera>(editorCamera_, [&](Camera& c) { c.fovY = src.fovY; });
+            // glTF cameras carry no exposure settings: give them the preset's.
+            scene_->patch<Camera>(gltfCamera, [&](Camera& c) { copyExposure(activeCameraComponent(), c); });
             scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
         } else {
             frameAll();
@@ -309,6 +372,8 @@ protected:
         const GraphImage hdr = g.createImage("hdr", {.format = kHdrFormat, .width = w, .height = h});
         const GraphImage depth =
             g.createImage("depth", {.format = GpuScene::kDepthFormat, .width = w, .height = h});
+        const GraphImage velocity =
+            g.createImage("velocity", {.format = VK_FORMAT_R16G16_SFLOAT, .width = w, .height = h});
         const GraphImage ldr = g.createImage("ldr", {.format = kLdrFormat, .width = w, .height = h});
 
         scene_->update();
@@ -325,21 +390,31 @@ protected:
             frozenViewProj_.reset();
         }
         view.clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
-        gpu_->addPasses(f, view, hdr, depth);
+        // A camera switch is a cut: no motion vectors or TAA history across it.
+        const Entity viewCamera = scene_->activeCamera();
+        view.resetHistory = viewCamera != lastViewCamera_;
+        lastViewCamera_ = viewCamera;
 
-        const f32 exposure = exposure_;
-        const u32 op = static_cast<u32>(tonemapOp_);
-        g.addComputePass(
-            "tonemap",
-            [&](PassBuilder& b) {
-                b.sampled(hdr, ShaderStages::Compute);
-                b.storageWrite(ldr, ShaderStages::Compute);
-            },
-            [pso = tonemapPso_, hdr, ldr, w, h, exposure, op](PassContext& ctx) {
-                ctx.bindPipeline(pso);
-                ctx.pushConstants(TonemapParams{ctx.sampledIndex(hdr), ctx.storageIndex(ldr), exposure, op});
-                ctx.dispatchFor(w, h);
-            });
+        post_->prepare(f, view, {w, h});
+        gpu_->addPasses(f, view, hdr, depth, velocity);
+        post_->addPasses(f, view, hdr, depth, velocity, ldr);
+
+        if (falseColor_ && view.debugView == SceneDebugView::Lit) {
+            const PostStats& ps = post_->stats();
+            const f32 scale = ps.valid && view.preExposure > 0.f ? ps.exposure / view.preExposure : 1.f;
+            g.addComputePass(
+                "false color",
+                [&](PassBuilder& b) {
+                    b.sampled(hdr, ShaderStages::Compute);
+                    b.storageWrite(ldr, ShaderStages::Compute);
+                },
+                [pso = falseColorPso_, hdr, ldr, w, h, scale](PassContext& ctx) {
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(
+                        FalseColorParams{ctx.sampledIndex(hdr), ctx.storageIndex(ldr), scale, 0, {w, h}});
+                    ctx.dispatchFor(w, h);
+                });
+        }
 
         if (!options_.capturePath.empty() && !captureRecorded_ && f.frameIndex == captureFrame()) {
             addCapturePass(f, ldr);
@@ -354,7 +429,8 @@ protected:
         if (capture_.valid()) r.device().destroyBuffer(capture_);
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
-        r.pipelines().destroy(tonemapPso_);
+        r.pipelines().destroy(falseColorPso_);
+        post_.reset();
         scene_.reset(); // removes its instances and lights from the GpuScene
         gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
         log::info("Sandbox ran {:.2f} s of simulation time", simulatedSeconds_);
@@ -532,14 +608,17 @@ private:
     Entity addLightAtView(LightType type) {
         Light light{.type = type};
         const char* name = "point light";
+        // Candela for point and spot lights, lux for directional ones. A 100 W bulb is about
+        // 140 cd: bright at night, invisible next to the sun.
+        light.intensity = 400.f;
         if (type == LightType::Spot) {
-            light.intensity = 40.f;
+            light.intensity = 4000.f;
             light.innerConeAngle = glm::radians(20.f);
             light.outerConeAngle = glm::radians(30.f);
             light.castShadows = true;
             name = "spot light";
         } else if (type == LightType::Directional) {
-            light.intensity = 1.f;
+            light.intensity = 10000.f;
             name = "directional light";
         }
         const glm::vec3 pos = type == LightType::Directional ? glm::vec3(0.f) : fly_.position + fly_.forward() * 2.f;
@@ -563,11 +642,45 @@ private:
             scene_->createLight("random " + std::to_string(i),
                                 Light{.type = LightType::Point,
                                       .color = color,
-                                      .intensity = 2.f + 4.f * unit(rng_),
+                                      .intensity = 2.f + 8.f * unit(rng_), // candela: small lamps
                                       .range = 2.5f + 2.5f * unit(rng_)},
                                 Transform{.position = p}, randomLights_);
         }
         log::info("Added {} random point lights", count);
+    }
+
+    // -- Exposure and presets -------------------------------------------------------------
+
+    static void copyExposure(const Camera& src, Camera& dst) {
+        dst.aperture = src.aperture;
+        dst.shutterSpeed = src.shutterSpeed;
+        dst.iso = src.iso;
+    }
+
+    /// Sun, sky, ambient and the active camera's exposure for a time of day.
+    void applyPreset(u32 index, bool aim = true) {
+        const LightingPreset& p = kPresetValues[index];
+        preset_ = index;
+        sunElevation_ = p.sunElevation;
+        if (scene_->valid(sun_) && scene_->registry().all_of<Light>(sun_)) {
+            Light sun = scene_->registry().get<Light>(sun_);
+            sun.color = p.sunColor;
+            sun.intensity = p.sunLux;
+            scene_->setLight(sun_, sun);
+        }
+        SceneEnvironment& env = scene_->settings.environment;
+        env.skyIntensity = p.skyIntensity;
+        env.ambientIntensity = p.ambientIntensity;
+        env.emissiveLuminance = p.emissiveLuminance;
+        const Entity cam = scene_->activeCamera();
+        if (scene_->valid(cam)) {
+            scene_->patch<Camera>(cam, [&](Camera& c) {
+                c.aperture = p.aperture;
+                c.shutterSpeed = p.shutter;
+                c.iso = p.iso;
+            });
+        }
+        if (aim) aimSun();
     }
 
     // -- Self test --------------------------------------------------------------------
@@ -582,10 +695,38 @@ private:
     /// --strict and a --frames count of at least 40.
     void runSelfTestStep() {
         ++selfTestFrame_;
+        PostSettings& post = post_->settings;
         switch (selfTestFrame_) {
+        case 3:
+            post.antiAliasing = AntiAliasing::Fxaa;
+            post.tonemapper = Tonemapper::Aces;
+            break;
         case 5:
             if (!options_.models.empty()) startLoad(options_.models.front());
+            post.antiAliasing = AntiAliasing::None;
+            post.tonemapper = Tonemapper::Reinhard;
             break;
+        case 8:
+            post.antiAliasing = AntiAliasing::Taa;
+            post.tonemapper = Tonemapper::KhronosNeutral;
+            post.exposure.mode = ExposureMode::Auto;
+            break;
+        case 10:
+            post.tonemapper = Tonemapper::None;
+            debugView_ = SceneDebugView::Normals; // passthrough: no TAA, no exposure
+            break;
+        case 11:
+            debugView_ = SceneDebugView::Lit;
+            post.tonemapper = Tonemapper::AgX;
+            applyPreset(2); // night
+            break;
+        case 13: {
+            const PostStats& st = post_->stats();
+            check(st.valid && std::isfinite(st.ev100) && st.exposure > 0.f, "auto exposure read back");
+            applyPreset(0);
+            post_->resetHistory();
+            break;
+        }
         case 15:
             if (models_.size() > 1) removeModel(0);
             break;
@@ -624,6 +765,10 @@ private:
             break;
         }
         case 30: {
+            post = PostSettings{};
+            post.tonemapper = options_.tonemapper;
+            post.antiAliasing = options_.antiAliasing;
+            post.exposure.mode = options_.autoExposure ? ExposureMode::Auto : ExposureMode::Manual;
             const GpuSceneStats st = gpu_->stats();
             const auto lightEntities = static_cast<u32>(scene_->registry().view<Light>().size());
             check(st.lights == lightEntities, "GPU lights match Light components");
@@ -682,9 +827,63 @@ private:
         ImGui::Checkbox("frustum culling", &culling_);
         ImGui::SameLine();
         ImGui::Checkbox("freeze frustum", &freezeCulling_);
-        ImGui::SliderFloat("exposure", &exposure_, 0.05f, 8.f, "%.2f", ImGuiSliderFlags_Logarithmic);
-        const char* ops[] = {"clamp", "Reinhard (luminance)", "Reinhard (per channel)"};
-        ImGui::Combo("tonemap", &tonemapOp_, ops, 3);
+        ImGui::TextUnformatted("preset");
+        for (u32 i = 0; i < IM_ARRAYSIZE(kPresets); ++i) {
+            ImGui::SameLine();
+            if (ImGui::RadioButton(kPresets[i], preset_ == i)) applyPreset(i);
+        }
+        guiPost();
+    }
+
+    void guiPost() {
+        PostSettings& ps = post_->settings;
+        ImGui::SeparatorText("Post-processing");
+        int aa = static_cast<int>(ps.antiAliasing);
+        if (ImGui::Combo("anti-aliasing", &aa, kAntiAliasing, IM_ARRAYSIZE(kAntiAliasing))) {
+            ps.antiAliasing = static_cast<AntiAliasing>(aa);
+        }
+        if (ps.antiAliasing == AntiAliasing::Taa) {
+            ImGui::SliderFloat("history feedback", &ps.taa.feedback, 0.f, 0.98f, "%.2f");
+            ImGui::SliderFloat("clip gamma", &ps.taa.clipGamma, 0.5f, 3.f, "%.2f sigma");
+            int samples = static_cast<int>(ps.taa.jitterSamples);
+            if (ImGui::SliderInt("jitter samples", &samples, 1, 32)) ps.taa.jitterSamples = static_cast<u32>(samples);
+            if (ImGui::Button("reset history")) post_->resetHistory();
+        }
+        int tm = static_cast<int>(ps.tonemapper);
+        if (ImGui::Combo("tonemapper", &tm, kTonemappers, IM_ARRAYSIZE(kTonemappers))) {
+            ps.tonemapper = static_cast<Tonemapper>(tm);
+        }
+        ImGui::Checkbox("dither", &ps.dither);
+        ImGui::SameLine();
+        ImGui::Checkbox("false color (stops from middle grey)", &falseColor_);
+
+        ExposureSettings& e = ps.exposure;
+        int mode = static_cast<int>(e.mode);
+        const char* modes[] = {"manual (camera)", "auto (histogram)"};
+        if (ImGui::Combo("exposure", &mode, modes, 2)) e.mode = static_cast<ExposureMode>(mode);
+        ImGui::SliderFloat("compensation", &e.compensation, -5.f, 5.f, "%+.1f EV");
+        if (e.mode == ExposureMode::Auto) {
+            ImGui::DragFloatRange2("EV100 range", &e.minEv100, &e.maxEv100, 0.1f, -10.f, 20.f, "%.1f", "%.1f");
+            ImGui::DragFloatRange2("percentiles", &e.lowPercentile, &e.highPercentile, 0.005f, 0.f, 1.f, "%.2f",
+                                   "%.2f");
+            ImGui::SliderFloat("speed up", &e.speedBrighter, 0.1f, 10.f, "%.1f /s", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("speed down", &e.speedDarker, 0.1f, 10.f, "%.1f /s", ImGuiSliderFlags_Logarithmic);
+        }
+        const PostStats& st = post_->stats();
+        if (st.valid) {
+            ImGui::Text("EV100 %.2f  |  average %.4g cd/m2", st.ev100, st.averageLuminance);
+            std::array<f32, PostProcess::kHistogramBins> bins{};
+            f32 peak = 1.f;
+            for (u32 i = 1; i < bins.size(); ++i) { // bin 0 (below range) would dwarf the rest
+                bins[i] = static_cast<f32>(st.histogram[i]);
+                peak = std::max(peak, bins[i]);
+            }
+            const PostProcessConfig& pc = post_->config();
+            const std::string label =
+                std::format("log2 luminance {:.0f} .. {:.0f}", pc.histogramMinLog2, pc.histogramMaxLog2);
+            ImGui::PlotHistogram("##histogram", bins.data(), static_cast<int>(bins.size()), 0, label.c_str(), 0.f,
+                                 peak, ImVec2(-1, 60));
+        }
     }
 
     /// Returns true if the camera was edited.
@@ -703,6 +902,22 @@ private:
         }
         changed |= ImGui::DragFloat("near", &c.zNear, 0.001f, 0.001f, 100.f, "%.3f m");
         changed |= ImGui::DragFloat("far", &c.zFar, 1.f, 0.f, 100000.f, c.zFar <= 0.f ? "infinite" : "%.1f m");
+        if (c.projection == Projection::Perspective) {
+            f32 mm = c.focalLength() * 1000.f;
+            if (ImGui::SliderFloat("focal length", &mm, 8.f, 400.f, "%.0f mm", ImGuiSliderFlags_Logarithmic)) {
+                c.setFocalLength(mm / 1000.f);
+                changed = true;
+            }
+        }
+        ImGui::SeparatorText("Exposure");
+        changed |= ImGui::SliderFloat("aperture", &c.aperture, 1.f, 32.f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+        f32 denominator = 1.f / std::max(c.shutterSpeed, 1e-6f);
+        if (ImGui::SliderFloat("shutter", &denominator, 1.f / 30.f, 8000.f, "1/%.0f s", ImGuiSliderFlags_Logarithmic)) {
+            c.shutterSpeed = 1.f / denominator;
+            changed = true;
+        }
+        changed |= ImGui::SliderFloat("ISO", &c.iso, 50.f, 102400.f, "%.0f", ImGuiSliderFlags_Logarithmic);
+        ImGui::Text("EV100 %.2f", c.ev100());
         return changed;
     }
 
@@ -742,7 +957,7 @@ private:
             changed = true;
         }
         changed |= ImGui::ColorEdit3("color", &l.color.x);
-        changed |= ImGui::DragFloat("intensity", &l.intensity, 0.05f, 0.f, 100000.f,
+        changed |= ImGui::DragFloat("intensity", &l.intensity, 0.05f, 0.f, 200000.f,
                                     l.type == LightType::Directional ? "%.2f lux" : "%.2f cd",
                                     ImGuiSliderFlags_Logarithmic);
         if (l.type != LightType::Directional) {
@@ -795,12 +1010,16 @@ private:
         if (env.sky == SkyMode::Texture && !env.skyTexture.valid()) {
             ImGui::TextDisabled("Drop an .hdr panorama on the window (or use --sky).");
         }
-        ImGui::SliderFloat("sky intensity", &env.skyIntensity, 0.f, 4.f);
+        ImGui::SliderFloat("sky intensity", &env.skyIntensity, 0.001f, 100000.f, "%.4g cd/m2",
+                           ImGuiSliderFlags_Logarithmic);
         ImGui::ColorEdit3("zenith", &env.zenithColor.x);
         ImGui::ColorEdit3("horizon", &env.horizonColor.x);
         ImGui::ColorEdit3("ground", &env.groundColor.x);
         ImGui::SliderAngle("sun disk", &env.sunDiskAngle, 0.f, 5.f, "%.2f deg");
-        ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.f, 2.f);
+        ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.001f, 100000.f, "%.4g cd/m2",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("emissive", &env.emissiveLuminance, 0.1f, 100000.f, "%.4g cd/m2 per unit",
+                           ImGuiSliderFlags_Logarithmic);
         ImGui::ColorEdit3("ambient sky", &env.ambientSkyColor.x);
         ImGui::ColorEdit3("ambient ground", &env.ambientGroundColor.x);
 
@@ -1154,11 +1373,13 @@ private:
     glm::uvec2 captureExtent_{0, 0};
     bool captureRecorded_ = false;
 
-    PipelineHandle tonemapPso_;
+    std::unique_ptr<PostProcess> post_;
+    PipelineHandle falseColorPso_;
+    bool falseColor_ = false;
+    Entity lastViewCamera_ = kNullEntity;
+    u32 preset_ = 0;
     u32 reloadListener_ = 0;
     std::string lastReload_;
-    f32 exposure_ = 1.f;
-    int tonemapOp_ = 1;
 
     f64 simulatedSeconds_ = 0.0;
     f64 fpsAccum_ = 0.0;
@@ -1178,6 +1399,16 @@ int main(int argc, char** argv) {
 #endif
 
     auto parseUnsigned = [](std::string_view v, auto& out) { std::from_chars(v.data(), v.data() + v.size(), out); };
+    // Index of `v` in a list of names.
+    auto pick = [](std::string_view v, const auto& names, u32& out) {
+        for (u32 i = 0; i < std::size(names); ++i) {
+            if (v == names[i]) {
+                out = i;
+                return true;
+            }
+        }
+        return false;
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--frames" && i + 1 < argc) {
@@ -1212,6 +1443,20 @@ int main(int argc, char** argv) {
             options.capturePath = argv[++i];
         } else if (arg == "--no-gui") {
             config.renderer.enableGui = false;
+        } else if (arg == "--auto-exposure") {
+            options.autoExposure = true;
+        } else if (arg == "--false-color") {
+            options.falseColor = true;
+        } else if (arg == "--preset" && i + 1 < argc) {
+            if (!pick(argv[++i], kPresets, options.preset)) log::warn("Unknown preset '{}'", argv[i]);
+        } else if (arg == "--tonemapper" && i + 1 < argc) {
+            u32 t = 0;
+            if (pick(argv[++i], kTonemapperArgs, t)) options.tonemapper = static_cast<Tonemapper>(t);
+            else log::warn("Unknown tonemapper '{}'", argv[i]);
+        } else if (arg == "--aa" && i + 1 < argc) {
+            u32 a = 0;
+            if (pick(argv[++i], kAntiAliasingArgs, a)) options.antiAliasing = static_cast<AntiAliasing>(a);
+            else log::warn("Unknown anti-aliasing mode '{}'", argv[i]);
         } else {
             log::warn("Unknown argument '{}'", arg);
         }

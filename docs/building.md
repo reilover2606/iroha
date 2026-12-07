@@ -119,7 +119,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 |---|---|
 | `--frames N` | Quit after N frames. |
 | `--strict` | Exit with code 3 if the Vulkan validation layer reported any error. |
-| `--capture F` | Read back the tonemapped image of frame 30 (or the last frame) and write it to `F` as a PPM. |
+| `--capture F` | Read back the final (post-processed) image of frame 30 (or the last frame) and write it to `F` as a PPM. |
 | `--no-gui` | Disable the Dear ImGui debug UI. |
 | `--model PATH` | Load a glTF 2.0 file (`.gltf` or `.glb`); repeatable. Default: `apps/sandbox/assets/test_scene.glb`. |
 | `--grid N` | Place an N x N grid of copies of every model (culling stress test). |
@@ -130,7 +130,12 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-cull` | Start with GPU frustum culling off. |
 | `--no-shadows` | Start with shadows off. |
 | `--paused` | Start with simulation time paused, so animated objects hold still (deterministic captures). |
-| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights and cameras, re-parenting (cycles must be refused, world transforms kept). Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
+| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights and cameras, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view and a lighting preset change. Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
+| `--preset NAME` | Lighting and camera preset: `day` (default: 110 000 lux sun, f/16 1/125 s ISO 100), `sunset`, `night` (moonlight, f/1.4 1/8 s ISO 3200). |
+| `--tonemapper T` | `none`, `reinhard`, `aces`, `agx` (default), `neutral`. |
+| `--aa MODE` | `none`, `fxaa`, `taa` (default). |
+| `--auto-exposure` | Histogram auto exposure instead of the camera's settings. |
+| `--false-color` | Start with the exposure false-color view (stops from middle grey; an app-side shader). |
 
 Sandbox controls: hold the **right mouse button** and use **W A S D** (and **Q E** for
 down and up) to fly the active camera, **Shift** to go faster and the **wheel** to change
@@ -139,9 +144,12 @@ camera, **F** frames every model, **Esc** quits, **F11** toggles fullscreen, **P
 simulation and **F5** recompiles all shaders. Drop a `.gltf` or `.glb` file on the window
 to load it (it is decoded on a worker thread), or an `.hdr` panorama to use it as the
 sky. The sandbox starts with an editor camera at the pose of the first glTF camera, and
-a shadow-casting sun.
+a shadow-casting sun in daylight units (see [hooks.md](hooks.md#physical-units)).
 
-The debug UI has panels for cameras (switch, add, delete, projection and FOV), lighting
+The debug UI has panels for the view (debug views, presets, anti-aliasing and TAA
+settings, tonemapper, exposure mode and auto-exposure parameters, with a live luminance
+histogram), cameras (switch, add, delete, projection, FOV or focal length, aperture,
+shutter speed and ISO), lighting
 (add point, spot and directional lights, random light sets, the sun, sky, ambient and
 shadow settings), models and materials, and an **Outliner** window: the entity tree
 (drag an entity onto another to re-parent it) with an inspector for the transform, mesh,
@@ -190,6 +198,7 @@ On Windows it ships with the Vulkan SDK.
 `.github/workflows/ci.yml` builds on Ubuntu 24.04 (GCC 13) and Windows Server 2022
 (MSVC), and runs the headless smoke test on Linux with lavapipe and the validation layers
 (`--strict`): a 120-frame run with a frame capture, the `--self-test` runtime run, a
-`--grid 10` culling run and a `--lights 1000` clustered lighting run. The captured frame is uploaded as a build
+`--grid 10` culling run, a `--lights 1000 --preset night` clustered lighting run, and FXAA
+and auto-exposure runs. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.
