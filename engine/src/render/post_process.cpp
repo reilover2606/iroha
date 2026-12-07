@@ -52,8 +52,10 @@ struct TonemapPush {
     glm::uvec2 size;
     u32 bloom, linearClamp;
     f32 bloomWeight, bloomIntensity;
+    u32 display;
+    f32 paperWhiteNits, headroom, ditherScale;
 };
-static_assert(sizeof(TonemapPush) == 56);
+static_assert(sizeof(TonemapPush) == 72);
 
 // passes/post_dof.slang
 struct FocusPush {
@@ -134,7 +136,7 @@ constexpr u32 kDofTile = 8;     // half-res pixels (post_dof.slang TILE)
 constexpr u32 kMotionTile = 16; // full-res pixels (post_motion_blur.slang TILE)
 
 struct FxaaPush {
-    u32 source, target, linearClamp, pad;
+    u32 source, target, linearClamp, display;
     glm::uvec2 size;
 };
 static_assert(sizeof(FxaaPush) == 24);
@@ -336,8 +338,9 @@ void PostProcess::prepare(const FrameContext& frame, SceneView& view, glm::uvec2
 }
 
 void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphImage hdr, GraphImage depth,
-                            GraphImage velocity, GraphImage output) {
+                            GraphImage velocity, GraphImage output, std::optional<DisplayOutput> displayOverride) {
     Impl& s = *impl_;
+    const DisplayOutput display = displayOverride.value_or(frame.display);
     RenderGraph& graph = frame.graph;
     const GraphImageDesc& d = graph.desc(hdr);
     const glm::uvec2 size{d.width, d.height};
@@ -495,6 +498,14 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
     tp.frame = static_cast<u32>(frame.frameIndex);
     tp.size = size;
     tp.linearClamp = kLinearClamp;
+    tp.display = static_cast<u32>(display.mode);
+    tp.paperWhiteNits = std::max(display.settings.paperWhiteNits, 1.f);
+    tp.headroom = lit ? display.headroom() : 1.f;
+    // One step of the target's quantization: 8 bits for SDR, 10 for HDR10 (the swapchain
+    // is 10-bit even when the target is FP16), none for FP16 scRGB.
+    tp.ditherScale = display.mode == DisplayMode::Sdr     ? 1.f / 255.f
+                     : display.mode == DisplayMode::Hdr10 ? 1.f / 1023.f
+                                                          : 0.f;
     if (bloom.valid()) {
         tp.flags |= kFlagBloom;
         tp.bloomIntensity = std::clamp(ps.bloom.intensity, 0.f, 1.f);
@@ -532,6 +543,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
                 p.source = ctx.sampledIndex(ldr);
                 p.target = ctx.storageIndex(output);
                 p.linearClamp = kLinearClamp;
+                p.display = static_cast<u32>(display.mode);
                 p.size = size;
                 ctx.bindPipeline(fxaaPso);
                 ctx.pushConstants(p);

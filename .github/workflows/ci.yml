@@ -98,6 +98,10 @@ jobs:
           # Point-light shadows: the lamp's cube map seen from above at night, then lighting the fog.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --view 0.5,9,7,0,0,-1
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --fog-density 0.08
+          # HDR output: HDR10 requested (SDR fallback without an HDR display) with the debug UI
+          # composited, then the HDR10 and scRGB encodings through the SDR preview.
+          ${{ matrix.sandbox }} --frames 10 --strict --display hdr10 --hdr-preview hdr10 --aa fxaa
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --hdr-preview scrgb --hdr-preview-stops -2 --tonemapper neutral
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

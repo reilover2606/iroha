@@ -16,6 +16,14 @@ VkPresentModeKHR toVk(PresentMode m) {
     default: return VK_PRESENT_MODE_FIFO_KHR;
     }
 }
+const char* colorSpaceName(VkColorSpaceKHR cs) {
+    switch (cs) {
+    case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: return "sRGB";
+    case VK_COLOR_SPACE_HDR10_ST2084_EXT: return "HDR10 (PQ, BT.2020)";
+    case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: return "scRGB (extended sRGB linear)";
+    default: return "other";
+    }
+}
 PresentMode fromVk(VkPresentModeKHR m) {
     switch (m) {
     case VK_PRESENT_MODE_MAILBOX_KHR: return PresentMode::Mailbox;
@@ -24,6 +32,15 @@ PresentMode fromVk(VkPresentModeKHR m) {
     }
 }
 } // namespace
+
+const char* displayModeName(DisplayMode mode) {
+    switch (mode) {
+    case DisplayMode::Sdr: return "SDR";
+    case DisplayMode::Hdr10: return "HDR10";
+    case DisplayMode::ScRgb: return "scRGB";
+    }
+    return "?";
+}
 
 Swapchain::~Swapchain() {
     destroyResources();
@@ -38,7 +55,58 @@ void Swapchain::destroyResources() {
     images_.clear();
 }
 
-Expected<void> Swapchain::recreate(u32 width, u32 height, PresentMode mode) {
+std::optional<VkSurfaceFormatKHR> Swapchain::surfaceFormat(DisplayMode mode) const {
+    u32 count = 0;
+    vkGetPhysicalDeviceSurfaceFormatsKHR(device_.physicalDevice(), device_.surface(), &count, nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(count);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(device_.physicalDevice(), device_.surface(), &count, formats.data());
+
+    // In order of preference. UNORM, not SRGB, for SDR: the tonemapper encodes sRGB
+    // itself, and Dear ImGui's colors are already sRGB-encoded.
+    std::vector<VkSurfaceFormatKHR> wanted;
+    switch (mode) {
+    case DisplayMode::Sdr:
+        wanted = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+                  {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+        break;
+    case DisplayMode::Hdr10:
+        wanted = {{VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT},
+                  {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT}};
+        break;
+    case DisplayMode::ScRgb:
+        wanted = {{VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT}};
+        break;
+    }
+    for (const VkSurfaceFormatKHR& w : wanted) {
+        for (const VkSurfaceFormatKHR& f : formats) {
+            if (f.format == w.format && f.colorSpace == w.colorSpace) return f;
+        }
+    }
+    return std::nullopt;
+}
+
+bool Swapchain::supports(DisplayMode mode) const {
+    if (mode == DisplayMode::Sdr) return true;
+    if (!device_.info().swapchainColorSpace) return false;
+    return surfaceFormat(mode).has_value();
+}
+
+void Swapchain::setHdrMetadata(const DisplaySettings& s) {
+    if (!swapchain_ || displayMode_ == DisplayMode::Sdr || !device_.info().hdrMetadata || !vkSetHdrMetadataEXT) return;
+    // Mastering display: BT.2020 primaries, D65 white (CIE 1931 xy).
+    VkHdrMetadataEXT m{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    m.displayPrimaryRed = {0.708f, 0.292f};
+    m.displayPrimaryGreen = {0.170f, 0.797f};
+    m.displayPrimaryBlue = {0.131f, 0.046f};
+    m.whitePoint = {0.3127f, 0.3290f};
+    m.maxLuminance = s.peakNits;
+    m.minLuminance = s.minNits;
+    m.maxContentLightLevel = s.peakNits;      // the tonemapper never exceeds the peak
+    m.maxFrameAverageLightLevel = s.paperWhiteNits;
+    vkSetHdrMetadataEXT(device_.handle(), 1, &swapchain_, &m);
+}
+
+Expected<void> Swapchain::recreate(u32 width, u32 height, PresentMode mode, DisplayMode display) {
     device_.waitIdle();
 
     VkBool32 presentSupported = VK_FALSE;
@@ -48,11 +116,23 @@ Expected<void> Swapchain::recreate(u32 width, u32 height, PresentMode mode) {
         return makeError(ErrorCode::Unsupported, "The graphics queue family cannot present to the window");
     }
 
+    if (!supports(display)) {
+        if (warnedFallback_ != display) {
+            log::warn("The display does not offer {} output (no matching surface format{}): using SDR",
+                      displayModeName(display),
+                      device_.info().swapchainColorSpace ? "" : "; VK_EXT_swapchain_colorspace is missing");
+            warnedFallback_ = display;
+        }
+        display = DisplayMode::Sdr;
+    }
+    // Sdr: the surface may offer neither preferred format; let vk-bootstrap pick then.
+    const std::optional<VkSurfaceFormatKHR> surfaceFmt = surfaceFormat(display);
+    const VkSurfaceFormatKHR desired =
+        surfaceFmt.value_or(VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR});
+
     vkb::SwapchainBuilder builder(device_.physicalDevice(), device_.handle(), device_.surface(),
                                   device_.graphicsQueueFamily(), device_.graphicsQueueFamily());
-    // UNORM, not SRGB: the tonemapper encodes sRGB itself, and Dear ImGui's colors are
-    // already sRGB-encoded.
-    builder.set_desired_format({VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
+    builder.set_desired_format(desired)
         .add_fallback_format({VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
         .set_desired_extent(width, height)
         .set_image_usage_flags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
@@ -73,6 +153,10 @@ Expected<void> Swapchain::recreate(u32 width, u32 height, PresentMode mode) {
 
     swapchain_ = sc->swapchain;
     format_ = sc->image_format;
+    colorSpace_ = sc->color_space;
+    displayMode_ = colorSpace_ == VK_COLOR_SPACE_HDR10_ST2084_EXT           ? DisplayMode::Hdr10
+                   : colorSpace_ == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? DisplayMode::ScRgb
+                                                                            : DisplayMode::Sdr;
     extent_ = sc->extent;
     usage_ = sc->image_usage_flags;
     mode_ = fromVk(sc->present_mode);
@@ -91,8 +175,9 @@ Expected<void> Swapchain::recreate(u32 width, u32 height, PresentMode mode) {
         device_.setDebugName(VK_OBJECT_TYPE_IMAGE, reinterpret_cast<u64>(images_[i]), name.c_str());
     }
 
-    log::info("Swapchain {}x{}, {} images, {}", extent_.width, extent_.height, images_.size(),
-              mode_ == PresentMode::Fifo ? "FIFO (vsync)" : mode_ == PresentMode::Mailbox ? "mailbox" : "immediate");
+    log::info("Swapchain {}x{}, {} images, {}, {}: {}", extent_.width, extent_.height, images_.size(),
+              mode_ == PresentMode::Fifo ? "FIFO (vsync)" : mode_ == PresentMode::Mailbox ? "mailbox" : "immediate",
+              displayModeName(displayMode_), colorSpaceName(colorSpace_));
     return {};
 }
 

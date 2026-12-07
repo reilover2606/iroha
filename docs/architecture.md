@@ -107,16 +107,18 @@ Each layer may depend only on the layers below it.
   the last write and every read since. Transient images come from a pool that keeps their sync state across
   frames, and are discarded to `UNDEFINED` at first use each frame. Imported images keep
   their state by `Image::id`.
-- **Swapchain.** UNORM format (sRGB is encoded in shaders, so storage writes and blits to
-  the backbuffer stay possible), `COLOR_ATTACHMENT | TRANSFER_DST` usage, at least three
-  images. Recreated when the framebuffer size changes or present reports out of date.
+- **Swapchain.** UNORM format in SDR (sRGB is encoded in shaders, so storage writes and
+  blits to the backbuffer stay possible), 10-bit PQ or FP16 scRGB for HDR displays (see
+  [HDR output](#hdr-output-m12)), `COLOR_ATTACHMENT | TRANSFER_DST` usage, at least three
+  images. Recreated when the framebuffer size or display mode changes or present reports
+  out of date.
 - **Shaders at runtime.** `PipelineManager` loads build-time SPIR-V. With hot reload on,
   it links the same `iroha_slang_compiler` library as `iroha_shaderc`, so runtime and build
   output use the same options, except that runtime compiles add debug info for
   RenderDoc. Because of that, the first reload rebuilds every pipeline whose module it
   recompiles.
 - **Debug UI.** Dear ImGui's SDL3 and Vulkan backends (dynamic rendering, volk), drawn
-  as the last graph pass on the backbuffer.
+  into an RGBA8 layer and composited onto the backbuffer in the last graph passes.
 
 ## GPU-driven scene (M2)
 
@@ -567,6 +569,52 @@ Each layer may depend only on the layers below it.
 - **Not yet.** Cube maps, arrays and 3D KTX2 textures (pre-filtered environment maps
   from files would need them), and BC6H / ASTC HDR transcoding (Basis Universal's HDR
   modes): HDR KTX2 files that are already BC6H or float load as they are.
+
+## HDR output (M12)
+
+```
+ scene (FP16, pre-exposed) -> ... -> post: tonemap                        -> blit -> swapchain
+                                      exposure, curve (0..1 SDR,             (+ debug UI layer,
+                                      0..peak/paper white HDR), encode:        RGBA8, composited
+                                        SDR   sRGB, RGBA8                      at paper white)
+                                        HDR10 BT.2020, PQ, A2B10G10R10
+                                        scRGB linear x paper/80, RGBA16F
+```
+
+- **Choosing the mode.** `VK_EXT_swapchain_colorspace` makes the surface report HDR
+  color spaces. The swapchain looks for an exact format and color space pair
+  (`A2B10G10R10` or `A2R10G10B10` with `HDR10_ST2084`; `R16G16B16A16_SFLOAT` with
+  `EXTENDED_SRGB_LINEAR`) and otherwise falls back to SDR, so code renders for
+  `FrameContext::display.mode`, the mode actually granted. HDR10 is the format displays
+  take natively; scRGB is what Windows composites in, and is linear, so blending and
+  overlays are simpler, at twice the bandwidth.
+- **Units.** Scene light stays physical and exposure maps it to display-relative values
+  as before; 1.0 after the curve is *paper white*, the brightness SDR white is shown at
+  (203 nits by default, BT.2408). HDR10 encodes absolute nits (PQ, 0..10 000), scRGB
+  multiples of 80 nits. The tonemapper gets the headroom, peak over paper white, and
+  rolls highlights off toward it; the peak is also sent as HDR metadata
+  (`VK_EXT_hdr_metadata`) so the display's own tone mapping has little left to do.
+- **Curves.** Reinhard, Khronos Neutral and the clamp have peak-aware forms that reduce
+  to the SDR curves at headroom 1. ACES and AgX here are fits of SDR display transforms
+  with no peak parameter, so their SDR result is kept and luminance above scene white is
+  expanded into the headroom: mid-tones match SDR exactly and highlights brighten instead
+  of clipping. A parametric HDR AgX is future work.
+- **Everything after the curve works on encoded values.** Dithering is scaled to the
+  target's quantization (8 or 10 bits; none for FP16). FXAA reads the encoded image, which
+  is perceptual for sRGB and PQ; for linear scRGB it detects edges on a PQ luma. Debug
+  views (passthrough) are shown at paper white.
+- **UI and SDR overlays.** ImGui blends sRGB-encoded colors, so it draws into an RGBA8
+  layer cleared to transparent black: the layer then holds premultiplied color and
+  coverage, the "over" of all UI draws. A fullscreen pass composites it with premultiplied
+  blending, converting the color to the display encoding at paper white (a plain copy in
+  SDR). One ImGui pipeline therefore serves every mode, and mode switches at run time
+  need no backend restart. `Renderer::addSdrBlitPass` does the same for opaque SDR images.
+- **Testing without an HDR display.** CI GPUs and headless surfaces only offer SDR. The
+  encoding is independent of the swapchain (`PostProcess::addPasses` takes a
+  `DisplayOutput`), so the sandbox's `--hdr-preview` encodes HDR10 or scRGB on any
+  machine and decodes the signal back for an SDR view. Below paper white the round trip
+  matches the SDR image to within one 8-bit step (AgX on the test scene: 99% of pixels
+  within 1 of 255); `--hdr-preview-stops` brings the range above paper white into view.
 
 ## Threading
 

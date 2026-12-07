@@ -335,7 +335,8 @@ Application drives it; you reach it through `renderer()` and the `FrameContext`.
 | `renderer` | The `Renderer`. |
 | `graph` | This frame's `RenderGraph`. Add passes to it. |
 | `backbuffer` | The swapchain image as a `GraphImage`. Whatever you write to it is presented. |
-| `backbufferFormat` | `VK_FORMAT_B8G8R8A8_UNORM` (or `R8G8B8A8_UNORM`). **Not sRGB:** encode sRGB in your final pass (`linearToSrgb` in `iroha/common.slang`). |
+| `backbufferFormat` | SDR: `VK_FORMAT_B8G8R8A8_UNORM` (or `R8G8B8A8_UNORM`). **Not sRGB:** encode sRGB in your final pass (`linearToSrgb` in `iroha/common.slang`). HDR10: `A2B10G10R10_UNORM_PACK32` (or `A2R10G10B10`). scRGB: `R16G16B16A16_SFLOAT`. |
+| `display` | `DisplayOutput`: the backbuffer's encoding (`mode`: `Sdr`, `Hdr10` or `ScRgb`) and the `DisplaySettings` (paper white, peak). See [Display output](#display-output-sdr-hdr10-scrgb). |
 | `extent` | Backbuffer size in pixels (`glm::uvec2`). |
 | `frameIndex` | Frames rendered before this one. |
 | `frameSlot` | `0 .. kFramesInFlight-1`. Index per-frame CPU data (e.g. ring-buffered uniforms) with it. |
@@ -349,12 +350,55 @@ Application drives it; you reach it through `renderer()` and the `FrameContext`.
 | `swapchain()` | `extent()`, `format()`, `imageCount()`. |
 | `setPresentMode(PresentMode)` / `presentMode()` | Takes effect at the next frame (the swapchain is recreated). |
 | `sampler(DefaultSampler)` | The four default samplers (see [Bindless](#16-bindless-resources)). |
-| `addBlitPass(graph, name, source, target)` | Copy and rescale a sampled 2D image into a color target, typically the backbuffer. |
+| `addBlitPass(graph, name, source, target)` | Copy and rescale a sampled 2D image into a color target, typically the backbuffer. The values are copied as they are: give it an image encoded for the display mode (the `PostProcess` output). |
+| `addSdrBlitPass(graph, name, source, target)` | Like `addBlitPass` for an sRGB-encoded SDR image (overlays, SDR-only effects): `target` receives it encoded for the display mode, white at paper white. A plain blit in SDR. |
+| `setDisplayMode(DisplayMode)` / `requestedDisplayMode()` | Ask for SDR, HDR10 or scRGB output; the swapchain is recreated before the next frame. |
+| `displayMode()` | The mode the swapchain has: the requested one, or `Sdr` when the display does not offer it. |
+| `displayModeSupported(DisplayMode)` | Whether the surface offers a format and color space for the mode. |
+| `setDisplaySettings(DisplaySettings)` / `displaySettings()` | Paper white and peak brightness (also sent as HDR metadata). The peak is raised to at least paper white. |
+| `displayOutput()` | `{displayMode(), displaySettings()}`, the same as `FrameContext::display`. |
+| `displayTargetFormat(DisplayMode)` | A storage-capable format for an image holding values encoded for the mode: `R8G8B8A8_UNORM` (SDR), `A2B10G10R10_UNORM_PACK32` (HDR10; `R16G16B16A16_SFLOAT` if the GPU cannot store to it), `R16G16B16A16_SFLOAT` (scRGB). |
 | `stats()` | `RendererStats`: CPU record time, passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
 
 Window resizes are handled for you: the swapchain is recreated whenever the framebuffer
 size changes, or the presentation engine reports it out of date. Size your render
 targets from `frame.extent` each frame and transient images follow automatically.
+
+### Display output (SDR, HDR10, scRGB)
+
+`iroha/render/display.hpp`. `RendererConfig::displayMode` (default `Sdr`) and
+`RendererConfig::display` choose the output; `Renderer::setDisplayMode` and
+`setDisplaySettings` change them at run time.
+
+| Mode | Swapchain format, color space | Values in the backbuffer |
+|---|---|---|
+| `Sdr` | `B8G8R8A8_UNORM` (or `R8G8B8A8`), `SRGB_NONLINEAR` | sRGB-encoded Rec.709, 0..1 |
+| `Hdr10` | `A2B10G10R10_UNORM` (or `A2R10G10B10`), `HDR10_ST2084` | PQ (SMPTE ST 2084) of Rec.2020 light, 0..1 = 0..10 000 nits |
+| `ScRgb` | `R16G16B16A16_SFLOAT`, `EXTENDED_SRGB_LINEAR` | Linear Rec.709, 1.0 = 80 nits, above 1 brighter |
+
+HDR modes need `VK_EXT_swapchain_colorspace` (enabled on the instance when the loader
+has it; `GpuInfo::swapchainColorSpace`) and a display, driver and OS with HDR on. When
+the surface has no matching format the swapchain falls back to SDR, logs a warning once,
+and `displayMode()` reports `Sdr`: render for `frame.display.mode`, not for the mode you
+asked for. With `VK_EXT_hdr_metadata` (`GpuInfo::hdrMetadata`) the swapchain receives
+HDR metadata: BT.2020 mastering primaries, `peakNits` as max luminance and max content
+light level, `paperWhiteNits` as max frame-average light level, `minNits`.
+
+`DisplaySettings`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `paperWhiteNits` | 203 | Brightness of scene white (a tonemapped 1.0), of `addSdrBlitPass` images and of the debug UI, in HDR modes. 203 nits is the BT.2408 reference white. |
+| `peakNits` | 1000 | The display's peak brightness. The tonemapper rolls highlights off toward it. |
+| `minNits` | 0.005 | The display's black level (HDR metadata only). |
+
+`DisplayOutput::headroom()` is `peakNits / paperWhiteNits` in HDR modes and 1 in SDR:
+the range of tonemapped values above scene white.
+
+In shaders, `iroha/display.slang` has the encodings: `encodeDisplay(linear, mode,
+paperWhiteNits)` and `decodeDisplay`, `pqEncode` / `pqDecode`, `rec709ToRec2020` /
+`rec2020ToRec709`, and `perceptualLuma` (for edge detection on any encoding). `mode` is
+`DISPLAY_SDR`, `DISPLAY_HDR10` or `DISPLAY_SCRGB` (the `DisplayMode` values).
 
 ## 13. Render graph
 
@@ -640,7 +684,9 @@ this queue, so destroying anything mid-frame (for example from `onGui`) is alway
 
 With `RendererConfig::enableGui` (the default), override `onGui()` and use the ImGui API
 directly. The engine starts and ends the ImGui frame, routes events, and draws the UI on
-top of the backbuffer after your passes.
+top of the backbuffer after your passes: into an `R8G8B8A8_UNORM` layer (pass
+`debug ui`), composited onto the backbuffer encoded for the display mode, at paper white
+in HDR (pass `debug ui composite`).
 
 ```cpp
 #include <imgui.h>
@@ -654,7 +700,8 @@ void onGui() override {
 - While ImGui wants the mouse or keyboard, those events skip `onEvent`, listeners
   and `Input` (see [frame order](#2-frame-order-contract)).
 - Window layout is saved to `iroha_imgui.ini` in the working directory.
-- The UI is drawn on the non-sRGB backbuffer, so ImGui's colors appear as authored.
+- ImGui's colors are sRGB-encoded and blended as such, so they appear as authored in
+  every display mode.
 
 ## 19. Math helpers
 
@@ -1342,7 +1389,8 @@ Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
 depth of field and motion blur from the camera's lens and shutter, temporal
 anti-aliasing, bloom, manual (camera) or histogram-based auto exposure, a tonemapping
-curve, FXAA and dithering. It writes sRGB-encoded values into an `RGBA8_UNORM` image.
+curve, display encoding, FXAA and dithering. It writes values encoded for the display
+mode (`FrameContext::display`): sRGB for SDR, PQ / Rec.2020 for HDR10, linear scRGB.
 
 ```cpp
 std::unique_ptr<iroha::PostProcess> post_;
@@ -1360,14 +1408,15 @@ void onRender(iroha::FrameContext& f) override {
     auto hdr = f.graph.createImage("hdr", {.format = VK_FORMAT_R16G16B16A16_SFLOAT, .width = size.x, .height = size.y});
     auto depth = f.graph.createImage("depth", {.format = iroha::GpuScene::kDepthFormat, .width = size.x, .height = size.y});
     auto velocity = f.graph.createImage("velocity", {.format = VK_FORMAT_R16G16_SFLOAT, .width = size.x, .height = size.y});
-    auto ldr = f.graph.createImage("ldr", {.format = VK_FORMAT_R8G8B8A8_UNORM, .width = size.x, .height = size.y});
+    auto out = f.graph.createImage("display", {.format = f.renderer.displayTargetFormat(f.display.mode),
+                                               .width = size.x, .height = size.y});
 
     scene_->update();
     iroha::SceneView view = scene_->view(float(size.x) / float(size.y));
     post_->prepare(f, view, size);                      // jitter and pre-exposure
     gpu_->addPasses(f, view, hdr, depth, velocity);
-    post_->addPasses(f, view, hdr, depth, velocity, ldr);
-    f.renderer.addBlitPass(f.graph, "present", ldr, f.backbuffer);
+    post_->addPasses(f, view, hdr, depth, velocity, out);  // encoded for f.display
+    f.renderer.addBlitPass(f.graph, "present", out, f.backbuffer);
 }
 
 void onShutdown() override { post_.reset(); /* then the scene */ }
@@ -1377,7 +1426,7 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 |---|---|
 | `create(renderer, PostProcessConfig)` | Builds the pipelines and the exposure buffers. |
 | `prepare(frame, SceneView&, renderSize)` | Call once per frame before `GpuScene::addPasses`. Sets `view.jitter` (TAA only, Lit view only) and `view.preExposure`. |
-| `addPasses(frame, view, hdr, depth, velocity, output)` | The passes below. `hdr`, `depth` and `velocity` as rendered by `GpuScene::addPasses` with the prepared view; `output` is `RGBA8_UNORM` (storage usage is added by the graph), the size of `hdr`. |
+| `addPasses(frame, view, hdr, depth, velocity, output, display = {})` | The passes below. `hdr`, `depth` and `velocity` as rendered by `GpuScene::addPasses` with the prepared view; `output` (storage usage is added by the graph, the size of `hdr`) receives values encoded for `display`, by default `frame.display`. Give `output` the format `Renderer::displayTargetFormat(mode)`. Passing another `DisplayOutput` encodes for that mode instead, e.g. to preview HDR on an SDR display. |
 | `resetHistory()` | Drop the TAA history and snap auto exposure and auto focus to their targets on the next frame. `SceneView::resetHistory` does the same for one frame. |
 | `stats()` | `PostStats`: `ev100`, `exposure`, `averageLuminance` (cd/m²), `focusDistance` (m, the focus in use), the 256-bin `histogram`, `valid`. Read back from the GPU two frames late. |
 | `settings` | `PostSettings`, below; read every frame. |
@@ -1386,12 +1435,12 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 
 | Field | Default | Meaning |
 |---|---|---|
-| `tonemapper` | `AgX` | `None` (clamp), `Reinhard` (on luminance), `Aces` (Stephen Hill's fit of the RRT + sRGB ODT), `AgX` (Troy Sobotka's AgX, base look, Benjamin Wrensch's fit), `KhronosNeutral` (Khronos PBR Neutral: keeps base colors up to the highlights). |
-| `antiAliasing` | `Taa` | `None`, `Fxaa` (FXAA 3.11 quality-style on the tonemapped image) or `Taa`. |
+| `tonemapper` | `AgX` | `None` (clamp), `Reinhard` (on luminance), `Aces` (Stephen Hill's fit of the RRT + sRGB ODT), `AgX` (Troy Sobotka's AgX, base look, Benjamin Wrensch's fit), `KhronosNeutral` (Khronos PBR Neutral: keeps base colors up to the highlights). In HDR modes, see [HDR tonemapping](#hdr-tonemapping). |
+| `antiAliasing` | `Taa` | `None`, `Fxaa` (FXAA 3.11 quality-style on the display-encoded image; on scRGB it detects edges on a PQ luma) or `Taa`. |
 | `taa.feedback` | 0.9 | Weight of the history. Higher is smoother and more stable, lower reacts faster. |
 | `taa.jitterSamples` | 8 | Length of the Halton(2, 3) jitter sequence. |
 | `taa.clipGamma` | 1.25 | Width of the variance box the history is clipped to, in standard deviations of the 3 × 3 neighborhood. Lower ghosts less and flickers more. |
-| `dither` | true | ±0.5 LSB interleaved-gradient noise before 8-bit quantization, against banding. |
+| `dither` | true | ±0.5 LSB interleaved-gradient noise before quantization, against banding: 8-bit steps in SDR, 10-bit in HDR10, none in scRGB (FP16). |
 | `exposure.mode` | `Manual` | `Manual`: `SceneView::ev100` (the camera's aperture, shutter speed and ISO). `Auto`: metered from a luminance histogram of the frame. |
 | `exposure.compensation` | 0 | Stops added in both modes (+1 is twice as bright). |
 | `exposure.minEv100`, `maxEv100` | -6, 18 | Range auto exposure adapts within. |
@@ -1432,7 +1481,7 @@ Passes:
 | `post: bloom upsample` × (levels - 1) | Compute: 3 × 3 tent of the smaller level plus the level's own downsample. |
 | `post: histogram` | Compute: 256-bin histogram of log2 luminance (shared-memory atomics, then global). |
 | `post: exposure` | Compute, one group: percentile-filtered average, target EV100, exponential adaptation (auto) or the camera EV100 (manual). Writes the exposure into a GPU buffer. |
-| `post: tonemap` | Compute: bloom blend, `× exposure / preExposure`, the curve, sRGB encoding, dithering. |
+| `post: tonemap` | Compute: bloom blend, `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
 | `post: fxaa` | Compute, FXAA only. |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
 
@@ -1458,8 +1507,26 @@ Lens effects in physical terms:
   blur see the surface behind glass. The near-field blur of depth of field is an
   approximation at half resolution.
 
+### HDR tonemapping
+
+In HDR modes the curves map scene light to display light from 0 to the headroom
+(`peakNits / paperWhiteNits`), where 1.0 is shown at paper white (`tonemapHdr` in
+`iroha/tonemap.slang`):
+
+- `None`: clamped to the headroom.
+- `Reinhard`: `c / (1 + L / headroom)` on luminance.
+- `KhronosNeutral`: the Khronos curve compressing toward the headroom instead of 1.
+- `Aces`, `AgX`: these are fits of SDR curves. Their SDR result is kept, and luminance
+  above scene white (1.0) is expanded smoothly into the extra range (0 with zero slope
+  at 1.0, approaching the peak for very bright highlights). Mid-tones look as in SDR;
+  highlights get brighter instead of clipping.
+
+All of them equal their SDR curve at headroom 1. The output is then encoded for the
+mode (Rec.709 → Rec.2020 and PQ for HDR10, `× paperWhite / 80` for scRGB).
+
 With a debug view other than `Lit`, the image is shown as is: no lens effects, TAA,
-bloom, exposure or curve, and auto exposure keeps its last state. Main thread only.
+bloom, exposure or curve (in HDR, 0..1 at paper white), and auto exposure keeps its last
+state. Main thread only.
 
 ## 24. Build hooks (CMake)
 
@@ -1489,9 +1556,9 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M12:** HDR output (HDR10 PQ / BT.2020 and scRGB swapchains, paper-white and peak
-  brightness settings, SDR fallback).
-- **Later:** custom render-pass registration between the scene's passes (today, add
+- **Later:** a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
+  calibration screen for paper white and peak (today, set them from the display's
+  specs or OS settings), custom render-pass registration between the scene's passes (today, add
   passes before or after `addPasses`), local reflection probes (parallax-corrected
   cube maps captured in the scene), screen-space reflections, caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from

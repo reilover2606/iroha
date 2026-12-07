@@ -3,7 +3,7 @@
 /// @file post_process.hpp
 /// @brief From the HDR scene target to the display: depth of field, temporal
 /// anti-aliasing, motion blur, bloom, physical or histogram-based (auto) exposure,
-/// tonemapping, FXAA and dithering.
+/// tonemapping, display encoding (SDR, HDR10 or scRGB), FXAA and dithering.
 ///
 /// The scene is rendered pre-exposed (radiance x SceneView::preExposure, so it fits in
 /// FP16) with a sub-pixel jitter when TAA is on. PostProcess chooses both in prepare():
@@ -15,11 +15,17 @@
 /// // onRender
 /// iroha::SceneView view = scene_->view(aspect);       // ev100 from the active camera
 /// post_->prepare(f, view, {w, h});                    // jitter, preExposure
-/// auto hdr = ..., depth = ..., velocity = ..., ldr = ...;
+/// auto hdr = ..., depth = ..., velocity = ...;
+/// auto out = f.graph.createImage("display", {.format = f.renderer.displayTargetFormat(f.display.mode), ...});
 /// gpu_->addPasses(f, view, hdr, depth, velocity);
-/// post_->addPasses(f, view, hdr, depth, velocity, ldr); // ldr: RGBA8 UNORM, sRGB-encoded
-/// f.renderer.addBlitPass(f.graph, "present", ldr, f.backbuffer);
+/// post_->addPasses(f, view, hdr, depth, velocity, out); // encoded for f.display
+/// f.renderer.addBlitPass(f.graph, "present", out, f.backbuffer);
 /// @endcode
+///
+/// Display output follows FrameContext::display (display.hpp): sRGB for SDR, PQ with
+/// BT.2020 primaries for HDR10, linear scRGB for scRGB. In HDR modes the tonemapper keeps
+/// tonemapped 1.0 at the paper-white brightness and rolls highlights off toward the
+/// display's peak (see tonemapHdr in shaders/iroha/tonemap.slang).
 ///
 /// Passes (compute): "post: dof ..." (depth of field) -> "post: taa" (TAA) ->
 /// "post: motion blur ..." -> "post: bloom ..." -> "post: histogram" -> "post: exposure" ->
@@ -34,12 +40,14 @@
 
 #include "iroha/core/expected.hpp"
 #include "iroha/core/types.hpp"
+#include "iroha/render/display.hpp"
 #include "iroha/render/render_graph.hpp"
 
 #include <glm/vec2.hpp>
 
 #include <array>
 #include <memory>
+#include <optional>
 
 namespace iroha {
 
@@ -130,7 +138,8 @@ struct PostSettings {
     Tonemapper tonemapper = Tonemapper::AgX;
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     TaaSettings taa;
-    /// Add +-0.5 LSB of noise before 8-bit quantization (removes banding in gradients).
+    /// Add +-0.5 LSB of noise before quantization (removes banding in gradients): 8-bit
+    /// steps in SDR, 10-bit in HDR10, none in scRGB (FP16).
     bool dither = true;
 };
 
@@ -168,11 +177,12 @@ public:
     void prepare(const FrameContext& frame, SceneView& view, glm::uvec2 renderSize);
 
     /// @brief Add the post passes: `hdr`, `depth` and `velocity` as rendered by
-    /// GpuScene::addPasses with the prepared view; `output` must be an RGBA8 UNORM image
-    /// (storage usage is added by the graph) of the same size, and receives sRGB-encoded
-    /// display values.
+    /// GpuScene::addPasses with the prepared view; `output` (same size, storage usage is
+    /// added by the graph) receives display values encoded for `display`, by default
+    /// frame.display. Use Renderer::displayTargetFormat(mode) for its format: RGBA8 UNORM
+    /// for SDR, A2B10G10R10 UNORM (or RGBA16F) for HDR10, RGBA16F for scRGB.
     void addPasses(FrameContext& frame, const SceneView& view, GraphImage hdr, GraphImage depth, GraphImage velocity,
-                   GraphImage output);
+                   GraphImage output, std::optional<DisplayOutput> display = std::nullopt);
 
     /// @brief Drop the TAA history and snap auto exposure and auto focus on the next frame
     /// (camera cuts).

@@ -9,13 +9,21 @@
 ///      timeline), run the deletion queue up to that point, poll shader hot reload,
 ///      acquire a swapchain image, and reset the render graph.
 ///   2. Application::onRender(FrameContext&): the app adds passes to the graph.
-///   3. endFrame(): clear the backbuffer if no pass wrote it, add the debug-UI pass,
+///   3. endFrame(): clear the backbuffer if no pass wrote it, draw the debug UI into an
+///      RGBA8 layer and composite it onto the backbuffer (encoded for the display mode),
 ///      execute the graph into the slot's command buffer, submit (signalling the frame
 ///      timeline), and present.
+///
+/// Display output (display.hpp): RendererConfig::displayMode asks for SDR, HDR10 or
+/// scRGB; displayMode() is what the swapchain got (SDR when the display has no HDR).
+/// FrameContext::display carries it, with the paper-white and peak settings, to
+/// PostProcess. The backbuffer holds values encoded for that mode, so copy the post
+/// output with addBlitPass, and SDR (sRGB-encoded) images with addSdrBlitPass.
 
 #include "iroha/core/expected.hpp"
 #include "iroha/core/types.hpp"
 #include "iroha/render/device.hpp"
+#include "iroha/render/display.hpp"
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/render_graph.hpp"
 #include "iroha/render/swapchain.hpp"
@@ -37,6 +45,9 @@ class GuiLayer;
 struct RendererConfig {
     DeviceConfig device;
     PresentMode presentMode = PresentMode::Fifo;
+    /// Requested display output; falls back to Sdr when the display does not offer it.
+    DisplayMode displayMode = DisplayMode::Sdr;
+    DisplaySettings display;
     /// Dear ImGui debug UI (Application::onGui).
     bool enableGui = true;
 #ifdef NDEBUG
@@ -55,6 +66,7 @@ struct FrameContext {
     RenderGraph& graph;
     GraphImage backbuffer;           ///< this frame's swapchain image (presented after onRender)
     VkFormat backbufferFormat;
+    DisplayOutput display;           ///< how the backbuffer is encoded (mode, paper white, peak)
     glm::uvec2 extent;               ///< backbuffer size in pixels
     u64 frameIndex;                  ///< frames rendered before this one
     u32 frameSlot;                   ///< 0 .. kFramesInFlight-1, for per-frame CPU data
@@ -89,6 +101,21 @@ public:
     void setPresentMode(PresentMode mode);
     [[nodiscard]] PresentMode presentMode() const { return presentMode_; }
 
+    /// @brief Ask for a display mode; the swapchain is recreated before the next frame.
+    void setDisplayMode(DisplayMode mode);
+    [[nodiscard]] DisplayMode requestedDisplayMode() const { return requestedDisplayMode_; }
+    /// @brief The mode the swapchain has (the requested one, or Sdr as the fallback).
+    [[nodiscard]] DisplayMode displayMode() const { return swapchain_->displayMode(); }
+    [[nodiscard]] bool displayModeSupported(DisplayMode mode) const { return swapchain_->supports(mode); }
+    /// @brief Paper white and peak brightness (also sent as HDR metadata).
+    void setDisplaySettings(const DisplaySettings& settings);
+    [[nodiscard]] const DisplaySettings& displaySettings() const { return displaySettings_; }
+    [[nodiscard]] DisplayOutput displayOutput() const { return {displayMode(), displaySettings_}; }
+    /// @brief Storage-capable format for an image that receives values encoded for `mode`
+    /// (PostProcess output): RGBA8 UNORM for Sdr, A2B10G10R10 UNORM for Hdr10 (RGBA16F if
+    /// the GPU cannot store to it), RGBA16F for ScRgb.
+    [[nodiscard]] VkFormat displayTargetFormat(DisplayMode mode) const;
+
     /// @brief Default samplers (see DefaultSampler).
     [[nodiscard]] const Sampler& sampler(DefaultSampler which) const;
 
@@ -96,6 +123,11 @@ public:
     /// `target` with linear filtering, rescaling if the sizes differ. `target` is used as
     /// a color attachment; one blit pipeline is built per target format on first use.
     void addBlitPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target);
+
+    /// @brief Like addBlitPass, for an sRGB-encoded SDR `source` (UI, debug overlays):
+    /// `target` receives it encoded for the current display mode, white at paper white.
+    /// In SDR this is a plain blit.
+    void addSdrBlitPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target);
 
     // -- Engine internal (called by Application) ----------------------------------
     bool beginFrame();
@@ -111,7 +143,9 @@ private:
     Renderer() = default;
     Expected<void> init(const RendererConfig& config, Window& window);
     Expected<void> recreateSwapchain();
-    Expected<PipelineHandle> blitPipeline(VkFormat format);
+    enum class BlitKind : u8 { Copy, SdrEncode, SdrEncodePremultiplied };
+    Expected<PipelineHandle> blitPipeline(VkFormat format, BlitKind kind);
+    void addSdrPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target, BlitKind kind);
 
     struct FrameSlot {
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -128,7 +162,15 @@ private:
     std::unique_ptr<GuiLayer> gui_;
     FrameSlot slots_[kFramesInFlight];
     Sampler defaultSamplers_[4];
-    std::vector<std::pair<VkFormat, PipelineHandle>> blitPipelines_;
+    struct BlitPipeline {
+        VkFormat format;
+        BlitKind kind;
+        PipelineHandle handle;
+    };
+    std::vector<BlitPipeline> blitPipelines_;
+    DisplayMode requestedDisplayMode_ = DisplayMode::Sdr;
+    DisplaySettings displaySettings_;
+    bool hdr10Storage_ = false; ///< A2B10G10R10 UNORM supports storage writes
 
     PresentMode presentMode_ = PresentMode::Fifo;
     /// Set when present/acquire report OUT_OF_DATE or SUBOPTIMAL, or the present mode

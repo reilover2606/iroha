@@ -1,5 +1,6 @@
 // Display transforms: tonemapping curves from exposed scene-referred linear Rec.709 to
-// display-referred linear Rec.709 in [0, 1]. Used by passes/post.slang.
+// display-referred linear Rec.709 in [0, 1] (SDR), or in [0, headroom] for HDR displays,
+// where 1.0 is paper white and headroom = peak / paper white. Used by passes/post.slang.
 module tonemap;
 
 import iroha.common;
@@ -56,8 +57,9 @@ public float3 tonemapAgx(float3 c) {
     return saturate(pow(max(c, 0.0), 2.2)); // the curve outputs display-encoded values
 }
 
-/// Khronos PBR Neutral (https://github.com/KhronosGroup/ToneMapping).
-public float3 tonemapKhronosNeutral(float3 c) {
+/// Khronos PBR Neutral (https://github.com/KhronosGroup/ToneMapping), compressing toward
+/// `white` instead of 1.0 for HDR displays (white = 1 is the reference curve).
+public float3 tonemapKhronosNeutral(float3 c, float white = 1.0) {
     const float startCompression = 0.8 - 0.04;
     const float desaturation = 0.15;
     float x = min(c.r, min(c.g, c.b));
@@ -65,8 +67,8 @@ public float3 tonemapKhronosNeutral(float3 c) {
     c -= offset;
     float peak = max(c.r, max(c.g, c.b));
     if (peak < startCompression) return c;
-    const float d = 1.0 - startCompression;
-    float newPeak = 1.0 - d * d / (peak + d - startCompression);
+    float d = white - startCompression;
+    float newPeak = white - d * d / (peak + d - startCompression);
     c *= newPeak / peak;
     float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
     return lerp(c, float3(newPeak), g);
@@ -81,6 +83,31 @@ public float3 tonemap(float3 c, uint op) {
     case TONEMAP_KHRONOS_NEUTRAL: return saturate(tonemapKhronosNeutral(c));
     default: return saturate(c);
     }
+}
+
+/// Range-aware tonemapping for HDR displays: like tonemap() but with output up to
+/// `headroom` (peak / paper white, >= 1). Reinhard, Khronos Neutral and None have exact
+/// peak-aware forms that equal the SDR curves at headroom 1. ACES and AgX are fits of SDR
+/// curves: their result is kept, and luminance above scene white (1.0) is expanded
+/// smoothly into the extra range, so mid-tones look the same as in SDR and highlights get
+/// brighter instead of clipping.
+public float3 tonemapHdr(float3 c, uint op, float headroom) {
+    c = max(c, 0.0);
+    if (headroom <= 1.0001) return tonemap(c, op);
+    switch (op) {
+    case TONEMAP_NONE: return min(c, headroom);
+    case TONEMAP_REINHARD: return min(c / (1.0 + luminance(c) / headroom), headroom);
+    case TONEMAP_KHRONOS_NEUTRAL: return clamp(tonemapKhronosNeutral(c, headroom), 0.0, headroom);
+    default: break;
+    }
+    float3 sdr = tonemap(c, op);
+    float ySdr = luminance(sdr);
+    float x = max(luminance(c) - 1.0, 0.0);
+    float h = headroom - 1.0;
+    // 0 at scene white with zero slope, approaching 1 for very bright highlights.
+    float expansion = h * x * x / (x * x + headroom * x + headroom);
+    if (ySdr <= 1e-6) return sdr;
+    return min(sdr * ((ySdr + expansion) / ySdr), headroom);
 }
 
 /// Interleaved gradient noise (Jimenez) in [0, 1), varied per frame.
