@@ -19,6 +19,7 @@
 #include "iroha/render/device.hpp"
 #include "iroha/render/gpu_scene.hpp"
 #include "iroha/render/pipeline.hpp"
+#include "iroha/render/post_process.hpp"
 #include "iroha/render/render_graph.hpp"
 #include "iroha/render/renderer.hpp"
 #include "iroha/render/resources.hpp"

@@ -77,8 +77,11 @@ jobs:
           ${{ matrix.sandbox }} --frames 40 --strict --no-gui --self-test
           # GPU culling over a 10 x 10 grid of the test scene (2100 draws).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --grid 10
-          # Clustered lighting with 1000 random point lights.
-          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --lights 1000
+          # Clustered lighting with 1000 random point lights, at night.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --lights 1000 --preset night
+          # Post-processing variants: FXAA with ACES, auto exposure at sunset.
+          ${{ matrix.sandbox }} --frames 20 --strict --no-gui --aa fxaa --tonemapper aces
+          ${{ matrix.sandbox }} --frames 20 --strict --no-gui --auto-exposure --preset sunset
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

@@ -222,6 +222,56 @@ Each layer may depend only on the layers below it.
   ground gradient; the texture sky samples an equirectangular panorama. The sun light
   adds a disk and a glow.
 
+## Exposure, tonemapping and anti-aliasing (M4)
+
+```
+ CPU, per frame                          GPU, per frame
+ ----------------------------------      ------------------------------------------------
+ PostProcess::prepare()                  scene: ... draw   color (pre-exposed RGBA16F),
+   Halton(2,3) jitter (TAA)                                 velocity (RG16F), depth
+   pre-exposure: camera EV100 (manual)   post: taa         history ping-pong, RGBA16F
+     or last read-back exposure (auto)   post: histogram   256 bins of log2 luminance
+ GpuScene::addPasses()                   post: exposure    1 group: EV100, adaptation
+   lights, sky, ambient x pre-exposure   post: tonemap     -> RGBA8, sRGB-encoded
+   jittered viewProj for rasterization   post: fxaa        (FXAA only)
+   unjittered + previous viewProj        post: readback    exposure + histogram -> host
+```
+
+- **Photometric units.** Lights use glTF's units (lux, candela) and the sky, ambient
+  and emissive use luminance (cd/m²). Exposure follows the saturation-based model used
+  by Frostbite and Filament: `EV100 = log2(N² / t · 100 / ISO)` and
+  `exposure = 1 / (1.2 · 2^EV100)`. The defaults are a clear day (110 000 lux sun,
+  35 000 cd/m² sky) seen through a sunny-16 camera.
+- **Pre-exposure.** Sunlit radiance (~10⁴ cd/m²) times its BRDF overflows FP16 in
+  highlights, and night radiance underflows it. The CPU therefore scales every light,
+  sky and ambient value by the expected exposure before upload, so the shaders write
+  values around 1. The tonemap pass divides it out and applies the exact GPU-side
+  exposure, so auto exposure has no CPU round trip.
+- **Auto exposure.** A compute pass bins log2 luminance (shared-memory atomics per
+  16 × 16 group, then one global add per bin). A single 256-thread group reads the bins,
+  clears them for the next frame, averages the log luminance between two percentiles,
+  turns it into a target EV100 (reflected-light meter, K = 12.5), clamps and compensates
+  it, and moves the current EV100 toward it exponentially with separate rates for
+  brightening and darkening. The state lives in a GPU buffer and is read back only for
+  display.
+- **Velocity.** The mesh pass writes, beside color, the UV-space motion of each pixel
+  from the unjittered current and previous clip positions. Each instance keeps its
+  previous transform: `setTransform` saves the old one on its first move in a frame,
+  and after the draw table is uploaded moving instances settle (previous = current), so
+  a stopped object has zero velocity on the next frame. The sky's velocity comes from
+  camera rotation alone (w = 0).
+- **TAA.** Jitter comes from Halton(2, 3), applied as an NDC translation of the
+  projection for rasterization only. The resolve picks the velocity of the closest
+  depth in the 3 × 3 neighborhood (dilation keeps edges of moving objects clean), reads
+  the history with a 5-tap Catmull-Rom filter, and clips it toward the center of the
+  neighborhood's variance box in YCoCg. Colors are first compressed with the reversible
+  `c / (1 + max(c))`, so bright specks neither dominate the blend nor flicker. History
+  from off-screen, after a cut, or after an AA mode change is ignored.
+- **Tonemappers.** Reinhard on luminance, ACES (Stephen Hill's RRT + ODT fit), AgX
+  (base look; Benjamin Wrensch's polynomial of the contrast curve) and Khronos PBR
+  Neutral. The curve's output is sRGB-encoded with interleaved-gradient-noise dithering
+  into an RGBA8 storage image; FXAA, when chosen, runs on that perceptual image.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

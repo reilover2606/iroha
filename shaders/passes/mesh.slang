@@ -2,7 +2,10 @@
 // Vertices are pulled from SceneGlobals.vertices; SV_StartInstanceLocation (the command's
 // firstInstance) is the draw index. Lighting is clustered Forward+: directional lights
 // (with cascaded shadows for one of them), then the point and spot lights of the
-// fragment's cluster, then hemispheric ambient.
+// fragment's cluster, then hemispheric ambient. Radiance is pre-exposed (the CPU scales
+// light, sky and ambient colors by SceneGlobals.exposure.x) so it stays in FP16 range.
+// Target 1 receives screen-space velocity (UV units, current minus previous position)
+// for temporal anti-aliasing and motion blur.
 //
 // Entry points:
 //   vsMesh      vertex shader for every bucket
@@ -23,8 +26,21 @@ struct MeshVaryings {
     float3 normal : NORMAL0;
     float4 tangent : TANGENT0;
     float2 uv : TEXCOORD0;
+    float4 currClip : TEXCOORD1; // unjittered clip position, this frame
+    float4 prevClip : TEXCOORD2; // clip position last frame
     nointerpolation uint drawIndex : DRAW_INDEX;
 };
+
+struct SceneOutput {
+    float4 color : SV_Target0;
+    float2 velocity : SV_Target1;
+};
+
+float2 velocityOf(MeshVaryings i) {
+    float2 curr = i.currClip.xy / i.currClip.w;
+    float2 prev = i.prevClip.xy / i.prevClip.w;
+    return (curr - prev) * 0.5; // NDC -> UV (both flip y the same way)
+}
 
 [shader("vertex")]
 MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
@@ -35,6 +51,8 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     MeshVaryings o;
     o.worldPos = transformPoint(draw, v.position);
     o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
+    o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
+    o.prevClip = mul(g.prevViewProj, float4(transformPointPrev(draw, v.position), 1.0));
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
     o.uv = v.uv;
@@ -136,16 +154,22 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth);
         color += evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
     }
-    color += s.emissive;
+    color += s.emissive * g.exposure.y;
     return float4(color, baseColor.a);
 }
 
 [shader("fragment")]
-float4 psOpaque(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
-    return shade(i, frontFace, false);
+SceneOutput psOpaque(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    SceneOutput o;
+    o.color = shade(i, frontFace, false);
+    o.velocity = velocityOf(i);
+    return o;
 }
 
 [shader("fragment")]
-float4 psMasked(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
-    return shade(i, frontFace, true);
+SceneOutput psMasked(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    SceneOutput o;
+    o.color = shade(i, frontFace, true);
+    o.velocity = velocityOf(i);
+    return o;
 }

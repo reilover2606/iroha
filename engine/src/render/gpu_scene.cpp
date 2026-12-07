@@ -156,6 +156,8 @@ struct InstanceRecord {
     MeshHandle mesh;
     MaterialHandle material;
     glm::mat4 transform{1.f};
+    glm::mat4 prevTransform{1.f}; ///< transform at the last rendered frame (velocity)
+    bool moving = false;          ///< transform changed since the last rendered frame
     bool visible = true;
     bool castShadows = true;
     u32 drawSlot = 0xFFFFFFFFu; ///< index into Impl::draws, when visible
@@ -179,11 +181,12 @@ u32 packTexture(BindlessIndex image, BindlessIndex sampler) {
 }
 
 /// Influence radius: the explicit range, or where inverse-square falloff of the
-/// brightest channel drops below 1/50.
-f32 effectiveRange(const LightDesc& l) {
+/// brightest channel drops below 1/50 after pre-exposure (so the automatic range follows
+/// the camera's exposure: a lamp reaches farther at night than in daylight).
+f32 effectiveRange(const LightDesc& l, f32 preExposure) {
     if (l.range > 0.f) return l.range;
     const f32 peak = std::max(0.f, l.intensity * std::max(l.color.r, std::max(l.color.g, l.color.b)));
-    return std::max(0.1f, std::sqrt(peak / 0.02f));
+    return std::clamp(std::sqrt(peak * preExposure / 0.02f), 0.1f, 10000.f);
 }
 
 glm::vec3 safeDirection(const glm::vec3& d) {
@@ -191,10 +194,10 @@ glm::vec3 safeDirection(const glm::vec3& d) {
     return len > 1e-6f ? d / len : glm::vec3(0.f, 0.f, -1.f);
 }
 
-gpu::Light toGpuLight(const LightDesc& l) {
+gpu::Light toGpuLight(const LightDesc& l, f32 preExposure) {
     gpu::Light g{};
     g.position = l.position;
-    g.range = effectiveRange(l);
+    g.range = effectiveRange(l, preExposure);
     g.direction = safeDirection(l.direction);
     g.type = l.type == LightType::Directional ? gpu::kLightDirectional
              : l.type == LightType::Spot      ? gpu::kLightSpot
@@ -258,6 +261,8 @@ struct GpuScene::Impl {
     // Dense array of draw records for visible instances (swap-remove).
     std::vector<gpu::Draw> draws;
     std::vector<InstanceHandle> drawOwners;
+    std::vector<InstanceHandle> movingInstances; ///< prevTransform != transform until the next frame
+    std::optional<glm::mat4> prevViewProj;        ///< last frame's unjittered camera viewProj
     u64 drawsVersion = 1;
     u64 materialsVersion = 1;
 
@@ -410,7 +415,7 @@ struct GpuScene::Impl {
         GraphicsPipelineDesc sky;
         sky.vertex = {"passes/sky", "vsSky"};
         sky.fragment = {"passes/sky", "psSky"};
-        sky.colorFormats = {config.colorFormat};
+        sky.colorFormats = {config.colorFormat, config.velocityFormat};
         sky.depthFormat = GpuScene::kDepthFormat;
         sky.depthTest = true; // only where depth is still 0 (nothing drawn)
         sky.depthWrite = false;
@@ -425,13 +430,16 @@ struct GpuScene::Impl {
             GraphicsPipelineDesc desc;
             desc.vertex = {"passes/mesh", "vsMesh"};
             desc.fragment = {"passes/mesh", alpha == 1 ? "psMasked" : "psOpaque"};
-            desc.colorFormats = {config.colorFormat};
+            desc.colorFormats = {config.colorFormat, config.velocityFormat};
             desc.depthFormat = GpuScene::kDepthFormat;
             desc.cullMode = doubleSided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
             desc.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
             desc.depthTest = true;
             desc.depthWrite = alpha != 2;
-            desc.blend = {alpha == 2 ? BlendState::alphaBlend() : BlendState::opaque()};
+            // Blended surfaces keep the velocity of what is behind them.
+            BlendState velocityBlend = BlendState::opaque();
+            if (alpha == 2) velocityBlend.writeMask = 0;
+            desc.blend = {alpha == 2 ? BlendState::alphaBlend() : BlendState::opaque(), velocityBlend};
             static constexpr const char* kNames[] = {"scene opaque",  "scene opaque 2-sided", "scene masked",
                                                      "scene masked 2-sided", "scene blend", "scene blend 2-sided"};
             desc.debugName = kNames[b];
@@ -584,6 +592,8 @@ struct GpuScene::Impl {
     void writeDraw(gpu::Draw& d, const InstanceRecord& inst, const MeshRecord& mesh) {
         const glm::mat4& m = inst.transform;
         for (int r = 0; r < 3; ++r) d.model[r] = glm::vec4(m[0][r], m[1][r], m[2][r], m[3][r]);
+        const glm::mat4& pm = inst.prevTransform;
+        for (int r = 0; r < 3; ++r) d.prevModel[r] = glm::vec4(pm[0][r], pm[1][r], pm[2][r], pm[3][r]);
         const glm::mat3 n = glm::transpose(glm::inverse(glm::mat3(m)));
         for (int r = 0; r < 3; ++r) d.normalMatrix[r] = glm::vec4(n[0][r], n[1][r], n[2][r], 0.f);
         d.boundsSphere = mesh.sphere;
@@ -866,6 +876,7 @@ Expected<InstanceHandle> GpuScene::addInstance(MeshHandle mesh, MaterialHandle m
     rec.mesh = mesh;
     rec.material = s.materials.get(material) ? material : defaultMaterial_;
     rec.transform = transform;
+    rec.prevTransform = transform;
     InstanceHandle h = s.instances.add(rec);
     s.addDraw(h, *s.instances.get(h));
     return h;
@@ -874,6 +885,12 @@ Expected<InstanceHandle> GpuScene::addInstance(MeshHandle mesh, MaterialHandle m
 void GpuScene::setTransform(InstanceHandle instance, const glm::mat4& transform) {
     Impl& s = *impl_;
     if (InstanceRecord* inst = s.instances.get(instance)) {
+        if (!inst->moving) {
+            // The transform rendered last frame becomes the previous one (velocity).
+            inst->prevTransform = inst->transform;
+            inst->moving = true;
+            s.movingInstances.push_back(instance);
+        }
         inst->transform = transform;
         s.refreshDraw(*inst);
     }
@@ -1095,6 +1112,14 @@ std::vector<ModelHandle> GpuScene::models() const {
 // -- Rendering ----------------------------------------------------------------------------
 
 void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth) {
+    const GraphImageDesc& d = frame.graph.desc(color);
+    const GraphImage velocity = frame.graph.createImage(
+        "scene velocity", {.format = impl_->config.velocityFormat, .width = d.width, .height = d.height});
+    addPasses(frame, view, color, depth, velocity);
+}
+
+void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth,
+                         GraphImage velocity) {
     Impl& s = *impl_;
     s.processPendingFrees(false);
     Impl::FrameBuffers& fb = s.frames[frame.frameSlot];
@@ -1124,6 +1149,21 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         fb.materialsVersion = s.materialsVersion;
     }
     s.updateBucketLayout();
+    // This frame's draws carry last frame's transforms; from the next frame on, the
+    // current ones are "previous" (until the instance moves again).
+    for (InstanceHandle h : s.movingInstances) {
+        if (InstanceRecord* inst = s.instances.get(h)) {
+            inst->prevTransform = inst->transform;
+            inst->moving = false;
+            s.refreshDraw(*inst);
+        }
+    }
+    s.movingInstances.clear();
+    if (view.resetHistory) {
+        // A cut: no instance moved since "last frame". (Draws uploaded above keep their
+        // previous transforms for this one frame; TAA resets its history anyway.)
+        s.prevViewProj.reset();
+    }
 
     const glm::mat4 viewProj = view.proj * view.view;
     const glm::mat4 invView = glm::inverse(view.view);
@@ -1133,19 +1173,23 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const SceneEnvironment& env = view.environment;
     const ShadowSettings& sh = view.shadows;
 
+    // Pre-exposure: every light, sky and ambient radiance is scaled on the CPU, so the
+    // shaders write exposed values that fit in FP16.
+    const f32 pre = view.preExposure > 0.f ? view.preExposure : 1.f;
+
     // -- Lights: directional lights first, then point and spot lights that reach the view.
     std::vector<gpu::Light> lights;
     std::vector<LightHandle> lightHandles;
     const usize lightCap = s.config.maxLights;
     s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
         if (l.type != LightType::Directional || lights.size() >= lightCap) return;
-        lights.push_back(toGpuLight(l));
+        lights.push_back(toGpuLight(l, pre));
         lightHandles.push_back(h);
     });
     const u32 directionalCount = static_cast<u32>(lights.size());
     s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
         if (l.type == LightType::Directional || lights.size() >= lightCap) return;
-        const gpu::Light gl = toGpuLight(l);
+        const gpu::Light gl = toGpuLight(l, pre);
         if (!sphereInFrustum(cameraPlanes, lightBounds(gl))) return;
         lights.push_back(gl);
         lightHandles.push_back(h);
@@ -1269,6 +1313,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         if (bytes) std::memcpy(dst.mapped, src, bytes);
         vmaFlushAllocation(s.device.allocator(), dst.allocation, 0, VK_WHOLE_SIZE);
     };
+    for (gpu::Light& l : lights) l.color *= pre;
     upload(fb.views, views.data(), views.size() * sizeof(gpu::View));
     upload(fb.lights, lights.data(), lights.size() * sizeof(gpu::Light));
     upload(fb.shadows, shadows.data(), shadows.size() * sizeof(gpu::Shadow));
@@ -1276,10 +1321,18 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // -- Globals.
     const GraphImageDesc& target = graph.desc(color);
     gpu::SceneGlobals g{};
-    g.viewProj = viewProj;
+    // TAA jitter: a sub-pixel translation in NDC applied after projection, for
+    // rasterization only (culling, clusters, shadows and velocity use the plain matrices).
+    const glm::vec2 jitterNdc(2.f * view.jitter.x / static_cast<f32>(target.width),
+                              2.f * view.jitter.y / static_cast<f32>(target.height));
+    const glm::mat4 jitterMatrix = glm::translate(glm::mat4(1.f), glm::vec3(jitterNdc, 0.f));
+    g.viewProj = jitterMatrix * viewProj;
     g.view = view.view;
     g.proj = view.proj;
-    g.invViewProj = glm::inverse(viewProj);
+    g.invViewProj = glm::inverse(g.viewProj);
+    g.viewProjNoJitter = viewProj;
+    g.prevViewProj = s.prevViewProj.value_or(viewProj);
+    s.prevViewProj = viewProj;
     g.cameraPosition = glm::vec4(cameraPos, 1.f);
     g.viewport = glm::vec4(static_cast<f32>(target.width), static_cast<f32>(target.height),
                            1.f / static_cast<f32>(target.width), 1.f / static_cast<f32>(target.height));
@@ -1293,11 +1346,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     }
     g.projParams = glm::vec4(view.proj[0][0], view.proj[1][1], view.proj[3][0], view.proj[3][1]);
     g.cascadeSplits = splits;
-    g.skyZenith = glm::vec4(env.zenithColor * env.skyIntensity, env.skyIntensity);
-    g.skyHorizon = glm::vec4(env.horizonColor * env.skyIntensity, std::cos(env.sunDiskAngle));
-    g.skyGround = glm::vec4(env.groundColor * env.skyIntensity, 0.f);
-    g.ambientSky = glm::vec4(env.ambientSkyColor * env.ambientIntensity, 0.f);
-    g.ambientGround = glm::vec4(env.ambientGroundColor * env.ambientIntensity, 0.f);
+    const f32 sky = env.skyIntensity * pre;
+    g.skyZenith = glm::vec4(env.zenithColor * sky, sky);
+    g.skyHorizon = glm::vec4(env.horizonColor * sky, std::cos(env.sunDiskAngle));
+    g.skyGround = glm::vec4(env.groundColor * sky, 0.f);
+    g.ambientSky = glm::vec4(env.ambientSkyColor * env.ambientIntensity * pre, 0.f);
+    g.ambientGround = glm::vec4(env.ambientGroundColor * env.ambientIntensity * pre, 0.f);
+    g.exposure = glm::vec4(pre, env.emissiveLuminance * pre, 0.f, 0.f);
     g.shadowParams = glm::vec4(sh.normalBias, sh.filterRadius, std::clamp(sh.cascadeFade, 0.f, 1.f), 0.f);
     g.vertices = s.vertexBuffer.address;
     g.draws = fb.draws.address;
@@ -1429,6 +1484,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             } else {
                 b.color(color, LoadOp::Load);
             }
+            b.color(velocity, LoadOp::Clear, glm::vec4(0.f));
             b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
             b.buffer(commands, BufferAccess::Indirect);
             b.buffer(counts, BufferAccess::Indirect);

@@ -21,13 +21,24 @@ SkyVaryings vsSky(uint vertexId: SV_VertexID) {
     return o;
 }
 
+struct SkyOutput {
+    float4 color : SV_Target0;
+    float2 velocity : SV_Target1;
+};
+
 [shader("fragment")]
-float4 psSky(SkyVaryings i) : SV_Target0 {
+SkyOutput psSky(SkyVaryings i) {
     SceneGlobals* g = gPush.globals;
     // Two points along the pixel's ray (near plane and twice as far): works for
     // perspective and orthographic cameras.
     float4 a = mul(g.invViewProj, float4(i.ndc, 1.0, 1.0));
     float4 b = mul(g.invViewProj, float4(i.ndc, 0.5, 1.0));
     float3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
-    return float4(skyRadiance(g, dir), 1.0);
+    SkyOutput o;
+    o.color = float4(skyRadiance(g, dir), 1.0);
+    // The sky is infinitely far away: only camera rotation moves it (w = 0 drops translation).
+    float4 curr = mul(g.viewProjNoJitter, float4(dir, 0.0));
+    float4 prev = mul(g.prevViewProj, float4(dir, 0.0));
+    o.velocity = (curr.w > 1e-6 && prev.w > 1e-6) ? (curr.xy / curr.w - prev.xy / prev.w) * 0.5 : float2(0.0);
+    return o;
 }

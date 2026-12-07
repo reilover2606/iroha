@@ -20,6 +20,7 @@ add_library(iroha STATIC
     src/scene/scene.cpp
     src/render/gui_layer.cpp
     src/render/pipeline.cpp
+    src/render/post_process.cpp
     src/render/render_graph.cpp
     src/render/renderer.cpp
     src/render/swapchain.cpp

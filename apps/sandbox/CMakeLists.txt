@@ -1,8 +1,7 @@
 iroha_add_shaders(iroha_sandbox_shaders
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     SOURCES
-        shaders/sandbox/scene.slang
-        shaders/sandbox/tonemap.slang
+        shaders/sandbox/false_color.slang
 )
 
 add_executable(iroha_sandbox main.cpp fly_camera.hpp)

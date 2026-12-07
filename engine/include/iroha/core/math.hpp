@@ -65,4 +65,17 @@ using Sphere = glm::vec4;
 /// @brief Largest scale factor of the upper 3x3 of `m` (for transforming radii).
 [[nodiscard]] f32 maxScale(const glm::mat4& m);
 
+// -- Photometric exposure ---------------------------------------------------------------
+// Physical camera model (as in Frostbite / Filament): EV100 is the exposure value at
+// ISO 100; the exposure factor maps scene luminance (cd/m²) to a display value where
+// 1 is the sensor's saturation point.
+
+/// @brief EV100 of a camera: log2(N² / t * 100 / S) for f-stop N, shutter time t (s), ISO S.
+[[nodiscard]] f32 ev100FromCamera(f32 aperture, f32 shutterSeconds, f32 iso);
+/// @brief EV100 that exposes an average scene luminance (cd/m²) as middle grey
+/// (reflected-light meter calibration K = 12.5).
+[[nodiscard]] f32 ev100FromLuminance(f32 averageLuminance);
+/// @brief Exposure factor 1 / (1.2 * 2^EV100) (saturation-based sensitivity).
+[[nodiscard]] f32 exposureFromEv100(f32 ev100);
+
 } // namespace iroha
