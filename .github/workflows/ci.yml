@@ -82,6 +82,7 @@ jobs:
           # Post-processing variants: FXAA with ACES, auto exposure at sunset.
           ${{ matrix.sandbox }} --frames 20 --strict --no-gui --aa fxaa --tonemapper aces
           ${{ matrix.sandbox }} --frames 20 --strict --no-gui --auto-exposure --preset sunset
+          ${{ matrix.sandbox }} --frames 20 --strict --no-gui --aperture 1.4 --focal-length 85 --auto-focus --shutter 0.05
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

@@ -68,6 +68,16 @@ f32 Camera::ev100() const { return ev100FromCamera(aperture, shutterSpeed, iso);
 
 f32 Camera::focalLength() const { return sensorHeight / (2.f * std::tan(std::max(fovY, 1e-4f) * 0.5f)); }
 
+CameraLens Camera::lens() const {
+    CameraLens l;
+    l.focalLength = focalLength();
+    l.aperture = projection == Projection::Perspective ? aperture : 0.f;
+    l.focusDistance = focusDistance;
+    l.sensorHeight = sensorHeight;
+    l.shutterSpeed = shutterSpeed;
+    return l;
+}
+
 void Camera::setFocalLength(f32 meters) {
     fovY = 2.f * std::atan(sensorHeight / (2.f * std::max(meters, 1e-5f)));
 }
@@ -495,6 +505,7 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     const Camera& c = registry_.get<Camera>(camera);
     v.view = glm::inverse(rigid(worldMatrix(camera)));
     v.ev100 = c.ev100();
+    v.lens = c.lens();
     v.proj = c.projectionMatrix(aspect);
     v.zNear = std::max(c.zNear, 1e-4f);
     v.zFar = c.projection == Projection::Orthographic ? (c.zFar > v.zNear ? c.zFar : 1000.f) : c.zFar;

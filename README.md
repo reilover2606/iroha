@@ -2,13 +2,12 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M4 (exposure, tonemapping, anti-aliasing). On top of the Vulkan
-core from M1, the GPU-driven glTF renderer from M2 and the scene, Forward+ lights and
-shadows from M3, lighting is now physical (lux, candela, cd/m²) and rendered pre-exposed
-into an FP16 target with per-pixel velocity. Cameras carry an f-stop, shutter speed and
-ISO that set the exposure, or a luminance histogram drives auto exposure; ACES, AgX,
-Khronos PBR Neutral and Reinhard tonemappers are selectable, and TAA (with FXAA as a
-fallback) smooths edges. Bloom, depth of field and motion blur arrive in M5.
+**Status:** milestone M5 (bloom, depth of field, motion blur). On top of the Vulkan
+core from M1, the GPU-driven glTF renderer from M2, the scene, Forward+ lights and
+shadows from M3 and the physical exposure, tonemapping and TAA of M4, cameras now behave
+like lenses: the f-stop, focal length and focus distance give thin-lens depth of field
+(manual or auto focus), the shutter speed gives motion blur from the velocity buffer,
+and a compute mip-pyramid bloom adds lens glow. Froxel volumetric fog arrives in M6.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Planned feature set

@@ -1,14 +1,14 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M4 frame:
+// M5 frame:
 //   Scene::update() pushes changed transforms, meshes and lights to the GpuScene, then
 //   PostProcess::prepare picks the TAA jitter and pre-exposure of the view, and
 //   GpuScene::addPasses records:
 //     reset counts -> cull (camera + shadow views) -> light clusters -> sun cascades and
 //     spot shadow maps -> draw (opaque, masked, sky, blended) into an RGBA16F HDR target
 //     (pre-exposed radiance) and an RG16F velocity target
-//   PostProcess::addPasses: TAA -> histogram -> exposure -> tonemap -> FXAA -> readback,
-//     into an RGBA8 image (sRGB-encoded)
+//   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> histogram ->
+//     exposure -> tonemap -> FXAA -> readback, into an RGBA8 image (sRGB-encoded)
 //   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
 //   present (blit)     RGBA8 -> swapchain, then the engine draws the debug UI on top
 //
@@ -51,6 +51,12 @@
 //   --aa MODE       none, fxaa, taa (default)
 //   --auto-exposure histogram-based exposure instead of the camera's settings
 //   --false-color   start with the exposure false-color view
+//   --aperture N    camera f-stop (e.g. 1.4 for shallow depth of field)
+//   --focus M       camera focus distance in meters
+//   --focal-length MM  camera focal length in millimeters (sets the field of view)
+//   --auto-focus    focus on whatever is at the center of the screen
+//   --shutter S     camera shutter time in seconds (longer = more motion blur, brighter)
+//   --no-dof, --no-motion-blur, --no-bloom   turn an effect off
 
 #include "fly_camera.hpp"
 
@@ -160,6 +166,14 @@ struct SandboxOptions {
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     bool autoExposure = false;
     bool falseColor = false;
+    std::optional<f32> aperture;
+    std::optional<f32> focus;
+    std::optional<f32> focalLength; // millimeters
+    std::optional<f32> shutter;     // seconds
+    bool autoFocus = false;
+    bool depthOfField = true;
+    bool motionBlur = true;
+    bool bloom = true;
 };
 
 struct LoadedModel {
@@ -228,7 +242,7 @@ protected:
         post_ = std::move(*post);
         post_->settings.tonemapper = options_.tonemapper;
         post_->settings.antiAliasing = options_.antiAliasing;
-        post_->settings.exposure.mode = options_.autoExposure ? ExposureMode::Auto : ExposureMode::Manual;
+        applyOptionSettings(post_->settings);
         falseColor_ = options_.falseColor;
 
         // An app-side shader (apps/sandbox/shaders) running on the engine's bindless set.
@@ -255,6 +269,12 @@ protected:
                                                 .intensity = 110000.f,
                                                 .castShadows = true});
         applyPreset(std::min<u32>(options_.preset, IM_ARRAYSIZE(kPresets) - 1), false);
+        scene_->patch<Camera>(editorCamera_, [&](Camera& c) {
+            if (options_.aperture) setApertureKeepExposure(c, std::max(*options_.aperture, 0.5f));
+            if (options_.focus) c.focusDistance = std::max(*options_.focus, 0.1f);
+            if (options_.shutter) c.shutterSpeed = std::clamp(*options_.shutter, 1e-5f, 30.f);
+            if (options_.focalLength) c.setFocalLength(std::clamp(*options_.focalLength, 4.f, 2000.f) / 1000.f);
+        });
         if (options_.sun != glm::vec2(50.f, 50.f)) {
             sunAzimuth_ = options_.sun.x;
             sunElevation_ = options_.sun.y;
@@ -281,7 +301,7 @@ protected:
         if (gltfCamera != kNullEntity) {
             fly_.setFromTransform(scene_->worldMatrix(gltfCamera));
             const Camera src = scene_->registry().get<Camera>(gltfCamera);
-            scene_->patch<Camera>(editorCamera_, [&](Camera& c) { c.fovY = src.fovY; });
+            if (!options_.focalLength) scene_->patch<Camera>(editorCamera_, [&](Camera& c) { c.fovY = src.fovY; });
             // glTF cameras carry no exposure settings: give them the preset's.
             scene_->patch<Camera>(gltfCamera, [&](Camera& c) { copyExposure(activeCameraComponent(), c); });
             scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
@@ -651,7 +671,28 @@ private:
 
     // -- Exposure and presets -------------------------------------------------------------
 
+    /// Aperture priority: change the f-stop and compensate with the shutter speed, so the
+    /// exposure (EV100) stays the same.
+    static void setApertureKeepExposure(Camera& c, f32 aperture) {
+        const f32 ev = c.ev100();
+        c.aperture = aperture;
+        c.shutterSpeed = aperture * aperture / std::exp2(ev) * 100.f / std::max(c.iso, 1.f);
+    }
+
+    /// Post settings from the command line (also restored at the end of the self-test).
+    void applyOptionSettings(PostSettings& post) const {
+        post.tonemapper = options_.tonemapper;
+        post.antiAliasing = options_.antiAliasing;
+        post.exposure.mode = options_.autoExposure ? ExposureMode::Auto : ExposureMode::Manual;
+        post.depthOfField.enabled = options_.depthOfField;
+        post.depthOfField.focus = options_.autoFocus ? FocusMode::Auto : FocusMode::Manual;
+        post.motionBlur.enabled = options_.motionBlur;
+        post.bloom.enabled = options_.bloom;
+    }
+
+    /// Lens and exposure settings (glTF cameras have none).
     static void copyExposure(const Camera& src, Camera& dst) {
+        dst.focusDistance = src.focusDistance;
         dst.aperture = src.aperture;
         dst.shutterSpeed = src.shutterSpeed;
         dst.iso = src.iso;
@@ -701,6 +742,18 @@ private:
             post.antiAliasing = AntiAliasing::Fxaa;
             post.tonemapper = Tonemapper::Aces;
             break;
+        case 4: {
+            // Shallow depth of field with auto focus, long shutter, few bloom levels.
+            const Entity cam = scene_->activeCamera();
+            scene_->patch<Camera>(cam, [](Camera& c) {
+                setApertureKeepExposure(c, 1.4f);
+                c.setFocalLength(0.085f);
+            });
+            post.depthOfField.focus = FocusMode::Auto;
+            post.motionBlur.shutterScale = 4.f;
+            post.bloom.levels = 3;
+            break;
+        }
         case 5:
             if (!options_.models.empty()) startLoad(options_.models.front());
             post.antiAliasing = AntiAliasing::None;
@@ -723,6 +776,10 @@ private:
         case 13: {
             const PostStats& st = post_->stats();
             check(st.valid && std::isfinite(st.ev100) && st.exposure > 0.f, "auto exposure read back");
+            check(std::isfinite(st.focusDistance) && st.focusDistance > 0.f, "auto focus read back");
+            post.depthOfField.enabled = false;
+            post.motionBlur.enabled = false;
+            post.bloom.enabled = false;
             applyPreset(0);
             post_->resetHistory();
             break;
@@ -766,9 +823,7 @@ private:
         }
         case 30: {
             post = PostSettings{};
-            post.tonemapper = options_.tonemapper;
-            post.antiAliasing = options_.antiAliasing;
-            post.exposure.mode = options_.autoExposure ? ExposureMode::Auto : ExposureMode::Manual;
+            applyOptionSettings(post);
             const GpuSceneStats st = gpu_->stats();
             const auto lightEntities = static_cast<u32>(scene_->registry().view<Light>().size());
             check(st.lights == lightEntities, "GPU lights match Light components");
@@ -849,6 +904,7 @@ private:
             if (ImGui::SliderInt("jitter samples", &samples, 1, 32)) ps.taa.jitterSamples = static_cast<u32>(samples);
             if (ImGui::Button("reset history")) post_->resetHistory();
         }
+        guiLensEffects(ps);
         int tm = static_cast<int>(ps.tonemapper);
         if (ImGui::Combo("tonemapper", &tm, kTonemappers, IM_ARRAYSIZE(kTonemappers))) {
             ps.tonemapper = static_cast<Tonemapper>(tm);
@@ -886,6 +942,40 @@ private:
         }
     }
 
+    void guiLensEffects(PostSettings& ps) {
+        if (ImGui::TreeNode("Depth of field")) {
+            ImGui::Checkbox("enabled##dof", &ps.depthOfField.enabled);
+            int focus = static_cast<int>(ps.depthOfField.focus);
+            const char* modes[] = {"manual (camera focus distance)", "auto (screen point)"};
+            if (ImGui::Combo("focus", &focus, modes, 2)) ps.depthOfField.focus = static_cast<FocusMode>(focus);
+            if (ps.depthOfField.focus == FocusMode::Auto) {
+                ImGui::SliderFloat2("focus point", &ps.depthOfField.focusPoint.x, 0.f, 1.f, "%.2f");
+                ImGui::SliderFloat("focus speed", &ps.depthOfField.focusSpeed, 0.5f, 30.f, "%.1f /s",
+                                   ImGuiSliderFlags_Logarithmic);
+            }
+            ImGui::SliderFloat("max blur radius", &ps.depthOfField.maxCocRadius, 1.f, 48.f, "%.0f px");
+            if (post_->stats().valid) ImGui::Text("focused at %.2f m", post_->stats().focusDistance);
+            ImGui::TextDisabled("Aperture, focal length and focus distance are on the camera.");
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Motion blur")) {
+            ImGui::Checkbox("enabled##mb", &ps.motionBlur.enabled);
+            ImGui::SliderFloat("shutter scale", &ps.motionBlur.shutterScale, 0.f, 4.f, "%.2f x");
+            ImGui::SliderFloat("max radius", &ps.motionBlur.maxRadius, 4.f, 96.f, "%.0f px");
+            int samples = static_cast<int>(ps.motionBlur.samples);
+            if (ImGui::SliderInt("samples", &samples, 2, 32)) ps.motionBlur.samples = static_cast<u32>(samples);
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Bloom")) {
+            ImGui::Checkbox("enabled##bloom", &ps.bloom.enabled);
+            ImGui::SliderFloat("intensity", &ps.bloom.intensity, 0.f, 0.3f, "%.3f");
+            ImGui::SliderFloat("filter radius", &ps.bloom.filterRadius, 0.5f, 3.f, "%.2f texels");
+            int levels = static_cast<int>(ps.bloom.levels);
+            if (ImGui::SliderInt("levels", &levels, 1, 10)) ps.bloom.levels = static_cast<u32>(levels);
+            ImGui::TreePop();
+        }
+    }
+
     /// Returns true if the camera was edited.
     static bool editCamera(Camera& c) {
         bool changed = false;
@@ -910,7 +1000,16 @@ private:
             }
         }
         ImGui::SeparatorText("Exposure");
-        changed |= ImGui::SliderFloat("aperture", &c.aperture, 1.f, 32.f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+        static bool aperturePriority = true;
+        f32 aperture = c.aperture;
+        if (ImGui::SliderFloat("aperture", &aperture, 1.f, 32.f, "f/%.1f", ImGuiSliderFlags_Logarithmic)) {
+            if (aperturePriority) setApertureKeepExposure(c, aperture);
+            else c.aperture = aperture;
+            changed = true;
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("keep EV", &aperturePriority);
+        ImGui::SetItemTooltip("Aperture priority: the shutter speed follows the aperture so the exposure stays the same.");
         f32 denominator = 1.f / std::max(c.shutterSpeed, 1e-6f);
         if (ImGui::SliderFloat("shutter", &denominator, 1.f / 30.f, 8000.f, "1/%.0f s", ImGuiSliderFlags_Logarithmic)) {
             c.shutterSpeed = 1.f / denominator;
@@ -918,6 +1017,12 @@ private:
         }
         changed |= ImGui::SliderFloat("ISO", &c.iso, 50.f, 102400.f, "%.0f", ImGuiSliderFlags_Logarithmic);
         ImGui::Text("EV100 %.2f", c.ev100());
+        if (c.projection == Projection::Perspective) {
+            ImGui::SeparatorText("Lens");
+            changed |= ImGui::SliderFloat("focus distance", &c.focusDistance, 0.1f, 1000.f, "%.2f m",
+                                          ImGuiSliderFlags_Logarithmic);
+            ImGui::TextDisabled("aperture %.1f mm wide", c.focalLength() / std::max(c.aperture, 0.1f) * 1000.f);
+        }
         return changed;
     }
 
@@ -1398,7 +1503,7 @@ int main(int argc, char** argv) {
     config.renderer.shaderSourceDirs.emplace_back(SANDBOX_SHADER_SOURCE_DIR);
 #endif
 
-    auto parseUnsigned = [](std::string_view v, auto& out) { std::from_chars(v.data(), v.data() + v.size(), out); };
+    auto parseNumber = [](std::string_view v, auto& out) { std::from_chars(v.data(), v.data() + v.size(), out); };
     // Index of `v` in a list of names.
     auto pick = [](std::string_view v, const auto& names, u32& out) {
         for (u32 i = 0; i < std::size(names); ++i) {
@@ -1412,14 +1517,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--frames" && i + 1 < argc) {
-            parseUnsigned(argv[++i], config.maxFrames);
+            parseNumber(argv[++i], config.maxFrames);
         } else if (arg == "--model" && i + 1 < argc) {
             options.models.emplace_back(argv[++i]);
         } else if (arg == "--grid" && i + 1 < argc) {
-            parseUnsigned(argv[++i], options.grid);
+            parseNumber(argv[++i], options.grid);
             options.grid = std::clamp(options.grid, 1u, 200u);
         } else if (arg == "--lights" && i + 1 < argc) {
-            parseUnsigned(argv[++i], options.lights);
+            parseNumber(argv[++i], options.lights);
         } else if (arg == "--sky" && i + 1 < argc) {
             options.sky = argv[++i];
         } else if (arg == "--sun" && i + 1 < argc) {
@@ -1428,7 +1533,7 @@ int main(int argc, char** argv) {
             std::from_chars(v.data(), v.data() + std::min(comma, v.size()), options.sun.x);
             if (comma != std::string_view::npos) std::from_chars(v.data() + comma + 1, v.data() + v.size(), options.sun.y);
         } else if (arg == "--debug-view" && i + 1 < argc) {
-            parseUnsigned(argv[++i], options.debugView);
+            parseNumber(argv[++i], options.debugView);
         } else if (arg == "--self-test") {
             options.selfTest = true;
         } else if (arg == "--no-cull") {
@@ -1447,6 +1552,30 @@ int main(int argc, char** argv) {
             options.autoExposure = true;
         } else if (arg == "--false-color") {
             options.falseColor = true;
+        } else if (arg == "--aperture" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.aperture = v;
+        } else if (arg == "--focus" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.focus = v;
+        } else if (arg == "--focal-length" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.focalLength = v;
+        } else if (arg == "--shutter" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.shutter = v;
+        } else if (arg == "--auto-focus") {
+            options.autoFocus = true;
+        } else if (arg == "--no-dof") {
+            options.depthOfField = false;
+        } else if (arg == "--no-motion-blur") {
+            options.motionBlur = false;
+        } else if (arg == "--no-bloom") {
+            options.bloom = false;
         } else if (arg == "--preset" && i + 1 < argc) {
             if (!pick(argv[++i], kPresets, options.preset)) log::warn("Unknown preset '{}'", argv[i]);
         } else if (arg == "--tonemapper" && i + 1 < argc) {

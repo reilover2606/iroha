@@ -130,11 +130,17 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-cull` | Start with GPU frustum culling off. |
 | `--no-shadows` | Start with shadows off. |
 | `--paused` | Start with simulation time paused, so animated objects hold still (deterministic captures). |
-| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights and cameras, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view and a lighting preset change. Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
+| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights and cameras, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, and a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off). Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
 | `--preset NAME` | Lighting and camera preset: `day` (default: 110 000 lux sun, f/16 1/125 s ISO 100), `sunset`, `night` (moonlight, f/1.4 1/8 s ISO 3200). |
 | `--tonemapper T` | `none`, `reinhard`, `aces`, `agx` (default), `neutral`. |
 | `--aa MODE` | `none`, `fxaa`, `taa` (default). |
 | `--auto-exposure` | Histogram auto exposure instead of the camera's settings. |
+| `--aperture N` | f-stop of the starting camera. The shutter speed changes with it so the exposure stays the same (aperture priority). |
+| `--focus M` | Focus distance in meters (manual focus). |
+| `--focal-length MM` | Lens focal length in millimeters on the 24 mm-high sensor (sets the field of view). |
+| `--shutter S` | Shutter speed in seconds (changes the exposure and the motion blur). |
+| `--auto-focus` | Focus on whatever is at the center of the image. |
+| `--no-dof`, `--no-motion-blur`, `--no-bloom` | Start with that effect off. |
 | `--false-color` | Start with the exposure false-color view (stops from middle grey; an app-side shader). |
 
 Sandbox controls: hold the **right mouse button** and use **W A S D** (and **Q E** for
@@ -148,8 +154,9 @@ a shadow-casting sun in daylight units (see [hooks.md](hooks.md#physical-units))
 
 The debug UI has panels for the view (debug views, presets, anti-aliasing and TAA
 settings, tonemapper, exposure mode and auto-exposure parameters, with a live luminance
-histogram), cameras (switch, add, delete, projection, FOV or focal length, aperture,
-shutter speed and ISO), lighting
+histogram; lens effects: depth of field with manual or auto focus, motion blur and
+bloom), cameras (switch, add, delete, projection, FOV or focal length, aperture with an
+option to keep the exposure, shutter speed, ISO and focus distance), lighting
 (add point, spot and directional lights, random light sets, the sun, sky, ambient and
 shadow settings), models and materials, and an **Outliner** window: the entity tree
 (drag an entity onto another to re-parent it) with an inspector for the transform, mesh,
@@ -198,7 +205,7 @@ On Windows it ships with the Vulkan SDK.
 `.github/workflows/ci.yml` builds on Ubuntu 24.04 (GCC 13) and Windows Server 2022
 (MSVC), and runs the headless smoke test on Linux with lavapipe and the validation layers
 (`--strict`): a 120-frame run with a frame capture, the `--self-test` runtime run, a
-`--grid 10` culling run, a `--lights 1000 --preset night` clustered lighting run, and FXAA
-and auto-exposure runs. The captured frame is uploaded as a build
+`--grid 10` culling run, a `--lights 1000 --preset night` clustered lighting run, FXAA and
+auto-exposure runs, and a lens run (85 mm f/1.4, auto focus, 1/20 s shutter). The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.

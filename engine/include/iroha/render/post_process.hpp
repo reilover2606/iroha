@@ -1,8 +1,9 @@
 #pragma once
 
 /// @file post_process.hpp
-/// @brief From the HDR scene target to the display: temporal anti-aliasing, physical or
-/// histogram-based (auto) exposure, tonemapping, FXAA and dithering.
+/// @brief From the HDR scene target to the display: depth of field, temporal
+/// anti-aliasing, motion blur, bloom, physical or histogram-based (auto) exposure,
+/// tonemapping, FXAA and dithering.
 ///
 /// The scene is rendered pre-exposed (radiance x SceneView::preExposure, so it fits in
 /// FP16) with a sub-pixel jitter when TAA is on. PostProcess chooses both in prepare():
@@ -20,11 +21,16 @@
 /// f.renderer.addBlitPass(f.graph, "present", ldr, f.backbuffer);
 /// @endcode
 ///
-/// Passes (compute): "post: taa" (TAA only) -> "post: histogram" -> "post: exposure" ->
+/// Passes (compute): "post: dof ..." (depth of field) -> "post: taa" (TAA) ->
+/// "post: motion blur ..." -> "post: bloom ..." -> "post: histogram" -> "post: exposure" ->
 /// "post: tonemap" -> "post: fxaa" (FXAA only) -> "post: readback" (transfer).
 ///
-/// With a debug view other than Lit, the image is shown as is: no TAA, exposure or
-/// tonemapping curve. Main thread only.
+/// Depth of field and motion blur follow the camera (SceneView::lens): the f-stop, focal
+/// length and focus distance set the circle of confusion, and the shutter speed sets how
+/// far moving things smear.
+///
+/// With a debug view other than Lit, the image is shown as is: no depth of field, TAA,
+/// motion blur, bloom, exposure or tonemapping curve. Main thread only.
 
 #include "iroha/core/expected.hpp"
 #include "iroha/core/types.hpp"
@@ -80,8 +86,47 @@ struct TaaSettings {
     f32 clipGamma = 1.25f;
 };
 
+struct BloomSettings {
+    bool enabled = true;
+    /// Fraction of the image's light that is spread out (0.04 = 4%). Energy-conserving:
+    /// the image is blended toward its blurred copy, not added to.
+    f32 intensity = 0.04f;
+    /// Radius of the upsampling tent filter, in texels of the smaller level.
+    f32 filterRadius = 1.f;
+    /// Number of half-size levels (each one doubles the reach). Fewer at small sizes.
+    u32 levels = 6;
+};
+
+enum class FocusMode : u8 {
+    Manual, ///< the camera's focus distance (SceneView::lens.focusDistance)
+    Auto,   ///< the depth under DepthOfFieldSettings::focusPoint, adapting over time
+};
+
+struct DepthOfFieldSettings {
+    /// Thin-lens depth of field from SceneView::lens (focal length, f-stop, focus
+    /// distance, sensor). Wide apertures (small f-numbers) and long lenses blur more.
+    bool enabled = true;
+    FocusMode focus = FocusMode::Manual;
+    glm::vec2 focusPoint{0.5f, 0.5f}; ///< auto focus: where to measure (UV, 0..1)
+    f32 focusSpeed = 6.f;             ///< auto focus adaptation rate (1/s)
+    /// Largest blur radius in pixels of the output; larger circles are clamped.
+    f32 maxCocRadius = 16.f;
+};
+
+struct MotionBlurSettings {
+    /// Smear moving pixels by their motion while the shutter is open: velocity x
+    /// SceneView::lens.shutterSpeed / frame time.
+    bool enabled = true;
+    f32 shutterScale = 1.f; ///< multiplies the shutter time (0 = off, 2 = twice as long)
+    f32 maxRadius = 32.f;   ///< largest half-length of a blur, in pixels
+    u32 samples = 12;       ///< taps per pixel (even)
+};
+
 struct PostSettings {
     ExposureSettings exposure;
+    DepthOfFieldSettings depthOfField;
+    MotionBlurSettings motionBlur;
+    BloomSettings bloom;
     Tonemapper tonemapper = Tonemapper::AgX;
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     TaaSettings taa;
@@ -101,6 +146,7 @@ struct PostStats {
     f32 ev100 = 0.f;            ///< exposure value in use (after compensation)
     f32 exposure = 0.f;         ///< exposure factor in use
     f32 averageLuminance = 0.f; ///< percentile-filtered average scene luminance (cd/m²)
+    f32 focusDistance = 0.f;    ///< depth of field focus in use, meters (auto focus)
     /// Pixel counts per log2-luminance bin, from histogramMinLog2 to histogramMaxLog2;
     /// bin 0 counts pixels below the range (and black).
     std::array<u32, 256> histogram{};
@@ -128,7 +174,8 @@ public:
     void addPasses(FrameContext& frame, const SceneView& view, GraphImage hdr, GraphImage depth, GraphImage velocity,
                    GraphImage output);
 
-    /// @brief Drop the TAA history and snap auto exposure on the next frame (camera cuts).
+    /// @brief Drop the TAA history and snap auto exposure and auto focus on the next frame
+    /// (camera cuts).
     void resetHistory();
 
     /// @brief Exposure and histogram, read back from the GPU (two frames late).
@@ -140,6 +187,11 @@ public:
 private:
     struct Impl;
     explicit PostProcess(std::unique_ptr<Impl> impl);
+    GraphImage addDepthOfField(Impl& s, FrameContext& frame, const SceneView& view, GraphImage color,
+                               GraphImage depth, GraphBuffer state, glm::uvec2 size, f32 p22, f32 p32, bool snap);
+    GraphImage addMotionBlur(Impl& s, FrameContext& frame, GraphImage color, GraphImage depth, GraphImage velocity,
+                             glm::uvec2 size, f32 shutterFraction, f32 p22, f32 p32);
+    GraphImage addBloom(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size, u32& levelsOut);
     std::unique_ptr<Impl> impl_;
 };
 

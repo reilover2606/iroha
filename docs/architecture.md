@@ -272,6 +272,46 @@ Each layer may depend only on the layers below it.
   Neutral. The curve's output is sRGB-encoded with interleaved-gradient-noise dithering
   into an RGBA8 storage image; FXAA, when chosen, runs on that perceptual image.
 
+## Lens effects: depth of field, motion blur, bloom (M5)
+
+```
+ GPU, per frame (Lit view, perspective camera)
+ ------------------------------------------------------------------------------------
+ post: dof focus        1 thread: manual focus, or auto focus (nearest of 5 depth taps,
+                        log-space adaptation), kept in the PostProcess state buffer
+ post: dof prefilter    half res: Karis-weighted color + signed CoC
+ post: dof tiles/dilate 16 x 16 px tiles: max near and far CoC, then 3 x 3 max
+ post: dof gather       half res: 4 rings (80 taps) -> far layer, near layer + coverage
+ post: dof composite    full res: sharp / far by CoC / near by coverage
+ post: taa              (M4) also smooths the gather's per-frame rotated sampling noise
+ post: motion blur      16 x 16 tile max, 3 x 3 neighborhood max, reconstruction gather
+ post: bloom            13-tap downsample chain, tent upsample chain
+ post: tonemap          c (1 - k) + bloom k, then exposure and the curve (M4)
+```
+
+- **Order.** Depth of field runs before TAA, so TAA can average its stochastic gather
+  and its edges stay clean under jitter. Motion blur follows TAA (a blurred input would
+  fight the history clamp), and bloom comes last, from the final HDR image, so blurred
+  highlights bloom like they would through a real lens.
+- **Thin lens.** The circle of confusion is computed from `CameraLens`, not tuned by
+  hand: `A · f · (z - S) / (z · (S - f))` with `A = f / N`, converted from meters on the
+  sensor to pixels by `image height / sensor height`. Its sign separates the near field
+  (in front of the focus plane) from the far field. The far field only gathers samples
+  no nearer than itself in blur, so a sharp foreground does not leak into the
+  background; the near field is gathered with a coverage value, so a blurry foreground
+  spills over the sharp edge behind it (tile dilation gives the gather the radius it
+  needs there).
+- **Motion blur.** McGuire et al. 2012: the blur vector is the UV velocity times the
+  shutter fraction (`shutterSpeed / frame time`), so a faster shutter means less blur
+  exactly as with exposure. Samples along the neighborhood's dominant direction are
+  weighted by soft depth order and by whether each blur reaches the other pixel.
+- **Bloom.** Jimenez 2014 (Call of Duty: Advanced Warfare): no threshold, an
+  energy-conserving blend, and a Karis average on the first downsample against
+  fireflies. Values are clamped to 65 000 so infinities never enter the chain.
+- **Push constants are std430.** `uint2`, `float2` and buffer pointers are 8-byte
+  aligned inside push constant blocks. The C++ mirrors carry explicit padding and
+  `static_assert` their offsets (see [shaders.md](shaders.md#conventions)).
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

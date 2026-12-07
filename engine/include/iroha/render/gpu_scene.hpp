@@ -191,6 +191,16 @@ enum class SceneDebugView : u32 {
 
 /// @brief Per-frame camera and options for GpuScene::addPasses. Scene::view builds one
 /// from the active camera.
+/// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
+/// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
+struct CameraLens {
+    f32 focalLength = 0.05f;       ///< meters
+    f32 aperture = 16.f;           ///< f-stop (N); 0 = pinhole (no depth of field)
+    f32 focusDistance = 10.f;      ///< meters
+    f32 sensorHeight = 0.024f;     ///< meters
+    f32 shutterSpeed = 1.f / 125.f;///< seconds the shutter is open
+};
+
 struct SceneView {
     glm::mat4 view{1.f};             ///< world to view (right-handed, looking down -Z)
     glm::mat4 proj{1.f};             ///< perspectiveReverseZ or orthographicReverseZ, no off-center terms
@@ -211,6 +221,8 @@ struct SceneView {
     /// Exposure value of the camera at ISO 100 (Camera::ev100). Used by PostProcess in
     /// manual exposure mode; GpuScene ignores it.
     f32 ev100 = 14.97f;
+    /// Lens and shutter of the camera: depth of field and motion blur (PostProcess).
+    CameraLens lens;
     /// Factor applied to all radiance written to the color target, so that bright scenes
     /// stay inside FP16 range. Use the exposure the frame will be displayed with (or one
     /// close to it); PostProcess::prepare sets it. 1 = absolute luminance.
