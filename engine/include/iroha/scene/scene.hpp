@@ -45,6 +45,7 @@ struct SceneSettings {
     TransparencySettings transparency;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
+    Wind wind;
 };
 
 class Scene {

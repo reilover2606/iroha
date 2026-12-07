@@ -34,10 +34,9 @@ CausticVaryings vsCaustic(uint vertexId: SV_VertexID, uint drawIndex: SV_StartIn
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     CausticVaryings o;
-    o.position = mul(g.views[gPush.view].viewProj, float4(transformPoint(draw, displacedPosition(g, draw, v)), 1.0));
+    o.position = mul(g.views[gPush.view].viewProj, float4(displacedWorldPosition(g, draw, v, o.uv), 1.0));
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
-    o.uv = v.uv;
     o.drawIndex = drawIndex;
     return o;
 }
@@ -67,7 +66,12 @@ EmitOutput psCausticEmit(CausticVaryings i, bool frontFace: SV_IsFrontFace) {
         N = -N;
         T = -T;
     }
-    if (m.normalTexture != NO_TEXTURE) {
+    if (isOcean(g, draw)) {
+        // The ocean's waves at the fragment's world xz (its UV): whitecaps let less through.
+        OceanSurface os = oceanSurface(g, i.uv);
+        N = frontFace ? os.normal : -os.normal;
+        baseColor.rgb *= 1.0 - os.foam;
+    } else if (m.normalTexture != NO_TEXTURE) {
         float3 tn = sampleOr(m.normalTexture, i.uv, float4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
         tn.xy *= m.normalScale;
         T = normalize(T - N * dot(N, T));

@@ -17,6 +17,8 @@ inline constexpr u32 kNoIndex = 0xFFFFFFFFu;
 inline constexpr u32 kMaterialDoubleSided = 1u << 0;
 inline constexpr u32 kMaterialUnlit = 1u << 1;
 inline constexpr u32 kMaterialTransmissive = 1u << 2; ///< transmission > 0 and not blended: own bucket
+inline constexpr u32 kMaterialOcean = 1u << 3;        ///< Material::oceanSurface
+inline constexpr u32 kOceanMaxCascades = 4;
 
 // SceneGlobals::flags
 inline constexpr u32 kSceneOrthographic = 1u << 0;
@@ -221,6 +223,23 @@ struct Caustics {
 };
 static_assert(sizeof(Caustics) == 240);
 
+struct Ocean {
+    glm::vec4 patchSize;
+    glm::uvec4 displacement; ///< packed texture references
+    glm::uvec4 derivatives;
+    glm::vec3 absorption;
+    f32 level;
+    glm::vec3 scattering;
+    u32 cascadeCount; ///< 0 = no ocean
+    glm::vec3 foamColor;
+    f32 texels;
+    f32 lodSpacing;
+    f32 lodGrowth;
+    f32 crestGlow;
+    f32 pad;
+};
+static_assert(sizeof(Ocean) == 112);
+
 struct SceneGlobals {
     glm::mat4 viewProj;
     glm::mat4 view;
@@ -241,6 +260,7 @@ struct SceneGlobals {
     glm::vec4 shadowParams;  ///< normal bias (texels), filter radius (texels), cascade fade fraction, unused
     glm::vec4 exposure;      ///< pre-exposure, emissive scale (luminance per unit * pre-exposure), unused, unused
     glm::vec4 environment;   ///< radiance scale of the environment maps, last specular mip, unused, unused
+    glm::vec4 wind;          ///< x, z of the unit direction the wind blows toward, speed (m/s), unused
     u64 vertices;
     u64 draws;
     u64 materials;
@@ -254,6 +274,7 @@ struct SceneGlobals {
     u64 fog;                ///< Fog
     u64 caustics;           ///< Caustics
     u64 environmentSH;      ///< vec4 x 9: L2 SH of the environment's irradiance / pi (unscaled)
+    u64 ocean;              ///< Ocean
     u32 drawCount;
     u32 viewCount;
     u32 lightCount;
@@ -272,7 +293,7 @@ struct SceneGlobals {
     u32 brdfLut;        ///< sampled 2D: split-sum scale and bias
     u32 ambientMode;    ///< kAmbient*
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 13 + 8 * 13 + 4 * 12 + 4 * 10 + 16);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 16);
 
 /// Push constants of the environment passes (passes/environment.slang).
 struct EnvironmentPush {
@@ -295,8 +316,10 @@ struct ScenePush {
     u32 view;
     u32 background; ///< sampled index of the refraction background (mipmapped), kNoIndex = none
     u32 layer;      ///< layered shadow passes: the cube face drawn
+    u32 backgroundDepth = kNoIndex; ///< sampled depth behind transmissive surfaces (ocean draws), kNoIndex = none
+    u32 pad = 0;
 };
-static_assert(sizeof(ScenePush) == 24);
+static_assert(sizeof(ScenePush) == 32);
 
 // passes/light_sources.slang
 struct LightSourcePush {
@@ -307,6 +330,13 @@ struct LightSourcePush {
     u32 pad;
 };
 static_assert(sizeof(LightSourcePush) == 24);
+
+struct DepthCopyPush {
+    u32 source; ///< sampled: the depth buffer
+    u32 target; ///< storage: R32F
+    glm::uvec2 size;
+};
+static_assert(sizeof(DepthCopyPush) == 16);
 
 struct SunShaftPush {
     u64 globals;

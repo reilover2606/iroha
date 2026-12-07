@@ -310,7 +310,7 @@ struct GpuScene::Impl {
     u64 materialsVersion = 1;
 
     struct FrameBuffers {
-        Buffer globals, draws, materials, readback, views, lights, shadows, fog, caustics;
+        Buffer globals, draws, materials, readback, views, lights, shadows, fog, caustics, ocean;
         u64 drawsVersion = 0, materialsVersion = 0;
         u32 readbackViews = 0;       ///< views counted by the readback (0 = none yet)
         u32 readbackShadowViews = 0; ///< of which shadow views (1 .. readbackShadowViews)
@@ -327,6 +327,7 @@ struct GpuScene::Impl {
     PipelineHandle fogScatterPso, fogIntegratePso;
     PipelineHandle oitPso[2], oitCompositePso;
     PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
+    PipelineHandle depthCopyPso;
     PipelineHandle lightSourcePso;
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
     PipelineHandle causticPhotonPso, causticResolveMapPso, causticResolveVolumePso;
@@ -359,6 +360,8 @@ struct GpuScene::Impl {
         Image map, volume;                         ///< results
     } causticImages;
     f32 lastCausticExtent = 0.f;
+    OceanWaves oceanWaves;
+    bool lastOceanActive = false;
 
     // Volumetric fog: lit froxels (ping-pong with the previous frame) and the integrated
     // result, created when fog is first enabled.
@@ -406,6 +409,7 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.shadows);
             device.destroyBuffer(f.fog);
             device.destroyBuffer(f.caustics);
+            device.destroyBuffer(f.ocean);
         }
         for (Image& img : fogScatter) device.destroyImage(img);
         device.destroyImage(fogIntegrated);
@@ -440,6 +444,7 @@ struct GpuScene::Impl {
         for (auto& p : oitPso) pm.destroy(p);
         pm.destroy(oitCompositePso);
         pm.destroy(sunShaftMaskPso);
+        pm.destroy(depthCopyPso);
         pm.destroy(sunShaftBlurPso);
         pm.destroy(sunShaftCompositePso);
         pm.destroy(lightSourcePso);
@@ -480,7 +485,9 @@ struct GpuScene::Impl {
                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "scene fog"});
             auto ca = device.createBuffer({sizeof(gpu::Caustics), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                            MemoryUsage::CpuToGpu, "scene caustics"});
-            if (!g || !d || !m || !rb || !v || !l || !sh || !fg || !ca) {
+            auto oc = device.createBuffer({sizeof(gpu::Ocean), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                           MemoryUsage::CpuToGpu, "scene ocean"});
+            if (!g || !d || !m || !rb || !v || !l || !sh || !fg || !ca || !oc) {
                 return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
             }
             frames[i].globals = *g;
@@ -492,6 +499,7 @@ struct GpuScene::Impl {
             frames[i].shadows = *sh;
             frames[i].fog = *fg;
             frames[i].caustics = *ca;
+            frames[i].ocean = *oc;
         }
         if (auto r = ensureCommandCapacity(1024); !r) return r;
         auto cnt = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
@@ -639,6 +647,10 @@ struct GpuScene::Impl {
         if (!cp) return Unexpected(cp.error());
         oitCompositePso = *cp;
 
+        auto depthCopy =
+            pm.createCompute({.compute = {"passes/depth_copy", "csCopyDepth"}, .debugName = "scene depth copy"});
+        if (!depthCopy) return Unexpected(depthCopy.error());
+        depthCopyPso = *depthCopy;
         auto shaftMask = pm.createCompute({.compute = {"passes/sun_shafts", "csMask"}, .debugName = "sun shaft mask"});
         if (!shaftMask) return Unexpected(shaftMask.error());
         sunShaftMaskPso = *shaftMask;
@@ -1129,7 +1141,7 @@ struct GpuScene::Impl {
         const f32 transmission = std::clamp(m.transmissionFactor, 0.f, 1.f);
         const bool transmissive = transmission > 0.f && m.alphaMode != AlphaMode::Blend && !m.unlit;
         g.flags = (m.doubleSided ? gpu::kMaterialDoubleSided : 0u) | (m.unlit ? gpu::kMaterialUnlit : 0u) |
-                  (transmissive ? gpu::kMaterialTransmissive : 0u);
+                  (transmissive ? gpu::kMaterialTransmissive : 0u) | (m.oceanSurface ? gpu::kMaterialOcean : 0u);
         g.transmissionTexture = resolveTexture(m.transmissionTexture);
         g.ior = std::max(m.ior, 1.f);
         g.transmission = transmission;
@@ -1140,7 +1152,9 @@ struct GpuScene::Impl {
         g.dispersion = std::max(m.dispersion, 0.f);
         g.displacementTexture = resolveTexture(m.displacementTexture);
         g.displacementScale = m.displacementScale;
-        g.displacementBound = g.displacementTexture != gpu::kNoTexture ? std::max(m.displacementBound, 0.f) : 0.f;
+        g.displacementBound = g.displacementTexture != gpu::kNoTexture || m.oceanSurface
+                                  ? std::max(m.displacementBound, 0.f)
+                                  : 0.f;
         ++materialsVersion;
     }
 };
@@ -2249,6 +2263,36 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.caustics = fb.caustics.address;
     g.causticLight = causticLight;
 
+    // -- Wind and ocean.
+    {
+        const glm::vec2 w = view.wind.vector();
+        g.wind = glm::vec4(w.x, w.y, std::max(view.wind.speed, 0.f), 0.f);
+        const OceanWaves& ow = s.oceanWaves;
+        gpu::Ocean ocean{};
+        ocean.cascadeCount = std::min(ow.cascadeCount, gpu::kOceanMaxCascades);
+        for (u32 c = 0; c < ocean.cascadeCount; ++c) {
+            ocean.patchSize[c] = std::max(ow.patchSize[c], 1e-3f);
+            ocean.displacement[c] = s.resolveTexture(ow.displacement[c]);
+            ocean.derivatives[c] = s.resolveTexture(ow.derivatives[c]);
+            if (ocean.displacement[c] == gpu::kNoTexture || ocean.derivatives[c] == gpu::kNoTexture) {
+                ocean.cascadeCount = 0; // a texture is gone: draw the surface plain
+                break;
+            }
+        }
+        ocean.absorption = glm::max(ow.absorption, glm::vec3(0.f));
+        ocean.level = ow.level;
+        ocean.scattering = glm::max(ow.scattering, glm::vec3(0.f));
+        ocean.foamColor = glm::max(ow.foamColor, glm::vec3(0.f));
+        ocean.texels = static_cast<f32>(std::max(ow.texels, 1u));
+        ocean.lodSpacing = std::max(ow.lodSpacing, 1e-3f);
+        ocean.lodGrowth = std::max(ow.lodGrowth, 0.f);
+        ocean.crestGlow = std::max(ow.crestGlow, 0.f);
+        s.lastOceanActive = ocean.cascadeCount > 0;
+        std::memcpy(fb.ocean.mapped, &ocean, sizeof(ocean));
+        vmaFlushAllocation(s.device.allocator(), fb.ocean.allocation, 0, VK_WHOLE_SIZE);
+        g.ocean = fb.ocean.address;
+    }
+
     std::memcpy(fb.globals.mapped, &g, sizeof(g));
     vmaFlushAllocation(s.device.allocator(), fb.globals.allocation, 0, VK_WHOLE_SIZE);
 
@@ -2438,7 +2482,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // Indirect-count draws of one view's buckets [first, last). `background` is the
     // sampled index of the refraction background, or kNoIndex.
     auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor,
-                           u32 background = gpu::kNoIndex, u32 layer = 0) {
+                           u32 background = gpu::kNoIndex, u32 layer = 0, u32 backgroundDepth = gpu::kNoIndex) {
         for (u32 bucket = first; bucket < last; ++bucket) {
             const u32 size = bucketOffset[bucket + 1] - bucketOffset[bucket];
             if (size == 0) continue;
@@ -2448,6 +2492,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             push.view = viewIndex;
             push.background = background;
             push.layer = layer;
+            push.backgroundDepth = backgroundDepth;
             ctx.pushConstants(push);
             vkCmdDrawIndexedIndirectCount(
                 ctx.cmd(), commandsBuffer, (u64(viewIndex) * drawCount + bucketOffset[bucket]) * sizeof(gpu::DrawCommand),
@@ -2776,6 +2821,28 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
     const bool hasBackground = background.valid();
+    // The ocean measures the water between its surface and what lies under it: a copy of
+    // the depth so far (the opaque scene) for its fragments to read.
+    GraphImage backgroundDepth;
+    if (transmissive && s.lastOceanActive) {
+        const GraphImageDesc& dd = graph.desc(depth);
+        const glm::uvec2 size(dd.width, dd.height);
+        backgroundDepth = graph.createImage("scene refraction depth",
+                                            {.format = VK_FORMAT_R32_SFLOAT, .width = size.x, .height = size.y});
+        graph.addComputePass(
+            "scene: refraction depth",
+            [&](PassBuilder& b) {
+                b.sampled(depth, ShaderStages::Compute);
+                b.storageWrite(backgroundDepth, ShaderStages::Compute);
+            },
+            [depth, backgroundDepth, size, pso = s.depthCopyPso](PassContext& ctx) {
+                const gpu::DepthCopyPush p{ctx.sampledIndex(depth), ctx.storageIndex(backgroundDepth), size};
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(size.x, size.y);
+            });
+    }
+    const bool hasBackgroundDepth = backgroundDepth.valid();
 
     if (transmissive) {
         graph.addGraphicsPass(
@@ -2786,11 +2853,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.depth(depth, LoadOp::Load, 0.f, true);
                 shadingReads(b);
                 if (hasBackground) b.sampled(background, ShaderStages::Fragment);
+                if (hasBackgroundDepth) b.sampled(backgroundDepth, ShaderStages::Fragment);
             },
             [=](PassContext& ctx) {
                 const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
+                const u32 bgDepth = hasBackgroundDepth ? ctx.sampledIndex(backgroundDepth) : gpu::kNoIndex;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 6, 8, [&](u32 bucket) { return psos[bucket]; }, bg);
+                drawBuckets(ctx, 0, 6, 8, [&](u32 bucket) { return psos[bucket]; }, bg, 0, bgDepth);
             });
     }
 
@@ -2981,6 +3050,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     fb.readbackViews = viewCount;
     fb.readbackShadowViews = shadowViewCount;
 }
+
+glm::vec2 Wind::vector() const {
+    const f32 a = direction * (3.14159265358979f / 180.f);
+    return {std::cos(a), std::sin(a)};
+}
+
+void GpuScene::setOceanWaves(const OceanWaves& waves) { impl_->oceanWaves = waves; }
+
+const OceanWaves& GpuScene::oceanWaves() const { return impl_->oceanWaves; }
 
 GpuSceneStats GpuScene::stats() const {
     const Impl& s = *impl_;

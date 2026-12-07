@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#26-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#27-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -29,8 +29,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [22. Scene (ECS): entities, transforms, lights, cameras](#22-scene-ecs-entities-transforms-lights-cameras)
 - [23. Post-processing: lens effects, exposure, tonemapping, anti-aliasing](#23-post-processing-lens-effects-exposure-tonemapping-anti-aliasing)
 - [24. Shallow water](#24-shallow-water)
-- [25. Build hooks (CMake)](#25-build-hooks-cmake)
-- [26. Planned hooks](#26-planned-hooks)
+- [25. Ocean and wind](#25-ocean-and-wind)
+- [26. Build hooks (CMake)](#26-build-hooks-cmake)
+- [27. Planned hooks](#27-planned-hooks)
 
 ---
 
@@ -980,6 +981,9 @@ water surface and bed.
 Detail finer than the mesh's vertices is lost, so pair it with a normal map. Velocity
 (TAA, motion blur) follows the instance's motion only, not the displacement's.
 
+A material with `oceanSurface` set is displaced by the scene's ocean waves instead; see
+[Ocean and wind](#25-ocean-and-wind).
+
 ### Lights
 
 `LightDesc`:
@@ -1033,6 +1037,7 @@ Per-frame input to `addPasses`:
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
+| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
@@ -1323,7 +1328,8 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
 | `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). |
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
-| `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy. |
+| `scene: refraction depth` | Compute, when transmissive draws exist and ocean waves are set: copy `depth` (the opaque scene) into a transient `R32F` image, for the ocean's water depth under each pixel. |
+| `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy (and the refraction depth). |
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
 | `scene: oit composite` | Graphics, full-screen triangle over `color`: weighted average color with coverage 1 - revealage, straight alpha blending. |
 | `scene: blend` | Graphics, with `orderIndependent` off: the blend buckets alpha blended into `color`, in draw order. |
@@ -1453,7 +1459,7 @@ components can live in the same registry (`scene.registry()`).
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes, lights and fog volumes to the `GpuScene`. |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics, sunShafts}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics, sunShafts, wind}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -1755,7 +1761,127 @@ velocity is clamped to half a cell per substep; the surface is a heightfield of 
 resolution (no detail between cells beyond the normals). Objects do not push the water
 yet: add or remove water with `addWater` and sources.
 
-## 25. Build hooks (CMake)
+## 25. Ocean and wind
+
+### Wind
+
+`Wind{speed, direction}` (`iroha/render/gpu_scene.hpp`) is the scene's global wind:
+`speed` in m/s, `direction` in degrees, the way it blows toward (0 = +X, 90 = +Z).
+`vector()` is the unit direction in the xz plane. Set it on `Scene::settings.wind` (or
+`SceneView::wind`); `GpuScene` uploads it every frame as `SceneGlobals.wind` = (x, z of the
+direction, speed, 0), for any shader. The ocean follows it today; vegetation will later.
+
+### Ocean
+
+`iroha/render/ocean.hpp`. `Ocean` simulates deep-water waves for seas and large lakes
+(Tessendorf 2001): a wind-driven wave spectrum is advanced in frequency space and turned
+into displacement and slope maps by inverse FFTs on the GPU, every frame, in 1 to 4
+cascades of different tile sizes (large swells and short ripples together, without visible
+tiling). It draws as one instance: a grid that follows the camera, dense near it and
+stretching to the horizon, with a transmissive material that takes its shape, normals and
+foam from the cascades at each point's world position.
+
+```cpp
+ocean_ = std::move(*iroha::Ocean::create(*renderer(), *gpu_, {.level = 0.f}));
+oceanEntity_ = scene_->createEntity("ocean");
+scene_->setMesh(oceanEntity_, ocean_->mesh(), ocean_->material());
+scene_->settings.wind = {.speed = 10.f, .direction = 30.f};
+
+// Every frame, before Scene::update: center the grid under the camera.
+scene_->setWorldMatrix(oceanEntity_, ocean_->meshTransform(cameraPosition));
+// onRender, before GpuScene::addPasses:
+ocean_->addPasses(f, time().delta, view.wind);
+```
+
+Without the ECS, `gpu_->addInstance(ocean_->mesh(), ocean_->material(), ...)` and
+`setTransform` it every frame. One ocean per `GpuScene`.
+
+`OceanDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `resolution` | 256 | Texels per side of each cascade: 64, 128, 256 or 512. |
+| `cascadeCount` | 3 | 1 to 4. |
+| `patchSizes` | (250, 17, 5, 1.5) | Tile size of each cascade (m), largest first, decreasing. The first cascade holds every wavelength from its tile size down to 1/6 of the next tile; each further one from there down to 1/6 of the next; the last one down to its texels. |
+| `level` | 0 | Height of the sea at rest (y). `setLevel` changes it. |
+| `meshResolution` | 256 | Grid vertices per side, 2 to 1024. |
+| `meshSpacing` | 0.1 | Vertex spacing at the grid's center (m). The spacing grows exponentially with distance. |
+| `meshExtent` | 6000 | Distance the grid reaches from its center (m). |
+| `seed` | 1 | Random phases of the waves. |
+| `name` | "ocean" | Prefix of the images', mesh's and material's debug names. |
+
+`OceanSettings` (the public `settings` member, read every `addPasses`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `paused`, `timeScale` | false, 1 | Stop time or scale it. |
+| `windResponse` | 3 | Seconds for the sea to follow a change of wind (exponential approach); 0 = at once. |
+| `fetch` | 100 000 | Distance (m) the wind has blown over open water. Short fetches give short, steep waves; past about 1700 U² m (U in m/s) the sea is fully developed and a longer fetch changes nothing. |
+| `depth` | 500 | Water depth (m): shallower than about half a wavelength, waves slow, shorten and lose energy (TMA). |
+| `amplitude` | 1 | Wave height multiplier. |
+| `choppiness` | 1 | Horizontal displacement toward the crests: 0 = round waves, 1 = sharp crests; past about 1.3 crests fold over. |
+| `swell` | 0.2 | 0 = waves spread widely around the wind, 1 and more = long-crested, aligned with it. |
+| `peakEnhancement` | 3.3 | JONSWAP γ (1 = Pierson-Moskowitz). |
+| `shortWavesFade` | 0.01 | Damping of waves shorter than this (m). |
+| `repeatPeriod` | 200 | The waves repeat after this many seconds (frequencies are rounded to it), so time never loses precision. |
+| `foamThreshold`, `foamDecay`, `foamIntensity` | 0.8, 0.8, 1 | Whitecaps: foam forms where the long waves (first cascade) compress the surface below this Jacobian (1 = flat, lower = rarer), fades at `foamDecay` per second. The defaults cover about 0.4 % of the sea at 6 m/s, 1 % at 10 and 4 % at 20, near observed whitecap coverage. |
+| `foamColor` | (0.9, 0.92, 0.92) | |
+| `absorption`, `scattering` | (0.45, 0.07, 0.035), (0.004, 0.012, 0.018) | The water's coefficients (1/m): clear open ocean, deep blue. More scattering gives greener, milkier water. |
+| `crestGlow` | 0.6 | Sunlight through the thin tops of waves toward the camera. |
+
+API:
+
+| Method | Notes |
+|---|---|
+| `create(renderer, scene, desc)` | Creates the cascades' images (displacement and derivatives, `RGBA16F` with mips, imported into `scene` as textures), the grid mesh and the material. Fails with `InvalidArgument` for a resolution that is not 64 to 512 and a power of 2, a cascade count outside 1 to 4, patch sizes that are not positive and decreasing, or a mesh resolution outside 2 to 1024. `scene` must outlive it; destroying it clears the scene's waves. |
+| `addPasses(frame, deltaTime, wind)` | Advance by `deltaTime × timeScale` toward `wind` (regenerating the spectrum when the wind or a spectrum setting changed), update the cascades and hand them to the scene (`GpuScene::setOceanWaves`). Once per frame, before `GpuScene::addPasses`. |
+| `meshTransform(cameraPosition)` | The grid's transform: under the camera, snapped to `meshSpacing`, at the sea level. |
+| `level()`, `setLevel(y)` | Height of the sea at rest. |
+| `mesh()`, `material()` | The grid and the material: transmissive (1), `ior` 1.33, roughness 0.04, `oceanSurface`. Edit it with `GpuScene::updateMaterial`, keeping `oceanSurface` and the transmission; its attenuation (what caustics under the water use) follows `settings.absorption`. |
+| `desc()`, `stats()` | `OceanStats` from the CPU: `wind` the sea follows now (x, z in m/s), `significantHeight` (mean height of the highest third of the waves, 4√m0 of the spectrum), `peakWavelength`, `peakPeriod`, `time` and `spectrumUpdates`. |
+
+The spectrum: JONSWAP for a fetch-limited wind sea (Hasselmann et al. 1973), capped at
+full development (Pierson-Moskowitz), with the TMA depth correction, Toba's ω⁻⁴ range for
+the short waves (their energy grows with the wind, so stronger wind also roughens the
+ripples) and a frequency-dependent cos-2s directional spread around the wind (Mitsuyasu,
+after Horvath 2015). At 10 m/s: Hs 2 m, peak wavelength 57 m, period 6 s.
+
+Shading (`Material::oceanSurface`, below): the surface reflects the sky (reflections that
+point below the horizon are mirrored up: they meet more water), refracts what lies under
+it, and the water body absorbs and scatters along the path to it (from the depth of the
+opaque scene; nothing under it in view = deep water). Sun and sky light scattered back up
+gives the deep color; shadows (the sun's cascades) darken it. Foam is a rough white layer
+over the water. Caustics fall on anything under the surface. The sea casts no shadows
+(transmissive).
+
+Passes (compute, 8 × 8 groups, unless noted):
+
+| Pass | Work |
+|---|---|
+| `ocean: spectrum` | h0(k) and ω(k) of every cascade, when the spectrum changed. |
+| `ocean: evolve` | h(k, t) and the spectra of the displacement and its derivatives, packed two real fields per complex number (4 per cascade). |
+| `ocean: fft rows`, `ocean: fft columns` | Radix-2 inverse FFTs, one line per 128-thread group in shared memory. |
+| `ocean: assemble` | Displacement (x, y, z, foam) and derivatives (dy/dx, dy/dz, dx/dx, dz/dz) per cascade; the Jacobian and foam. |
+| `ocean: mips` | Transfer: the cascades' mip chains (the far grid reads coarser mips). |
+| `ocean: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
+
+Limitations: deep-water waves on an infinite sea (no shorelines, no breaking or spray, no
+interaction with objects: they stand in it without displacing it); seen from
+under the surface it is not shaded as water; the grid is a heightfield displaced
+horizontally, so very choppy settings can fold it over itself.
+
+### Ocean hooks of GpuScene
+
+| Hook | Meaning |
+|---|---|
+| `Material::oceanSurface` | The material belongs to the ocean: its vertices are moved by the waves at their world xz (the grid follows the camera, the waves stay put), and its fragments take their normal and foam from the cascades. Its UV is the undisplaced world xz. Velocity ignores the grid's motion (only the waves' would count). `displacementBound` sets the culling margin. |
+| `setOceanWaves(OceanWaves)` / `oceanWaves()` | The waves materials with `oceanSurface` use: `cascadeCount` (0 = none: such materials draw as plain transmissive surfaces), per cascade `displacement` and `derivatives` (`TextureBinding`s, a repeating sampler) and `patchSize` (m), `texels`, `level`, `absorption`, `scattering`, `foamColor`, `crestGlow`, and `lodSpacing` / `lodGrowth` (vertex spacing at distance d ≈ lodSpacing + lodGrowth × d from the camera: the vertex shader reads the mip that matches it). `Ocean::addPasses` sets it every frame. |
+
+Shaders read the waves through `SceneGlobals.ocean` (`GpuOcean`) with the helpers of
+`iroha/scene.slang`: `isOcean`, `oceanDisplacement`, `displacedWorldPosition`,
+`oceanSurface` (see [shaders.md](shaders.md)).
+
+## 26. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -1779,13 +1905,12 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 26. Planned hooks
+## 27. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **M19:** FFT ocean for large bodies of water (a spectrum of waves evaluated with FFTs on
-  the GPU, displacement, normals and foam), driven by a global wind setting (speed and
-  direction) that vegetation can also follow later.
+- **Next:** vegetation that bends with the global wind (`SceneView::wind`), and wind on
+  shallow water (ripples and drift).
 - **Later:** hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
   for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
@@ -1795,4 +1920,7 @@ Planned (see [roadmap.md](roadmap.md)):
   cube maps captured in the scene), screen-space reflections, caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
   files), shallow water that objects push (two-way coupling), foam and spray on
-  shallow water, and a level of detail for large shallow water domains.
+  shallow water, and a level of detail for large shallow water domains; for the ocean,
+  shorelines (depth from a seabed heightfield, waves breaking on beaches), objects that
+  float and leave wakes, spray, an underwater view, and gusts (wind that varies in space
+  and time).

@@ -277,13 +277,17 @@ public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
 
 /// Light reflected toward V from the ambient light: image-based (the sky's SH irradiance
 /// and GGX-prefiltered cube with the split-sum BRDF) or hemispheric.
-public float3 evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V) {
-    if (g.ambientMode != AMBIENT_ENVIRONMENT) return evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
+/// `skyOnly`: reflections that point below the horizon are mirrored up (a water surface,
+/// whose downward reflections meet more water, which reflects the sky).
+public float3 evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, bool skyOnly = false) {
+    if (g.ambientMode != AMBIENT_ENVIRONMENT)
+        return evaluateAmbient(s, V, g.ambientSky.rgb, skyOnly ? g.ambientSky.rgb : g.ambientGround.rgb);
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
     float a = s.roughness * s.roughness;
     // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014).
     float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    if (skyOnly) R.y = abs(R.y);
     float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
     float3 specularAlbedo = f0 * ab.x + ab.y;

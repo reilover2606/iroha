@@ -840,6 +840,77 @@ column, for water much shallower than it is wide.
   slope across a texel, and the map is read bilinearly over only the texels whose opaque
   depth matches the receiver.
 
+## FFT ocean and wind (M19)
+
+`Ocean` (`engine/src/render/ocean.cpp`, `shaders/passes/ocean.slang`) synthesizes
+deep-water waves the way Tessendorf (2001) describes, with the spectrum of Horvath (2015)
+and several cascades of different tile sizes.
+
+- **Wind.** `Wind{speed, direction}` lives in `SceneSettings` and `SceneView`, and every
+  frame in `SceneGlobals.wind`, so any shader can read it. The ocean follows it with an
+  exponential approach (`windResponse`), regenerating the spectrum when the smoothed wind
+  (or a spectrum setting) changes.
+- **Spectrum.** JONSWAP for a fetch-limited wind sea: energy scale α = 0.076 (gF/U²)^−0.22
+  and peak ω = 22 (g²/UF)^1/3, the fetch capped where the sea is fully developed
+  (gF/U² ≈ 1.7·10⁴, where the peak reaches Pierson-Moskowitz), the TMA correction for
+  finite depth, and past ω = αg/(βu*) Toba's ω⁻⁴ range: the ω⁻⁵ tail of a fully developed
+  sea does not depend on the wind, so without it ripples (and the foam, which follows the
+  strain of the waves) would look the same at every wind speed. Directions spread as
+  cos^2s(θ/2) around the wind, narrow at the peak and wide away from it, narrowed further
+  by `swell`. The CPU integrates the same spectrum for `stats().significantHeight`
+  (checked against a readback of the cascades during development: within 10 %, the
+  spread of one random sea with few waves near the peak per tile).
+- **Initial amplitudes.** Per wavenumber cell of a cascade, h0(k) = ξ ½√(S(k) Δk²) with ξ
+  two unit gaussians: the k and −k terms of h(k, t) each carry half of the cell's height
+  variance. ω(k) = √(gk tanh(kd)), rounded down to multiples of 2π / `repeatPeriod` so
+  the whole field repeats exactly and time can wrap.
+- **Cascades.** Up to 4 tiles of decreasing size, 250, 17 and 5 m by default. Cascade c
+  keeps wavenumbers from 6 cycles per its own tile (all of them for the first) to 6
+  cycles per the next one, so no wavelength is counted twice and every cascade resolves
+  its waves with at least 6 cycles per tile; the tile sizes are not multiples of each
+  other, so repetitions do not line up.
+- **Evolution and FFTs.** Each frame one kernel writes, per cascade, the spectra of
+  eight real fields (Dx, Dy, Dz and their x and z derivatives that the normals and the
+  Jacobian need) packed two per complex number into two `RGBA32F` array layers: the
+  transform of A + iB is a + ib when A and B are Hermitian. A radix-2 inverse FFT runs
+  over the rows, then the columns, of every layer: one 128-thread group per line, the
+  line in shared memory loaded in bit-reversed order. With the zero frequency in the
+  middle of the tile, the result carries a (−1)^(x+z) sign that the assemble kernel
+  removes.
+- **Displacement, normals, foam.** The assemble kernel writes `RGBA16F` displacement
+  (choppy x and z, height, foam) and derivatives (height slopes, dx/dx, dz/dz), then the
+  mips are blitted. The surface normal comes from the slopes over the compression,
+  (−∂h/∂x / (1 + ∂Dx/∂x), 1, −∂h/∂z / (1 + ∂Dz/∂z)). Where the Jacobian of the horizontal
+  displacement of the first cascade (the long waves) drops below `foamThreshold`, foam
+  forms; it decays exponentially and is stored in the displacement's alpha, carried
+  from frame to frame in the same texel. Coverage then rises about as U^3.4 with wind
+  speed, like observed whitecaps (Monahan and O'Muircheartaigh 1980).
+- **The grid.** One mesh of N × N vertices whose spacing grows exponentially from the
+  center, x = sign(u)·s0/b·(e^(b|u|) − 1), with b found so it reaches `meshExtent`. It
+  is centered under the camera, snapped to the central spacing so vertices do not swim
+  near the camera. Its vertices are displaced at their world position (so the waves stay
+  put while the grid moves) by the cascades at the mip whose texels match the local
+  spacing, which keeps the far grid from aliasing. Velocity sees no motion from the
+  grid, only from the camera.
+- **Scene integration.** The material is a normal transmissive material with a new flag,
+  `oceanSurface`: `GpuScene` hands the cascades to the shaders through
+  `SceneGlobals.ocean`, and the vertex shaders of every scene pass (camera, shadows,
+  caustics) and the fragment shaders (normals and foam) read them, so shadows, caustics
+  under the surface and the lighting need no ocean-specific pass.
+- **Water body.** Instead of refracting a thin surface, an ocean fragment shades the
+  water under it: a compute copy of the depth of the opaque scene (`scene: refraction
+  depth`) gives the distance through the water to whatever is under it (infinite where
+  nothing is), the refracted background is absorbed along it, and single scattering in a
+  homogeneous medium lit from above adds the sun and sky light the water returns
+  (E/(4π) · σs / (σt (1 + μv/μl)), shadowed by the sun's cascades), plus a glow where
+  sunlight crosses thin crests toward the eye. Reflections below the horizon are
+  mirrored up: on a sea they meet another wave, not the ground of the sky.
+- **Driver quirks.** The depth copy is a compute pass, not `vkCmdCopyImage`, because
+  copying depth to depth corrupted memory under lavapipe. The sun shadow of the water
+  body is looked up without early returns, since lavapipe ran the loads after one that
+  left no lane active through a null pointer (blocks of distant sea, beyond the
+  cascades).
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

@@ -25,6 +25,7 @@
 #include "iroha/render/render_graph.hpp"
 #include "iroha/render/renderer.hpp"
 #include "iroha/render/resources.hpp"
+#include "iroha/render/ocean.hpp"
 #include "iroha/render/shallow_water.hpp"
 #include "iroha/scene/components.hpp"
 #include "iroha/scene/scene.hpp"

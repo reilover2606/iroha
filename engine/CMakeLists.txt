@@ -21,6 +21,7 @@ add_library(iroha STATIC
     src/render/gui_layer.cpp
     src/render/pipeline.cpp
     src/render/post_process.cpp
+    src/render/ocean.cpp
     src/render/shallow_water.cpp
     src/render/render_graph.cpp
     src/render/renderer.cpp

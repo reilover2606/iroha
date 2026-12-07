@@ -61,16 +61,15 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     // Displacement maps move the vertex now; velocity follows the object's motion only.
-    float3 p = displacedPosition(g, draw, v);
-
     MeshVaryings o;
-    o.worldPos = transformPoint(draw, p);
+    o.worldPos = displacedWorldPosition(g, draw, v, o.uv);
     o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
-    o.prevClip = mul(g.prevViewProj, float4(transformPointPrev(draw, p), 1.0));
+    // The ocean's mesh follows the camera, but the water it shows stays in place.
+    float3 prev = isOcean(g, draw) ? o.worldPos : transformPointPrev(draw, displacedPosition(g, draw, v));
+    o.prevClip = mul(g.prevViewProj, float4(prev, 1.0));
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
-    o.uv = v.uv;
     o.drawIndex = drawIndex;
     return o;
 }
@@ -131,6 +130,84 @@ float3 refractedBackground(SceneGlobals* g, GpuDraw draw, GpuMaterial m, Surface
     return behind;
 }
 
+/// Sun cascade visibility of the water under an ocean surface point: one comparison, as
+/// for fog (the light scatters through the water). Without early returns: after one that
+/// leaves no lane active (a block of distant sea beyond the cascades), llvmpipe still
+/// runs the loads that follow, through a null pointer.
+float oceanSunShadow(SceneGlobals* g, float3 worldPos, float viewDepth) {
+    if (g.cascadeCount == 0) return 1.0;
+    uint c = cascadeIndex(g, viewDepth);
+    uint last = g.cascadeCount - 1;
+    GpuShadow s = g.shadows[min(c, last)];
+    float4 clip = mul(s.viewProj, float4(worldPos, 1.0));
+    float3 p = clip.xyz / max(abs(clip.w), 1e-6);
+    float2 uv = p.xy * 0.5 + 0.5;
+    bool inside = c <= last && clip.w > 0.0 && all(uv >= 0.0) && all(uv <= 1.0) && p.z >= 0.0;
+    float visible = sampleDepthCompare(s.texture, g.shadowSampler, saturate(uv), saturate(p.z));
+    // Fade out over the last part of the last cascade.
+    float end = g.cascadeSplits[last];
+    float fadeStart = end * (1.0 - g.shadowParams.z);
+    float fade = c == last ? saturate((viewDepth - fadeStart) / max(end - fadeStart, 1e-4)) : 0.0;
+    return inside ? lerp(visible, 1.0, fade) : 1.0;
+}
+
+/// Light reaching the eye from the ocean's water body under a surface point: the opaque
+/// scene under the water, absorbed and scattered over the distance to it (from the depth
+/// copy; nothing = deep water), plus the sun and sky light the water scatters back up
+/// (single scattering in a homogeneous medium lit from above) and the glow of sunlight
+/// through wave crests. `fog` is the fog between the camera and the surface.
+float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V, float2 pixel,
+                 float viewDepth, float4 fog) {
+    GpuOcean* o = g.ocean;
+    float ior = max(m.ior, 1.0);
+    float3 sigmaS = o.scattering;
+    float3 sigmaT = max(o.absorption + sigmaS, float3(1e-5));
+    float pathLength = 1e6; // nothing under the water in view: deep
+    if (gPush.backgroundDepth != NO_INDEX) {
+        float d = loadTexture2D(gPush.backgroundDepth, int2(pixel)).r;
+        if (d > 0.0) { // reverse-Z: 0 = sky
+            float2 ndc = pixel * g.viewport.zw * 2.0 - 1.0;
+            float4 h = mul(g.invViewProj, float4(ndc, d, 1.0));
+            pathLength = distance(worldPos, h.xyz / h.w);
+        }
+    }
+    float3 transmittance = exp(-sigmaT * pathLength);
+    float3 behind = float3(0.0);
+    if (gPush.background != NO_INDEX && any(transmittance > 1e-3)) {
+        behind = backgroundAlong(g, worldPos, V, s.normal, ior, min(pathLength, 4.0), 0.0);
+    }
+
+    // Scattered light: E / (4 pi) x sigmaS / (sigmaT (1 + muV / muL)) for light of
+    // irradiance E entering at cosine muL and a view ray going down at cosine muV.
+    float3 rv = refract(-V, s.normal, 1.0 / ior);
+    float muV = clamp(-rv.y, 0.05, 1.0);
+    float3 albedo = sigmaS / sigmaT;
+    float3 inscatter = float3(0.0);
+    float3 up = float3(0.0, 1.0, 0.0);
+    float3 sky = g.ambientMode == AMBIENT_ENVIRONMENT ? environmentIrradiance(g, up) : g.ambientSky.rgb;
+    inscatter += sky * 0.25 / (1.0 + muV / 0.75); // irradiance / pi from the sky: pi E / (4 pi)
+    uint sunIndex = g.sunLight != NO_INDEX ? g.sunLight : 0u;
+    if (g.directionalCount > 0) {
+        GpuLight sun = g.lights[sunIndex];
+        float3 L = -sun.direction;
+        float cosL = L.y;
+        if (cosL > 0.0) {
+            float shadow = int(sunIndex) == g.sunShadowLight ? oceanSunShadow(g, worldPos, viewDepth) : 1.0;
+            float sinT2 = (1.0 - cosL * cosL) / (ior * ior);
+            float muL = sqrt(max(1.0 - sinT2, 0.0));
+            float entering = 1.0 - F_Schlick(float3(s.f0), cosL).x;
+            float3 E = sun.color * cosL * entering * shadow;
+            inscatter += E * INV_PI * 0.25 / (1.0 + muV / muL);
+            // Crests lit from behind: sunlight crossing the thin top of a wave toward the eye.
+            float crest = max(worldPos.y - o.level, 0.0);
+            float toward = pow(saturate(dot(sun.direction, V)), 4.0);
+            inscatter += o.crestGlow * sun.color * crest * toward * saturate(1.0 - dot(s.normal, V)) * entering * shadow;
+        }
+    }
+    inscatter *= albedo;
+    return behind * transmittance + (inscatter * fog.a + fog.rgb) * (1.0 - transmittance);
+}
+
 float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[i.drawIndex];
@@ -151,6 +228,17 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     if (gPush.background != NO_INDEX && m.transmission > 0.0 && (m.flags & MATERIAL_UNLIT) == 0) {
         s.transmission = saturate(m.transmission * sampleOr(m.transmissionTexture, i.uv, float4(1.0)).r);
     }
+    // The ocean: waves and foam from its cascades at the fragment's world xz (its UV). Its
+    // water body is shaded below even without the refraction background; foam is a rough
+    // white layer that covers it.
+    bool ocean = isOcean(g, draw);
+    OceanSurface waves;
+    if (ocean) {
+        waves = oceanSurface(g, i.uv);
+        s.albedo = g.ocean.foamColor;
+        s.transmission = (m.flags & MATERIAL_UNLIT) == 0 ? saturate(m.transmission) * (1.0 - waves.foam) : 0.0;
+        s.roughness = lerp(s.roughness, 0.7, waves.foam);
+    }
 
     // Normal: geometric, flipped for back faces of double-sided materials, then the normal map.
     float3 N = normalize(i.normal);
@@ -160,7 +248,10 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         T = -T;
     }
     float3 geometricNormal = N;
-    if (m.normalTexture != NO_TEXTURE) {
+    if (ocean) {
+        N = frontFace ? waves.normal : -waves.normal;
+        geometricNormal = N;
+    } else if (m.normalTexture != NO_TEXTURE) {
         float3 tn = sampleOr(m.normalTexture, i.uv, float4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
         tn.xy *= m.normalScale;
         T = normalize(T - N * dot(N, T));
@@ -213,7 +304,7 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
-        float3 ambient = evaluateAmbientLight(g, s, V);
+        float3 ambient = evaluateAmbientLight(g, s, V, ocean);
         if (g.debugView == 15) return float4(ambient, 1.0);
         color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth) + ambient;
     }
@@ -230,7 +321,11 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
         float3 share = s.transmission * (1.0 - s.metallic) * (1.0 - envBRDFApprox(f0, s.roughness, NoV));
         color -= fog.rgb * share;
-        color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
+        if (ocean) {
+            color += oceanBody(g, m, s, i.worldPos, V, i.position.xy, viewDepth, fog) * share;
+        } else {
+            color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
+        }
     }
     return float4(color, baseColor.a);
 }

@@ -15,6 +15,7 @@ public static const uint ALPHA_BLEND = 2;
 public static const uint MATERIAL_DOUBLE_SIDED = 1u << 0;
 public static const uint MATERIAL_UNLIT = 1u << 1;
 public static const uint MATERIAL_TRANSMISSIVE = 1u << 2; // transmission > 0 and not blended
+public static const uint MATERIAL_OCEAN = 1u << 3;        // Material::oceanSurface: GpuOcean waves, world-space UVs
 
 public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
 
@@ -57,6 +58,8 @@ public static const uint SKY_TEXTURE = 2;
 
 public static const uint AMBIENT_HEMISPHERE = 0;  // ambientSky / ambientGround
 public static const uint AMBIENT_ENVIRONMENT = 1; // image-based: environmentSH and environmentCube
+
+public static const uint OCEAN_MAX_CASCADES = 4;
 
 /// Packed texture reference: bindless sampled-image index in bits 0-23, bindless
 /// sampler index in bits 24-31. 0xFFFFFFFF = no texture.
@@ -219,6 +222,23 @@ public struct GpuCaustics {
     public uint* accumVolume;      // 3 planes x volume texels
 };
 
+/// The ocean's wave cascades (GpuScene::setOceanWaves), for MATERIAL_OCEAN draws.
+public struct GpuOcean {
+    public float4 patchSize;       // meters per tile of each cascade
+    public uint4 displacement;     // packed: (dx, dy, dz, foam) of each cascade, mipmapped, repeating
+    public uint4 derivatives;      // packed: (dh/dx, dh/dz, dDx/dx, dDz/dz) of each cascade
+    public float3 absorption;      // 1/m
+    public float level;            // height of the sea at rest
+    public float3 scattering;      // 1/m
+    public uint cascadeCount;      // 0 = no ocean
+    public float3 foamColor;
+    public float texels;           // texels per side of each cascade
+    public float lodSpacing;       // ocean mesh: vertex spacing at the camera (m)
+    public float lodGrowth;        // ocean mesh: added spacing per meter of distance
+    public float crestGlow;        // light scattered through wave crests toward the camera
+    public float pad;
+};
+
 public struct SceneGlobals {
     public float4x4 viewProj;
     public float4x4 view;
@@ -239,6 +259,7 @@ public struct SceneGlobals {
     public float4 shadowParams;    // normal bias (texels), filter radius (texels), cascade fade, unused
     public float4 exposure;        // pre-exposure, emissive scale, unused, unused
     public float4 environment;     // radiance scale of the environment maps, last specular mip, unused, unused
+    public float4 wind;            // the global wind: x, z of the unit direction it blows toward, speed (m/s), unused
     public Vertex* vertices;
     public GpuDraw* draws;
     public GpuMaterial* materials;
@@ -252,6 +273,7 @@ public struct SceneGlobals {
     public GpuFog* fog;
     public GpuCaustics* caustics;
     public float4* environmentSH;  // 9 L2 SH coefficients (rgb): irradiance / pi of the environment, unscaled
+    public GpuOcean* ocean;
     public uint drawCount;
     public uint viewCount;
     public uint lightCount;
@@ -283,6 +305,8 @@ public struct ScenePush {
     public uint view;
     public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
     public uint layer;             // layered shadow passes: the cube face drawn
+    public uint backgroundDepth;   // sampled: the depth behind transmissive surfaces (ocean draws), NO_INDEX = none
+    public uint pad;
 };
 
 public float3 transformPoint(GpuDraw d, float3 p) {
@@ -315,12 +339,78 @@ public uint textureIndex(uint packed) { return packed & 0x00FFFFFF; }
 public uint samplerIndex(uint packed) { return packed >> 24; }
 
 /// The vertex's object-space position, moved by its material's displacement map (sampled
-/// at the vertex's UV, mip 0): every vertex shader that places scene geometry uses it, so
-/// displaced surfaces (simulated water, its bed) cull, shadow and refract where drawn.
+/// at the vertex's UV, mip 0). Not for ocean draws (see displacedWorldPosition).
 public float3 displacedPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {
     GpuMaterial* m = g.materials + materialIndex(draw);
     uint packed = m.displacementTexture;
     if (packed == NO_TEXTURE) return v.position;
     float3 d = sampleTexture2DLevel(textureIndex(packed), samplerIndex(packed), v.uv, 0.0).xyz;
     return v.position + d * m.displacementScale;
+}
+
+public bool isOcean(SceneGlobals* g, GpuDraw draw) {
+    return (g.materials[materialIndex(draw)].flags & MATERIAL_OCEAN) != 0 && g.ocean.cascadeCount > 0;
+}
+
+/// Sum of the ocean's cascades at world point xz (its position at rest): the offset of
+/// the water there. Each cascade is read at the mip whose texels match the ocean mesh's
+/// vertex spacing at that distance, so waves shorter than the mesh resolves fade out
+/// instead of aliasing.
+public float3 oceanDisplacement(SceneGlobals* g, float2 xz) {
+    GpuOcean* o = g.ocean;
+    float spacing = o.lodSpacing + o.lodGrowth * length(xz - g.cameraPosition.xz);
+    float3 d = float3(0.0);
+    for (uint c = 0; c < o.cascadeCount; ++c) {
+        float size = o.patchSize[c];
+        float lod = log2(max(spacing * o.texels / size, 1.0));
+        uint packed = o.displacement[c];
+        d += sampleTexture2DLevel(textureIndex(packed), samplerIndex(packed), xz / size, lod).xyz;
+    }
+    return d;
+}
+
+/// World position of a vertex as every scene pass places it: the object's transform of
+/// its displaced position, or for ocean draws, the transformed point moved by the waves
+/// at its world xz (`rest` receives that xz, the UV of ocean fragments).
+public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v, out float2 rest) {
+    if (isOcean(g, draw)) {
+        float3 p = transformPoint(draw, v.position);
+        rest = p.xz;
+        return p + oceanDisplacement(g, p.xz);
+    }
+    rest = v.uv;
+    return transformPoint(draw, displacedPosition(g, draw, v));
+}
+
+public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {
+    float2 rest;
+    return displacedWorldPosition(g, draw, v, rest);
+}
+
+public struct OceanSurface {
+    public float3 normal;
+    public float foam;     // 0..1 whitecap coverage
+    public float jacobian; // < 1 where the surface is compressed (crests)
+};
+
+/// The ocean's shading normal and foam at world point xz (fragment shaders: the
+/// cascades are filtered by their screen-space footprint, anisotropically).
+public OceanSurface oceanSurface(SceneGlobals* g, float2 xz) {
+    GpuOcean* o = g.ocean;
+    float4 deriv = float4(0.0);
+    float foam = 0.0;
+    for (uint c = 0; c < o.cascadeCount; ++c) {
+        float2 uv = xz / o.patchSize[c];
+        uint dp = o.derivatives[c];
+        deriv += sampleTexture2D(textureIndex(dp), samplerIndex(dp), uv);
+        uint fp = o.displacement[c];
+        foam += sampleTexture2D(textureIndex(fp), samplerIndex(fp), uv).w;
+    }
+    OceanSurface r;
+    // The surface (x + Dx, Dy, z + Dz): its slope along x is (dDy/dx) / (1 + dDx/dx).
+    float2 slope = float2(deriv.x / max(1.0 + deriv.z, 0.05), deriv.y / max(1.0 + deriv.w, 0.05));
+    r.normal = normalize(float3(-slope.x, 1.0, -slope.y));
+    r.foam = saturate(foam);
+    r.jacobian = (1.0 + deriv.z) * (1.0 + deriv.w);
+    return r;
 }

@@ -53,6 +53,7 @@
 #include "iroha/render/resources.hpp"
 
 #include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
@@ -147,6 +148,12 @@ struct Material {
     /// widens the mesh's bounds for culling. Too small and displaced parts vanish at the
     /// screen's edges.
     f32 displacementBound = 0.f;
+    /// The ocean's surface (see Ocean and GpuScene::setOceanWaves): every vertex moves by
+    /// the ocean's waves at its world position (x, z) instead of a displacement map, and
+    /// fragments take the waves' normal and foam, and the water's absorption and
+    /// scattering, at that point. For transmissive materials with an ior of about 1.33.
+    /// Without ocean waves set, it draws as a plain material.
+    bool oceanSurface = false;
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -344,6 +351,38 @@ struct SunShaftSettings {
     u32 samples = 16;
 };
 
+/// @brief The global wind, per frame (SceneView::wind): what the ocean's waves grow from,
+/// and what vegetation will sway with. Shaders read it from SceneGlobals::wind.
+struct Wind {
+    f32 speed = 5.f;     ///< m/s, 10 m above the surface (a breeze: 3-5, a gale: 15-20)
+    /// Degrees: the direction the wind blows toward, around +Y, 0 = toward +X, 90 = toward
+    /// +Z.
+    f32 direction = 0.f;
+    /// Unit vector (x, z) the wind blows toward.
+    [[nodiscard]] glm::vec2 vector() const;
+};
+
+/// @brief World-space wave cascades for ocean materials (Material::oceanSurface). The
+/// Ocean class sets them every frame; one ocean per scene.
+struct OceanWaves {
+    u32 cascadeCount = 0; ///< 0 = no ocean
+    /// Per cascade: (dx, dy, dz, foam) and (dh/dx, dh/dz, dDx/dx, dDz/dz), tiling every
+    /// patchSize meters (sampled with repeat, mipmapped).
+    std::array<TextureBinding, 4> displacement{};
+    std::array<TextureBinding, 4> derivatives{};
+    std::array<f32, 4> patchSize{};
+    u32 texels = 256;            ///< texels per side of each cascade
+    f32 level = 0.f;             ///< height of the sea at rest
+    glm::vec3 absorption{0.f};   ///< 1/m
+    glm::vec3 scattering{0.f};   ///< 1/m
+    glm::vec3 foamColor{0.9f};
+    f32 crestGlow = 0.f;
+    /// The ocean mesh's vertex spacing at the camera and its growth per meter of distance:
+    /// cascades are read at the mip that spacing resolves.
+    f32 lodSpacing = 0.1f;
+    f32 lodGrowth = 0.05f;
+};
+
 /// @brief How transparent surfaces are drawn, per frame.
 struct TransparencySettings {
     /// Blended materials (AlphaMode::Blend): weighted blended order-independent
@@ -384,6 +423,7 @@ struct SceneView {
     TransparencySettings transparency;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
+    Wind wind;
     /// Clear the color target to this before drawing (nullopt = keep its contents). The
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
@@ -595,6 +635,12 @@ public:
     /// @brief Remove the model's instances and free its meshes, materials and textures.
     void destroyModel(ModelHandle handle);
     [[nodiscard]] std::vector<ModelHandle> models() const;
+
+    // -- Ocean ----------------------------------------------------------------------
+    /// @brief The wave cascades that materials with oceanSurface draw with (Ocean calls
+    /// this every frame). cascadeCount 0 turns them off.
+    void setOceanWaves(const OceanWaves& waves);
+    [[nodiscard]] const OceanWaves& oceanWaves() const;
 
     // -- Rendering ------------------------------------------------------------------
     /// @brief Add the scene passes to this frame's graph: reset counters, cull, assign
