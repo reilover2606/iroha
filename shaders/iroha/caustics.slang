@@ -76,18 +76,30 @@ public float3 causticSurfaceLight(SceneGlobals* g, float3 worldPos, float3 norma
     // A small offset along the normal keeps the depth tests off the surface itself.
     float3 q = causticCoord(c, worldPos + normal * (c.texelSize * 1.5));
     if (!insideBox(q)) return float3(shadow);
-    int2 t = causticTexel(c, q.xy);
     float slack = (0.02 + 2.0 * c.texelSize) / c.depthRange;
-    float3 light = float3(shadow * (1.0 - behindTransmissiveFiltered(c, q, slack)));
-    // Photons landed on the nearest opaque surface: points behind it, and points in front
-    // of it (the transmissive surfaces themselves), get none.
-    float opaque = loadTexture2D(c.depthOpaque, t).r;
-    // Across one texel a surface slanted to the light spans more depth than the slack.
+    // Across one texel a surface slanted to the light spans more depth than the slack (a
+    // bank rising out of the water would otherwise find itself behind the water surface in
+    // the neighboring texels).
     float NoL = abs(dot(normal, c.lightDir));
     float slope = c.texelSize * min(sqrt(max(1.0 - NoL * NoL, 0.0)) / max(NoL, 1e-3), 8.0) / c.depthRange;
     float tolerance = slack + 1.5 * slope;
-    if (q.z >= opaque - tolerance && q.z <= opaque + tolerance) {
-        light += sampleTexture2DLevel(c.map, SAMPLER_LINEAR_CLAMP, q.xy, 0.0).rgb * c.intensity;
+    float3 light = float3(shadow * (1.0 - behindTransmissiveFiltered(c, q, tolerance)));
+    // Photons landed on the nearest opaque surface: points behind it, and points in front
+    // of it (the transmissive surfaces themselves), get none. Bilinear over the texels whose
+    // opaque depth is this point's, so the light on one surface does not bleed onto another
+    // at its silhouette (a bank seen edge-on from the light) and the test fades between
+    // texels instead of switching per texel.
+    float2 f = q.xy * float(c.resolution) - 0.5;
+    int2 b = int2(floor(f));
+    float2 w = f - float2(b);
+    int last = int(c.resolution) - 1;
+    for (uint k = 0; k < 4; ++k) {
+        int2 o = int2(k & 1, k >> 1);
+        int2 tk = clamp(b + o, int2(0), int2(last));
+        float opaque = loadTexture2D(c.depthOpaque, tk).r;
+        if (abs(q.z - opaque) > tolerance) continue;
+        float weight = (o.x == 1 ? w.x : 1.0 - w.x) * (o.y == 1 ? w.y : 1.0 - w.y);
+        light += weight * loadTexture2D(c.map, tk).rgb * c.intensity;
     }
     return lerp(float3(shadow), light, causticEdgeFade(q.xy));
 }

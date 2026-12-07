@@ -95,6 +95,11 @@
 //   --oklab-hue DEG      rotate hues (default 0)
 //   --oklab-tint A,B     Oklab a, b tint (white balance, e.g. 0.02,0.03 for warmer)
 //   --no-gamut-mapping   clip per channel instead of lowering chroma to fit the display
+//   --shallow-water a 10 m pond simulated with the shallow water equations behind the
+//                   scene (a dam break, a spring), and the camera looking at it
+//   --water-cells N pond resolution, N x N cells (default 128)
+//   --water-open    the pond's edges let water out instead of reflecting it
+//   --water-rain    raindrops on the pond
 //   --no-spikes     start with diffraction spikes off
 //   --spike-points N     4 or 6 point diffraction spikes (default 6)
 //   --light-source-radius X  radius of the visible bulb of point and spot lights in meters
@@ -199,6 +204,8 @@ constexpr const char* kAntiAliasing[] = {"none", "FXAA", "TAA"};
 constexpr const char* kAntiAliasingArgs[] = {"none", "fxaa", "taa"};
 constexpr const char* kPresets[] = {"day", "sunset", "night"};
 constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
+/// Center of the --shallow-water pond: behind the test scene's spheres.
+const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
 constexpr const char* kDitherArgs[] = {"none", "bayer", "blue-noise"};
 constexpr const char* kDitherNames[] = {"none (keep banding)", "Bayer", "void-and-cluster (blue noise)"};
 
@@ -256,6 +263,10 @@ struct SandboxOptions {
     DitherPattern dither = DitherPattern::Bayer;
     u32 bayerSize = 8;
     OklabGradingSettings oklab;
+    bool shallowWater = false;
+    u32 waterCells = 128;
+    bool waterOpen = false;
+    bool waterRain = false;
     std::optional<u32> spikePoints;
     f32 lightSourceRadius = 0.03f;
     bool lensDirt = true;
@@ -465,6 +476,16 @@ protected:
         }
         if (options_.lights > 0) addRandomLights(options_.lights);
         if (!options_.sky.empty()) (void)loadSky(options_.sky);
+        if (options_.shallowWater) {
+            createWater(options_.waterCells, kWaterPondPosition);
+            if (!options_.view) {
+                // Look down at the pond from its near side.
+                const glm::vec3 eye = kWaterPondPosition + glm::vec3(0.f, 6.f, 8.5f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, kWaterPondPosition, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
         reloadListener_ = r.pipelines().addReloadListener([this](const ShaderReloadEvent& e) {
@@ -528,6 +549,7 @@ protected:
         guiCameras();
         guiLighting();
         guiScene();
+        guiWater();
         guiMaterials();
         guiShaders();
         ImGui::End();
@@ -589,6 +611,11 @@ protected:
                        : ldr;
 
         post_->prepare(f, view, {w, h});
+        if (water_) {
+            if (waterRain_ && time().delta > 0.0) addRaindrops(static_cast<f32>(time().delta));
+            water_->addPasses(f, static_cast<f32>(time().delta)); // before the scene draws its meshes
+        }
+        if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
         gpu_->addPasses(f, view, hdr, depth, velocity);
         post_->addPasses(f, view, hdr, depth, velocity, display, out);
 
@@ -650,6 +677,15 @@ protected:
         r.pipelines().destroy(hdrPreviewPso_);
         r.device().destroyImage(testDirt_);
         post_.reset();
+        testOpenWater_.reset();
+        if (water_ && water_->stats().valid) {
+            const ShallowWaterStats& ws = water_->stats();
+            log::info("Shallow water: {:.4f} m³ after {:.1f} s ({:.4f} m³ added), deepest {:.2f} m, fastest {:.2f} m/s, "
+                      "{} substeps of {:.2f} ms last frame",
+                      ws.volume, ws.simulatedTime, ws.addedVolume, ws.maxDepth, ws.maxSpeed, ws.substeps,
+                      ws.timeStep * 1000.f);
+        }
+        destroyWater();
         scene_.reset(); // removes its instances and lights from the GpuScene
         gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
         log::info("Sandbox ran {:.2f} s of simulation time", simulatedSeconds_);
@@ -845,6 +881,135 @@ private:
         const glm::vec3 drift(0.045f * std::sin(t * 0.37f), 0.f, 0.02f * std::sin(t * 0.53f + 1.f));
         for (const Drifter& d : drifters_) {
             if (scene_->valid(d.entity)) scene_->setPosition(d.entity, d.base + drift);
+        }
+    }
+
+    // -- Shallow water ----------------------------------------------------------------
+
+    /// Bed of the demo pond (local meters, domain half-size `half`): a raised basin with a
+    /// rim, a gently rippled floor, an island, and a beach rising toward +x. The outer band
+    /// drops just below the ground plane so the bed's edge does not float.
+    static f32 pondBed(f32 x, f32 z, f32 half) {
+        const f32 d = std::max(std::abs(x), std::abs(z)) / half;
+        f32 b = 0.08f + 0.05f * std::sin(0.9f * x) * std::cos(0.7f * z);
+        b += 0.85f * std::exp(-((x - 0.25f * half) * (x - 0.25f * half) + (z + 0.15f * half) * (z + 0.15f * half)) /
+                              (0.02f * half * half));
+        b += 0.7f * glm::smoothstep(0.1f, 0.95f, x / half);
+        b += 1.1f * glm::smoothstep(0.7f, 0.86f, d);
+        return glm::mix(b, -0.05f, glm::smoothstep(0.93f, 1.f, d));
+    }
+
+    /// A pond of cells x cells (cellSize 8 cm) at `position`, starting with a dam break:
+    /// deep water on the -x side, shallow elsewhere. A spring feeds it.
+    bool createWater(u32 cells, glm::vec3 position) {
+        destroyWater();
+        cells = std::clamp(cells, 16u, 1024u);
+        ShallowWaterDesc desc;
+        desc.resolution = {cells, cells};
+        desc.cellSize = 10.24f / static_cast<f32>(cells);
+        desc.name = "pond";
+        const f32 half = 0.5f * desc.cellSize * static_cast<f32>(cells);
+        desc.bed.resize(static_cast<usize>(cells) * cells);
+        desc.depth.resize(desc.bed.size());
+        for (u32 j = 0; j < cells; ++j) {
+            for (u32 i = 0; i < cells; ++i) {
+                const f32 x = (static_cast<f32>(i) + 0.5f) * desc.cellSize - half;
+                const f32 z = (static_cast<f32>(j) + 0.5f) * desc.cellSize - half;
+                const usize c = static_cast<usize>(j) * cells + i;
+                desc.bed[c] = pondBed(x, z, half);
+                const f32 level = x < -0.4f * half ? 0.75f : 0.35f;
+                const bool inRim = std::max(std::abs(x), std::abs(z)) < 0.85f * half;
+                desc.depth[c] = inRim ? std::max(level - desc.bed[c], 0.f) : 0.f;
+            }
+        }
+        auto water = ShallowWater::create(*renderer(), *gpu_, desc);
+        if (!water) {
+            log::error("ShallowWater: {}", water.error().message);
+            return false;
+        }
+        water_ = std::move(*water);
+        water_->settings.boundary = options_.waterOpen ? ShallowWaterBoundary::Open : ShallowWaterBoundary::Wall;
+        waterStartDepth_ = std::move(desc.depth);
+        waterRain_ = options_.waterRain;
+        const Transform t{.position = position};
+        waterBed_ = scene_->createEntity("pond bed", kNullEntity, t);
+        scene_->setMesh(waterBed_, water_->bedMesh(), water_->bedMaterial());
+        waterSurface_ = scene_->createEntity("pond water", kNullEntity, t);
+        scene_->setMesh(waterSurface_, water_->surfaceMesh(), water_->surfaceMaterial());
+        waterSpring_ = water_->addSource({.position = {-0.6f * half, 0.6f * half}, .radius = 0.4f, .rate = 0.02f});
+        // Color the bed by height (wet sand, sand, grass) with some grain, so the water's
+        // refraction and depth show.
+        {
+            constexpr u32 kTex = 512;
+            ImageData img;
+            img.width = img.height = kTex;
+            img.name = "pond bed color";
+            img.pixels.resize(static_cast<usize>(kTex) * kTex * 4);
+            u32 seed = 777;
+            for (u32 j = 0; j < kTex; ++j) {
+                for (u32 i = 0; i < kTex; ++i) {
+                    const f32 x = ((static_cast<f32>(i) + 0.5f) / kTex - 0.5f) * 2.f * half;
+                    const f32 z = ((static_cast<f32>(j) + 0.5f) / kTex - 0.5f) * 2.f * half;
+                    const f32 b = pondBed(x, z, half);
+                    glm::vec3 c = glm::mix(glm::vec3(0.30f, 0.25f, 0.18f), glm::vec3(0.62f, 0.54f, 0.40f),
+                                           glm::smoothstep(0.2f, 0.55f, b));
+                    c = glm::mix(c, glm::vec3(0.20f, 0.33f, 0.11f), glm::smoothstep(0.85f, 1.05f, b));
+                    seed = seed * 1664525u + 1013904223u;
+                    const f32 grain = 0.85f + 0.3f * static_cast<f32>(seed >> 8) / static_cast<f32>(1u << 24);
+                    // Pebbles: one dark stone of random size and place in each 25 cm cell.
+                    const glm::vec2 q(x * 4.f, z * 4.f);
+                    const glm::ivec2 cellId(glm::floor(q));
+                    u32 hsh = static_cast<u32>(cellId.x) * 73856093u ^ static_cast<u32>(cellId.y) * 19349663u;
+                    auto rnd = [&] {
+                        hsh = hsh * 1664525u + 1013904223u;
+                        return static_cast<f32>(hsh >> 8) / static_cast<f32>(1u << 24);
+                    };
+                    const glm::vec2 stone = glm::vec2(cellId) + 0.25f + 0.5f * glm::vec2(rnd(), rnd());
+                    const bool pebble = rnd() < 0.45f && glm::length(q - stone) < 0.08f + 0.17f * rnd();
+                    c *= grain * (pebble ? 0.55f + 0.3f * rnd() : 1.f);
+                    u8* px = img.pixels.data() + (static_cast<usize>(j) * kTex + i) * 4;
+                    for (int k = 0; k < 3; ++k) px[k] = static_cast<u8>(std::clamp(std::pow(c[k], 1.f / 2.2f), 0.f, 1.f) * 255.f);
+                    px[3] = 255;
+                }
+            }
+            if (auto tex = gpu_->createTexture(img, true)) {
+                waterBedTexture_ = *tex;
+                Material m = *gpu_->material(water_->bedMaterial());
+                m.baseColorFactor = glm::vec4(1.f);
+                m.baseColorTexture = {waterBedTexture_, static_cast<BindlessIndex>(DefaultSampler::LinearClamp)};
+                gpu_->updateMaterial(water_->bedMaterial(), m);
+            }
+        }
+        log::info("Shallow water: {0}x{0} cells of {1:.1f} cm, {2:.2f} m³", cells, desc.cellSize * 100.f,
+                  water_->stats().volume);
+        return true;
+    }
+
+    void destroyWater() {
+        if (!water_) return;
+        for (Entity e : {waterSurface_, waterBed_}) {
+            if (scene_ && scene_->valid(e)) scene_->destroyEntity(e);
+        }
+        waterSurface_ = waterBed_ = kNullEntity;
+        water_.reset(); // frees its meshes, materials and textures in the GpuScene
+        if (gpu_) gpu_->destroyTexture(waterBedTexture_);
+        waterBedTexture_ = {};
+        waterRain_ = false;
+    }
+
+    /// About 40 drops per second over the pond, each a cosine bump of water.
+    void addRaindrops(f32 dt) {
+        const glm::vec2 size = water_->size();
+        auto next = [&] {
+            waterRng_ = waterRng_ * 1664525u + 1013904223u;
+            return static_cast<f32>(waterRng_ >> 8) / static_cast<f32>(1u << 24);
+        };
+        const f32 expected = 40.f * dt;
+        u32 drops = static_cast<u32>(expected);
+        if (next() < expected - static_cast<f32>(drops)) ++drops;
+        for (u32 i = 0; i < drops; ++i) {
+            const glm::vec2 p = (glm::vec2(next(), next()) - 0.5f) * size * 0.8f;
+            water_->addWater(p, 0.15f, 1e-3f); // heavy drops: the cells (8 cm) miss real ones
         }
     }
 
@@ -1379,6 +1544,23 @@ private:
             u32 shownFog = 0;
             for (auto [e, f] : scene_->registry().view<FogVolume>().each()) shownFog += f.visible ? 1u : 0u;
             check(st.fogVolumes == shownFog, "GPU fog volumes match visible FogVolume components");
+            // Shallow water: a small walled pond (no spring) that must keep its volume.
+            if (createWater(48, glm::vec3(5.f, 0.f, 6.f))) {
+                water_->removeSource(waterSpring_);
+                testWaterVolume_ = water_->stats().volume;
+                check(testWaterVolume_ > 0.0, "pond filled");
+            }
+            // And a flat basin with open edges, which must lose water.
+            if (auto open = ShallowWater::create(*renderer(), *gpu_,
+                                                 {.resolution = {16, 16}, .cellSize = 0.25f, .level = 0.5f,
+                                                  .name = "open basin"})) {
+                testOpenWater_ = std::move(*open);
+                testOpenWater_->settings.boundary = ShallowWaterBoundary::Open;
+                check(std::abs(testOpenWater_->stats().volume - 0.5 * 16.0) < 1e-4, "open basin filled");
+                check(!ShallowWater::create(*renderer(), *gpu_, {.resolution = {1, 8}}).has_value(),
+                      "bad resolution refused");
+                check(!ShallowWater::create(*renderer(), *gpu_, {.bed = {1.f, 2.f}}).has_value(), "bad bed refused");
+            }
             log::info("Self-test: {} entities, {} models, {} instances, {} lights ({} visible), {} shadow maps, "
                       "{} meshes, {} materials, {} textures ({} block-compressed), {} / {} vertices",
                       scene_->entityCount(), st.models, st.instances, st.lights, st.visibleLights, st.shadowMaps,
@@ -1386,6 +1568,38 @@ private:
                       st.vertexCapacity);
             break;
         }
+        case 34:
+            if (testOpenWater_) {
+                const ShallowWaterStats& os = testOpenWater_->stats();
+                check(os.valid && os.volume < 0.5 * 16.0 - 0.05 && os.volume > 0.0, "open edges let water out");
+                testOpenWater_.reset();
+            }
+            if (water_) {
+                const ShallowWaterStats& ws = water_->stats();
+                check(ws.valid && ws.substeps > 0, "shallow water stepped and read back");
+                check(std::abs(ws.volume - testWaterVolume_) < 1e-3 * testWaterVolume_, "shallow water keeps its volume");
+                check(ws.maxDepth > 0.f && ws.maxDepth < 2.f && ws.maxSpeed < 20.f, "shallow water stays stable");
+                // A splash, a source, rain, open edges and a new bed.
+                water_->addWater({0.f, 0.f}, 0.5f, 0.05f);
+                water_->addSource({.position = {1.f, 1.f}, .radius = 0.3f, .rate = 0.1f});
+                waterRain_ = true;
+                std::vector<f32> bed(water_->bed().begin(), water_->bed().end());
+                for (f32& b : bed) b += 0.01f;
+                check(water_->setBed(bed).has_value(), "shallow water bed replaced");
+                check(!water_->setBed(std::span<const f32>(bed.data(), 3)).has_value(), "wrong bed size refused");
+            }
+            break;
+        case 37:
+            if (water_) {
+                const ShallowWaterStats& ws = water_->stats();
+                check(ws.addedVolume > 0.05, "water added");
+                check(ws.volume > testWaterVolume_, "pond gained water");
+                water_->settings.boundary = ShallowWaterBoundary::Open;
+                const u32 instances = gpu_->stats().instances;
+                destroyWater();
+                check(gpu_->stats().instances + 2 == instances, "pond meshes removed");
+            }
+            break;
         default: break;
         }
         // Keep the async load from racing the frame limit.
@@ -1877,6 +2091,46 @@ private:
         if (ImGui::SliderInt("shaft samples", &samples, 4, 32)) shafts.samples = static_cast<u32>(samples);
     }
 
+    void guiWater() {
+        if (!ImGui::CollapsingHeader("Shallow water")) return;
+        if (!water_) {
+            static int cells = 128;
+            ImGui::SliderInt("cells", &cells, 32, 512);
+            if (ImGui::Button("create pond")) createWater(static_cast<u32>(cells), kWaterPondPosition);
+            return;
+        }
+        ShallowWaterSettings& ws = water_->settings;
+        const ShallowWaterStats& st = water_->stats();
+        ImGui::Text("%ux%u cells of %.1f cm, %.1f x %.1f m", water_->resolution().x, water_->resolution().y,
+                    water_->cellSize() * 100.f, water_->size().x, water_->size().y);
+        ImGui::Text("%.3f m³, deepest %.2f m, fastest %.2f m/s, %u wet cells", st.volume, st.maxDepth, st.maxSpeed,
+                    st.wetCells);
+        ImGui::Text("%u substeps of %.2f ms, %.1f s simulated, %+.3f m³ added", st.substeps, st.timeStep * 1000.f,
+                    st.simulatedTime, st.addedVolume);
+        ImGui::Checkbox("paused##water", &ws.paused);
+        ImGui::SliderFloat("time scale##water", &ws.timeScale, 0.f, 4.f, "%.2f");
+        ImGui::SliderFloat("friction", &ws.friction, 0.f, 2.f, "%.2f");
+        ImGui::SliderFloat("gravity", &ws.gravity, 1.f, 30.f, "%.2f");
+        bool open = ws.boundary == ShallowWaterBoundary::Open;
+        if (ImGui::Checkbox("open edges", &open))
+            ws.boundary = open ? ShallowWaterBoundary::Open : ShallowWaterBoundary::Wall;
+        static f32 springRate = 0.02f;
+        if (ImGui::SliderFloat("spring (m³/s)", &springRate, -0.1f, 0.3f, "%.3f")) {
+            const f32 half = 0.5f * water_->size().x;
+            water_->updateSource(waterSpring_, {.position = {-0.6f * half, 0.6f * half}, .radius = 0.4f, .rate = springRate});
+        }
+        ImGui::Checkbox("rain", &waterRain_);
+        if (ImGui::Button("splash")) {
+            waterRng_ = waterRng_ * 1664525u + 1013904223u;
+            const f32 a = static_cast<f32>(waterRng_ >> 8) / static_cast<f32>(1u << 24) * 6.2831853f;
+            water_->addWater(glm::vec2(std::cos(a), std::sin(a)) * 1.5f, 0.4f, 0.15f);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("dam break")) (void)water_->setDepth(waterStartDepth_);
+        ImGui::SameLine();
+        if (ImGui::Button("remove pond")) destroyWater();
+    }
+
     void guiScene() {
         if (!ImGui::CollapsingHeader("Scene", ImGuiTreeNodeFlags_DefaultOpen)) return;
         const GpuSceneStats st = gpu_->stats();
@@ -2242,7 +2496,9 @@ private:
     PipelineHandle hdrPreviewPso_;
     glm::vec2 testSunAngles_{0.f};
     std::vector<glm::vec3> palette_; // loaded palette (--palette or the test palette)
-    Image testDirt_;      // user lens dirt mask (self-test)
+    Image testDirt_;
+    f64 testWaterVolume_ = 0.0;
+    std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
     glm::mat4 testCameraMatrix_{1.f};
     Entity testActiveCamera_ = kNullEntity;
@@ -2265,6 +2521,14 @@ private:
     bool captureRecorded_ = false;
 
     std::unique_ptr<PostProcess> post_;
+    // Shallow water pond (--shallow-water, the GUI or the self-test).
+    std::unique_ptr<ShallowWater> water_;
+    Entity waterSurface_ = kNullEntity, waterBed_ = kNullEntity;
+    u32 waterSpring_ = 0;
+    bool waterRain_ = false;
+    std::vector<f32> waterStartDepth_;
+    u32 waterRng_ = 12345;
+    TextureHandle waterBedTexture_;
     PipelineHandle falseColorPso_;
     bool falseColor_ = false;
     Entity lastViewCamera_ = kNullEntity;
@@ -2420,6 +2684,17 @@ int main(int argc, char** argv) {
             options.oklab.enabled = true;
         } else if (arg == "--no-gamut-mapping") {
             options.oklab.gamutMapping = false;
+        } else if (arg == "--shallow-water") {
+            options.shallowWater = true;
+        } else if (arg == "--water-cells" && i + 1 < argc) {
+            parseNumber(argv[++i], options.waterCells);
+            options.shallowWater = true;
+        } else if (arg == "--water-rain") {
+            options.waterRain = true;
+            options.shallowWater = true;
+        } else if (arg == "--water-open") {
+            options.waterOpen = true;
+            options.shallowWater = true;
         } else if (arg == "--no-spikes") {
             options.spikes = false;
         } else if (arg == "--spike-points" && i + 1 < argc) {

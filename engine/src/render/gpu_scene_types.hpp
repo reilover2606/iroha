@@ -90,7 +90,9 @@ struct Material {
     glm::vec3 attenuationColor;
     u32 thicknessTexture;
     f32 dispersion;          ///< 20 / Abbe number, 0 = none
-    f32 pad[3];
+    u32 displacementTexture; ///< RGB: object-space offset
+    f32 displacementScale;
+    f32 displacementBound;   ///< largest offset length (object units)
 };
 static_assert(sizeof(Material) == 128);
 

@@ -43,7 +43,7 @@ void csCull(uint3 id: SV_DispatchThreadID) {
 
     if ((view.flags & VIEW_NO_CULL) == 0) {
         float3 center = transformPoint(draw, draw.boundsSphere.xyz);
-        float radius = draw.boundsSphere.w * maxScale(draw);
+        float radius = (draw.boundsSphere.w + material.displacementBound) * maxScale(draw);
         if (!sphereVisible(view, center, radius)) return;
     }
 

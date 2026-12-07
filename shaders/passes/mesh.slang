@@ -60,12 +60,14 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
+    // Displacement maps move the vertex now; velocity follows the object's motion only.
+    float3 p = displacedPosition(g, draw, v);
 
     MeshVaryings o;
-    o.worldPos = transformPoint(draw, v.position);
+    o.worldPos = transformPoint(draw, p);
     o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
-    o.prevClip = mul(g.prevViewProj, float4(transformPointPrev(draw, v.position), 1.0));
+    o.prevClip = mul(g.prevViewProj, float4(transformPointPrev(draw, p), 1.0));
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
     o.uv = v.uv;

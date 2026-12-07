@@ -119,6 +119,9 @@ jobs:
           # display through the scRGB encoding.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --oklab-chroma 1.5 --oklab-hue 30 --oklab-contrast 1.2 --quantize levels
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --oklab-lightness 1.3 --oklab-tint 0.02,0.03 --hdr-preview scrgb
+          # Shallow water: the pond with rain, then a coarse pond with open edges.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shallow-water --water-rain
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --water-cells 64 --water-open
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

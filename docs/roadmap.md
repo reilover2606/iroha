@@ -22,6 +22,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M15** | Diffraction spikes (4 and 6 point): partly occluded bright lights such as the sun, and very bright lights in dark scenes | done |
 | **M16** | Color quantization of the whole image: per-channel levels or a palette (loaded from .hex, .gpl, Paint.NET or an image), banding kept or ordered dithering (Bayer or void-and-cluster blue noise) | done |
 | **M17** | Oklab grading after tonemapping: lightness, contrast, chroma, vibrance, hue and tints in a perceptual space, with gamut mapping that keeps hue | done |
+| **M18** | 2D shallow water on the GPU: wetting and drying over a bed, exact volume, sources, drains and splashes, open or walled edges; rendered as displaced transmissive water over displaced ground | done |
+| **M19** | FFT ocean for large bodies of water, driven by a global wind (speed and direction, later also for vegetation) | planned |
 
 ## Later
 

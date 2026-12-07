@@ -2,6 +2,8 @@
 // Every struct uses scalar layout and mirrors engine/src/render/gpu_scene_types.hpp.
 module scene;
 
+import iroha.bindless;
+
 public static const uint DRAW_BUCKET_COUNT = 8; // (opaque, mask, blend, transmissive) x doubleSided
 public static const uint BUCKET_TRANSMISSIVE = 6;
 public static const uint COUNT_STRIDE = 8;      // draw counters per view
@@ -91,7 +93,9 @@ public struct GpuMaterial {
     public float3 attenuationColor;
     public uint thicknessTexture;     // packed, G channel
     public float dispersion;          // KHR_materials_dispersion: 20 / Abbe number
-    public float pad[3];
+    public uint displacementTexture;  // packed, RGB: object-space offset (NO_TEXTURE = none)
+    public float displacementScale;
+    public float displacementBound;   // largest offset length (object units), widens culling
 };
 
 public struct GpuDraw {
@@ -309,3 +313,14 @@ public float maxScale(GpuDraw d) {
 public uint materialIndex(GpuDraw d) { return d.material & DRAW_MATERIAL_MASK; }
 public uint textureIndex(uint packed) { return packed & 0x00FFFFFF; }
 public uint samplerIndex(uint packed) { return packed >> 24; }
+
+/// The vertex's object-space position, moved by its material's displacement map (sampled
+/// at the vertex's UV, mip 0): every vertex shader that places scene geometry uses it, so
+/// displaced surfaces (simulated water, its bed) cull, shadow and refract where drawn.
+public float3 displacedPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {
+    GpuMaterial* m = g.materials + materialIndex(draw);
+    uint packed = m.displacementTexture;
+    if (packed == NO_TEXTURE) return v.position;
+    float3 d = sampleTexture2DLevel(textureIndex(packed), samplerIndex(packed), v.uv, 0.0).xyz;
+    return v.position + d * m.displacementScale;
+}

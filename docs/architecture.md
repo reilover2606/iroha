@@ -786,6 +786,60 @@ Each layer may depend only on the layers below it.
 - **Tints.** a and b offsets are scaled by L, so black stays black and a tint behaves
   like a white balance; split toning blends two such tints by lightness.
 
+## Shallow water (M18)
+
+`ShallowWater` (`engine/src/render/shallow_water.cpp`, `shaders/passes/shallow_water.slang`)
+solves the 2D shallow water equations: depth-averaged flow, one velocity per water
+column, for water much shallower than it is wide.
+
+- **Grid.** A staggered (Arakawa C) grid in one `RGBA32F` image of (N + 1) × (M + 1)
+  texels: R the depth at the cell's center, G the x velocity on its left face, B the z
+  velocity on its back face (the extra row and column hold the last faces). Two such
+  images alternate between steps; the bed is a separate `R32F` image. Faces carry the
+  velocity because the flux across a face is what moves water between cells, and on a
+  collocated grid the pressure gradient decouples neighboring cells (checkerboards).
+- **A step.** Three kernels per substep. *Advect*: semi-Lagrangian, each face velocity
+  traced back along the flow and resampled (unconditionally stable; the velocity clamp
+  below keeps the trace under a cell). *Height*: depth changes by the net flux, each
+  face's flux taking the depth of the upwind cell; if a cell's outflow would exceed its
+  water, all its outflows are scaled down to what it holds, so depth stays ≥ 0 and the
+  sum of depths changes only by rounding (what one cell loses its neighbor gains, on the
+  same face). *Velocity*: gravity along the slope of the free surface (bed + depth)
+  between the two cells, implicit bottom friction, no flow out of a dry cell (so water
+  advances onto dry ground only where its surface stands higher, and recedes by
+  draining: wetting and drying), walls or open edges (outside is dry ground at the edge
+  cell's bed height), and a clamp to half a cell per substep.
+- **Time step.** Adaptive: the fastest wave √(g·h) plus the flow may cross 0.4 cells per
+  substep (the CFL condition), from the maximum depth and speed read back from the GPU
+  (a frame slot late, with a margin), capped by `maxTimeStep` and `maxSubsteps`.
+- **Sources.** Each source and `addWater` call becomes a cosine bump. The CPU sums the
+  bump's weights over the cells it covers and divides by the sum, so a source adds
+  exactly the volume asked, whatever the grid; drains stop at empty cells.
+- **Statistics.** A reduction kernel writes per-16 × 16-group sums (volume as a float
+  per group, then summed in double on the CPU) into a host-visible buffer per frame slot,
+  read when the slot comes back, so `stats()` never stalls.
+- **Rendering.** The water and the bed are ordinary `GpuScene` instances: grid meshes
+  with one vertex per cell center and a new material feature, a vector *displacement
+  map* applied by every vertex shader that draws scene meshes (camera, shadows, caustics)
+  and widened bounds for culling. The simulation writes the textures the materials read
+  (surface height, normals, depth as the transmission thickness, coverage), imported
+  with `GpuScene::importTexture`, and an empty publish pass leaves them readable by every
+  stage. So the water refracts what is under it, absorbs by its real depth, reflects the
+  sky, casts caustics on the bed and is lit by the scene's lights with no
+  water-specific code in the scene passes.
+- **Shorelines.** A film of a few millimeters over the bed would fight it for depth and
+  show as combs of triangles. The material is alpha-tested on a coverage texture that
+  reaches the cutoff at 10 × `dryDepth`; interpolated between cells, its contour gives a
+  smooth shoreline across triangles. Dry cells next to water carry the neighbors' water
+  level on into the bank so the surface stays level up to the contour; other dry cells
+  hide under the bed.
+- **Caustic lookup.** Banks rising out of the water, seen edge-on by the sun, showed
+  texel-sized combs: the caustic map's bilinear lookup mixed in photons that landed on
+  the water's bed beyond the bank's silhouette, and the behind-transmissive test found
+  the bank behind the neighboring texels' water. Both tests now allow for the receiver's
+  slope across a texel, and the map is read bilinearly over only the texels whose opaque
+  depth matches the receiver.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.
