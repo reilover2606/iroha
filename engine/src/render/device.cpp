@@ -101,7 +101,7 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     core.multiDrawIndirect = VK_TRUE;
     core.drawIndirectFirstInstance = VK_TRUE;
     core.fragmentStoresAndAtomics = VK_TRUE;
-    core.independentBlend = VK_TRUE; // weighted blended OIT writes two differently blended targets
+    core.independentBlend = VK_TRUE; // blended surfaces leave the velocity target unwritten
     core.imageCubeArray = VK_TRUE;
     core.depthClamp = VK_TRUE;
     core.shaderInt64 = VK_TRUE; // buffer device addresses in shaders

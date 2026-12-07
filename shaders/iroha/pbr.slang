@@ -11,7 +11,15 @@ public struct SurfaceData {
     public float occlusion;
     public float3 normal;     // world, normalized
     public float3 emissive;
+    public float f0;          // dielectric reflectance at normal incidence: ((ior - 1) / (ior + 1))^2
+    public float transmission;// fraction of the diffuse lobe replaced by transmission (0..1)
 };
+
+/// Reflectance at normal incidence of a dielectric with index of refraction `ior` (in air).
+public float dielectricF0(float ior) {
+    float r = (ior - 1.0) / (ior + 1.0);
+    return r * r;
+}
 
 public float D_GGX(float NoH, float a) {
     float a2 = a * a;
@@ -42,10 +50,10 @@ public float3 evaluateLight(SurfaceData s, float3 V, float3 L, float3 lightColor
     float VoH = saturate(dot(V, H));
 
     float a = max(s.roughness * s.roughness, 0.002);
-    float3 f0 = lerp(float3(0.04), s.albedo, s.metallic);
+    float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float3 F = F_Schlick(f0, VoH);
     float3 specular = D_GGX(NoH, a) * V_SmithGGXCorrelated(NoV, NoL, a) * F;
-    float3 diffuse = (1.0 - F) * (1.0 - s.metallic) * s.albedo * INV_PI;
+    float3 diffuse = (1.0 - F) * (1.0 - s.metallic) * (1.0 - s.transmission) * s.albedo * INV_PI;
     return (diffuse + specular) * lightColor * NoL;
 }
 
@@ -68,8 +76,8 @@ public float3 evaluateAmbient(SurfaceData s, float3 V, float3 sky, float3 ground
     float3 irradiance = lerp(ground, sky, N.y * 0.5 + 0.5);
     // Rough surfaces see a blurrier environment: fade reflections toward the irradiance.
     float3 reflected = lerp(lerp(ground, sky, R.y * 0.5 + 0.5), irradiance, s.roughness * s.roughness);
-    float3 f0 = lerp(float3(0.04), s.albedo, s.metallic);
-    float3 diffuse = irradiance * s.albedo * (1.0 - s.metallic);
+    float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
+    float3 diffuse = irradiance * s.albedo * (1.0 - s.metallic) * (1.0 - s.transmission);
     float3 specular = reflected * envBRDFApprox(f0, s.roughness, NoV);
     return (diffuse + specular) * s.occlusion;
 }

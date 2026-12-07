@@ -715,7 +715,7 @@ An image that fails to decode is replaced by a magenta placeholder.
 |---|---|
 | `images` | `ImageData`, decoded. |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
-| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior`, `transmissionFactor`, `thicknessFactor`, `attenuationColor`, `attenuationDistance` (used from M7). |
+| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds}`, one per glTF primitive. |
 | `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, inScene}`. `world` is computed for the default scene. |
 | `roots` | Root nodes of the default scene. |
@@ -734,8 +734,8 @@ what Blender bakes).
 
 `iroha/render/gpu_scene.hpp`. `GpuScene` owns GPU geometry, textures, materials,
 instances, lights and fog volumes, and draws them with GPU frustum culling,
-indirect-count draws, clustered (Forward+) lighting, shadow maps and froxel volumetric
-fog (see
+indirect-count draws, clustered (Forward+) lighting, shadow maps, froxel volumetric fog,
+weighted blended order-independent transparency and screen-space refraction (see
 [architecture.md](architecture.md#gpu-driven-scene-m2)). It is the rendering backend of
 the ECS [Scene](#22-scene-ecs-entities-transforms-lights-cameras), which most
 applications use instead; it can also be driven directly, as below.
@@ -827,7 +827,7 @@ returns false.
 | `defaultMaterial()` | White dielectric, roughness 0.5. Never destroyed. |
 | `materials()` | Every live material, for editors. |
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
-| `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended materials never do. |
+| `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
 | `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
 | `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
@@ -836,11 +836,12 @@ returns false.
 | `models()` | Every live model. |
 | `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and motion blur. |
 | `addPasses(frame, SceneView, color, depth)` | The same with a transient velocity target, for when nothing reads it. |
-| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and visible draws per bucket (from the GPU, two frames late). |
+| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and `visibleDraws` per bucket (from the GPU, two frames late). The 8 buckets, in order: opaque, masked, blend, transmission, each single- then double-sided (`GpuScene::kBucketCount`). |
 
 `Material` mirrors `MaterialData` with handles instead of indices: each texture slot is a
 `TextureBinding{texture, sampler}` where `sampler` is a bindless sampler index
-(`LinearRepeat` by default, or one from `sampler(desc)`).
+(`LinearRepeat` by default, or one from `sampler(desc)`). Its transmission fields are
+described under [Transparency](#transparency).
 
 ### Lights
 
@@ -892,6 +893,7 @@ Per-frame input to `addPasses`:
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
+| `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
@@ -979,17 +981,68 @@ fog use one shadow-map sample per froxel; blended surfaces are fogged by the fog
 front of them, but do not change the fog behind them; point lights cast no shadows into
 the fog (they cast none at all yet).
 
+### Transparency
+
+Two kinds of see-through materials are drawn after the opaque scene and the sky:
+
+- **Blended** (`alphaMode = AlphaMode::Blend`): the base color's alpha is coverage, like
+  tinted film, smoke or a hologram. With `orderIndependent` (the default) they are drawn
+  with weighted blended order-independent transparency (McGuire and Bavoil 2013): every
+  blended fragment adds its color, weighted by coverage and distance, into two
+  off-screen targets, and a full-screen pass composites the weighted average over the
+  scene. No sorting is needed and overlapping surfaces never pop; nearer layers count
+  more, but the order of layers with similar coverage and distance is not resolved
+  exactly. Without it they are alpha blended in the order the cull pass appended them.
+- **Transmissive** (`transmissionFactor > 0`, alpha mode opaque or mask): glass, water,
+  gems. They write depth like opaque surfaces and show the scene behind them through a
+  copy of the color target taken after the opaque scene and the sky. The copy has a full
+  mip chain; rough surfaces read blurrier levels (frosted glass). With a `thickness`,
+  the view ray bends by `ior` on the way in and is followed through the volume to
+  find what is seen, and the light is absorbed along the way (`attenuationColor` after
+  `attenuationDistance`). Fresnel reflection and the specular highlights stay on top. A
+  blended material with transmission also refracts the copy.
+
+`Material` fields (from `KHR_materials_ior`, `_transmission` and `_volume` for glTF):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `ior` | 1.5 | Index of refraction: 1.33 water, 1.5 glass, 2.4 diamond. Bends the refracted ray and sets the reflectance at normal incidence, `((ior - 1) / (ior + 1))²`, of every dielectric (1.5 gives the usual 4 %). |
+| `transmissionFactor`, `transmissionTexture` (R) | 0 | Fraction of the light that passes through instead of being diffused. The base color tints it. Metals do not transmit. |
+| `thicknessFactor`, `thicknessTexture` (G) | 0 | Thickness of the volume under the surface in mesh units, times the instance's largest scale. 0 = thin-walled: no bending, no absorption. |
+| `attenuationColor`, `attenuationDistance` | 1, 0 | Light that travels `attenuationDistance` (m) through the volume turns `attenuationColor`. 0 = no absorption. |
+
+`TransparencySettings` (`SceneView::transparency`, `Scene::settings.transparency`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `orderIndependent` | true | Weighted blended OIT for blended materials; false = alpha blending in draw order (right only for surfaces that do not overlap). |
+| `refraction` | true | Transmissive materials refract the scene behind them. False = no background copy: they are shaded as opaque dielectrics. |
+
+Limitations: refraction is screen-space, so what is behind a transmissive surface but
+off screen or hidden behind another opaque object comes from the edge of the screen or
+that object instead; transmissive surfaces do not see each other or blended surfaces
+through themselves (only the opaque scene and sky); the back faces of a thick object are
+not traced (one refraction, at the front). Blended and transmissive materials cast no
+shadows and do not change the fog behind them. The background copy and the two OIT
+targets are transient images (an extra full-screen color image with mips, and an
+`RGBA16F` plus an `R16F` image) created only in frames that draw such materials.
+
 ### Passes added to the graph
 
 | Pass | Queue work |
 |---|---|
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
-| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended materials and instances that do not cast shadows. Skipped when there are no instances. |
+| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
 | `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane), then blend, blend double-sided. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). |
+| `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
+| `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy. |
+| `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
+| `scene: oit composite` | Graphics, full-screen triangle over `color`: weighted average color with coverage 1 - revealage, straight alpha blending. |
+| `scene: blend` | Graphics, with `orderIndependent` off: the blend buckets alpha blended into `color`, in draw order. |
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
@@ -997,7 +1050,7 @@ lights), `shadowMaps`, `shadowDraws`, `fogVolumes` and `visibleFogVolumes`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
-(cleared to 0); blended draws do not. The previous transforms come from the last frame's
+(cleared to 0), and so do transmissive draws; blended draws do not. The previous transforms come from the last frame's
 camera and from each instance's last `setTransform`, so call `setTransform` once per
 frame for moving instances.
 
@@ -1109,7 +1162,7 @@ components can live in the same registry (`scene.registry()`).
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes, lights and fog volumes to the `GpuScene`. |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -1266,6 +1319,5 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M7:** settings structs for order-independent transparency and refraction (the glTF
-  transmission and volume material fields), plus custom render-pass registration in the
-  render graph.
+- **Later:** custom render-pass registration between the scene's passes (today, add
+  passes before or after `addPasses`), image-based lighting, point-light shadows.

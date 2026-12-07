@@ -128,7 +128,8 @@ Each layer may depend only on the layers below it.
    materials                                                    atomicAdd(counts[bucket]),
                                                                 write DrawIndexedIndirectCommand
                                         scene: draw           bind the shared index buffer,
-                                                                6 x vkCmdDrawIndexedIndirectCount
+                                                                1 vkCmdDrawIndexedIndirectCount
+                                                                per bucket (8 buckets, M7)
                                         scene: stats readback copy counts -> host buffer
 ```
 
@@ -139,19 +140,20 @@ Each layer may depend only on the layers below it.
   after the frames that might still read them have finished. Shaders pull vertices
   through the buffer's device address (no vertex input state).
 - **Tables.** Draw records (128 bytes: 3x4 model matrix, 3x4 normal matrix, world
-  bounding sphere, mesh range, material) and materials (96 bytes) live in host-visible
+  bounding sphere, mesh range, material) and materials (112 bytes) live in host-visible
   buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
   changed since that slot last uploaded it. Draw records are dense: removing an instance
   moves the last record into its place, so the cull pass never sees holes.
 - **Draw index.** The cull pass writes the record's index into `firstInstance`; the
   vertex shader reads it from `SV_StartInstanceLocation` and fetches the record. One
   bindless pipeline per bucket and no per-draw CPU work means 10 or 100 000 instances
-  cost the same six draw calls.
+  cost the same eight draw calls.
 - **Buckets.** Opaque and alpha-masked draws write depth; masked ones use a fragment
   shader that discards below the cutoff. Blended draws test depth without writing it and
-  blend with straight alpha, unsorted: in whatever order the cull pass appended them (M7
-  replaces this with weighted blended OIT). Each mode exists single- and double-sided; double-sided pipelines disable culling
-  and flip the normal on back faces.
+  are composited with weighted blended OIT, and transmissive draws (M7) are drawn after
+  the sky; see [Transparency](#transparency-m7). Each mode exists single- and
+  double-sided; double-sided pipelines disable culling and flip the normal on back
+  faces.
 - **Synchronization.** The persistent command and count buffers are imported into the
   render graph every frame, so transfer -> compute -> indirect -> transfer barriers come
   from the graph like any others. Visible-draw counts reach the CPU two frames late,
@@ -218,7 +220,7 @@ Each layer may depend only on the layers below it.
   by distance for spots, and more at grazing angles).
 - **Sky.** A fullscreen triangle at depth 0 (the far plane in reverse-Z) drawn after the
   opaque buckets with a `GREATER_OR_EQUAL` test, so it only touches empty pixels, and
-  before the blended ones, so glass shows it. The procedural sky is a zenith / horizon /
+  before the transparent ones, so glass shows it. The procedural sky is a zenith / horizon /
   ground gradient; the texture sky samples an equirectangular panorama. The sun light
   adds a disk and a glow.
 
@@ -352,6 +354,45 @@ Each layer may depend only on the layers below it.
   and the sky are all fogged in the same pass, with no full-screen pass. Beyond `range`,
   the exact integral of the exponential height fog along the ray gives the remaining
   transmittance, lit by the directional lights and the ambient.
+
+## Transparency (M7)
+
+```
+ GPU, per frame (after scene: draw: opaque, masked, sky)
+ ------------------------------------------------------------------------------------
+ scene: refraction background  blit color -> transient copy, blit its mip chain down
+ scene: transmission           transmission buckets: depth written, refract the copy
+ scene: oit accumulate         blend buckets -> RGBA16F (sum c·a·w | prod 1-a), R16F (sum a·w)
+ scene: oit composite          full screen: average = rgb / w, coverage 1 - revealage
+```
+
+- **Buckets.** A material is transmissive when its transmission is above 0 and it is
+  neither blended nor unlit. The cull pass puts it in its own pair of buckets (6, 7),
+  which shadow views skip. A blended material with transmission stays blended.
+- **Refraction.** The background is the color target after the opaque scene and the sky
+  (pre-exposed, fogged). A transmissive fragment refracts the view ray by `1 / ior` at
+  its normal, walks `thickness` (mesh units times the instance's largest scale) along it,
+  projects that exit point to the screen and samples the copy there, at a mip level
+  that grows with roughness (as the Khronos glTF sample viewer does: `log2(width) ·
+  roughness · saturate(2 · ior - 2)`). Beer-Lambert absorption over the thickness and
+  the base color tint the result. The transmitted share is `transmission · (1 -
+  metallic) · (1 - specular albedo)`: it replaces diffuse light, while the specular lobe
+  and Fresnel reflection stay. The background already holds the fog in front of what it
+  shows, so that share is not fogged again. With refraction off (or in frames without
+  transmissive draws) nothing is copied and the surface is shaded as an opaque
+  dielectric.
+- **Reflectance from ior.** Every dielectric now takes its normal-incidence reflectance
+  from the material's ior, `((ior - 1) / (ior + 1))²`, instead of a fixed 4 %; with the
+  default 1.5 nothing changes.
+- **Weighted blended OIT** (McGuire and Bavoil 2013). Each blended fragment writes
+  `(c · a · w, a)` and `a · w`, with the paper's depth weight `w = a · clamp(10 /
+  (10⁻⁵ + (z/5)² + (z/200)⁶), 10⁻², 3·10³)` scaled by 1/100 to stay inside FP16. Both
+  targets share one blend state, so no driver feature or quirk is involved: color
+  channels add (`ONE, ONE`), the alpha channel multiplies (`ZERO, ONE_MINUS_SRC_ALPHA`),
+  which leaves the summed weighted colors and the revealage `∏(1 - a)` in the first
+  target and the summed weights in the second. The composite divides, discards pixels
+  that no blended surface touched, and blends the average over the scene with coverage
+  `1 - revealage`. Blended surfaces leave velocity and depth alone.
 
 ## Threading
 

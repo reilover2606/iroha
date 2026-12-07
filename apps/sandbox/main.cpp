@@ -1,14 +1,16 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M6 frame:
+// M7 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
 //     reset counts -> cull (camera + shadow views) -> light clusters -> sun cascades and
 //     spot shadow maps -> fog scatter (froxels lit by the lights, shadows and ambient,
 //     blended with the reprojected last frame) -> fog integrate -> draw (opaque, masked,
-//     sky, blended; fog applied) into an RGBA16F HDR target (pre-exposed radiance) and an
-//     RG16F velocity target
+//     sky; fog applied) into an RGBA16F HDR target (pre-exposed radiance) and an RG16F
+//     velocity target -> refraction background (mipmapped copy of the HDR target) ->
+//     transmission (refracting surfaces) -> OIT accumulate and composite (blended
+//     surfaces, weighted blended order-independent transparency)
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> histogram ->
 //     exposure -> tonemap -> FXAA -> readback, into an RGBA8 image (sRGB-encoded)
 //   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
@@ -62,6 +64,8 @@
 //   --no-fog        start with volumetric fog off
 //   --fog-density D height fog extinction in 1/m (overrides the preset's)
 //   --fog-volume    add a glowing box of fog over the scene
+//   --no-oit        alpha blend blended surfaces in draw order instead of weighted blended OIT
+//   --no-refraction transmissive surfaces do not refract (no background copy)
 
 #include "fly_camera.hpp"
 
@@ -125,8 +129,8 @@ constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",    
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
-constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",
-                                    "masked 2-sided", "blend",          "blend 2-sided"};
+constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
+                                    "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
 constexpr const char* kLightTypes[] = {"directional", "point", "spot"};
 constexpr const char* kTonemappers[] = {"none (clamp)", "Reinhard", "ACES (Hill fit)", "AgX", "Khronos PBR Neutral"};
 constexpr const char* kTonemapperArgs[] = {"none", "reinhard", "aces", "agx", "neutral"};
@@ -183,6 +187,8 @@ struct SandboxOptions {
     bool fog = true;
     std::optional<f32> fogDensity;
     bool fogVolume = false;
+    bool oit = true;
+    bool refraction = true;
 };
 
 struct LoadedModel {
@@ -269,6 +275,8 @@ protected:
         scene_->settings.shadows.enabled = options_.shadows;
         scene_->settings.fog.enabled = options_.fog;
         scene_->settings.fog.heightFalloff = 0.15f;
+        scene_->settings.transparency.orderIndependent = options_.oit;
+        scene_->settings.transparency.refraction = options_.refraction;
         if (options_.paused) togglePause();
 
         sunAzimuth_ = options_.sun.x;
@@ -831,6 +839,22 @@ private:
                 Material m = *gpu_->material(mats.back());
                 m.baseColorFactor = glm::vec4(1.f, 0.2f, 0.2f, 1.f);
                 gpu_->updateMaterial(mats.back(), m);
+                // Make a material transmissive (moves its draws to the transmission
+                // buckets) and another blended with transmission (OIT + background).
+                Material t = *gpu_->material(mats.front());
+                t.transmissionFactor = 1.f;
+                t.ior = 1.33f;
+                t.thicknessFactor = 0.2f;
+                t.attenuationColor = glm::vec3(0.6f, 0.9f, 1.f);
+                t.attenuationDistance = 0.5f;
+                gpu_->updateMaterial(mats.front(), t);
+                if (mats.size() > 2) {
+                    Material b = *gpu_->material(mats[1]);
+                    b.alphaMode = AlphaMode::Blend;
+                    b.baseColorFactor.a = 0.5f;
+                    b.transmissionFactor = 0.5f;
+                    gpu_->updateMaterial(mats[1], b);
+                }
             }
             break;
         case 22: {
@@ -875,6 +899,9 @@ private:
             scene_->patch<FogVolume>(testFogBall_, [](FogVolume& f) { f.visible = false; });
             scene_->settings.fog.enabled = false;
             scene_->settings.fog.shadows = false;
+            // Plain alpha blending and no refraction.
+            scene_->settings.transparency.orderIndependent = false;
+            scene_->settings.transparency.refraction = false;
             break;
         }
         case 27:
@@ -887,6 +914,8 @@ private:
             scene_->settings.fog.enabled = options_.fog;
             scene_->settings.fog.heightFalloff = 0.15f;
             scene_->settings.fog.density = options_.fogDensity.value_or(kPresetValues[preset_].fogDensity);
+            scene_->settings.transparency.orderIndependent = options_.oit;
+            scene_->settings.transparency.refraction = options_.refraction;
             break;
         case 30: {
             post = PostSettings{};
@@ -1232,6 +1261,12 @@ private:
         ImGui::SameLine();
         if (ImGui::SmallButton("+ fog volume")) addFogVolume(false);
         ImGui::PopID();
+
+        TransparencySettings& tr = scene_->settings.transparency;
+        ImGui::SeparatorText("Transparency");
+        ImGui::Checkbox("order independent", &tr.orderIndependent);
+        ImGui::SameLine();
+        ImGui::Checkbox("refraction", &tr.refraction);
     }
 
     void guiScene() {
@@ -1446,11 +1481,19 @@ private:
         changed |= ImGui::Checkbox("double sided", &m.doubleSided);
         ImGui::SameLine();
         changed |= ImGui::Checkbox("unlit", &m.unlit);
-        ImGui::TextDisabled("textures: %s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
+        ImGui::SeparatorText("transmission");
+        changed |= ImGui::SliderFloat("transmission", &m.transmissionFactor, 0.f, 1.f);
+        changed |= ImGui::SliderFloat("ior", &m.ior, 1.f, 2.5f);
+        changed |= ImGui::SliderFloat("thickness", &m.thicknessFactor, 0.f, 2.f, "%.3f");
+        changed |= ImGui::ColorEdit3("attenuation color", &m.attenuationColor.x);
+        changed |= ImGui::SliderFloat("attenuation distance", &m.attenuationDistance, 0.f, 10.f, "%.2f m (0 = none)");
+        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
-                            m.emissiveTexture.texture.valid() ? "emissive" : "");
+                            m.emissiveTexture.texture.valid() ? "emissive " : "",
+                            m.transmissionTexture.texture.valid() ? "transmission " : "",
+                            m.thicknessTexture.texture.valid() ? "thickness" : "");
         if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 
@@ -1701,6 +1744,10 @@ int main(int argc, char** argv) {
             options.fogDensity = v;
         } else if (arg == "--fog-volume") {
             options.fogVolume = true;
+        } else if (arg == "--no-oit") {
+            options.oit = false;
+        } else if (arg == "--no-refraction") {
+            options.refraction = false;
         } else if (arg == "--preset" && i + 1 < argc) {
             if (!pick(argv[++i], kPresets, options.preset)) log::warn("Unknown preset '{}'", argv[i]);
         } else if (arg == "--tonemapper" && i + 1 < argc) {

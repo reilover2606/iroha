@@ -19,6 +19,8 @@ namespace {
 
 constexpr u32 kFrames = Renderer::kFramesInFlight;
 constexpr u32 kMaxCascades = 4;
+constexpr VkFormat kOitAccumFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat kOitWeightFormat = VK_FORMAT_R16_SFLOAT;
 
 /// First-fit allocator of [offset, offset + size) ranges in element units.
 class RangeAllocator {
@@ -312,6 +314,7 @@ struct GpuScene::Impl {
     PipelineHandle drawPso[GpuScene::kBucketCount];
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle fogScatterPso, fogIntegratePso;
+    PipelineHandle oitPso[2], oitCompositePso;
     Sampler shadowSampler;
 
     // Volumetric fog: lit froxels (ping-pong with the previous frame) and the integrated
@@ -328,7 +331,8 @@ struct GpuScene::Impl {
     std::vector<Image> spotMaps;
 
     // Bucket layout of the draw table (recomputed when draws or materials change).
-    std::array<u32, 8> bucketOffset{};
+    std::array<u32, 10> bucketOffset{};
+    bool blendedTransmission = false; ///< a drawn blended material has transmission (needs the background)
     u64 bucketDrawsVersion = 0, bucketMaterialsVersion = 0;
 
     std::array<u32, 6> visible{};
@@ -373,6 +377,8 @@ struct GpuScene::Impl {
         pm.destroy(shadowMaskedPso);
         pm.destroy(fogScatterPso);
         pm.destroy(fogIntegratePso);
+        for (auto& p : oitPso) pm.destroy(p);
+        pm.destroy(oitCompositePso);
         for (auto& p : drawPso) pm.destroy(p);
     }
 
@@ -484,11 +490,11 @@ struct GpuScene::Impl {
         skyPso = *skp;
 
         for (u32 b = 0; b < kBucketCount; ++b) {
-            const u32 alpha = b / 2;
+            const u32 alpha = b < 6 ? b / 2 : 0; // transmissive buckets draw like opaque ones
             const bool doubleSided = (b % 2) != 0;
             GraphicsPipelineDesc desc;
             desc.vertex = {"passes/mesh", "vsMesh"};
-            desc.fragment = {"passes/mesh", alpha == 1 ? "psMasked" : "psOpaque"};
+            desc.fragment = {"passes/mesh", b >= 6 ? "psTransmission" : alpha == 1 ? "psMasked" : "psOpaque"};
             desc.colorFormats = {config.colorFormat, config.velocityFormat};
             desc.depthFormat = GpuScene::kDepthFormat;
             desc.cullMode = doubleSided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
@@ -499,13 +505,49 @@ struct GpuScene::Impl {
             BlendState velocityBlend = BlendState::opaque();
             if (alpha == 2) velocityBlend.writeMask = 0;
             desc.blend = {alpha == 2 ? BlendState::alphaBlend() : BlendState::opaque(), velocityBlend};
-            static constexpr const char* kNames[] = {"scene opaque",  "scene opaque 2-sided", "scene masked",
-                                                     "scene masked 2-sided", "scene blend", "scene blend 2-sided"};
+            static constexpr const char* kNames[] = {
+                "scene opaque", "scene opaque 2-sided", "scene masked",       "scene masked 2-sided",
+                "scene blend",  "scene blend 2-sided",  "scene transmission", "scene transmission 2-sided"};
             desc.debugName = kNames[b];
             auto pso = pm.createGraphics(desc);
             if (!pso) return Unexpected(pso.error());
             drawPso[b] = *pso;
         }
+
+        // Weighted blended OIT. Both targets share one blend state, so drivers without
+        // (or with broken) independent blending work too: color channels add up, the
+        // alpha channel multiplies by (1 - source alpha). Target 0 holds the weighted
+        // premultiplied colors (rgb) and the revealage (a), target 1 the weights.
+        for (u32 k = 0; k < 2; ++k) {
+            GraphicsPipelineDesc desc;
+            desc.vertex = {"passes/mesh", "vsMesh"};
+            desc.fragment = {"passes/mesh", "psOit"};
+            desc.colorFormats = {kOitAccumFormat, kOitWeightFormat};
+            desc.depthFormat = GpuScene::kDepthFormat;
+            desc.cullMode = k == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+            desc.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            desc.depthTest = true;
+            desc.depthWrite = false;
+            BlendState oit;
+            oit.enable = true;
+            oit.srcColor = oit.dstColor = VK_BLEND_FACTOR_ONE;
+            oit.srcAlpha = VK_BLEND_FACTOR_ZERO;
+            oit.dstAlpha = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            desc.blend = {oit, oit};
+            desc.debugName = k == 1 ? "scene oit 2-sided" : "scene oit";
+            auto pso = pm.createGraphics(desc);
+            if (!pso) return Unexpected(pso.error());
+            oitPso[k] = *pso;
+        }
+        GraphicsPipelineDesc composite;
+        composite.vertex = {"passes/fullscreen", "vsMain"};
+        composite.fragment = {"passes/oit", "psComposite"};
+        composite.colorFormats = {config.colorFormat};
+        composite.blend = {BlendState::alphaBlend()};
+        composite.debugName = "scene oit composite";
+        auto cp = pm.createGraphics(composite);
+        if (!cp) return Unexpected(cp.error());
+        oitCompositePso = *cp;
         return {};
     }
 
@@ -572,18 +614,22 @@ struct GpuScene::Impl {
     /// Recompute where each bucket starts inside a view's command region.
     void updateBucketLayout() {
         if (bucketDrawsVersion == drawsVersion && bucketMaterialsVersion == materialsVersion) return;
-        std::array<u32, 6> sizes{};
+        std::array<u32, GpuScene::kBucketCount> sizes{};
+        blendedTransmission = false;
         for (const gpu::Draw& d : draws) {
             const u32 mi = d.material & gpu::kDrawMaterialMask;
             const gpu::Material& m = gpuMaterials[mi < gpuMaterials.size() ? mi : defaultMaterialIndex];
-            ++sizes[m.alphaMode * 2 + ((m.flags & gpu::kMaterialDoubleSided) ? 1u : 0u)];
+            // Same rule as passes/cull.slang.
+            const u32 base = (m.flags & gpu::kMaterialTransmissive) ? 6u : m.alphaMode * 2;
+            ++sizes[base + ((m.flags & gpu::kMaterialDoubleSided) ? 1u : 0u)];
+            if (m.alphaMode == static_cast<u32>(AlphaMode::Blend) && m.transmission > 0.f) blendedTransmission = true;
         }
         u32 offset = 0;
-        for (u32 b = 0; b < 6; ++b) {
+        for (u32 b = 0; b < GpuScene::kBucketCount; ++b) {
             bucketOffset[b] = offset;
             offset += sizes[b];
         }
-        bucketOffset[6] = bucketOffset[7] = offset;
+        bucketOffset[8] = bucketOffset[9] = offset;
         bucketDrawsVersion = drawsVersion;
         bucketMaterialsVersion = materialsVersion;
     }
@@ -749,12 +795,17 @@ struct GpuScene::Impl {
         g.occlusionTexture = resolveTexture(m.occlusionTexture);
         g.emissiveTexture = resolveTexture(m.emissiveTexture);
         g.alphaMode = static_cast<u32>(m.alphaMode);
-        g.flags = (m.doubleSided ? gpu::kMaterialDoubleSided : 0u) | (m.unlit ? gpu::kMaterialUnlit : 0u);
-        g.pad0 = 0;
-        g.ior = m.ior;
-        g.transmission = m.transmissionFactor;
-        g.thickness = m.thicknessFactor;
-        g.pad1 = 0.f;
+        const f32 transmission = std::clamp(m.transmissionFactor, 0.f, 1.f);
+        const bool transmissive = transmission > 0.f && m.alphaMode != AlphaMode::Blend && !m.unlit;
+        g.flags = (m.doubleSided ? gpu::kMaterialDoubleSided : 0u) | (m.unlit ? gpu::kMaterialUnlit : 0u) |
+                  (transmissive ? gpu::kMaterialTransmissive : 0u);
+        g.transmissionTexture = resolveTexture(m.transmissionTexture);
+        g.ior = std::max(m.ior, 1.f);
+        g.transmission = transmission;
+        g.thickness = std::max(m.thicknessFactor, 0.f);
+        g.attenuationDistance = std::max(m.attenuationDistance, 0.f);
+        g.attenuationColor = glm::clamp(m.attenuationColor, 0.f, 1.f);
+        g.thicknessTexture = resolveTexture(m.thicknessTexture);
         ++materialsVersion;
     }
 };
@@ -880,7 +931,8 @@ void GpuScene::destroyTexture(TextureHandle texture) {
     s.materials.forEach([&](MaterialHandle h, Material& m) {
         bool touched = false;
         for (TextureBinding* b : {&m.baseColorTexture, &m.metallicRoughnessTexture, &m.normalTexture,
-                                  &m.occlusionTexture, &m.emissiveTexture}) {
+                                  &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
+                                  &m.thicknessTexture}) {
             if (b->texture == texture) {
                 b->texture = {};
                 touched = true;
@@ -1106,6 +1158,8 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mark(m.metallicRoughnessTexture, false);
         mark(m.normalTexture, false);
         mark(m.occlusionTexture, false);
+        mark(m.transmissionTexture, false);
+        mark(m.thicknessTexture, false);
     }
 
     // Upload each (image, color space) pair once.
@@ -1151,7 +1205,11 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.unlit = m.unlit;
         mat.ior = m.ior;
         mat.transmissionFactor = m.transmissionFactor;
+        mat.transmissionTexture = binding(m.transmissionTexture, false);
         mat.thicknessFactor = m.thicknessFactor;
+        mat.thicknessTexture = binding(m.thicknessTexture, false);
+        mat.attenuationColor = m.attenuationColor;
+        mat.attenuationDistance = m.attenuationDistance;
         auto h = createMaterial(mat);
         if (!h) return fail(h.error());
         info.materials.push_back(*h);
@@ -1575,11 +1633,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     std::vector<GraphImage> shadowTargets;
     for (const Image& img : shadowImages) shadowTargets.push_back(graph.importImage("shadow map", img));
 
-    const gpu::ScenePush basePush{fb.globals.address, 0, 0};
+    const gpu::ScenePush basePush{fb.globals.address, 0, 0, gpu::kNoIndex, 0};
     const VkBuffer countsBuffer = s.counts.buffer;
     const VkBuffer commandsBuffer = s.commands.buffer;
     const VkBuffer indexBuffer = s.indexBuffer.buffer;
-    const std::array<u32, 8> bucketOffset = s.bucketOffset;
+    const std::array<u32, 10> bucketOffset = s.bucketOffset;
     const u32 countBytes = viewCount * gpu::kCountStride * sizeof(u32);
 
     graph.addTransferPass(
@@ -1614,8 +1672,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             ctx.dispatch((gpu::kClusterCount + 63) / 64);
         });
 
-    // Indirect-count draws of one view's buckets [first, last).
-    auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor) {
+    // Indirect-count draws of one view's buckets [first, last). `background` is the
+    // sampled index of the refraction background, or kNoIndex.
+    auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor,
+                           u32 background = gpu::kNoIndex) {
         for (u32 bucket = first; bucket < last; ++bucket) {
             const u32 size = bucketOffset[bucket + 1] - bucketOffset[bucket];
             if (size == 0) continue;
@@ -1623,6 +1683,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             gpu::ScenePush push = basePush;
             push.bucket = bucket;
             push.view = viewIndex;
+            push.background = background;
             ctx.pushConstants(push);
             vkCmdDrawIndexedIndirectCount(
                 ctx.cmd(), commandsBuffer, (u64(viewIndex) * drawCount + bucketOffset[bucket]) * sizeof(gpu::DrawCommand),
@@ -1644,7 +1705,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             [=](PassContext& ctx) {
                 if (drawCount == 0) return;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                // Opaque and masked buckets only; the cull pass skipped blended draws.
+                // Opaque and masked buckets only; the cull pass skipped blended and
+                // transmissive draws.
                 drawBuckets(ctx, v, 0, 4, [&](u32 bucket) { return bucket < 2 ? shadowPso : shadowMaskedPso; });
             });
     }
@@ -1691,6 +1753,16 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool drawSky = g.skyMode != gpu::kSkyNone;
     const std::optional<glm::vec4> clearColor = view.clearColor;
     const bool clearDepth = view.clearDepth;
+    auto bucketsUsed = [&](u32 first, u32 last) { return drawCount > 0 && bucketOffset[last] > bucketOffset[first]; };
+    // Fragment-stage reads every shading pass makes.
+    auto shadingReads = [&](PassBuilder& b) {
+        b.buffer(commands, BufferAccess::Indirect);
+        b.buffer(counts, BufferAccess::Indirect);
+        b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Fragment);
+        b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Fragment);
+        for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
+        if (fogIntegrated.valid()) b.sampled(fogIntegrated, ShaderStages::Fragment);
+    };
     graph.addGraphicsPass(
         "scene: draw",
         [&](PassBuilder& b) {
@@ -1701,12 +1773,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             }
             b.color(velocity, LoadOp::Clear, glm::vec4(0.f));
             b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
-            b.buffer(commands, BufferAccess::Indirect);
-            b.buffer(counts, BufferAccess::Indirect);
-            b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Fragment);
-            b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Fragment);
-            for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
-            if (fogIntegrated.valid()) b.sampled(fogIntegrated, ShaderStages::Fragment);
+            shadingReads(b);
         },
         [=](PassContext& ctx) {
             auto pipelineFor = [&](u32 bucket) { return psos[bucket]; };
@@ -1719,8 +1786,148 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 ctx.pushConstants(basePush);
                 vkCmdDraw(ctx.cmd(), 3, 1, 0, 0);
             }
-            if (drawCount > 0) drawBuckets(ctx, 0, 4, 6, pipelineFor); // blended, over the sky
         });
+
+    // -- Transparency. Transmissive surfaces refract a mipmapped copy of the opaque scene
+    // and sky (the background; rougher surfaces read blurrier levels), then blended
+    // surfaces go on top, weighted blended (order-independent) or alpha blended.
+    const bool transmissive = bucketsUsed(6, 8);
+    const bool blended = bucketsUsed(4, 6);
+    const TransparencySettings& ts = view.transparency;
+    GraphImage background;
+    if (ts.refraction && (transmissive || (blended && s.blendedTransmission))) {
+        const GraphImageDesc& cd = graph.desc(color);
+        const u32 mips = fullMipCount(cd.width, cd.height);
+        background = graph.createImage("scene refraction background", {.format = cd.format,
+                                                                         .width = cd.width,
+                                                                         .height = cd.height,
+                                                                         .mipLevels = mips});
+        graph.addTransferPass(
+            "scene: refraction background",
+            [&](PassBuilder& b) {
+                b.transferSrc(color);
+                b.transferDst(background);
+            },
+            [color, background, mips](PassContext& ctx) {
+                const Image& src = ctx.image(color);
+                const Image& dst = ctx.image(background);
+                VkCommandBuffer cmd = ctx.cmd();
+                // Layout change of levels [base, base + count) between transfers.
+                auto barrier = [&](u32 base, u32 count, VkImageLayout from, VkImageLayout to,
+                                   VkAccessFlags2 srcAccess, VkAccessFlags2 dstAccess) {
+                    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                    b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                    b.srcAccessMask = srcAccess;
+                    b.dstAccessMask = dstAccess;
+                    b.oldLayout = from;
+                    b.newLayout = to;
+                    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b.image = dst.image;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, base, count, 0, 1};
+                    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    di.imageMemoryBarrierCount = 1;
+                    di.pImageMemoryBarriers = &b;
+                    vkCmdPipelineBarrier2(cmd, &di);
+                };
+                i32 w = static_cast<i32>(dst.extent.width), h = static_cast<i32>(dst.extent.height);
+                VkImageBlit copy{};
+                copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.srcOffsets[1] = {w, h, 1};
+                copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.dstOffsets[1] = {w, h, 1};
+                vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy, VK_FILTER_NEAREST);
+                for (u32 m = 1; m < mips; ++m) {
+                    barrier(m - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                    const i32 nw = std::max(1, w / 2), nh = std::max(1, h / 2);
+                    VkImageBlit blit{};
+                    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1};
+                    blit.srcOffsets[1] = {w, h, 1};
+                    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                    blit.dstOffsets[1] = {nw, nh, 1};
+                    vkCmdBlitImage(cmd, dst.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                    w = nw;
+                    h = nh;
+                }
+                // The graph tracks the whole image as TRANSFER_DST: move the levels read
+                // above (all but the last) back.
+                if (mips > 1) {
+                    barrier(0, mips - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_ACCESS_2_NONE, VK_ACCESS_2_NONE);
+                }
+            });
+    }
+    const bool hasBackground = background.valid();
+
+    if (transmissive) {
+        graph.addGraphicsPass(
+            "scene: transmission",
+            [&](PassBuilder& b) {
+                b.color(color, LoadOp::Load);
+                b.color(velocity, LoadOp::Load);
+                b.depth(depth, LoadOp::Load, 0.f, true);
+                shadingReads(b);
+                if (hasBackground) b.sampled(background, ShaderStages::Fragment);
+            },
+            [=](PassContext& ctx) {
+                const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, 0, 6, 8, [&](u32 bucket) { return psos[bucket]; }, bg);
+            });
+    }
+
+    if (blended && ts.orderIndependent) {
+        const GraphImageDesc& cd = graph.desc(color);
+        const GraphImage accum =
+            graph.createImage("scene oit accum", {.format = kOitAccumFormat, .width = cd.width, .height = cd.height});
+        const GraphImage weight =
+            graph.createImage("scene oit weight", {.format = kOitWeightFormat, .width = cd.width, .height = cd.height});
+        const std::array<PipelineHandle, 2> oit = {s.oitPso[0], s.oitPso[1]};
+        graph.addGraphicsPass(
+            "scene: oit accumulate",
+            [&](PassBuilder& b) {
+                b.color(accum, LoadOp::Clear, glm::vec4(0.f, 0.f, 0.f, 1.f)); // revealage starts at 1
+                b.color(weight, LoadOp::Clear, glm::vec4(0.f));
+                b.depth(depth, LoadOp::Load, 0.f, false);
+                shadingReads(b);
+                if (hasBackground) b.sampled(background, ShaderStages::Fragment);
+            },
+            [=](PassContext& ctx) {
+                const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return oit[bucket - 4]; }, bg);
+            });
+        const PipelineHandle compositePso = s.oitCompositePso;
+        graph.addGraphicsPass(
+            "scene: oit composite",
+            [&](PassBuilder& b) {
+                b.color(color, LoadOp::Load);
+                b.sampled(accum, ShaderStages::Fragment);
+                b.sampled(weight, ShaderStages::Fragment);
+            },
+            [=](PassContext& ctx) {
+                ctx.bindPipeline(compositePso);
+                ctx.pushConstants(gpu::OitCompositePush{ctx.sampledIndex(accum), ctx.sampledIndex(weight)});
+                ctx.drawFullscreen();
+            });
+    } else if (blended) {
+        graph.addGraphicsPass(
+            "scene: blend",
+            [&](PassBuilder& b) {
+                b.color(color, LoadOp::Load);
+                b.color(velocity, LoadOp::Load);
+                b.depth(depth, LoadOp::Load, 0.f, false);
+                shadingReads(b);
+                if (hasBackground) b.sampled(background, ShaderStages::Fragment);
+            },
+            [=](PassContext& ctx) {
+                const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return psos[bucket]; }, bg);
+            });
+    }
 
     const VkBuffer readbackBuffer = fb.readback.buffer;
     graph.addTransferPass(

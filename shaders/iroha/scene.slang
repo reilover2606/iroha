@@ -2,7 +2,8 @@
 // Every struct uses scalar layout and mirrors engine/src/render/gpu_scene_types.hpp.
 module scene;
 
-public static const uint DRAW_BUCKET_COUNT = 6; // alphaMode (opaque, mask, blend) x doubleSided
+public static const uint DRAW_BUCKET_COUNT = 8; // (opaque, mask, blend, transmissive) x doubleSided
+public static const uint BUCKET_TRANSMISSIVE = 6;
 public static const uint COUNT_STRIDE = 8;      // draw counters per view
 
 public static const uint ALPHA_OPAQUE = 0;
@@ -11,6 +12,7 @@ public static const uint ALPHA_BLEND = 2;
 
 public static const uint MATERIAL_DOUBLE_SIDED = 1u << 0;
 public static const uint MATERIAL_UNLIT = 1u << 1;
+public static const uint MATERIAL_TRANSMISSIVE = 1u << 2; // transmission > 0 and not blended
 
 public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
 
@@ -69,11 +71,13 @@ public struct GpuMaterial {
     public uint emissiveTexture;
     public uint alphaMode;
     public uint flags;
-    public uint pad0;
-    public float ior;             // M7
-    public float transmission;    // M7
-    public float thickness;       // M7
-    public float pad1;
+    public uint transmissionTexture;  // packed, R channel
+    public float ior;
+    public float transmission;    // KHR_materials_transmission factor
+    public float thickness;       // KHR_materials_volume thickness (mesh units; 0 = thin-walled)
+    public float attenuationDistance; // 0 = no absorption
+    public float3 attenuationColor;
+    public uint thicknessTexture;     // packed, G channel
 };
 
 public struct GpuDraw {
@@ -209,13 +213,15 @@ public struct SceneGlobals {
     public uint skyTexture;        // packed equirectangular texture
     public uint shadowSampler;     // comparison sampler
     public uint sunLight;          // light shown as the sky's sun disk, NO_INDEX = none
-    public uint bucketOffset[8];   // start of each bucket in a view's command region; [6] = total
+    public uint bucketOffset[10];  // start of each bucket in a view's command region; [8] = total
 };
 
 public struct ScenePush {
     public SceneGlobals* globals;
     public uint bucket;
     public uint view;
+    public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
+    public uint pad;
 };
 
 public float3 transformPoint(GpuDraw d, float3 p) {

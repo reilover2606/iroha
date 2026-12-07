@@ -87,12 +87,13 @@ struct MaterialData {
     f32 alphaCutoff = 0.5f;
     bool doubleSided = false;
     bool unlit = false;                       ///< KHR_materials_unlit
-    // Read now, used from M7 (refraction):
     f32 ior = 1.5f;                           ///< KHR_materials_ior
     f32 transmissionFactor = 0.f;             ///< KHR_materials_transmission
-    f32 thicknessFactor = 0.f;                ///< KHR_materials_volume
-    glm::vec3 attenuationColor{1.f};
-    f32 attenuationDistance = 0.f;            ///< 0 = infinite
+    TextureRef transmissionTexture;           ///< linear, R channel
+    f32 thicknessFactor = 0.f;                ///< KHR_materials_volume (0 = thin-walled)
+    TextureRef thicknessTexture;              ///< linear, G channel
+    glm::vec3 attenuationColor{1.f};          ///< color white light turns after attenuationDistance
+    f32 attenuationDistance = 0.f;            ///< 0 = infinite (no absorption)
 };
 
 enum class LightType : u8 { Directional, Point, Spot };
