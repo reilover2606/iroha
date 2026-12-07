@@ -3,7 +3,7 @@
 /// @file post_process.hpp
 /// @brief From the HDR scene target to the display: depth of field, temporal
 /// anti-aliasing, motion blur, bloom, lens flare, lens dirt, diffraction spikes, physical
-/// or histogram-based (auto) exposure,
+/// or histogram-based (auto) exposure, color quantization with dithering,
 /// tonemapping, display encoding (SDR, HDR10 or scRGB), FXAA and dithering.
 ///
 /// The scene is rendered pre-exposed (radiance x SceneView::preExposure, so it fits in
@@ -31,7 +31,8 @@
 /// Passes (compute): "post: dof ..." (depth of field) -> "post: taa" (TAA) ->
 /// "post: motion blur ..." -> "post: bloom ..." -> "post: flare ..." -> "post: spike ..." ->
 /// "post: histogram" -> "post: exposure" ->
-/// "post: tonemap" -> "post: fxaa" (FXAA only) -> "post: readback" (transfer).
+/// "post: tonemap" -> "post: fxaa" (FXAA only) -> "post: quantize" (color quantization only) ->
+/// "post: readback" (transfer).
 ///
 /// Depth of field and motion blur follow the camera (SceneView::lens): the f-stop, focal
 /// length and focus distance set the circle of confusion, and the shutter speed sets how
@@ -46,10 +47,12 @@
 #include "iroha/render/render_graph.hpp"
 
 #include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
 
 #include <array>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace iroha {
 
@@ -155,6 +158,49 @@ struct DiffractionSpikeSettings {
     f32 chromaticSpread = 0.2f;
 };
 
+enum class QuantizeMode : u8 {
+    Off,
+    Levels,  ///< a fixed number of evenly spaced levels per channel (ColorQuantizationSettings::levels)
+    Palette, ///< the nearest of a list of colors (ColorQuantizationSettings::palette)
+};
+
+/// How the steps between quantized colors are hidden, or not.
+enum class DitherPattern : u8 {
+    None,           ///< keep the banding: every pixel rounds to its nearest color
+    Bayer,          ///< ordered dithering with a Bayer matrix (regular cross-hatch texture)
+    VoidAndCluster, ///< ordered dithering with a blue-noise threshold map (Ulichney's void-and-cluster)
+};
+
+enum class PaletteMetric : u8 {
+    Oklab, ///< perceptual: the color that looks closest
+    Srgb,  ///< distance between sRGB-encoded values (the classic choice; less even across hues)
+};
+
+struct ColorQuantizationSettings {
+    /// Reduce the whole image to fewer colors after tonemapping (and FXAA), in the
+    /// display's sRGB encoding at paper white: a 256-color or 16-color look. In HDR modes
+    /// the image then stays at or below paper white. Off by default.
+    QuantizeMode mode = QuantizeMode::Off;
+    /// Levels: the number of levels of red, green and blue (2..256 each). 8, 8, 4 is the
+    /// classic 256-color 3-3-2 cube; 32, 64, 32 is 16-bit color.
+    glm::uvec3 levels{8, 8, 4};
+    /// Palette: sRGB-encoded colors (0..1), at most kMaxPaletteColors (256); see
+    /// assets/palette.hpp to load one. Empty = no quantization.
+    std::vector<glm::vec3> palette;
+    PaletteMetric metric = PaletteMetric::Oklab;
+    DitherPattern dither = DitherPattern::Bayer;
+    /// Bayer matrix size: 2, 4 or 8.
+    u32 bayerSize = 8;
+    /// Dither amplitude: 1 spreads each pixel over one step between neighboring colors.
+    f32 ditherStrength = 1.f;
+    /// Palette mode: the step between neighboring palette colors, in sRGB units, that the
+    /// dither spreads over. 0 = estimated from the palette size (1 / (cbrt(n) - 1)).
+    f32 paletteSpread = 0.f;
+    /// Move the dither pattern every frame (blue noise only; with TAA-like temporal
+    /// smoothing in the eye at high frame rates). Off: a pattern fixed to the screen.
+    bool animateDither = false;
+};
+
 enum class FocusMode : u8 {
     Manual, ///< the camera's focus distance (SceneView::lens.focusDistance)
     Auto,   ///< the depth under DepthOfFieldSettings::focusPoint, adapting over time
@@ -187,6 +233,7 @@ struct PostSettings {
     BloomSettings bloom;
     LensFlareSettings lensFlare;
     DiffractionSpikeSettings spikes;
+    ColorQuantizationSettings quantization;
     Tonemapper tonemapper = Tonemapper::AgX;
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     TaaSettings taa;

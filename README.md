@@ -2,14 +2,15 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M15 (diffraction spikes). On top of the Vulkan core from M1, the
+**Status:** milestone M16 (color quantization). On top of the Vulkan core from M1, the
 GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
 and refraction of M7, the caustics of M8, the image-based lighting of M9, the KTX2
-textures of M10, the point-light shadows of M11, the HDR output of M12, the sun shafts of
-M13 and the lens flare of M14, very bright sources now cast 4 or 6 point diffraction
-spikes: the sun peeking past an edge, and visible bulbs at night.
+textures of M10, the point-light shadows of M11, the HDR output of M12 and the sun shafts,
+lens flare and diffraction spikes of M13 to M15, the whole image can now be reduced to a
+few colors (per-channel levels or a palette file), with its banding kept or ordered
+dithering (Bayer or void-and-cluster blue noise).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -20,6 +21,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - FP16 HDR scene target, physical camera exposure, ACES / AgX / Neutral tonemapping
 - Compute bloom (Call of Duty-style mip pyramid), depth of field driven by f-stop, shutter-driven motion blur
 - Sun shafts, image-based lens flare (ghosts, halo, chromatic aberration), lens dirt and diffraction spikes
+- Color quantization to levels or palettes (.hex, .gpl, images), with Bayer or blue-noise (void-and-cluster) dithering
 - Froxel volumetric fog
 - Weighted blended order-independent transparency with refraction
 - Caustics from glass and water with chromatic dispersion and underwater light shafts

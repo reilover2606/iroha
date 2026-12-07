@@ -717,6 +717,40 @@ Each layer may depend only on the layers below it.
   radiance lowered by the area ratio, so its total light, and its spikes and ghosts,
   stay the same at any distance.
 
+## Color quantization (M16)
+
+```
+ tonemap -> [FXAA] -> quantize -> output
+ quantize: e (display-encoded) -> decode -> clamp to paper white -> sRGB s
+           t = threshold(x, y) - 0.5        (Bayer, void-and-cluster map, or 0)
+           levels:  s' = floor(s n + 0.5 + t strength) / n
+           palette: s' = palette[argmin |Oklab(s + t spread) - Oklab(p_i)|]
+           -> encode for the display
+```
+
+- **Where.** Last, after FXAA: FXAA (and anything after quantization) would blend palette
+  colors into new ones. The tonemap pass's own anti-banding dither is turned off, since
+  the quantization dither replaces it.
+- **In which space.** Palettes and color cubes are made in sRGB-encoded values, so
+  quantization runs there, at paper white, in every display mode: an HDR10 or scRGB
+  frame shows the same colors as SDR (within one step around thresholds, from the PQ
+  round trip), and highlights stop at paper white.
+- **Ordered dithering.** Each pixel adds a threshold from a fixed pattern before
+  rounding, so a value 30% of the way between two colors becomes the brighter one on 30%
+  of the pixels. Bayer matrices are computed from the pixel coordinates (bit
+  interleaving of x xor y and y, reversed); their regular cross-hatch is the classic
+  look. The void-and-cluster map (Ulichney 1993) orders 64 × 64 pixels so that every
+  prefix is spread as evenly as possible (Gaussian energy, sigma 1.5, toroidal): blue
+  noise, no low-frequency clumps and no grid. It is generated once on the CPU (about
+  0.1 s in a debug build) when first used. Unlike error diffusion, both are per-pixel and
+  stable from frame to frame.
+- **Palettes.** Nearest color in Oklab by default, a perceptual space where distance
+  matches visible difference, so a palette's closest-looking color wins rather than its
+  numerically closest; sRGB distance is available for the classic behavior. The dither
+  offset is one scalar (the same for all channels) times the estimated spacing between
+  palette colors, `1 / (cbrt(n) - 1)` for n colors spread over the cube. The search is
+  linear over at most 256 colors per pixel.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

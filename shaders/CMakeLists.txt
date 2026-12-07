@@ -21,6 +21,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/post_bloom.slang
         passes/post_flare.slang
         passes/post_spikes.slang
+        passes/post_quantize.slang
         passes/sun_shafts.slang
         passes/light_sources.slang
 )
@@ -36,4 +37,5 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/caustics.slang
     iroha/tonemap.slang
     iroha/display.slang
+    iroha/oklab.slang
     iroha/postfx.slang)

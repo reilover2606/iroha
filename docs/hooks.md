@@ -722,9 +722,9 @@ cameras looking down -Z.
 | `ev100FromLuminance(averageLuminance)` | The EV100 a reflected-light meter (K = 12.5) picks for this average luminance (cd/m²): `log2(L · 100 / 12.5)`. |
 | `exposureFromEv100(ev100)` | Factor from luminance (cd/m²) to display-referred values: `1 / (1.2 · 2^EV100)` (saturation-based, as in Frostbite and Filament). |
 
-## 20. Assets: images and glTF models
+## 20. Assets: images, glTF models and palettes
 
-`iroha/assets/image.hpp`, `iroha/assets/model.hpp`. Loaders return plain CPU data and
+`iroha/assets/image.hpp`, `iroha/assets/model.hpp`, `iroha/assets/palette.hpp`. Loaders return plain CPU data and
 touch no engine state, so they can run on any thread. Upload the result on the main
 thread (see [GPU scene](#21-gpu-scene-meshes-textures-materials-instances)).
 
@@ -820,6 +820,26 @@ bitangent sign), `uv`; 48 bytes. `assets::generateTangents(vertices, indices)` c
 on procedural meshes. Tangents follow the glTF convention: `cross(normal, tangent.xyz) *
 tangent.w` points toward decreasing v, and normal maps have +Y up (OpenGL style, which is
 what Blender bakes).
+
+### Palettes
+
+Color lists for `PostProcess`'s color quantization (`ColorQuantizationSettings::palette`):
+sRGB-encoded `glm::vec3` colors (0..1) in file order, at most `kMaxPaletteColors` (256).
+
+| Function | Notes |
+|---|---|
+| `assets::loadPalette(path)` | By extension: `.hex` (one `RRGGBB` per line, `#` allowed; Lospec's export), `.gpl` (GIMP: the `GIMP Palette` header, `Name:` / `Columns:` / `#` lines skipped, then `R G B [name]` in 0..255), `.txt` (Paint.NET: `AARRGGBB` per line, `;` comments, alpha ignored), anything else is loaded as an image (8-bit: PNG, BMP, GIF, ...) and its distinct opaque colors are taken in reading order. |
+| `assets::parsePalette(text, PaletteFormat)` | The text formats from memory (`Hex`, `Gpl`, `PaintNet`). |
+
+Errors: `ParseError` with the line number for a malformed line or no colors,
+`InvalidArgument` past 256 colors.
+
+```cpp
+if (auto colors = iroha::assets::loadPalette("palettes/dusk16.hex")) {
+    post_->settings.quantization.mode = iroha::QuantizeMode::Palette;
+    post_->settings.quantization.palette = std::move(*colors);
+}
+```
 
 ## 21. GPU scene: meshes, textures, materials, instances
 
@@ -1424,7 +1444,8 @@ Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
 depth of field and motion blur from the camera's lens and shutter, temporal
 anti-aliasing, bloom, lens flare, lens dirt and diffraction spikes, manual (camera) or histogram-based auto exposure, a tonemapping
-curve, display encoding, FXAA and dithering. It writes values encoded for the display
+curve, display encoding, FXAA, dithering and optional color quantization (fewer colors,
+with or without ordered dithering). It writes values encoded for the display
 mode (`FrameContext::display`): sRGB for SDR, PQ / Rec.2020 for HDR10, linear scRGB.
 
 ```cpp
@@ -1475,7 +1496,7 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `taa.feedback` | 0.9 | Weight of the history. Higher is smoother and more stable, lower reacts faster. |
 | `taa.jitterSamples` | 8 | Length of the Halton(2, 3) jitter sequence. |
 | `taa.clipGamma` | 1.25 | Width of the variance box the history is clipped to, in standard deviations of the 3 × 3 neighborhood. Lower ghosts less and flickers more. |
-| `dither` | true | ±0.5 LSB interleaved-gradient noise before quantization, against banding: 8-bit steps in SDR, 10-bit in HDR10, none in scRGB (FP16). |
+| `dither` | true | ±0.5 LSB interleaved-gradient noise before quantization, against banding: 8-bit steps in SDR, 10-bit in HDR10, none in scRGB (FP16). Off while color quantization is on (it brings its own). |
 | `exposure.mode` | `Manual` | `Manual`: `SceneView::ev100` (the camera's aperture, shutter speed and ISO). `Auto`: metered from a luminance histogram of the frame. |
 | `exposure.compensation` | 0 | Stops added in both modes (+1 is twice as bright). |
 | `exposure.minEv100`, `maxEv100` | -6, 18 | Range auto exposure adapts within. |
@@ -1508,6 +1529,15 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `spikes.length` | 0.08 | Falloff length as a fraction of the image height: the brightness drops by e over it. |
 | `spikes.rotation` | 0 | Rotation of the star in radians; 0 puts a spike straight up. |
 | `spikes.chromaticSpread` | 0.2 | Red spikes reach farther than blue by this fraction (diffraction scales with wavelength). |
+| `quantization.mode` | `Off` | Color quantization of the whole image after tonemapping and FXAA: `Levels` (evenly spaced levels per channel) or `Palette` (the nearest of a list of colors). It works in the sRGB encoding at paper white, so in HDR modes the image then stays at or below paper white. Lit view only. |
+| `quantization.levels` | (8, 8, 4) | `Levels`: levels of red, green and blue, 2 to 256 each, on the sRGB-encoded values. 8, 8, 4 is the 256-color 3-3-2 cube, 32, 64, 32 is 16-bit color, (2, 2, 2) 8 colors. |
+| `quantization.palette` | empty | `Palette`: sRGB-encoded colors, at most 256 (see [Palettes](#palettes)). Empty: no quantization. |
+| `quantization.metric` | `Oklab` | `Palette`: what "nearest" means: `Oklab` (perceptual: the color that looks closest) or `Srgb` (distance between encoded values). |
+| `quantization.dither` | `Bayer` | `None` keeps the banding (each pixel rounds to its nearest color); `Bayer` dithers with a Bayer matrix (the regular cross-hatch of 1990s 256-color graphics); `VoidAndCluster` with a blue-noise threshold map (Ulichney's void-and-cluster method: even grain, no visible grid). |
+| `quantization.bayerSize` | 8 | Bayer matrix: 2, 4 or 8 (2: coarse, few in-between shades; 8: 64 shades between two colors). |
+| `quantization.ditherStrength` | 1 | Dither amplitude in steps between neighboring colors: 1 places each pixel's threshold over exactly one step; less leaves some banding, more adds noise. |
+| `quantization.paletteSpread` | 0 | `Palette`: the step between neighboring palette colors in sRGB units, which the dither spreads over. 0 estimates it from the palette size: `1 / (cbrt(n) - 1)` (0.66 for 16 colors, 0.19 for 256). |
+| `quantization.animateDither` | false | `VoidAndCluster`: shift the noise map every frame (R2 sequence), so the eye averages successive frames at high frame rates. Off: the pattern stays fixed to the screen. |
 | `lensFlare.dirtTexture` | `kInvalidBindlessIndex` | Bindless sampled index of your own dirt mask (red channel, stretched over the image); the default is a built-in procedural mask (640 × 360, R8). You keep the image alive. |
 
 `PostProcessConfig`: `hdrFormat` (`R16G16B16A16_SFLOAT`; also the TAA history format),
@@ -1539,6 +1569,7 @@ Passes:
 | `post: spike combine` | Compute, half resolution: each line's streak minus its center weight times the source (the source itself), renormalized, summed and scaled to the share of light. |
 | `post: tonemap` | Compute: bloom blend, flare and spikes added, lens dirt (`dirt mask × dirtIntensity × (flare + spikes + bloom above dirtThreshold)`), `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
 | `post: fxaa` | Compute, FXAA only. |
+| `post: quantize` | Compute, color quantization only, last: decodes the display values to display-linear light, clamps to paper white, sRGB-encodes, adds the dither threshold (Bayer, computed from the pixel coordinates, or the 64 × 64 void-and-cluster map, generated on the CPU the first time it is needed, about 0.1 s), rounds to levels or searches the palette (all colors, in Oklab or sRGB; the palette is written into a per-frame-slot buffer with its Oklab values), and encodes back. |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
 
 How it fits together: the exposure the tonemap applies is computed on the GPU in the same
@@ -1610,8 +1641,9 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 ## 25. Planned hooks
 
-Planned (see [roadmap.md](roadmap.md)):
+Planned, by milestone (see [roadmap.md](roadmap.md)):
 
+- **M17:** an Oklab pass after tonemapping (color adjustments in a perceptual space).
 - **Later:** an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
