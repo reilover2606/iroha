@@ -24,6 +24,12 @@ inline constexpr u32 kSceneOrthographic = 1u << 0;
 inline constexpr u32 kViewShadow = 1u << 0;  ///< no blended draws, no non-casters
 inline constexpr u32 kViewNoCull = 1u << 1;  ///< frustum culling off
 inline constexpr u32 kViewNoNear = 1u << 2;  ///< ignore the near plane (depth-clamped shadow cascades)
+inline constexpr u32 kViewCaustic = 1u << 3; ///< caustic view: no blended draws, transmissive draws kept
+
+// Caustics::flags
+inline constexpr u32 kCausticsEnabled = 1u << 0;
+inline constexpr u32 kCausticsVolumetric = 1u << 1;
+inline constexpr u32 kCausticFixedScale = 1024; ///< accumulation buffers hold irradiance ratio x this
 
 // Draw::material
 inline constexpr u32 kDrawMaterialMask = 0x00FFFFFFu;
@@ -75,8 +81,10 @@ struct Material {
     f32 attenuationDistance; ///< 0 = no absorption
     glm::vec3 attenuationColor;
     u32 thicknessTexture;
+    f32 dispersion;          ///< 20 / Abbe number, 0 = none
+    f32 pad[3];
 };
-static_assert(sizeof(Material) == 112);
+static_assert(sizeof(Material) == 128);
 
 struct Draw {
     glm::vec4 model[3];
@@ -172,6 +180,35 @@ struct Fog {
 };
 static_assert(sizeof(Fog) == 256);
 
+/// Caustics of the frame: the light-space region, its images and accumulation buffers.
+struct Caustics {
+    glm::mat4 viewProj;    ///< world to the caustic light's clip space (orthographic, reverse-Z)
+    glm::mat4 invViewProj; ///< caustic clip space to world
+    glm::vec3 lightDir;    ///< direction the light travels
+    f32 intensity;
+    glm::uvec3 volumeGrid;
+    u32 flags;             ///< kCaustics*
+    u32 resolution;        ///< photons and caustic map texels per side
+    u32 depthOpaque;       ///< sampled: opaque depth from the light
+    u32 depthFront;        ///< sampled: nearest of opaque and transmissive front faces
+    u32 depthBack;         ///< sampled: nearest of opaque and transmissive back faces
+    u32 frontNormal;       ///< sampled: front-face shading normal (xyz)
+    u32 frontTint;         ///< sampled: transmitted color of the front face (rgb)
+    u32 frontDraw;         ///< sampled: draw index + 1 of the front face (r), 0 = none
+    u32 backNormal;        ///< sampled: back-face outward normal (xyz)
+    u32 mapOut;            ///< storage: caustic map (rgb irradiance ratio)
+    u32 map;               ///< sampled: caustic map
+    u32 volumeOut;         ///< storage: caustic volume
+    u32 volume;            ///< sampled: caustic volume
+    f32 depthRange;        ///< meters between the near and far planes of the light's box
+    f32 texelSize;         ///< meters per caustic map texel
+    f32 volumeRatio;       ///< weight of a volume photon relative to its ratio in the map
+    u32 volumeStride;      ///< every volumeStride-th photon in x and y also lights the volume
+    u64 accumMap;          ///< u32 x 3 planes x resolution^2
+    u64 accumVolume;       ///< u32 x 3 planes x volume texels
+};
+static_assert(sizeof(Caustics) == 240);
+
 struct SceneGlobals {
     glm::mat4 viewProj;
     glm::mat4 view;
@@ -202,6 +239,7 @@ struct SceneGlobals {
     u64 clusterLights;
     u64 clusterCounts;
     u64 fog;                ///< Fog
+    u64 caustics;           ///< Caustics
     u32 drawCount;
     u32 viewCount;
     u32 lightCount;
@@ -215,8 +253,10 @@ struct SceneGlobals {
     u32 shadowSampler;  ///< bindless index of the comparison sampler
     u32 sunLight;       ///< light drawn as the sun disk, kNoIndex = none
     u32 bucketOffset[10];///< start of each bucket inside a view's command region; [8] = total
+    i32 causticLight;   ///< directional light whose light the caustics carry, -1 = none
+    u32 pad0;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 11 + 4 * 12 + 4 * 10);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 12 + 4 * 12 + 4 * 10 + 8);
 
 struct ScenePush {
     u64 globals;

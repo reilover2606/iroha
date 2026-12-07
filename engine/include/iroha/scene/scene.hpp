@@ -43,6 +43,7 @@ struct SceneSettings {
     ShadowSettings shadows;
     VolumetricFogSettings fog;
     TransparencySettings transparency;
+    CausticSettings caustics;
 };
 
 class Scene {

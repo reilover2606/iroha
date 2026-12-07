@@ -29,6 +29,7 @@ import iroha.scene;
 import iroha.pbr;
 import iroha.lighting;
 import iroha.fog;
+import iroha.caustics;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -92,21 +93,36 @@ float3 heatColor(float t) {
     return saturate(float3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)));
 }
 
-/// The opaque scene seen through a transmissive surface: the background sampled where
-/// the refracted ray leaves the volume, attenuated by absorption inside it.
-float3 refractedBackground(SceneGlobals* g, GpuDraw draw, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V,
-                           float2 uv) {
-    float ior = max(m.ior, 1.0);
-    float thickness = m.thickness * sampleOr(m.thicknessTexture, uv, float4(1.0)).g * maxScale(draw);
-    float3 rd = refract(-V, s.normal, 1.0 / ior);
+/// The background where the ray refracted with `ior` leaves a volume `thickness` thick.
+float3 backgroundAlong(SceneGlobals* g, float3 worldPos, float3 V, float3 N, float ior, float thickness, float lod) {
+    float3 rd = refract(-V, N, 1.0 / ior);
     if (dot(rd, rd) < 1e-6) rd = -V; // total internal reflection cannot happen entering; guard anyway
     float3 exitPos = worldPos + normalize(rd) * thickness;
     float4 clip = mul(g.viewProj, float4(exitPos, 1.0));
     if (clip.w <= 1e-6) clip = mul(g.viewProj, float4(worldPos, 1.0));
     float2 screen = clip.xy / clip.w * 0.5 + 0.5;
+    return sampleTexture2DLevel(gPush.background, SAMPLER_LINEAR_CLAMP, screen, lod).rgb;
+}
+
+/// The opaque scene seen through a transmissive surface: the background sampled where
+/// the refracted ray leaves the volume (per channel for dispersive materials),
+/// attenuated by absorption inside it.
+float3 refractedBackground(SceneGlobals* g, GpuDraw draw, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V,
+                           float2 uv) {
+    float ior = max(m.ior, 1.0);
+    float thickness = m.thickness * sampleOr(m.thicknessTexture, uv, float4(1.0)).g * maxScale(draw);
     // Rough surfaces blur what is behind them (Khronos glTF sample viewer's mip choice).
     float lod = log2(g.viewport.x) * s.roughness * saturate(ior * 2.0 - 2.0);
-    float3 behind = sampleTexture2DLevel(gPush.background, SAMPLER_LINEAR_CLAMP, screen, lod).rgb;
+    float3 behind;
+    if (m.dispersion > 0.0 && thickness > 0.0) {
+        // KHR_materials_dispersion: each channel refracts with its own ior.
+        float halfSpread = (ior - 1.0) * 0.025 * m.dispersion;
+        behind.r = backgroundAlong(g, worldPos, V, s.normal, max(ior - halfSpread, 1.0), thickness, lod).r;
+        behind.g = backgroundAlong(g, worldPos, V, s.normal, ior, thickness, lod).g;
+        behind.b = backgroundAlong(g, worldPos, V, s.normal, ior + halfSpread, thickness, lod).b;
+    } else {
+        behind = backgroundAlong(g, worldPos, V, s.normal, ior, thickness, lod);
+    }
     if (m.attenuationDistance > 0.0 && thickness > 0.0) {
         behind *= pow(max(m.attenuationColor, float3(1e-4)), float3(thickness / m.attenuationDistance));
     }
@@ -181,6 +197,11 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     }
     case 12: return float4(hashColor(clusterIndex(g, i.position.xy, viewDepth)), 1.0);
     case 13: return float4(fogAtPoint(g, i.worldPos, i.position.xy, viewDepth).aaa, 1.0);
+    case 14: {
+        // The caustic light's visibility without shadow maps, halved: grey = unaffected.
+        float3 v = g.causticLight >= 0 ? causticSurfaceLight(g, i.worldPos, geometricNormal, 1.0) : float3(1.0);
+        return float4(v * 0.5, 1.0);
+    }
     default: break;
     }
 

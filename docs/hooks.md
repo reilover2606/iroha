@@ -702,7 +702,7 @@ Supported: triangle primitives (indexed or not), `POSITION`, `NORMAL`, `TANGENT`
 `TEXCOORD_0` in any accessor type (normalized or quantized), sparse accessors, PNG and
 JPEG images, samplers, the metallic-roughness model, node hierarchies with TRS or
 matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
-`_transmission`, `_volume`, `KHR_mesh_quantization`.
+`_transmission`, `_volume`, `_dispersion`, `KHR_mesh_quantization`.
 
 Skipped with a warning (logged once and listed in `ModelData::warnings`): non-triangle
 primitives, skins, morph targets, animations, `KHR_texture_transform`, texture coordinate
@@ -715,7 +715,7 @@ An image that fails to decode is replaced by a magenta placeholder.
 |---|---|
 | `images` | `ImageData`, decoded. |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
-| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0). |
+| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds}`, one per glTF primitive. |
 | `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, inScene}`. `world` is computed for the default scene. |
 | `roots` | Root nodes of the default scene. |
@@ -801,6 +801,8 @@ class Game : public iroha::Application {
 | `clusterDepthRange` | 500 | Depth covered by the light clusters; the last slice extends to infinity. |
 | `fogGrid` | (160, 90, 128) | Froxels of the volumetric fog: screen tiles across, down, and depth slices. Three 3D `RGBA16F` images of this size (8 bytes per froxel each, 14 MiB at the default) are created when fog is first enabled. Cost scales with the product. |
 | `maxFogVolumes` | 256 | Fog volumes drawn per frame; the nearest ones in range are kept. |
+| `causticResolution` | 1024 | Photons per side of the caustic map: one leaves each texel of the sun's view of the transmissive surfaces, and the caustic map and the sun's depth maps have this size. Cost scales with its square. Images (three `D32` depth maps, three `RGBA16F` and one `R32F` view of the transmissive surfaces, the `RGBA16F` map: 48 MiB at the default) and 12 MiB of photon sums are created the first time caustics run. |
+| `causticVolumeGrid` | (128, 128, 32) | Caustic light in the air, for the fog: texels across and down the caustic map and depth layers along the sun. A 3D `RGBA16F` image of this size plus a photon buffer (12 bytes per texel). |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
@@ -889,11 +891,12 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
+| `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
@@ -1010,6 +1013,7 @@ Two kinds of see-through materials are drawn after the opaque scene and the sky:
 | `transmissionFactor`, `transmissionTexture` (R) | 0 | Fraction of the light that passes through instead of being diffused. The base color tints it. Metals do not transmit. |
 | `thicknessFactor`, `thicknessTexture` (G) | 0 | Thickness of the volume under the surface in mesh units, times the instance's largest scale. 0 = thin-walled: no bending, no absorption. |
 | `attenuationColor`, `attenuationDistance` | 1, 0 | Light that travels `attenuationDistance` (m) through the volume turns `attenuationColor`. 0 = no absorption. |
+| `dispersion` | 0 | Chromatic dispersion (`KHR_materials_dispersion`) as 20 / Abbe number: about 0.33 crown glass, 1 flint glass, 0.6 diamond-like. Red, green and blue refract with iors spread by `(ior - 1) · dispersion / 20` around `ior`, in the refracted view and in caustics: rainbow fringes. Only volumes with a thickness disperse. |
 
 `TransparencySettings` (`SceneView::transparency`, `Scene::settings.transparency`):
 
@@ -1022,22 +1026,102 @@ Limitations: refraction is screen-space, so what is behind a transmissive surfac
 off screen or hidden behind another opaque object comes from the edge of the screen or
 that object instead; transmissive surfaces do not see each other or blended surfaces
 through themselves (only the opaque scene and sky); the back faces of a thick object are
-not traced (one refraction, at the front). Blended and transmissive materials cast no
-shadows and do not change the fog behind them. The background copy and the two OIT
+not traced (one refraction, at the front). Blended materials cast no shadows and do not
+change the fog behind them; transmissive materials cast no shadow-map shadows, and change
+the sun's light behind them only through [caustics](#caustics). The background copy and the two OIT
 targets are transient images (an extra full-screen color image with mips, and an
 `RGBA16F` plus an `R16F` image) created only in frames that draw such materials.
+
+### Caustics
+
+Transmissive surfaces focus the sun's light (caustic light-space mapping with photon
+splatting, after Wyman and Davis 2006). Each frame:
+
+1. **Region.** The caustic light is `environment.sunLight` if it is a directional
+   light, else the first directional light that casts shadows. An orthographic box
+   along its direction is fitted around the transmissive instances within `distance`
+   of the camera (and widened by a tenth of `depthRange` for light bent outward),
+   clipped to the camera frustum out to `distance`. It reaches from just above them to
+   `depthRange` below them. The square is sized in steps of 0.5 m and its center is
+   snapped to its texel grid, so the photons stay still while the camera moves.
+2. **The light's view.** A cull view renders, at `causticResolution`², the depth of
+   the opaque and masked surfaces, then the transmissive front faces (normal-mapped
+   shading normal, thickness, transmitted color = base color × transmission ×
+   (1 - metallic), draw id) and, for single-sided transmissive volumes, their back faces
+   (normal and depth).
+3. **Photons.** One photon per texel that shows a transmissive front face: it loses
+   the Fresnel reflection and refracts by `ior`. A thick volume with a back face below
+   (a glass ball, a prism) is crossed in one step (the back face depth under the entry
+   point, scaled by the refracted ray's slant) and refracted out through the back
+   face's normal, or reflected on total internal reflection; absorption follows
+   `attenuationColor` / `attenuationDistance`. A thick surface without a back face (a
+   water surface: a single-sided plane with a thickness) keeps the photon in the medium
+   to where it lands, absorbing on the way. A thin surface passes it straight on,
+   tinted. The photon is then marched through the opaque depth map (32 steps and a
+   bisection) and splatted, bilinearly with fixed-point atomics, into the caustic map
+   where it lands. With `dispersion`, red, green and blue are traced as three photons
+   with their own iors.
+4. **Volume.** With `volumetric` on and the fog enabled, every fourth photon or so
+   (`volumeStride`) is also splatted into each depth layer of the caustic volume it
+   crosses, weighted to the same irradiance scale.
+5. **Resolve.** The sums become the caustic map (a 5 × 5 filter that stays on one
+   surface) and the volume (a 3 × 3 filter per layer), as irradiance relative to the
+   light's unobstructed irradiance, per channel.
+
+When shading, the caustic light's visibility at a point behind a transmissive surface
+(from the light) is the caustic map instead of its shadow map: its shadow, its focused
+spots and its rainbow fringes. Points the light reaches directly keep the shadow map
+and add any caustic light that lands on them. In the fog, froxels behind a transmissive
+surface take the caustic volume: under water, shafts of light where the waves focus it.
+The caustic map fades into the plain shadowed light over the outer 5 % of its square.
+
+`CausticSettings` (`SceneView::caustics`, `Scene::settings.caustics`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | Caustic passes on or off. Nothing runs (and nothing is allocated) in frames without a caustic light or a transmissive instance in range. |
+| `distance` | 40 | Transmissive instances up to this far from the camera (m) cast caustics. A smaller value packs the map's texels more tightly around the nearby ones. |
+| `depthRange` | 15 | How far past the transmissive surfaces (m, along the light) photons are followed and the volume reaches: the deepest water, the longest throw. |
+| `intensity` | 1 | Multiplier of the caustic light (1 = physical). |
+| `volumetric` | true | The caustic volume lights the volumetric fog behind transmissive surfaces. Needs `VolumetricFogSettings::enabled`. |
+
+`stats().causticExtent` is the side of last frame's caustic square in meters (0 = no
+caustics); its texel size is `causticExtent / causticResolution`. The `Caustics` debug
+view shows the result.
+
+To make water: a single-sided surface facing up with `transmissionFactor` 1, `ior` 1.33,
+a `thicknessFactor` about the water's depth, a light `attenuationColor` and a ripple
+normal map (move the instance or its normal map's UVs to animate the caustics); add a
+fog volume under it for shafts.
+
+Limitations: one light (the sun) and one bounce: photons leave the transmissive surface
+nearest the light and land on the first opaque surface; transmissive surfaces do not
+receive caustics from each other, and caustic light is not reflected. Photons leave only
+the frontmost transmissive layer, cross a closed volume in one step (the back-face
+estimate is approximate for strongly bent rays), and land on what the light's depth map
+sees, so a surface hidden from the light under another opaque one gets none. Rough
+transmissive surfaces focus as if smooth. The region is a single square: a large view
+with spread-out glass gets coarse texels (lower `distance`). Blended materials cast no
+caustics.
 
 ### Passes added to the graph
 
 | Pass | Queue work |
 |---|---|
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
-| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows. Skipped when there are no instances. |
+| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
-| `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
+| `scene: caustic depth` | Graphics, with caustics: depth of the opaque and masked buckets from the caustic light (no bias, depth clamped). |
+| `scene: caustic depth copy` | Transfer: copy that depth into the front-face and back-face depth maps. |
+| `scene: caustic emitters` | Graphics: the transmission buckets' front faces (all faces when double-sided) over the opaque depth into three targets: normal and thickness, transmitted color, draw id. |
+| `scene: caustic back faces` | Graphics: the single-sided transmission bucket's back faces: outward normal and depth. |
+| `scene: caustic clear` | Transfer: zero the photon sums. |
+| `scene: caustic photons` | Compute: one thread per texel of the light's view (8 × 8 groups) traces its photon(s) and adds them to the map's (and the volume's) sums with atomics. |
+| `scene: caustic resolve` | Compute: sums to the caustic map (`RGBA16F`), and to the caustic volume (3D `RGBA16F`) when it is used. |
+| `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps, the caustic volume and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). |
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
 | `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy. |
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
@@ -1046,7 +1130,8 @@ targets are transient images (an extra full-screen color image with mips, and an
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
-lights), `shadowMaps`, `shadowDraws`, `fogVolumes` and `visibleFogVolumes`.
+lights), `shadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes` and
+`causticExtent`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1054,9 +1139,10 @@ UV minus previous UV, without jitter). Opaque and masked draws and the sky write
 camera and from each instance's last `setTransform`, so call `setTransform` once per
 frame for moving instances.
 
-Shadow maps are persistent `D32_SFLOAT` images, and the fog froxels persistent 3D
+Shadow maps are persistent `D32_SFLOAT` images, the fog froxels persistent 3D
 `RGBA16F` images (two for the lit froxels, alternating between frames, and one
-integrated), created the first time they are needed and kept for later frames.
+integrated), and the caustic images and photon buffers persistent too; all are created
+the first time they are needed and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
 graph as usual.
@@ -1162,7 +1248,7 @@ components can live in the same registry (`scene.registry()`).
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes, lights and fog volumes to the `GpuScene`. |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -1320,4 +1406,5 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
 - **Later:** custom render-pass registration between the scene's passes (today, add
-  passes before or after `addPasses`), image-based lighting, point-light shadows.
+  passes before or after `addPasses`), image-based lighting, point-light shadows,
+  caustics from more than one light.

@@ -17,12 +17,13 @@ Library modules are imported by dotted path: `import iroha.common;`.
 |---|---|
 | `iroha.common` | `PI`, `TWO_PI`, `INV_PI`, `linearToSrgb`, `srgbToLinear`, `luminance` |
 | `iroha.bindless` | The bindless arrays, default sampler indices and access helpers (see [hooks.md](hooks.md#16-bindless-resources)). `gDepthTextures2D` and `gComparisonSamplers` alias the sampled-image and sampler arrays for depth comparisons; `sampleDepthCompare(texture, sampler, uv, reference)`; 3D: `sampleTexture3DLevel`, `loadTexture3D`, `storeImage3D` |
-| `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `GpuView`, `GpuLight`, `GpuShadow`, `GpuFog`, `GpuFogVolume`, `SceneGlobals`, `ScenePush` (with the refraction background's index); bucket, alpha-mode, material-flag, view, light, cluster, fog and sky constants; `materialIndex(draw)`, `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
+| `iroha.scene` | GPU scene layouts shared with C++: `Vertex`, `GpuMaterial`, `GpuDraw`, `DrawCommand`, `GpuView`, `GpuLight`, `GpuShadow`, `GpuFog`, `GpuFogVolume`, `GpuCaustics`, `SceneGlobals`, `ScenePush` (with the refraction background's index); bucket, alpha-mode, material-flag, view, light, cluster, fog, caustic and sky constants; `materialIndex(draw)`, `transformPoint`, `transformNormal`, `transformDirection`, `textureIndex`, `samplerIndex` |
 | `iroha.pbr` | `SurfaceData` (with `f0` from the ior and the transmitted share), `dielectricF0`, `D_GGX`, `V_SmithGGXCorrelated`, `F_Schlick`, `evaluateLight` (one light, GGX + Lambert), `envBRDFApprox`, `evaluateAmbient` (hemispheric) |
 | `iroha.tonemap` | `TONEMAP_*` constants matching `iroha::Tonemapper`; `tonemapReinhard`, `tonemapAces`, `tonemapAgx`, `tonemapKhronosNeutral`, `tonemap(color, op)`; `interleavedGradientNoise(pixel, frame)` |
 | `iroha.fog` | Volumetric fog shared by the fog passes and the forward shaders: `fogSliceDepth`, `fogSliceCoord` (quadratic slices), `henyeyGreenstein`, `heightFogDensity`, `heightFogOpticalDepth` (exact integral along a segment), `farFogRadiance`, `evaluateFog` (integrated froxels plus analytic far fog: rgb in-scattered light, a transmittance), `fogAtPoint`, `fogViewPoint` |
 | `iroha.postfx` | `PostState` (the `PostProcess` GPU state: exposure, auto focus); `viewDistance(depth, p22, p32)` from reverse-Z depth; `circleOfConfusion` (thin lens, signed, in pixels); `karisWeight` |
-| `iroha.lighting` | `distanceAttenuation`, `spotAttenuation`, `lightBounds`; clusters: `clusterSlice`, `sliceDepth`, `clusterIndex`; shadows: `sampleShadow` (3 × 3 tent PCF), `cascadeIndex`, `sunShadow`, `spotShadow`, and for the fog `shadowVisibility` (one comparison) and `sunShadowVolume`; `evaluateLights` (directional lights plus the fragment's cluster); `skyRadiance` |
+| `iroha.lighting` | `distanceAttenuation`, `spotAttenuation`, `lightBounds`; clusters: `clusterSlice`, `sliceDepth`, `clusterIndex`; shadows: `sampleShadow` (3 × 3 tent PCF), `cascadeIndex`, `sunShadow`, `spotShadow`, and for the fog `shadowVisibility` (one comparison) and `sunShadowVolume`; `evaluateLights` (directional lights plus the fragment's cluster; the caustic light through `causticSurfaceLight`); `skyRadiance` |
+| `iroha.caustics` | Caustics shared by the photon passes, the forward shaders and the fog: `causticCoord` / `causticWorld` (world to and from the caustic light's clip space), `causticTexel`, `insideBox`, `behindTransmissive` (and filtered over 2 × 2 texels), `causticSurfaceLight` (a surface's visibility of the caustic light, rgb), `causticVolumeLight` (the same for a point in the fog) |
 
 | Pass module | Entry points |
 |---|---|
@@ -31,10 +32,11 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/cull` | `csCull`: frustum culling and indirect command generation for every view (64 threads per group; dispatch y = view) |
 | `passes/clusters` | `csClusterLights`: assigns point and spot lights to the light clusters (one thread per cluster) |
 | `passes/shadow` | `vsShadow`, `vsShadowMasked`, `psShadowMasked` (alpha test): depth-only shadow-map rendering of `ScenePush::view` |
-| `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque` (also alpha-blended surfaces without OIT), `psMasked` (alpha test), `psTransmission` (refracts the background copy), `psOit` (weighted blended OIT accumulation); lighting, fog, refraction and debug views |
+| `passes/mesh` | `vsMesh` (vertex pulling), `psOpaque` (also alpha-blended surfaces without OIT), `psMasked` (alpha test), `psTransmission` (refracts the background copy, per channel with dispersion), `psOit` (weighted blended OIT accumulation); lighting, fog, refraction and debug views |
 | `passes/oit` | `psComposite`: weighted blended OIT composite (full screen, with `passes/fullscreen` `vsMain`) |
 | `passes/sky` | `vsSky` (fullscreen triangle at the far plane), `psSky` (procedural or panorama sky, with velocity from camera rotation) |
 | `passes/fog` | `csScatter` (one thread per froxel), `csIntegrate` (one thread per froxel column): volumetric fog |
+| `passes/caustics` | `vsCaustic`, `psCausticEmit` (transmissive front faces: normal and thickness, transmitted color, draw id), `psCausticBack` (back faces: normal), `csPhotons` (one thread per texel of the light's view), `csResolveMap` (5 × 5 depth-aware filter), `csResolveVolume` (3 × 3 per layer): caustics |
 | `passes/post` | `csTaa`, `csHistogram` (16 × 16), `csExposure` (one group of 256), `csTonemap`, `csFxaa`: the `PostProcess` passes |
 | `passes/post_dof` | `csFocus` (one thread), `csPrefilter`, `csTiles`, `csDilate`, `csGather`, `csComposite`: depth of field |
 | `passes/post_motion_blur` | `csTiles`, `csNeighbor`, `csBlur`: motion blur |
@@ -56,7 +58,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
   It outputs `uv` with (0,0) at the top-left.
 - **Scene data is read through pointers.** `ScenePush` holds a `SceneGlobals*`; the
   globals hold pointers to the vertex, draw, material, command, count, view, light,
-  shadow and cluster buffers. Pointer
+  shadow, cluster, fog and caustics buffers. Pointer
   memory uses scalar layout, so the C++ mirrors in `engine/src/render/gpu_scene_types.hpp`
   are plain structs with `static_assert`ed sizes. Change both sides together.
 - **The draw index** is `SV_StartInstanceLocation` (the command's `firstInstance`), and

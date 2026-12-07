@@ -55,6 +55,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Bloom / blur | Compute; Call of Duty: Advanced Warfare-style 13-tap downsample and tent upsample mip pyramid |
 | Fog | Froxel grid (about 160x90x128): height fog plus local volumes, lit by clustered lights and shadows, temporal reprojection |
 | Transparency | Weighted blended OIT plus screen-space refraction (IOR, thickness, roughness) |
+| Caustics | Light-space caustic map with photon splatting for the sun, chromatic dispersion, caustic volume for underwater shafts in the fog |
 | Errors | `Expected<T>` at API boundaries; asserts internally |
 | Style | `namespace iroha`, PascalCase types, camelCase functions, `trailingUnderscore_` members, `.clang-format` |
 | Out of scope | Audio, physics, scripting (to be added later as subsystems) |
@@ -139,8 +140,9 @@ Each layer may depend only on the layers below it.
   the GPU, and the old buffer goes to the deletion queue. Freed ranges are reused only
   after the frames that might still read them have finished. Shaders pull vertices
   through the buffer's device address (no vertex input state).
-- **Tables.** Draw records (128 bytes: 3x4 model matrix, 3x4 normal matrix, world
-  bounding sphere, mesh range, material) and materials (112 bytes) live in host-visible
+- **Tables.** Draw records (176 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
+  bounding sphere, mesh range, material, last frame's model matrix) and materials (128
+  bytes) live in host-visible
   buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
   changed since that slot last uploaded it. Draw records are dense: removing an instance
   moves the last record into its place, so the cull pass never sees holes.
@@ -393,6 +395,68 @@ Each layer may depend only on the layers below it.
   target and the summed weights in the second. The composite divides, discards pixels
   that no blended surface touched, and blends the average over the scene with coverage
   `1 - revealage`. Blended surfaces leave velocity and depth alone.
+
+## Caustics (M8)
+
+```
+ GPU, per frame (after the shadow maps, before the fog)
+ ------------------------------------------------------------------------------------
+ scene: caustic depth       opaque + masked depth from the sun (orthographic box)
+ scene: caustic depth copy  -> front-face and back-face depth maps
+ scene: caustic emitters    transmissive front faces: normal | thickness, tint, draw id
+ scene: caustic back faces  single-sided transmissive back faces: normal, depth
+ scene: caustic clear       photon sums = 0
+ scene: caustic photons     1 thread per texel: refract (1 to 3 photons), march, splat
+ scene: caustic resolve     sums -> caustic map (2D), caustic volume (3D)
+```
+
+- **Approach.** Caustic mapping (Wyman and Davis 2006) rather than ray tracing, so it
+  runs on any Vulkan 1.3 device: the sun renders the transmissive surfaces near the
+  camera into a light-space view, every texel of it emits one photon, and photons are
+  gathered by splatting into a map in the same light space. A light-space map needs no
+  screen-space reprojection and no history: it is stable while the camera moves (its
+  square is snapped to whole texels and sized in 0.5 m steps).
+- **One more cull view.** The caustic view is appended after the shadow views and culled
+  by the same compute pass, so its draws come out bucketed like the camera's: buckets
+  0-3 give the opaque depth, 6 and 7 the transmissive surfaces. Its draws are not
+  counted as shadow draws in `stats()`.
+- **Photons.** Refraction uses the interpolated, normal-mapped normal at the entry
+  point. A closed volume is crossed in one step: the back-face depth under the entry
+  texel, scaled by the refracted ray's slant (Wyman 2005), gives the exit point, and the
+  back-face normal there refracts it out (total internal reflection reflects it). A
+  single-sided surface with a thickness is an interface into a medium (water): the
+  photon stays in it, absorbed, until it lands. Landing is found by marching the depth
+  map in the light's clip space, where an orthographic ray is a straight line (32
+  steps, 6 bisections). Splatting is bilinear into three planes of `u32` fixed-point
+  sums (×1024) with `InterlockedAdd` through buffer device addresses, so photons
+  landing on one texel from different threads add up without ordering. The resolve
+  filters the sparse result: a 5 × 5 binomial kernel that skips texels on another
+  surface (opaque depth differs) for the map, 3 × 3 per layer for the volume. Both hold
+  irradiance relative to the light's own, so the shaders just multiply the light.
+- **Dispersion.** `KHR_materials_dispersion` gives 20 / Abbe number. The engine traces
+  red, green and blue with iors spread by `(ior - 1) · dispersion / 20` around `ior` (F
+  and C lines), as three photons that each carry one channel. The screen-space
+  refraction of M7 samples the background per channel in the same way, so the glass
+  itself shows the fringes too.
+- **Receiving.** The shadow maps do not see transmissive surfaces (M7), so behind them
+  the sun would shine through unchanged. With caustics, a surface point (or a froxel)
+  that the light-space depth maps place behind a transmissive front face takes the
+  caustic light instead of the direct light: the map for surfaces (only at the opaque
+  depth there, with a slope-scaled tolerance so walls steep to the light do not alias),
+  the volume for the fog. The test is filtered over 2 × 2 texels for soft edges.
+  Points in front of every transmissive surface keep the shadow map and add whatever
+  caustic light lands on them, which is where a prism's rainbow ends up.
+- **Shafts.** The caustic volume is a light-space grid (`causticVolumeGrid`, layers
+  along the light). A photon is splatted into every layer it crosses between the
+  transmissive surface and where it lands, so the volume holds the light at each depth
+  under the water; the fog's scatter pass reads it for froxels behind transmissive
+  surfaces. Bright and dark columns follow where the waves focus the light, and they
+  move when the water does.
+- **Cost.** At the default 1024² the photon pass has a million threads, most of which
+  return at once (no transmissive surface in their texel); the rest do a 32-step march.
+  On lavapipe (a CPU rasterizer) the sandbox's test scene adds about 0.13 s per frame
+  (not yet measured on a GPU). Lower
+  `causticResolution` (and `causticVolumeGrid`) to trade sharpness for time.
 
 ## Threading
 

@@ -2,14 +2,14 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M7 (transparency and refraction); every planned milestone is done.
-The Vulkan core from M1, the GPU-driven glTF renderer from M2, the scene, Forward+
-lights and shadows from M3, the physical exposure, tonemapping and TAA of M4, the lens
-effects of M5 (depth of field, motion blur, bloom) and the froxel volumetric fog of M6
-are now joined by weighted blended order-independent transparency, so blended surfaces
-need no sorting, and screen-space refraction for glass, water and gems: the glTF
-transmission, ior and volume extensions bend the view through a mipmapped copy of the
-scene, blurred by roughness and tinted by absorption.
+**Status:** milestone M8 (caustics). The Vulkan core from M1, the GPU-driven glTF
+renderer from M2, the scene, Forward+ lights and shadows from M3, the physical exposure,
+tonemapping and TAA of M4, the lens effects of M5 (depth of field, motion blur, bloom),
+the froxel volumetric fog of M6 and the order-independent transparency and refraction of
+M7 are now joined by caustics: glass and water focus the sun through a light-space
+caustic map filled by photon splatting, dispersive materials
+(`KHR_materials_dispersion`) split it into rainbow fringes, and under water the same
+photons light the volumetric fog as shafts.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -20,6 +20,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Compute bloom (Call of Duty-style mip pyramid), depth of field driven by f-stop, shutter-driven motion blur
 - Froxel volumetric fog
 - Weighted blended order-independent transparency with refraction
+- Caustics from glass and water with chromatic dispersion and underwater light shafts
 - glTF 2.0 loading (Blender export), PBR materials, multiple cameras
 
 Built with volk, vk-bootstrap, VulkanMemoryAllocator, glm, SDL3, EnTT, Dear ImGui, fastgltf, stb_image and Slang.

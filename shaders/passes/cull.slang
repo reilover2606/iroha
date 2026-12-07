@@ -3,8 +3,10 @@
 // view's region of SceneGlobals.commands as VkDrawIndexedIndirectCommand, and the bucket's
 // counter (read by vkCmdDrawIndexedIndirectCount) is incremented atomically.
 //
-// Views: 0 is the camera; the others render shadow maps (sun cascades, spot lights) and
-// skip blended and transmissive draws and draws that do not cast shadows.
+// Views: 0 is the camera; then shadow maps (sun cascades, spot lights), which skip
+// blended and transmissive draws and draws that do not cast shadows; then, with
+// caustics, the caustic view, which skips blended draws and opaque non-casters but keeps
+// transmissive draws (the photon emitters).
 
 import iroha.scene;
 
@@ -30,11 +32,14 @@ void csCull(uint3 id: SV_DispatchThreadID) {
     GpuView view = g.views[viewIndex];
     GpuDraw draw = g.draws[index];
     bool shadowView = (view.flags & VIEW_SHADOW) != 0;
-    if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
-
+    bool causticView = (view.flags & VIEW_CAUSTIC) != 0;
     GpuMaterial* material = g.materials + materialIndex(draw);
     bool transmissive = (material.flags & MATERIAL_TRANSMISSIVE) != 0;
+    if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
     if (shadowView && (material.alphaMode == ALPHA_BLEND || transmissive)) return;
+    if (causticView && (material.alphaMode == ALPHA_BLEND || (!transmissive && (draw.material & DRAW_NO_SHADOW) != 0))) {
+        return;
+    }
 
     if ((view.flags & VIEW_NO_CULL) == 0) {
         float3 center = transformPoint(draw, draw.boundsSphere.xyz);

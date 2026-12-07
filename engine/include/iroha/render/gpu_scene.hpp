@@ -127,6 +127,11 @@ struct Material {
     /// (Beer-Lambert absorption). attenuationDistance 0 = no absorption.
     glm::vec3 attenuationColor{1.f};
     f32 attenuationDistance = 0.f;
+    /// Chromatic dispersion of the volume (KHR_materials_dispersion), as 20 / Abbe number:
+    /// 0 = none, about 0.33 for crown glass, 1 for flint glass. Red, green and blue refract
+    /// with slightly different iors, which splits refractions and caustics into rainbows.
+    /// Only bending volumes (thickness > 0) disperse.
+    f32 dispersion = 0.f;
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -254,6 +259,27 @@ enum class SceneDebugView : u32 {
     ShadowCascades, ///< tinted by sun cascade
     Clusters,       ///< one color per light cluster
     FogTransmittance, ///< fraction of the surface's light that reaches the camera through the fog
+    Caustics,       ///< sun light reaching the surface through transmissive surfaces, x 0.5 (grey = unaffected)
+};
+
+/// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
+///
+/// Photons are traced from the sun through the transmissive surfaces near the camera
+/// and splatted where they land (a light-space caustic map) and in the air on the way
+/// (a caustic volume read by the volumetric fog). Behind a transmissive surface, the
+/// sun reaches surfaces and fog only through this light.
+struct CausticSettings {
+    bool enabled = true;
+    /// Transmissive surfaces up to this far from the camera (meters) cast caustics. The
+    /// caustic map covers them, clipped to this part of the view.
+    f32 distance = 40.f;
+    /// How far past the transmissive surfaces, along the light, photons are followed and
+    /// the caustic volume reaches (meters): the deepest water or the longest throw.
+    f32 depthRange = 15.f;
+    f32 intensity = 1.f; ///< multiplier of the caustic light (1 = physical)
+    /// The caustic light lights the volumetric fog behind transmissive surfaces: light
+    /// shafts under water. Needs VolumetricFogSettings::enabled.
+    bool volumetric = true;
 };
 
 /// @brief How transparent surfaces are drawn, per frame.
@@ -294,6 +320,7 @@ struct SceneView {
     ShadowSettings shadows;
     VolumetricFogSettings fog;
     TransparencySettings transparency;
+    CausticSettings caustics;
     /// Clear the color target to this before drawing (nullopt = keep its contents). The
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
@@ -337,6 +364,12 @@ struct GpuSceneConfig {
     /// RGBA16F images (8 bytes per froxel each) are created when fog is first enabled.
     glm::uvec3 fogGrid{160, 90, 128};
     u32 maxFogVolumes = 256;              ///< fog volumes drawn per frame (nearest first)
+    /// Photons per side of the caustic map: one photon leaves each texel of the sun's
+    /// view of the transmissive surfaces, and the caustic map has the same size.
+    u32 causticResolution = 1024;
+    /// Caustic light in the air for the volumetric fog: texels across, down (in the sun's
+    /// view) and depth layers along the light.
+    glm::uvec3 causticVolumeGrid{128, 128, 32};
 };
 
 struct GpuSceneStats {
@@ -358,6 +391,7 @@ struct GpuSceneStats {
     u32 shadowDraws = 0;         ///< draws in all shadow views (two frames late)
     u32 fogVolumes = 0;          ///< all fog volumes
     u32 visibleFogVolumes = 0;   ///< fog volumes inside the fog range of the view, last frame
+    f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics
 };
 
 /// @brief What uploadModel created.

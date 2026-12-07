@@ -1,11 +1,13 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M7 frame:
+// M8 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
-//     reset counts -> cull (camera + shadow views) -> light clusters -> sun cascades and
-//     spot shadow maps -> fog scatter (froxels lit by the lights, shadows and ambient,
+//     reset counts -> cull (camera, shadow and caustic views) -> light clusters -> sun
+//     cascades and spot shadow maps -> caustics (the sun's view of opaque depth and of the
+//     transmissive surfaces, photons refracted and splatted into the caustic map and
+//     volume) -> fog scatter (froxels lit by the lights, shadows, caustics and ambient,
 //     blended with the reprojected last frame) -> fog integrate -> draw (opaque, masked,
 //     sky; fog applied) into an RGBA16F HDR target (pre-exposed radiance) and an RG16F
 //     velocity target -> refraction background (mipmapped copy of the HDR target) ->
@@ -37,12 +39,13 @@
 //   --lights N      add N random point lights over the scene (clustered lighting stress test)
 //   --sky PATH      equirectangular .hdr (or LDR) image for the sky
 //   --sun AZ,EL     sun azimuth and elevation in degrees (default 50,50)
+//   --view X,Y,Z,TX,TY,TZ  start the editor camera at X,Y,Z looking at TX,TY,TZ
 //   --frames N      quit after N frames (smoke tests / CI)
 //   --strict        exit with code 3 if the Vulkan validation layer reported errors
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 13)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 14)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -66,6 +69,7 @@
 //   --fog-volume    add a glowing box of fog over the scene
 //   --no-oit        alpha blend blended surfaces in draw order instead of weighted blended OIT
 //   --no-refraction transmissive surfaces do not refract (no background copy)
+//   --no-caustics   start with caustics off
 
 #include "fly_camera.hpp"
 
@@ -127,7 +131,8 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
-                                       "light count", "shadow cascades", "clusters", "fog transmittance"};
+                                       "light count", "shadow cascades", "clusters", "fog transmittance",
+                                       "caustics"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -189,6 +194,8 @@ struct SandboxOptions {
     bool fogVolume = false;
     bool oit = true;
     bool refraction = true;
+    bool caustics = true;
+    std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
 };
 
 struct LoadedModel {
@@ -203,6 +210,13 @@ struct LoadedModel {
 struct Spinner {
     Entity entity;
     glm::quat base;
+};
+
+/// A water surface that drifts on a small Lissajous path so its ripples (and caustics)
+/// move.
+struct Drifter {
+    Entity entity;
+    glm::vec3 base;
 };
 
 bool nearlyEqual(const glm::mat4& a, const glm::mat4& b, f32 eps = 1e-4f) {
@@ -277,6 +291,7 @@ protected:
         scene_->settings.fog.heightFalloff = 0.15f;
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
+        scene_->settings.caustics.enabled = options_.caustics;
         if (options_.paused) togglePause();
 
         sunAzimuth_ = options_.sun.x;
@@ -328,6 +343,15 @@ protected:
             scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
         } else {
             frameAll();
+        }
+        if (options_.view) {
+            const auto& v = *options_.view;
+            const glm::vec3 eye(v[0], v[1], v[2]), target(v[3], v[4], v[5]);
+            if (glm::length(target - eye) > 1e-4f) {
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
         }
         if (options_.lights > 0) addRandomLights(options_.lights);
         if (!options_.sky.empty()) loadSky(options_.sky);
@@ -516,8 +540,16 @@ private:
         }
     }
 
+    /// Hook up the test scene's animated and decorated nodes: spinners, the drifting water
+    /// surface and the aquarium's fog.
     void collectSpinners(Entity e) {
-        if (scene_->name(e) == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
+        const std::string& name = scene_->name(e);
+        if (name == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
+        if (name == "water") drifters_.push_back({e, scene_->transform(e).position});
+        if (name == "underwater fog") {
+            // Light scattered by the water: the caustic light draws shafts through it.
+            scene_->setFogVolume(e, FogVolume{.density = 0.9f, .albedo = {0.55f, 0.85f, 0.95f}, .edgeFade = 0.04f});
+        }
         for (Entity c : scene_->children(e)) collectSpinners(c);
     }
 
@@ -526,6 +558,7 @@ private:
         gpu_->destroyModel(models_[index].handle); // after its entities are gone
         models_.erase(models_.begin() + static_cast<std::ptrdiff_t>(index));
         std::erase_if(spinners_, [&](const Spinner& s) { return !scene_->valid(s.entity); });
+        std::erase_if(drifters_, [&](const Drifter& d) { return !scene_->valid(d.entity); });
         selectedMaterial_ = 0;
     }
 
@@ -632,6 +665,11 @@ private:
         const glm::quat spin = glm::angleAxis(static_cast<f32>(simulatedSeconds_) * 0.8f, glm::vec3(0.f, 1.f, 0.f));
         for (const Spinner& s : spinners_) {
             if (scene_->valid(s.entity)) scene_->setRotation(s.entity, spin * s.base);
+        }
+        const f32 t = static_cast<f32>(simulatedSeconds_);
+        const glm::vec3 drift(0.045f * std::sin(t * 0.37f), 0.f, 0.02f * std::sin(t * 0.53f + 1.f));
+        for (const Drifter& d : drifters_) {
+            if (scene_->valid(d.entity)) scene_->setPosition(d.entity, d.base + drift);
         }
     }
 
@@ -801,6 +839,10 @@ private:
             post.antiAliasing = AntiAliasing::None;
             post.tonemapper = Tonemapper::Reinhard;
             break;
+        case 6:
+            // Caustics ran on frame 5: the test scene has glass and water near the camera.
+            if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted");
+            break;
         case 7:
             debugView_ = SceneDebugView::FogTransmittance;
             break;
@@ -847,6 +889,7 @@ private:
                 t.thicknessFactor = 0.2f;
                 t.attenuationColor = glm::vec3(0.6f, 0.9f, 1.f);
                 t.attenuationDistance = 0.5f;
+                t.dispersion = 1.f;
                 gpu_->updateMaterial(mats.front(), t);
                 if (mats.size() > 2) {
                     Material b = *gpu_->material(mats[1]);
@@ -876,12 +919,23 @@ private:
             scene_->setParent(testFogBall_, testSpot_);
             break;
         }
+        case 23:
+            // Caustics (the test camera is close to the glass): on surfaces only, brighter,
+            // over a shorter range.
+            scene_->settings.caustics.volumetric = false;
+            scene_->settings.caustics.intensity = 2.f;
+            scene_->settings.caustics.distance = 10.f;
+            break;
         case 24:
+            if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted (short range)");
             // Orthographic view: fog froxels, clusters and the lens effects take another path.
             scene_->patch<Camera>(testCamera_, [](Camera& c) {
                 c.projection = Projection::Orthographic;
                 c.orthoHeight = 12.f;
             });
+            break;
+        case 25:
+            scene_->settings.caustics.enabled = false;
             break;
         case 26: {
             scene_->removeLight(testPoint_);
@@ -916,6 +970,8 @@ private:
             scene_->settings.fog.density = options_.fogDensity.value_or(kPresetValues[preset_].fogDensity);
             scene_->settings.transparency.orderIndependent = options_.oit;
             scene_->settings.transparency.refraction = options_.refraction;
+            scene_->settings.caustics = CausticSettings{};
+            scene_->settings.caustics.enabled = options_.caustics;
             break;
         case 30: {
             post = PostSettings{};
@@ -1267,6 +1323,21 @@ private:
         ImGui::Checkbox("order independent", &tr.orderIndependent);
         ImGui::SameLine();
         ImGui::Checkbox("refraction", &tr.refraction);
+
+        CausticSettings& cs = scene_->settings.caustics;
+        ImGui::SeparatorText("Caustics");
+        ImGui::Checkbox("caustics", &cs.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("shafts in fog", &cs.volumetric);
+        ImGui::SliderFloat("caustic distance", &cs.distance, 2.f, 200.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("caustic depth", &cs.depthRange, 0.5f, 50.f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("caustic intensity", &cs.intensity, 0.f, 4.f);
+        const f32 extent = gpu_->stats().causticExtent;
+        if (extent > 0.f) {
+            ImGui::Text("region %.1f m across", extent);
+        } else {
+            ImGui::TextDisabled("inactive (no sun or no transmissive surface in range)");
+        }
     }
 
     void guiScene() {
@@ -1487,6 +1558,7 @@ private:
         changed |= ImGui::SliderFloat("thickness", &m.thicknessFactor, 0.f, 2.f, "%.3f");
         changed |= ImGui::ColorEdit3("attenuation color", &m.attenuationColor.x);
         changed |= ImGui::SliderFloat("attenuation distance", &m.attenuationDistance, 0.f, 10.f, "%.2f m (0 = none)");
+        changed |= ImGui::SliderFloat("dispersion", &m.dispersion, 0.f, 5.f, "%.2f (20 / Abbe)");
         ImGui::TextDisabled("textures: %s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
@@ -1601,6 +1673,7 @@ private:
     std::vector<LoadedModel> models_;
     std::vector<std::future<Expected<ModelData>>> pending_;
     std::vector<Spinner> spinners_;
+    std::vector<Drifter> drifters_;
     f64 lastAnimated_ = -1.0;
 
     FlyCamera fly_;
@@ -1692,6 +1765,16 @@ int main(int argc, char** argv) {
             const usize comma = v.find(',');
             std::from_chars(v.data(), v.data() + std::min(comma, v.size()), options.sun.x);
             if (comma != std::string_view::npos) std::from_chars(v.data() + comma + 1, v.data() + v.size(), options.sun.y);
+        } else if (arg == "--view" && i + 1 < argc) {
+            std::array<f32, 6> v{};
+            std::string_view rest = argv[++i];
+            usize n = 0;
+            while (n < 6 && !rest.empty()) {
+                const usize comma = rest.find(',');
+                std::from_chars(rest.data(), rest.data() + std::min(comma, rest.size()), v[n++]);
+                rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            }
+            if (n == 6) options.view = v;
         } else if (arg == "--debug-view" && i + 1 < argc) {
             parseNumber(argv[++i], options.debugView);
         } else if (arg == "--self-test") {
@@ -1746,6 +1829,8 @@ int main(int argc, char** argv) {
             options.fogVolume = true;
         } else if (arg == "--no-oit") {
             options.oit = false;
+        } else if (arg == "--no-caustics") {
+            options.caustics = false;
         } else if (arg == "--no-refraction") {
             options.refraction = false;
         } else if (arg == "--preset" && i + 1 < argc) {
