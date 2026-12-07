@@ -614,10 +614,20 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines) {
         if (rendering) {
             std::vector<VkRenderingAttachmentInfo> colors;
             VkExtent2D extent{0, 0};
+            // Layered images (Image::attachmentView) are rendered with every layer at once.
+            u32 layers = 0;
+            auto attachmentView = [&](const Image& img) {
+                if (img.attachmentView) {
+                    layers = layers == 0 ? img.arrayLayers : std::min(layers, img.arrayLayers);
+                    return img.attachmentView;
+                }
+                layers = 1;
+                return img.view;
+            };
             for (const auto& a : pass.colors) {
                 const auto& img = impl.images[a.image].physical;
                 VkRenderingAttachmentInfo ai{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-                ai.imageView = img.view;
+                ai.imageView = attachmentView(img);
                 ai.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 ai.loadOp = toVk(a.load);
                 ai.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -629,7 +639,7 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines) {
             if (pass.depth) {
                 const auto& img = impl.images[pass.depth->image].physical;
                 const bool stencil = hasStencil(img.format);
-                depth.imageView = img.view;
+                depth.imageView = attachmentView(img);
                 depth.imageLayout = pass.depthWrite
                                         ? (stencil ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                                    : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)
@@ -643,7 +653,7 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines) {
 
             VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
             ri.renderArea = {{0, 0}, extent};
-            ri.layerCount = 1;
+            ri.layerCount = std::max(layers, 1u);
             ri.colorAttachmentCount = static_cast<u32>(colors.size());
             ri.pColorAttachments = colors.data();
             ri.pDepthAttachment = pass.depth ? &depth : nullptr;

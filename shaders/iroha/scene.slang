@@ -32,6 +32,10 @@ public static const uint LIGHT_DIRECTIONAL = 0;
 public static const uint LIGHT_POINT = 1;
 public static const uint LIGHT_SPOT = 2;
 
+public static const uint SHADOW_ORTHOGRAPHIC = 0; // GpuShadow.kind: a sun cascade
+public static const uint SHADOW_PERSPECTIVE = 1;  // a spot light's map
+public static const uint SHADOW_CUBE = 2;         // a point light's cube map
+
 // Light clusters: CLUSTER_X x CLUSTER_Y screen tiles, CLUSTER_Z exponential depth slices.
 public static const uint CLUSTER_X = 16;
 public static const uint CLUSTER_Y = 9;
@@ -133,10 +137,12 @@ public struct GpuLight {
 };
 
 public struct GpuShadow {
-    public float4x4 viewProj;     // world to the shadow map's clip space
-    public uint texture;          // bindless sampled index of the depth map
-    public float texelScale;      // world size of a texel (ortho) or per unit distance (perspective)
-    public uint perspective;
+    // World to the shadow map's clip space. SHADOW_CUBE: column 0 holds (a, b, near, far),
+    // the depth stored for a point at distance m along a face's axis being a + b / m.
+    public float4x4 viewProj;
+    public uint texture;          // bindless sampled index of the depth map (cube for SHADOW_CUBE)
+    public float texelScale;      // world size of a texel (ortho) or per unit distance (perspective, cube)
+    public uint kind;             // SHADOW_*
     public float pad;
 };
 
@@ -236,7 +242,7 @@ public struct SceneGlobals {
     public uint* counts;
     public GpuView* views;
     public GpuLight* lights;       // directional lights first, then visible point and spot lights
-    public GpuShadow* shadows;     // sun cascades first, then spot shadows
+    public GpuShadow* shadows;     // sun cascades first, then spot shadows, then point (cube) shadows
     public uint* clusterLights;    // CLUSTER_MAX_LIGHTS light indices per cluster
     public uint* clusterCounts;    // lights per cluster
     public GpuFog* fog;
@@ -272,7 +278,7 @@ public struct ScenePush {
     public uint bucket;
     public uint view;
     public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
-    public uint pad;
+    public uint layer;             // layered shadow passes: the cube face drawn
 };
 
 public float3 transformPoint(GpuDraw d, float3 p) {

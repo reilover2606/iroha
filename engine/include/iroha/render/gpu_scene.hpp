@@ -156,7 +156,8 @@ struct LightDesc {
     f32 outerConeAngle = 0.785398f;      ///< spot: zero intensity outside this half-angle
     /// Directional: the first casting directional light gets cascaded shadows.
     /// Spot: up to GpuSceneConfig::maxSpotShadows visible spots get a shadow map.
-    /// Point lights do not cast shadows yet.
+    /// Point: up to GpuSceneConfig::maxPointShadows visible point lights get a cube shadow
+    /// map (the nearest to the camera).
     bool castShadows = false;
 };
 
@@ -373,6 +374,10 @@ struct GpuSceneConfig {
     u32 sunShadowResolution = 2048;       ///< per cascade
     u32 spotShadowResolution = 1024;
     u32 maxSpotShadows = 8;               ///< spot shadow maps per frame (nearest visible casting spots)
+    u32 pointShadowResolution = 512;      ///< per cube face
+    /// Point-light cube shadow maps per frame (nearest visible casting point lights). Each
+    /// costs six culled views and one layered depth pass.
+    u32 maxPointShadows = 4;
     /// Depth range covered by the exponential cluster slices (the camera's far plane when
     /// closer). The last slice extends to infinity.
     f32 clusterDepthRange = 500.f;
@@ -412,7 +417,8 @@ struct GpuSceneStats {
     u32 totalVisibleDraws = 0;
     u32 lights = 0;              ///< all lights
     u32 visibleLights = 0;       ///< directional lights plus point / spot lights in the view
-    u32 shadowMaps = 0;          ///< cascades plus spot shadow maps rendered last frame
+    u32 shadowMaps = 0;          ///< cascades, spot maps and point-light cube maps rendered last frame
+    u32 pointShadowMaps = 0;     ///< of which point-light cube maps (six views each)
     u32 shadowDraws = 0;         ///< draws in all shadow views (two frames late)
     u32 fogVolumes = 0;          ///< all fog volumes
     u32 visibleFogVolumes = 0;   ///< fog volumes inside the fog range of the view, last frame

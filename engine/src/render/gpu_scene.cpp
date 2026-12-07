@@ -320,6 +320,7 @@ struct GpuScene::Impl {
     PipelineHandle cullPso, clusterPso, skyPso;
     PipelineHandle drawPso[GpuScene::kBucketCount];
     PipelineHandle shadowPso, shadowMaskedPso;
+    PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
     PipelineHandle fogScatterPso, fogIntegratePso;
     PipelineHandle oitPso[2], oitCompositePso;
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
@@ -364,6 +365,7 @@ struct GpuScene::Impl {
     u32 lastFogVolumes = 0;
     std::vector<Image> cascadeMaps;
     std::vector<Image> spotMaps;
+    std::vector<Image> pointMaps; ///< cube depth maps
 
     // Bucket layout of the draw table (recomputed when draws or materials change).
     std::array<u32, 10> bucketOffset{};
@@ -373,12 +375,16 @@ struct GpuScene::Impl {
     std::array<u32, GpuScene::kBucketCount> visible{};
     u32 shadowDraws = 0;
     u32 lastShadowMaps = 0;
+    u32 lastPointShadowMaps = 0;
     u32 lastVisibleLights = 0;
     u64 textureBytes = 0;
     u32 compressedTextures = 0;
 
-    /// The camera, the sun cascades, the spot shadows and the caustic view.
-    [[nodiscard]] u32 maxViews() const { return 1 + kMaxCascades + config.maxSpotShadows + 1; }
+    /// The camera, the sun cascades, the spot shadows, six faces per point shadow and the
+    /// caustic view.
+    [[nodiscard]] u32 maxViews() const {
+        return 1 + kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows + 1;
+    }
 
     Impl(Renderer& r, const GpuSceneConfig& c) : renderer(r), device(r.device()), config(c) {}
 
@@ -406,6 +412,7 @@ struct GpuScene::Impl {
         device.destroyBuffer(clusterCounts);
         for (auto& img : cascadeMaps) device.destroyImage(img);
         for (auto& img : spotMaps) device.destroyImage(img);
+        for (auto& img : pointMaps) device.destroyImage(img);
         device.destroySampler(shadowSampler);
         device.destroyBuffer(vertexBuffer);
         device.destroyBuffer(indexBuffer);
@@ -417,6 +424,8 @@ struct GpuScene::Impl {
         pm.destroy(skyPso);
         pm.destroy(shadowPso);
         pm.destroy(shadowMaskedPso);
+        pm.destroy(shadowLayeredPso);
+        pm.destroy(shadowMaskedLayeredPso);
         pm.destroy(fogScatterPso);
         pm.destroy(fogIntegratePso);
         for (auto& p : oitPso) pm.destroy(p);
@@ -530,6 +539,20 @@ struct GpuScene::Impl {
         auto spm = pm.createGraphics(shadow);
         if (!spm) return Unexpected(spm.error());
         shadowMaskedPso = *spm;
+        // Point lights: all six cube faces in one layered pass (the vertex shader picks the face).
+        GraphicsPipelineDesc layered = shadow;
+        layered.vertex = {"passes/shadow", "vsShadowLayered"};
+        layered.fragment = {};
+        layered.debugName = "scene shadow layered";
+        auto sl = pm.createGraphics(layered);
+        if (!sl) return Unexpected(sl.error());
+        shadowLayeredPso = *sl;
+        layered.vertex = {"passes/shadow", "vsShadowMaskedLayered"};
+        layered.fragment = {"passes/shadow", "psShadowMasked"};
+        layered.debugName = "scene shadow masked layered";
+        auto sml = pm.createGraphics(layered);
+        if (!sml) return Unexpected(sml.error());
+        shadowMaskedLayeredPso = *sml;
 
         GraphicsPipelineDesc sky;
         sky.vertex = {"passes/sky", "vsSky"};
@@ -829,12 +852,13 @@ struct GpuScene::Impl {
         return {};
     }
 
-    /// Lazily create shadow map `index` of `maps` at `resolution`.
-    const Image* shadowMap(std::vector<Image>& maps, u32 index, u32 resolution, const char* name) {
+    /// Lazily create shadow map `index` of `maps` at `resolution` (a cube map with `cube`).
+    const Image* shadowMap(std::vector<Image>& maps, u32 index, u32 resolution, const char* name, bool cube = false) {
         if (maps.size() <= index) maps.resize(index + 1);
         Image& img = maps[index];
         if (!img.valid()) {
-            auto made = device.createImage({.format = GpuScene::kDepthFormat,
+            auto made = device.createImage({.dimension = cube ? ImageDimension::Cube : ImageDimension::Tex2D,
+                                            .format = GpuScene::kDepthFormat,
                                             .width = resolution,
                                             .height = resolution,
                                             .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -1685,7 +1709,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     views.push_back(makeView(viewProj, view.cullViewProj ? frustumPlanes(*view.cullViewProj) : cameraPlanes,
                              view.frustumCulling ? 0u : gpu::kViewNoCull));
     std::vector<gpu::Shadow> shadows;
-    std::vector<Image> shadowImages;    // one per shadow view, in view order
+    // One depth pass per shadow map, in view order: a cascade or spot map draws one view,
+    // a point light's cube map six (one per face, layered).
+    struct ShadowPass {
+        Image image;
+        u32 firstView = 0;
+        u32 viewCount = 1;
+        const char* name = "";
+    };
+    std::vector<ShadowPass> shadowPasses;
 
     i32 sunShadowLight = -1;
     u32 cascadeCount = 0;
@@ -1734,8 +1766,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (!img) break;
             const glm::mat4 vp = proj * lightRot;
             views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow | gpu::kViewNoNear));
-            shadows.push_back({vp, img->sampledIndex, texel, 0, 0.f});
-            shadowImages.push_back(*img);
+            shadows.push_back({vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f});
+            shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: sun shadow cascade"});
             splits[static_cast<int>(c)] = d1;
             ++cascadeCount;
             d0 = d1;
@@ -1768,9 +1800,50 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (!img) break;
             const glm::mat4 vp = proj * lightView;
             views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow));
-            shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res), 1, 0.f});
-            shadowImages.push_back(*img);
+            shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res),
+                               gpu::kShadowPerspective, 0.f});
+            shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: spot shadow"});
             l.shadow = static_cast<i32>(shadows.size() - 1);
+        }
+    }
+    u32 pointShadowMaps = 0;
+    if (sh.enabled && s.config.maxPointShadows > 0) {
+        // The nearest visible casting point lights get cube shadow maps: six 90-degree
+        // views (each culled on its own), drawn into the cube's faces in one layered pass.
+        std::vector<u32> points;
+        for (u32 i = directionalCount; i < lights.size(); ++i) {
+            if (lights[i].type == gpu::kLightPoint && s.lightPool.get(lightHandles[i])->castShadows) points.push_back(i);
+        }
+        std::sort(points.begin(), points.end(), [&](u32 a, u32 b) {
+            return glm::length(lights[a].position - cameraPos) < glm::length(lights[b].position - cameraPos);
+        });
+        if (points.size() > s.config.maxPointShadows) points.resize(s.config.maxPointShadows);
+        const u32 res = s.config.pointShadowResolution;
+        // Cube face order and orientation as Vulkan samples them (+X, -X, +Y, -Y, +Z, -Z).
+        // The projection keeps +Y up in NDC (no flip): with these up vectors the faces
+        // then land in the texel layout cube sampling expects.
+        static const glm::vec3 kFaceDir[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        static const glm::vec3 kFaceUp[6] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
+        for (u32 k = 0; k < points.size(); ++k) {
+            gpu::Light& l = lights[points[k]];
+            const f32 zNear = std::max(0.02f, l.range * 0.002f);
+            const f32 zFar = std::max(l.range, zNear * 2.f);
+            glm::mat4 proj = perspectiveReverseZ(glm::radians(90.f), 1.f, zNear, zFar);
+            proj[1][1] = -proj[1][1];
+            const Image* img = s.shadowMap(s.pointMaps, k, res, "point shadow", true);
+            if (!img) break;
+            const u32 firstView = static_cast<u32>(views.size());
+            for (u32 f = 0; f < 6; ++f) {
+                const glm::mat4 vp = proj * glm::lookAt(l.position, l.position + kFaceDir[f], kFaceUp[f]);
+                views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow));
+            }
+            // Depth stored for distance m along a face's axis: proj[2][2] * -m + proj[3][2], over m.
+            glm::mat4 params(0.f);
+            params[0] = glm::vec4(-proj[2][2], proj[3][2], zNear, zFar);
+            shadows.push_back({params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f});
+            shadowPasses.push_back({*img, firstView, 6, "scene: point shadow"});
+            l.shadow = static_cast<i32>(shadows.size() - 1);
+            ++pointShadowMaps;
         }
     }
 
@@ -1892,7 +1965,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         log::error("GpuScene: {}", r.error().message);
         return;
     }
-    s.lastShadowMaps = shadowViewCount - 1;
+    s.lastShadowMaps = static_cast<u32>(shadowPasses.size());
+    s.lastPointShadowMaps = pointShadowMaps;
     s.lastVisibleLights = static_cast<u32>(lights.size());
 
     auto upload = [&](Buffer& dst, const void* src, usize bytes) {
@@ -2097,7 +2171,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const GraphBuffer clusterLights = graph.importBuffer("scene cluster lights", s.clusterLights);
     const GraphBuffer clusterCounts = graph.importBuffer("scene cluster counts", s.clusterCounts);
     std::vector<GraphImage> shadowTargets;
-    for (const Image& img : shadowImages) shadowTargets.push_back(graph.importImage("shadow map", img));
+    for (const ShadowPass& sp : shadowPasses) shadowTargets.push_back(graph.importImage("shadow map", sp.image));
 
     const gpu::ScenePush basePush{fb.globals.address, 0, 0, gpu::kNoIndex, 0};
     const VkBuffer countsBuffer = s.counts.buffer;
@@ -2276,7 +2350,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // Indirect-count draws of one view's buckets [first, last). `background` is the
     // sampled index of the refraction background, or kNoIndex.
     auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor,
-                           u32 background = gpu::kNoIndex) {
+                           u32 background = gpu::kNoIndex, u32 layer = 0) {
         for (u32 bucket = first; bucket < last; ++bucket) {
             const u32 size = bucketOffset[bucket + 1] - bucketOffset[bucket];
             if (size == 0) continue;
@@ -2285,6 +2359,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             push.bucket = bucket;
             push.view = viewIndex;
             push.background = background;
+            push.layer = layer;
             ctx.pushConstants(push);
             vkCmdDrawIndexedIndirectCount(
                 ctx.cmd(), commandsBuffer, (u64(viewIndex) * drawCount + bucketOffset[bucket]) * sizeof(gpu::DrawCommand),
@@ -2292,12 +2367,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
     };
 
-    const PipelineHandle shadowPso = s.shadowPso;
-    const PipelineHandle shadowMaskedPso = s.shadowMaskedPso;
-    for (u32 v = 1; v < shadowViewCount; ++v) {
-        const GraphImage shadowTarget = shadowTargets[v - 1];
+    for (usize p = 0; p < shadowPasses.size(); ++p) {
+        const GraphImage shadowTarget = shadowTargets[p];
+        const u32 firstView = shadowPasses[p].firstView;
+        const u32 faceCount = shadowPasses[p].viewCount;
+        const bool layered = faceCount > 1;
+        const PipelineHandle pso = layered ? s.shadowLayeredPso : s.shadowPso;
+        const PipelineHandle maskedPso = layered ? s.shadowMaskedLayeredPso : s.shadowMaskedPso;
         graph.addGraphicsPass(
-            v <= cascadeCount ? "scene: sun shadow cascade" : "scene: spot shadow",
+            shadowPasses[p].name,
             [&](PassBuilder& b) {
                 b.depth(shadowTarget, LoadOp::Clear, 0.f, true);
                 b.buffer(commands, BufferAccess::Indirect);
@@ -2307,8 +2385,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 if (drawCount == 0) return;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 // Opaque and masked buckets only; the cull pass skipped blended and
-                // transmissive draws.
-                drawBuckets(ctx, v, 0, 4, [&](u32 bucket) { return bucket < 2 ? shadowPso : shadowMaskedPso; });
+                // transmissive draws. A cube map draws each face's view into its layer.
+                for (u32 f = 0; f < faceCount; ++f) {
+                    drawBuckets(ctx, firstView + f, 0, 4, [&](u32 bucket) { return bucket < 2 ? pso : maskedPso; },
+                                gpu::kNoIndex, f);
+                }
             });
     }
 
@@ -2722,6 +2803,7 @@ GpuSceneStats GpuScene::stats() const {
     st.lights = s.lightPool.size();
     st.visibleLights = s.lastVisibleLights;
     st.shadowMaps = s.lastShadowMaps;
+    st.pointShadowMaps = s.lastPointShadowMaps;
     st.shadowDraws = s.shadowDraws;
     st.fogVolumes = s.fogPool.size();
     st.visibleFogVolumes = s.lastFogVolumes;

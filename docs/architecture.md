@@ -47,7 +47,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Materials | glTF PBR metallic-roughness, plus normal, emissive and occlusion maps |
 | Lighting | **Clustered** Forward+ (a 3D cluster grid shared with the volumetric fog froxels), target 1024 visible lights |
 | Light types | Directional sun, point ("flood"), spot; image-based lighting from the sky (or a hemispheric ambient) + skybox |
-| Shadows | Cascaded shadow maps for the sun, shadow maps for spots; point shadows later |
+| Shadows | Cascaded shadow maps for the sun, shadow maps for spots, cube shadow maps for point lights (M11, one layered pass each) |
 | HDR | `VK_FORMAT_R16G16B16A16_SFLOAT` scene target; selectable ACES / AgX / Khronos Neutral tonemapping; SDR swapchain |
 | Camera | Physical model: focal length, sensor size, f-stop, shutter speed, ISO -> EV100 exposure, depth-of-field circle of confusion, motion-blur length; optional histogram auto-exposure |
 | Motion blur | Per-object velocity buffer |
@@ -225,6 +225,40 @@ Each layer may depend only on the layers below it.
   before the transparent ones, so glass shows it. The procedural sky is a zenith / horizon /
   ground gradient; the texture sky samples an equirectangular panorama. The sun light
   adds a disk and a glow.
+
+## Point-light shadows (M11)
+
+```
+ CPU, per frame                               GPU, per frame
+ -------------------------------------------  ---------------------------------------------
+ nearest casting point lights in view         scene: cull         6 more views per light
+   (up to maxPointShadows)                    scene: point shadow x N   one layered pass:
+ per light: 6 views, 90 degrees, out to range   face f's draws -> layer f of the cube
+   (+X -X +Y -Y +Z -Z, Vulkan cube layout)    scene: draw / fog scatter  cube compare
+ GpuShadow{kind = cube, a, b, texel size}       lookups, 3 x 3 tent in the facing plane
+```
+
+- **One pass per light.** A point light's shadow is a `D32_SFLOAT` cube map. Its six
+  faces are six ordinary culling views, so each face draws only what it sees, but they
+  share one render pass: the depth attachment is a 2D-array view of the six layers
+  (`Image::attachmentView`, `VkRenderingInfo::layerCount = 6`), and the pass draws each
+  face's buckets with `ScenePush::layer` set, which the layered vertex shaders write to
+  `SV_RenderTargetArrayIndex`. That needs `shaderOutputLayer`, which every Vulkan 1.3
+  desktop driver offers; multiview would avoid the feature but render every draw into
+  all six faces, losing per-face culling.
+- **Orientation.** Each face is a 90-degree perspective view (reverse-Z, far plane at
+  the light's range) whose projection keeps +Y up in NDC, with the up vectors of the
+  usual cube map table, so its texels land where cube sampling looks them up and the
+  hardware's seamless cube filtering works across face edges.
+- **Lookup.** The depth a face stores for a point at distance m along its axis is
+  `a + b / m`, so the receiver's reference needs only the major axis of the vector from
+  the light, not a face index or matrix: the shadow record carries `a` and `b`. The
+  3 × 3 tent of bilinear comparisons is laid out in the plane facing the light, one
+  texel apart at unit distance; receivers move along their normal by `normalBias`
+  texels scaled by distance, as for spots. The fog takes one comparison per froxel.
+- **Cost.** Six views add six rows to the cull dispatch, and the depth pass draws what
+  each face sees. On lavapipe (a CPU rasterizer), the test scene's one lamp with a 512²
+  cube adds about 30 ms per frame (not yet measured on a GPU).
 
 ## Exposure, tonemapping and anti-aliasing (M4)
 

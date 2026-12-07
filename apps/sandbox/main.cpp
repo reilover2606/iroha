@@ -1,12 +1,12 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M10 frame:
+// M11 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
 //     environment (when the sky changed: the sky captured into a cube map, prefiltered
 //     reflections and SH irradiance for image-based ambient light) -> reset counts -> cull (camera, shadow and caustic views) -> light clusters -> sun
-//     cascades and spot shadow maps -> caustics (the sun's view of opaque depth and of the
+//     cascades, spot shadow maps and point-light cube maps (six faces in one layered pass) -> caustics (the sun's view of opaque depth and of the
 //     transmissive surfaces, photons refracted and splatted into the caustic map and
 //     volume) -> fog scatter (froxels lit by the lights, shadows, caustics and ambient,
 //     blended with the reprojected last frame) -> fog integrate -> draw (opaque, masked,
@@ -550,9 +550,13 @@ private:
     }
 
     /// Hook up the test scene's animated and decorated nodes: spinners, the drifting water
-    /// surface and the aquarium's fog.
+    /// surface and the aquarium's fog. glTF point and spot lights cast shadows (the file
+    /// format has no such flag).
     void collectSpinners(Entity e) {
         const std::string& name = scene_->name(e);
+        if (const Light* l = scene_->registry().try_get<Light>(e); l && l->type != LightType::Directional) {
+            scene_->patch<Light>(e, [](Light& light) { light.castShadows = true; });
+        }
         if (name == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
         if (name == "water") drifters_.push_back({e, scene_->transform(e).position});
         if (name == "underwater fog") {
@@ -713,11 +717,11 @@ private:
         // Candela for point and spot lights, lux for directional ones. A 100 W bulb is about
         // 140 cd: bright at night, invisible next to the sun.
         light.intensity = 400.f;
+        light.castShadows = type != LightType::Directional;
         if (type == LightType::Spot) {
             light.intensity = 4000.f;
             light.innerConeAngle = glm::radians(20.f);
             light.outerConeAngle = glm::radians(30.f);
-            light.castShadows = true;
             name = "spot light";
         } else if (type == LightType::Directional) {
             light.intensity = 10000.f;
@@ -955,6 +959,7 @@ private:
             break;
         case 24:
             if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted (short range)");
+            if (options_.shadows) check(gpu_->stats().pointShadowMaps > 0, "point light cube shadow map drawn");
             // Orthographic view: fog froxels, clusters and the lens effects take another path.
             scene_->patch<Camera>(testCamera_, [](Camera& c) {
                 c.projection = Projection::Orthographic;
@@ -1296,16 +1301,15 @@ private:
             changed |= ImGui::SliderAngle("inner cone", &l.innerConeAngle, 0.f, glm::degrees(l.outerConeAngle),
                                           "%.0f deg");
         }
-        if (l.type != LightType::Point) changed |= ImGui::Checkbox("cast shadows", &l.castShadows);
-        else ImGui::TextDisabled("point light shadows: not supported yet");
+        changed |= ImGui::Checkbox("cast shadows", &l.castShadows);
         return changed;
     }
 
     void guiLighting() {
         if (!ImGui::CollapsingHeader("Lighting and sky", ImGuiTreeNodeFlags_DefaultOpen)) return;
         const GpuSceneStats st = gpu_->stats();
-        ImGui::Text("%u lights, %u in view, %u shadow maps (%u shadow draws)", st.lights, st.visibleLights,
-                    st.shadowMaps, st.shadowDraws);
+        ImGui::Text("%u lights, %u in view, %u shadow maps (%u point cubes, %u shadow draws)", st.lights,
+                    st.visibleLights, st.shadowMaps, st.pointShadowMaps, st.shadowDraws);
         if (ImGui::Button("+ point (L)")) addLightAtView(LightType::Point);
         ImGui::SameLine();
         if (ImGui::Button("+ spot")) addLightAtView(LightType::Spot);

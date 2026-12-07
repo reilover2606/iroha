@@ -77,7 +77,7 @@ void csScatter(uint3 id: SV_DispatchThreadID) {
                 float attenuation = distanceAttenuation(d2, l.range);
                 if (l.type == LIGHT_SPOT) attenuation *= spotAttenuation(l, L);
                 if (attenuation <= 0.0) continue;
-                if (shadows && l.shadow >= 0) attenuation *= shadowVisibility(g, g.shadows[l.shadow], p);
+                if (shadows && l.shadow >= 0) attenuation *= localLightShadowVolume(g, l, p);
                 // The light travels along -L; the scattering angle is between it and -dir.
                 light += l.color * (attenuation * henyeyGreenstein(dot(L, dir), f.anisotropy));
             }

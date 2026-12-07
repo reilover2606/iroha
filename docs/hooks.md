@@ -400,6 +400,13 @@ void onRender(iroha::FrameContext& f) override {
 |---|---|
 | `createImage(name, GraphImageDesc)` | Transient image for this frame. Usage flags are inferred from the passes. Pooled across frames (matched by description and usage, freed after 3 unused frames). Contents are undefined at first use each frame. |
 | `importImage(name, image, layoutIfUnknown, finalLayout)` | A persistent `Image` whose layout changes (history buffers, shadow maps). Its state is tracked across frames by `Image::id`. |
+
+Layered rendering: an attachment image with more than one layer (a cube map or an array
+created with attachment usage) has `Image::attachmentView`, a 2D-array view of mip 0's
+layers. A pass that uses it as an attachment renders with every layer
+(`VkRenderingInfo::layerCount`); the vertex shader picks the layer with
+`SV_RenderTargetArrayIndex` (needs `shaderOutputLayer`, which the device requires). Point
+light cube shadow maps are drawn this way, six faces in one pass.
 | `importBuffer(name, buffer)` | A persistent `Buffer`, so the graph can place buffer barriers. |
 | `desc(image)`, `isWritten(image)` | Queries while building. |
 
@@ -554,7 +561,8 @@ Device requirements: Vulkan 1.3 with dynamic rendering, synchronization2, descri
 indexing (update-after-bind, partially bound, runtime arrays, non-uniform indexing),
 buffer device address, timeline semaphores, scalar block layout, draw indirect count,
 multi-draw indirect, shader draw parameters, sampler anisotropy, storage image
-read/write without format and shader demote-to-helper-invocation. `Device::create` fails with `ErrorCode::Unsupported` otherwise.
+read/write without format, shader demote-to-helper-invocation and `shaderOutputLayer`
+(layer selection from the vertex shader). `Device::create` fails with `ErrorCode::Unsupported` otherwise.
 Block-compressed texture support (BC, ASTC LDR, ETC2) is optional.
 
 Threading: create and destroy resources on the main thread. `Device::defer` and
@@ -834,6 +842,8 @@ class Game : public iroha::Application {
 | `sunShadowResolution` | 2048 | Size of each sun cascade shadow map. |
 | `spotShadowResolution` | 1024 | Size of each spot light shadow map. |
 | `maxSpotShadows` | 8 | Spot shadow maps per frame. The nearest casting spot lights in view get them. |
+| `pointShadowResolution` | 512 | Face size of each point light's cube shadow map. |
+| `maxPointShadows` | 4 | Point-light cube shadow maps per frame. The nearest casting point lights in view get them; each costs six culled views and one layered depth pass. |
 | `clusterDepthRange` | 500 | Depth covered by the light clusters; the last slice extends to infinity. |
 | `fogGrid` | (160, 90, 128) | Froxels of the volumetric fog: screen tiles across, down, and depth slices. Three 3D `RGBA16F` images of this size (8 bytes per froxel each, 14 MiB at the default) are created when fog is first enabled. Cost scales with the product. |
 | `maxFogVolumes` | 256 | Fog volumes drawn per frame; the nearest ones in range are kept. |
@@ -897,7 +907,7 @@ described under [Transparency](#transparency).
 | `intensity` | 1 | Candela (point, spot) or lux (directional), as in glTF `KHR_lights_punctual`. See [physical units](#physical-units). |
 | `range` | 0 | Distance where the light reaches zero (point, spot). 0 derives it each frame from the intensity and `SceneView::preExposure`: the distance where the exposed light falls to 0.02. A lamp therefore reaches farther at night than in daylight. Smaller ranges mean fewer lights per cluster. |
 | `innerConeAngle`, `outerConeAngle` | 0, π/4 | Spot cone half-angles in radians; full intensity inside the inner one, zero outside the outer one. |
-| `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point light shadows are not supported yet. |
+| `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point: a cube shadow map while it is among the `maxPointShadows` nearest casting point lights in view (90-degree faces out to `range`, filtered like the others, also shadowing the fog). |
 
 Falloff follows the glTF recommendation: inverse square with a smooth window to zero at
 `range`. Before each frame the CPU drops point and spot lights whose bounds are outside
@@ -1183,9 +1193,9 @@ caustics.
 |---|---|
 | `scene: environment` | Compute, when the sky changed (and on first use): capture the sky into the cube map, downsample its mips, prefilter the reflection mips, project the SH irradiance, and (once) compute the BRDF table. The pass records its own barriers on these persistent maps and leaves them readable by every later fragment and compute shader. |
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
-| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
+| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
-| `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
+| `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
 | `scene: caustic depth` | Graphics, with caustics: depth of the opaque and masked buckets from the caustic light (no bias, depth clamped). |
 | `scene: caustic depth copy` | Transfer: copy that depth into the front-face and back-face depth maps. |
 | `scene: caustic emitters` | Graphics: the transmission buckets' front faces (all faces when double-sided) over the opaque depth into three targets: normal and thickness, transmitted color, draw id. |
@@ -1204,7 +1214,7 @@ caustics.
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
-lights), `shadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
+lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
 `environmentLighting` and `environmentUpdates`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
@@ -1479,7 +1489,6 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M11:** point-light shadows (cube shadow maps, filtered, lighting the fog too).
 - **M12:** HDR output (HDR10 PQ / BT.2020 and scRGB swapchains, paper-white and peak
   brightness settings, SDR fallback).
 - **Later:** custom render-pass registration between the scene's passes (today, add

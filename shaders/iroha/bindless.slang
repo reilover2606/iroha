@@ -26,6 +26,7 @@ module bindless;
 
 // Depth textures for comparison sampling (shadow maps) alias the sampled-image binding.
 [[vk::binding(0, 0)]] public Texture2D<float> gDepthTextures2D[];
+[[vk::binding(0, 0)]] public TextureCube<float> gDepthTexturesCube[];
 
 [[vk::binding(2, 0)]] public SamplerState gSamplers[];
 // Comparison samplers (SamplerDesc::compareEnable) alias the sampler binding.
@@ -54,6 +55,12 @@ public float4 sampleTexture2DLevel(uint texture, uint samplerIndex, float2 uv, f
 public float sampleDepthCompare(uint texture, uint comparisonSampler, float2 uv, float reference) {
     return gDepthTextures2D[NonUniformResourceIndex(texture)].SampleCmpLevelZero(
         gComparisonSamplers[NonUniformResourceIndex(comparisonSampler)], uv, reference);
+}
+
+/// The same for a cube depth map (point-light shadows), looked up by direction.
+public float sampleDepthCubeCompare(uint texture, uint comparisonSampler, float3 dir, float reference) {
+    return gDepthTexturesCube[NonUniformResourceIndex(texture)].SampleCmpLevelZero(
+        gComparisonSamplers[NonUniformResourceIndex(comparisonSampler)], dir, reference);
 }
 
 public float4 loadTexture2D(uint texture, int2 pixel, int mip = 0) {

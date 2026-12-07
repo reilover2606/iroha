@@ -69,6 +69,10 @@ struct Image {
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;        ///< all mips / layers
     VkImageView storageView = VK_NULL_HANDLE; ///< mip 0, used by the storage descriptor
+    /// Mip 0 of every layer as a 2D array, for layered rendering (images with attachment
+    /// usage and more than one layer, e.g. cube shadow maps). The render graph renders to
+    /// it with all layers; shaders pick the layer (SV_RenderTargetArrayIndex).
+    VkImageView attachmentView = VK_NULL_HANDLE;
     VmaAllocation allocation = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent{0, 0, 0};

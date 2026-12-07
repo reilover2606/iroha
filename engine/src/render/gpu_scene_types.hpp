@@ -39,6 +39,10 @@ inline constexpr u32 kLightDirectional = 0;
 inline constexpr u32 kLightPoint = 1;
 inline constexpr u32 kLightSpot = 2;
 
+inline constexpr u32 kShadowOrthographic = 0; ///< Shadow::kind: a sun cascade
+inline constexpr u32 kShadowPerspective = 1;  ///< a spot light's map
+inline constexpr u32 kShadowCube = 2;         ///< a point light's cube map
+
 inline constexpr u32 kClusterX = 16;
 inline constexpr u32 kClusterY = 9;
 inline constexpr u32 kClusterZ = 24;
@@ -135,10 +139,12 @@ struct Light {
 static_assert(sizeof(Light) == 64);
 
 struct Shadow {
+    /// World to clip space. kShadowCube: column 0 holds (a, b, near, far), the depth stored
+    /// for a point at distance m along a face's axis being a + b / m.
     glm::mat4 viewProj;
-    u32 texture;     ///< bindless sampled index of the depth map
-    f32 texelScale;  ///< world size of a texel (orthographic) or per unit of distance (perspective)
-    u32 perspective;
+    u32 texture;     ///< bindless sampled index of the depth map (a cube for kShadowCube)
+    f32 texelScale;  ///< world size of a texel (orthographic) or per unit of distance (perspective, cube)
+    u32 kind;        ///< kShadow*
     f32 pad;
 };
 static_assert(sizeof(Shadow) == 80);
@@ -285,7 +291,7 @@ struct ScenePush {
     u32 bucket;
     u32 view;
     u32 background; ///< sampled index of the refraction background (mipmapped), kNoIndex = none
-    u32 pad;
+    u32 layer;      ///< layered shadow passes: the cube face drawn
 };
 static_assert(sizeof(ScenePush) == 24);
 

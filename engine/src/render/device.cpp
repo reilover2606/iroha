@@ -128,6 +128,7 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     f12.drawIndirectCount = VK_TRUE;
     f12.samplerFilterMinmax = VK_TRUE;
     f12.hostQueryReset = VK_TRUE;
+    f12.shaderOutputLayer = VK_TRUE; // layered rendering: cube shadow maps in one pass
 
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = VK_TRUE;
@@ -371,6 +372,17 @@ Expected<Image> Device::createImage(const ImageDesc& descIn) {
     }
     img.view = *view;
 
+    if ((desc.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+        desc.arrayLayers > 1) {
+        auto av = createView(img.image, desc, VK_IMAGE_VIEW_TYPE_2D_ARRAY, viewAspect, 0, 1);
+        if (!av) {
+            vkDestroyImageView(device_, img.view, nullptr);
+            vmaDestroyImage(allocator_, img.image, img.allocation);
+            return Unexpected(av.error());
+        }
+        img.attachmentView = *av;
+    }
+
     if (desc.usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
         img.sampledIndex = bindless_.addSampledImage(img.view);
     }
@@ -401,6 +413,7 @@ void Device::destroyImage(Image& image) {
         if (img.sampledIndex != kInvalidBindlessIndex) bindless_.releaseSampledImage(img.sampledIndex);
         if (img.storageIndex != kInvalidBindlessIndex) bindless_.releaseStorageImage(img.storageIndex);
         if (img.storageView && img.storageView != img.view) vkDestroyImageView(device_, img.storageView, nullptr);
+        if (img.attachmentView) vkDestroyImageView(device_, img.attachmentView, nullptr);
         vkDestroyImageView(device_, img.view, nullptr);
         vmaDestroyImage(allocator_, img.image, img.allocation);
     });

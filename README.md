@@ -2,19 +2,19 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M10 (KTX2 textures). On top of the Vulkan core from M1, the
+**Status:** milestone M11 (point-light shadows). On top of the Vulkan core from M1, the
 GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
-and refraction of M7, the caustics of M8 and the image-based lighting of M9, textures
-can now be KTX2 files: Basis Universal ones (standalone, or in glTF through
-`KHR_texture_basisu`) are transcoded at load to BC7, ASTC or ETC2, whichever the GPU
-supports, and keep their pre-built mip chains.
+and refraction of M7, the caustics of M8, the image-based lighting of M9 and the KTX2
+textures of M10, point lights now cast shadows too: cube shadow maps, each drawn in one
+layered pass with every face culled on its own, filtered like the sun and spot shadows
+and shadowing the fog.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
 
-- Clustered Forward+ lighting with sun, point and spot lights
+- Clustered Forward+ lighting with sun, point and spot lights, all casting shadows
 - Image-based lighting from the sky (procedural or HDR panorama)
 - Bindless descriptors, GPU-driven indirect drawing, and a deletion queue that never frees in-flight resources
 - FP16 HDR scene target, physical camera exposure, ACES / AgX / Neutral tonemapping
