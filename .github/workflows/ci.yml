@@ -115,6 +115,10 @@ jobs:
           # with a Bayer matrix through the HDR10 encoding.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --quantize levels --dither blue-noise
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --quantize palette --dither bayer --hdr-preview hdr10
+          # Oklab grading: chroma, hue and contrast before quantization; lightness past the
+          # display through the scRGB encoding.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --oklab-chroma 1.5 --oklab-hue 30 --oklab-contrast 1.2 --quantize levels
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --oklab-lightness 1.3 --oklab-tint 0.02,0.03 --hdr-preview scrgb
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

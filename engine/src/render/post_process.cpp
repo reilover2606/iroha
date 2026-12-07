@@ -17,6 +17,7 @@
 
 #include <glm/common.hpp>
 #include <glm/exponential.hpp>
+#include <glm/trigonometric.hpp>
 
 namespace iroha {
 
@@ -179,6 +180,19 @@ struct QuantizePush {
 };
 static_assert(offsetof(QuantizePush, levels) == 48 && sizeof(QuantizePush) == 88);
 
+// passes/post_oklab.slang
+struct OklabPush {
+    u32 source, target;
+    glm::uvec2 size;
+    u32 display, flags, frame;
+    f32 paperWhiteNits, lightness, contrast, pivot, chroma, vibrance, hueShift, maxValue, ditherScale;
+    glm::vec4 tint;      // xy
+    glm::vec4 splitTone; // xy shadows, zw highlights
+};
+static_assert(offsetof(OklabPush, tint) == 64 && sizeof(OklabPush) == 96);
+constexpr u32 kOklabFlagDither = 1;
+constexpr u32 kOklabFlagGamutMap = 2;
+
 struct FxaaPush {
     u32 source, target, linearClamp, display;
     glm::uvec2 size;
@@ -192,6 +206,7 @@ constexpr u32 kFlagFlare = 8;
 constexpr u32 kFlagDirt = 16;
 constexpr u32 kFlagSpikes = 32;
 constexpr u32 kLinearClamp = 1; // DefaultSampler::LinearClamp
+constexpr VkFormat kWorkFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // intermediate images
 
 // GPU state buffer: PostState (iroha/postfx.slang), the accumulating histogram, the last
 // frame's copy.
@@ -393,7 +408,7 @@ struct PostProcess::Impl {
     PipelineHandle bloomDownPso, bloomUpPso;
     PipelineHandle flareDownPso, flareGhostsPso, flareBlurPso;
     PipelineHandle spikeDownPso, spikeStreakPso, spikeCombinePso;
-    PipelineHandle quantizePso;
+    PipelineHandle quantizePso, oklabPso;
     Image ditherNoise;                                // void-and-cluster map, made on first use
     Buffer palette[Renderer::kFramesInFlight];        // PaletteEntry per color, per frame slot
     Image dirt;                                       // built-in lens dirt mask
@@ -424,7 +439,7 @@ struct PostProcess::Impl {
         for (PipelineHandle h : {taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso, focusPso, cocPso, dofTilesPso,
                                  dofDilatePso, gatherPso, compositePso, motionTilesPso, motionNeighborPso,
                                  motionBlurPso, bloomDownPso, bloomUpPso, flareDownPso, flareGhostsPso,
-                                 flareBlurPso, spikeDownPso, spikeStreakPso, spikeCombinePso, quantizePso}) {
+                                 flareBlurPso, spikeDownPso, spikeStreakPso, spikeCombinePso, quantizePso, oklabPso}) {
             if (h.valid()) pm.destroy(h);
         }
         device.destroyImage(dirt);
@@ -467,6 +482,7 @@ struct PostProcess::Impl {
             {&spikeStreakPso, "passes/post_spikes", "csStreak", "post spike streak"},
             {&spikeCombinePso, "passes/post_spikes", "csCombine", "post spike combine"},
             {&quantizePso, "passes/post_quantize", "csQuantize", "post quantize"},
+            {&oklabPso, "passes/post_oklab", "csOklab", "post oklab"},
         };
         for (const Entry& e : entries) {
             auto p = pm.createCompute({.compute = {e.module, e.entry}, .debugName = e.name});
@@ -781,10 +797,18 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
     const ColorQuantizationSettings& qs = ps.quantization;
     const bool quantize = lit && ((qs.mode == QuantizeMode::Levels) ||
                                   (qs.mode == QuantizeMode::Palette && !qs.palette.empty()));
+    const OklabGradingSettings& og = ps.oklab;
+    const bool grade = lit && og.enabled;
     const GraphImageDesc& od = graph.desc(output);
+    // The image the tonemap pass, then the Oklab pass (it replaces it), hands on.
     const GraphImage ldr = (fxaa || quantize)
                                ? graph.createImage("post ldr", {.format = od.format, .width = od.width, .height = od.height})
                                : output;
+    // Oklab grading reads the tonemapped image at FP16, so stretching it does not show
+    // the target's 8-bit steps.
+    const GraphImage tonemapped =
+        grade ? graph.createImage("post tonemapped", {.format = kWorkFormat, .width = od.width, .height = od.height})
+              : ldr;
     // The image FXAA writes: the output, or the quantization pass's input.
     const GraphImage antiAliased =
         fxaa && quantize ? graph.createImage("post ldr fxaa", {.format = od.format, .width = od.width, .height = od.height})
@@ -794,8 +818,10 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
     tp.state = base;
     tp.invPreExposure = 1.f / pre;
     tp.tonemapper = static_cast<u32>(ps.tonemapper);
-    // Quantization replaces the anti-banding dither with its own.
-    tp.flags = (ps.dither && !quantize ? kFlagDither : 0u) | (lit ? 0u : kFlagPassthrough);
+    // Quantization replaces the anti-banding dither with its own; with Oklab grading,
+    // the grading pass dithers instead.
+    const bool dither = ps.dither && !quantize;
+    tp.flags = (dither && !grade ? kFlagDither : 0u) | (lit ? 0u : kFlagPassthrough);
     tp.frame = static_cast<u32>(frame.frameIndex);
     tp.size = size;
     tp.linearClamp = kLinearClamp;
@@ -830,7 +856,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             if (flare.valid()) b.sampled(flare, ShaderStages::Compute);
             if (spikes.valid()) b.sampled(spikes, ShaderStages::Compute);
             b.buffer(exposure, BufferAccess::StorageRead, ShaderStages::Compute);
-            b.storageWrite(ldr, ShaderStages::Compute);
+            b.storageWrite(tonemapped, ShaderStages::Compute);
         },
         [=](PassContext& ctx) {
             TonemapPush p = tp;
@@ -838,11 +864,44 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             p.bloom = bloom.valid() ? ctx.sampledIndex(bloom) : 0u;
             p.flare = flare.valid() ? ctx.sampledIndex(flare) : 0u;
             p.spikes = spikes.valid() ? ctx.sampledIndex(spikes) : 0u;
-            p.target = ctx.storageIndex(ldr);
+            p.target = ctx.storageIndex(tonemapped);
             ctx.bindPipeline(tonemapPso);
             ctx.pushConstants(p);
             ctx.dispatchFor(size.x, size.y);
         });
+
+    if (grade) {
+        OklabPush op{};
+        op.size = size;
+        op.display = tp.display;
+        op.flags = (dither ? kOklabFlagDither : 0u) | (og.gamutMapping ? kOklabFlagGamutMap : 0u);
+        op.frame = tp.frame;
+        op.paperWhiteNits = tp.paperWhiteNits;
+        op.lightness = std::max(og.lightness, 0.f);
+        op.contrast = std::max(og.contrast, 0.01f);
+        op.pivot = std::max(og.pivot, 0.01f);
+        op.chroma = std::max(og.chroma, 0.f);
+        op.vibrance = std::clamp(og.vibrance, -1.f, 4.f);
+        op.hueShift = glm::radians(og.hueShift);
+        op.maxValue = tp.headroom;
+        op.ditherScale = tp.ditherScale;
+        op.tint = glm::vec4(og.tint, 0.f, 0.f);
+        op.splitTone = glm::vec4(og.shadowTint, og.highlightTint);
+        graph.addComputePass(
+            "post: oklab",
+            [&](PassBuilder& b) {
+                b.sampled(tonemapped, ShaderStages::Compute);
+                b.storageWrite(ldr, ShaderStages::Compute);
+            },
+            [=, pso = s.oklabPso](PassContext& ctx) {
+                OklabPush p = op;
+                p.source = ctx.sampledIndex(tonemapped);
+                p.target = ctx.storageIndex(ldr);
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(size.x, size.y);
+            });
+    }
 
     if (fxaa) {
         const PipelineHandle fxaaPso = s.fxaaPso;
@@ -947,8 +1006,6 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
 // -- Effect pass chains ---------------------------------------------------------------------
 
 namespace {
-
-constexpr VkFormat kWorkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
 glm::uvec2 divideUp(glm::uvec2 v, u32 d) { return (v + (d - 1)) / d; }
 

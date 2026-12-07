@@ -720,7 +720,7 @@ Each layer may depend only on the layers below it.
 ## Color quantization (M16)
 
 ```
- tonemap -> [FXAA] -> quantize -> output
+ tonemap -> [Oklab] -> [FXAA] -> quantize -> output
  quantize: e (display-encoded) -> decode -> clamp to paper white -> sRGB s
            t = threshold(x, y) - 0.5        (Bayer, void-and-cluster map, or 0)
            levels:  s' = floor(s n + 0.5 + t strength) / n
@@ -750,6 +750,41 @@ Each layer may depend only on the layers below it.
   offset is one scalar (the same for all channels) times the estimated spacing between
   palette colors, `1 / (cbrt(n) - 1)` for n colors spread over the cube. The search is
   linear over at most 256 colors per pixel.
+
+## Oklab grading (M17)
+
+```
+ tonemap -> FP16 -> oklab -> [FXAA] -> [quantize] -> output
+ oklab: e -> decode (display-linear, 1 = paper white) -> Oklab -> LCh
+        L' = pivot ((L lightness) / pivot)^contrast
+        C' = C chroma (1 + vibrance (1 - C / 0.25))
+        h' = h + hueShift
+        ab' = ab(L', C', h') + L' (tint + mix(shadowTint, highlightTint, smoothstep(L')))
+        -> gamut map (or clip) to [0, peak] in linear Rec.709 -> encode, dither
+```
+
+- **Why Oklab.** Oklab (Ottosson 2020) is built so that equal steps look equal and its
+  lightness axis does not depend on hue: L, chroma and hue can be changed one at a time
+  without the others visibly moving. In HSV, raising saturation darkens yellows and
+  brightens blues, and a hue rotation turns a bright yellow into a dark blue; in Oklab
+  both keep their lightness.
+- **Where.** After the tonemapping curve, on display-referred values: grading is a look
+  applied to the image the viewer sees, and every input it gets is already in the
+  display's range (0 to paper white in SDR, to the peak in HDR). Before FXAA, so edges
+  are smoothed in the final colors, and before quantization, so palettes match the graded
+  colors. Display-linear light at paper white is the same in every display mode, so a
+  grade looks the same in SDR, HDR10 and scRGB.
+- **Precision.** The tonemap pass writes an FP16 image when grading is on, and the
+  anti-banding dither moves to the grading pass: contrast and lightness stretch values,
+  and stretching an 8-bit image would turn its steps into bands.
+- **Gamut mapping.** Chroma and lightness boosts push colors outside what the display
+  can show. Clipping each channel changes the ratio between them and so the hue (a
+  saturated orange clipped turns yellow). Instead, L is clamped to the display's range
+  (a grey of that L always fits), then chroma is lowered by bisection (12 steps) until
+  the color fits, keeping lightness and hue: the color gets as vivid as the display
+  allows. Most pixels fit at once and skip the search.
+- **Tints.** a and b offsets are scaled by L, so black stays black and a tint behaves
+  like a white balance; split toning blends two such tints by lightness.
 
 ## Threading
 

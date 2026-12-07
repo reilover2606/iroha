@@ -46,6 +46,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/post_dof` | `csFocus` (one thread), `csPrefilter`, `csTiles`, `csDilate`, `csGather`, `csComposite`: depth of field |
 | `passes/post_motion_blur` | `csTiles`, `csNeighbor`, `csBlur`: motion blur |
 | `passes/post_bloom` | `csDownsample`, `csUpsample`: bloom |
+| `passes/post_oklab` | `csOklab`: the `PostProcess` Oklab grading (lightness, contrast, chroma, vibrance, hue, tints, gamut mapping) |
 | `passes/post_quantize` | `csQuantize`: the `PostProcess` color quantization (levels or palette, Bayer or void-and-cluster dithering) |
 | `passes/post_spikes` | `csDownsample` (half resolution), `csStreak` (one pass of a line), `csCombine`: the `PostProcess` diffraction spikes |
 | `passes/post_flare` | `csDownsample` (quarter resolution), `csGhosts`, `csBlur` (separable): the `PostProcess` lens flare |

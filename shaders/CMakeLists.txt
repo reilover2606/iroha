@@ -22,6 +22,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/post_flare.slang
         passes/post_spikes.slang
         passes/post_quantize.slang
+        passes/post_oklab.slang
         passes/sun_shafts.slang
         passes/light_sources.slang
 )

@@ -3,8 +3,8 @@
 /// @file post_process.hpp
 /// @brief From the HDR scene target to the display: depth of field, temporal
 /// anti-aliasing, motion blur, bloom, lens flare, lens dirt, diffraction spikes, physical
-/// or histogram-based (auto) exposure, color quantization with dithering,
-/// tonemapping, display encoding (SDR, HDR10 or scRGB), FXAA and dithering.
+/// or histogram-based (auto) exposure, tonemapping, color grading in Oklab, display
+/// encoding (SDR, HDR10 or scRGB), FXAA, color quantization and dithering.
 ///
 /// The scene is rendered pre-exposed (radiance x SceneView::preExposure, so it fits in
 /// FP16) with a sub-pixel jitter when TAA is on. PostProcess chooses both in prepare():
@@ -31,7 +31,8 @@
 /// Passes (compute): "post: dof ..." (depth of field) -> "post: taa" (TAA) ->
 /// "post: motion blur ..." -> "post: bloom ..." -> "post: flare ..." -> "post: spike ..." ->
 /// "post: histogram" -> "post: exposure" ->
-/// "post: tonemap" -> "post: fxaa" (FXAA only) -> "post: quantize" (color quantization only) ->
+/// "post: tonemap" -> "post: oklab" (Oklab grading only) -> "post: fxaa" (FXAA only) ->
+/// "post: quantize" (color quantization only) ->
 /// "post: readback" (transfer).
 ///
 /// Depth of field and motion blur follow the camera (SceneView::lens): the f-stop, focal
@@ -39,7 +40,8 @@
 /// far moving things smear.
 ///
 /// With a debug view other than Lit, the image is shown as is: no depth of field, TAA,
-/// motion blur, bloom, lens flare, spikes, exposure or tonemapping curve. Main thread only.
+/// motion blur, bloom, lens flare, spikes, exposure, tonemapping curve, Oklab grading or
+/// color quantization. Main thread only.
 
 #include "iroha/core/expected.hpp"
 #include "iroha/core/types.hpp"
@@ -201,6 +203,40 @@ struct ColorQuantizationSettings {
     bool animateDither = false;
 };
 
+struct OklabGradingSettings {
+    /// Color adjustments in Oklab, a perceptual color space, right after tonemapping
+    /// (before FXAA and color quantization): lightness and contrast on L, chroma,
+    /// vibrance and hue in LCh, tints on a and b. Changing one leaves the others as they
+    /// look: more chroma does not brighten a color, a hue shift keeps its lightness.
+    /// Colors pushed past the display (above its peak, outside sRGB) lose chroma at the
+    /// same lightness and hue. Off by default; the defaults below change nothing.
+    bool enabled = false;
+    /// Multiplies Oklab lightness (L, 0 black to 1 paper white): 1.1 is about 33% more
+    /// light (L is roughly the cube root of luminance).
+    f32 lightness = 1.f;
+    /// A power curve on L through `pivot`: above 1 darkens below the pivot and brightens
+    /// above it; black stays black.
+    f32 contrast = 1.f;
+    /// The L that contrast keeps: 0.5646 is 18% grey (cube root of 0.18).
+    f32 pivot = 0.5646f;
+    /// Multiplies chroma (colorfulness): 0 = greyscale at the same lightness, 1 = as is.
+    f32 chroma = 1.f;
+    /// Extra chroma for muted colors only (fading out by chroma 0.25): positive livens
+    /// dull colors without oversaturating vivid ones, negative mutes them.
+    f32 vibrance = 0.f;
+    /// Rotates every hue by this many degrees.
+    f32 hueShift = 0.f;
+    /// Oklab a (green -, red +) and b (blue -, yellow +) added everywhere, times L so black
+    /// stays neutral: a white balance. Useful sizes are around 0.01 to 0.05.
+    glm::vec2 tint{0.f, 0.f};
+    /// Like tint, in the shadows and the highlights (split toning), blended by lightness.
+    glm::vec2 shadowTint{0.f, 0.f};
+    glm::vec2 highlightTint{0.f, 0.f};
+    /// Bring colors past the display back by lowering chroma at the same lightness and
+    /// hue. Off: clip each channel (hues shift where it clips).
+    bool gamutMapping = true;
+};
+
 enum class FocusMode : u8 {
     Manual, ///< the camera's focus distance (SceneView::lens.focusDistance)
     Auto,   ///< the depth under DepthOfFieldSettings::focusPoint, adapting over time
@@ -234,6 +270,7 @@ struct PostSettings {
     LensFlareSettings lensFlare;
     DiffractionSpikeSettings spikes;
     ColorQuantizationSettings quantization;
+    OklabGradingSettings oklab;
     Tonemapper tonemapper = Tonemapper::AgX;
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     TaaSettings taa;

@@ -18,9 +18,9 @@
 //     toward the sun, added as lit haze)
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> lens flare
 //     (ghosts and halo at quarter resolution) -> diffraction spikes (half-resolution
-//     streaks) -> histogram -> exposure -> tonemap (with lens dirt) -> FXAA -> color
-//     quantization (levels or palette, dithered) -> readback, into an image encoded for
-//     the display:
+//     streaks) -> histogram -> exposure -> tonemap (with lens dirt) -> Oklab grading
+//     (lightness, contrast, chroma, hue, tints) -> FXAA -> color quantization (levels or
+//     palette, dithered) -> readback, into an image encoded for the display:
 //     RGBA8 sRGB (SDR), A2B10G10R10 PQ / BT.2020 (HDR10) or RGBA16F linear (scRGB)
 //   hdr preview (compute, app shader, --hdr-preview or captures in HDR)  HDR10/scRGB ->
 //     RGBA8 sRGB, an SDR view of the HDR signal
@@ -86,6 +86,15 @@
 //   --dither NAME   quantization dither: none (keep banding), bayer (default), blue-noise
 //                   (void-and-cluster)
 //   --bayer-size N  Bayer matrix size: 2, 4 or 8 (default)
+//   --oklab         turn on color grading in Oklab after tonemapping (the defaults change
+//                   nothing; each option below also turns it on):
+//   --oklab-lightness X  multiply Oklab lightness (default 1)
+//   --oklab-contrast X   contrast around 18% grey (default 1)
+//   --oklab-chroma X     multiply chroma (0 = greyscale, default 1)
+//   --oklab-vibrance X   extra chroma for muted colors (default 0)
+//   --oklab-hue DEG      rotate hues (default 0)
+//   --oklab-tint A,B     Oklab a, b tint (white balance, e.g. 0.02,0.03 for warmer)
+//   --no-gamut-mapping   clip per channel instead of lowering chroma to fit the display
 //   --no-spikes     start with diffraction spikes off
 //   --spike-points N     4 or 6 point diffraction spikes (default 6)
 //   --light-source-radius X  radius of the visible bulb of point and spot lights in meters
@@ -246,6 +255,7 @@ struct SandboxOptions {
     std::filesystem::path palette;
     DitherPattern dither = DitherPattern::Bayer;
     u32 bayerSize = 8;
+    OklabGradingSettings oklab;
     std::optional<u32> spikePoints;
     f32 lightSourceRadius = 0.03f;
     bool lensDirt = true;
@@ -949,6 +959,7 @@ private:
         post.quantization.palette = palette_;
         post.quantization.dither = options_.dither;
         post.quantization.bayerSize = options_.bayerSize;
+        post.oklab = options_.oklab;
         if (options_.spikePoints) post.spikes.points = *options_.spikePoints;
     }
 
@@ -1099,6 +1110,12 @@ private:
             post.quantization.levels = {8, 8, 4};
             post.quantization.dither = DitherPattern::VoidAndCluster;
             post.quantization.animateDither = true;
+            // Oklab grading before it: more contrast and chroma, warmer, hues turned.
+            post.oklab = OklabGradingSettings{.enabled = true,
+                                              .contrast = 1.2f,
+                                              .chroma = 1.3f,
+                                              .hueShift = 20.f,
+                                              .tint = {0.01f, 0.02f}};
             break;
         case 17: {
             Renderer& r = *renderer();
@@ -1130,6 +1147,12 @@ private:
             post.quantization.metric = PaletteMetric::Srgb;
             post.quantization.dither = DitherPattern::Bayer;
             post.quantization.bayerSize = 4;
+            // Greyscale with split toning and clipping instead of gamut mapping.
+            post.oklab.chroma = 0.f;
+            post.oklab.vibrance = 0.5f;
+            post.oklab.shadowTint = {-0.02f, -0.04f};
+            post.oklab.highlightTint = {0.02f, 0.04f};
+            post.oklab.gamutMapping = false;
             // Four rotated spikes of a fixed share, without the aperture.
             post.spikes.points = 4;
             post.spikes.rotation = 0.3f;
@@ -1151,6 +1174,11 @@ private:
             post.quantization.palette = {{0.1f, 0.1f, 0.2f}, {0.9f, 0.85f, 0.7f}};
             post.quantization.metric = PaletteMetric::Oklab;
             post.quantization.dither = DitherPattern::None;
+            // Brighter and oversaturated past the display's peak (below paper white here):
+            // gamut mapping lowers chroma to fit.
+            post.oklab.lightness = 1.3f;
+            post.oklab.chroma = 2.f;
+            post.oklab.gamutMapping = true;
             // Eight long spikes without color, a spot light seen from behind (dark bulb).
             post.spikes.points = 8;
             post.spikes.length = 0.3f;
@@ -1196,6 +1224,7 @@ private:
             post.lensFlare = LensFlareSettings{};
             post.spikes = DiffractionSpikeSettings{};
             post.quantization = ColorQuantizationSettings{};
+            post.oklab = OklabGradingSettings{};
             applyOptionSettings(post);
             if (scene_->valid(testLight_)) scene_->destroyEntity(testLight_);
             renderer()->device().destroyImage(testDirt_);
@@ -1579,6 +1608,22 @@ private:
                 ImGui::SliderFloat("dither strength", &q.ditherStrength, 0.f, 2.f, "%.2f");
             }
             if (q.dither == DitherPattern::VoidAndCluster) ImGui::Checkbox("animate", &q.animateDither);
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Oklab grading")) {
+            OklabGradingSettings& g = ps.oklab;
+            ImGui::Checkbox("enabled##oklab", &g.enabled);
+            ImGui::SliderFloat("lightness", &g.lightness, 0.5f, 1.5f, "%.3f");
+            ImGui::SliderFloat("contrast##oklab", &g.contrast, 0.5f, 2.f, "%.3f");
+            ImGui::SliderFloat("pivot", &g.pivot, 0.1f, 1.f, "%.3f");
+            ImGui::SliderFloat("chroma", &g.chroma, 0.f, 2.f, "%.3f");
+            ImGui::SliderFloat("vibrance", &g.vibrance, -1.f, 2.f, "%.3f");
+            ImGui::SliderFloat("hue shift", &g.hueShift, -180.f, 180.f, "%.1f deg");
+            ImGui::SliderFloat2("tint (a, b)", &g.tint.x, -0.1f, 0.1f, "%.3f");
+            ImGui::SliderFloat2("shadows (a, b)", &g.shadowTint.x, -0.1f, 0.1f, "%.3f");
+            ImGui::SliderFloat2("highlights (a, b)", &g.highlightTint.x, -0.1f, 0.1f, "%.3f");
+            ImGui::Checkbox("gamut mapping", &g.gamutMapping);
+            if (ImGui::Button("reset##oklab")) g = OklabGradingSettings{.enabled = g.enabled};
             ImGui::TreePop();
         }
         if (ImGui::TreeNode("Diffraction spikes")) {
@@ -2350,6 +2395,31 @@ int main(int argc, char** argv) {
             else log::warn("Unknown dither '{}'", argv[i]);
         } else if (arg == "--bayer-size" && i + 1 < argc) {
             parseNumber(argv[++i], options.bayerSize);
+        } else if (arg == "--oklab") {
+            options.oklab.enabled = true;
+        } else if (arg == "--oklab-lightness" && i + 1 < argc) {
+            parseNumber(argv[++i], options.oklab.lightness);
+            options.oklab.enabled = true;
+        } else if (arg == "--oklab-contrast" && i + 1 < argc) {
+            parseNumber(argv[++i], options.oklab.contrast);
+            options.oklab.enabled = true;
+        } else if (arg == "--oklab-chroma" && i + 1 < argc) {
+            parseNumber(argv[++i], options.oklab.chroma);
+            options.oklab.enabled = true;
+        } else if (arg == "--oklab-vibrance" && i + 1 < argc) {
+            parseNumber(argv[++i], options.oklab.vibrance);
+            options.oklab.enabled = true;
+        } else if (arg == "--oklab-hue" && i + 1 < argc) {
+            parseNumber(argv[++i], options.oklab.hueShift);
+            options.oklab.enabled = true;
+        } else if (arg == "--oklab-tint" && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            const usize comma = v.find(',');
+            parseNumber(v.substr(0, comma), options.oklab.tint.x);
+            if (comma != std::string_view::npos) parseNumber(v.substr(comma + 1), options.oklab.tint.y);
+            options.oklab.enabled = true;
+        } else if (arg == "--no-gamut-mapping") {
+            options.oklab.gamutMapping = false;
         } else if (arg == "--no-spikes") {
             options.spikes = false;
         } else if (arg == "--spike-points" && i + 1 < argc) {

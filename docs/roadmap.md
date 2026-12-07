@@ -21,7 +21,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M14** | Lens flare: ghosts, halo, chromatic aberration and lens dirt from bright sources | done |
 | **M15** | Diffraction spikes (4 and 6 point): partly occluded bright lights such as the sun, and very bright lights in dark scenes | done |
 | **M16** | Color quantization of the whole image: per-channel levels or a palette (loaded from .hex, .gpl, Paint.NET or an image), banding kept or ordered dithering (Bayer or void-and-cluster blue noise) | done |
-| **M17** | Oklab pass after tonemapping: color adjustments in a perceptual space | planned |
+| **M17** | Oklab grading after tonemapping: lightness, contrast, chroma, vibrance, hue and tints in a perceptual space, with gamut mapping that keeps hue | done |
 
 ## Later
 

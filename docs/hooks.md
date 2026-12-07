@@ -1444,8 +1444,8 @@ Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
 depth of field and motion blur from the camera's lens and shutter, temporal
 anti-aliasing, bloom, lens flare, lens dirt and diffraction spikes, manual (camera) or histogram-based auto exposure, a tonemapping
-curve, display encoding, FXAA, dithering and optional color quantization (fewer colors,
-with or without ordered dithering). It writes values encoded for the display
+curve, optional color grading in Oklab, display encoding, FXAA, dithering and optional
+color quantization (fewer colors, with or without ordered dithering). It writes values encoded for the display
 mode (`FrameContext::display`): sRGB for SDR, PQ / Rec.2020 for HDR10, linear scRGB.
 
 ```cpp
@@ -1496,7 +1496,7 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `taa.feedback` | 0.9 | Weight of the history. Higher is smoother and more stable, lower reacts faster. |
 | `taa.jitterSamples` | 8 | Length of the Halton(2, 3) jitter sequence. |
 | `taa.clipGamma` | 1.25 | Width of the variance box the history is clipped to, in standard deviations of the 3 × 3 neighborhood. Lower ghosts less and flickers more. |
-| `dither` | true | ±0.5 LSB interleaved-gradient noise before quantization, against banding: 8-bit steps in SDR, 10-bit in HDR10, none in scRGB (FP16). Off while color quantization is on (it brings its own). |
+| `dither` | true | ±0.5 LSB interleaved-gradient noise before quantization, against banding: 8-bit steps in SDR, 10-bit in HDR10, none in scRGB (FP16). Added by the Oklab pass instead of the tonemap pass when Oklab grading is on; off while color quantization is on (it brings its own). |
 | `exposure.mode` | `Manual` | `Manual`: `SceneView::ev100` (the camera's aperture, shutter speed and ISO). `Auto`: metered from a luminance histogram of the frame. |
 | `exposure.compensation` | 0 | Stops added in both modes (+1 is twice as bright). |
 | `exposure.minEv100`, `maxEv100` | -6, 18 | Range auto exposure adapts within. |
@@ -1540,6 +1540,30 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `quantization.animateDither` | false | `VoidAndCluster`: shift the noise map every frame (R2 sequence), so the eye averages successive frames at high frame rates. Off: the pattern stays fixed to the screen. |
 | `lensFlare.dirtTexture` | `kInvalidBindlessIndex` | Bindless sampled index of your own dirt mask (red channel, stretched over the image); the default is a built-in procedural mask (640 × 360, R8). You keep the image alive. |
 
+Oklab grading, e.g. a warm, punchy look with teal shadows:
+
+```cpp
+iroha::OklabGradingSettings& g = post_->settings.oklab;
+g.enabled = true;
+g.contrast = 1.15f;
+g.vibrance = 0.4f;                  // livens muted colors, leaves vivid ones
+g.tint = {0.01f, 0.02f};            // warmer
+g.shadowTint = {-0.02f, -0.03f};    // teal shadows
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `oklab.enabled` | false | Color grading in Oklab right after tonemapping (before FXAA and quantization), in every display mode. Oklab separates lightness from color perceptually: more chroma does not brighten a color, a hue shift keeps its lightness. The defaults below change nothing (the image matches within one 8-bit step, from the dither). Lit view only. |
+| `oklab.lightness` | 1 | Multiplies Oklab L (0 black, 1 paper white). L is roughly the cube root of luminance, so 1.1 is about 33% more light. |
+| `oklab.contrast` | 1 | Power curve on L through `pivot`: `L' = pivot (L / pivot)^contrast`. Above 1 darkens below the pivot and brightens above it; black stays black. |
+| `oklab.pivot` | 0.5646 | The L that contrast keeps: 18% grey (cube root of 0.18). |
+| `oklab.chroma` | 1 | Multiplies chroma (colorfulness): 0 gives greys of the same lightness, 2 doubles it. |
+| `oklab.vibrance` | 0 | Extra chroma, `chroma × (1 + vibrance × (1 - C / 0.25))`: lifts muted colors more than vivid ones (which are left alone from chroma 0.25). Negative mutes them. -1 to 4. |
+| `oklab.hueShift` | 0 | Rotates every hue, in degrees. |
+| `oklab.tint` | (0, 0) | Oklab (a, b) added everywhere, times L so black stays neutral: a white balance. a: green − / red +, b: blue − / yellow +. Useful sizes are about 0.01 to 0.05; (0.02, 0.03) is warmer. |
+| `oklab.shadowTint`, `oklab.highlightTint` | (0, 0) | Like `tint`, blended from the shadows to the highlights by lightness (smoothstep over the display's L range): split toning, e.g. teal shadows (-0.02, -0.04) and orange highlights (0.02, 0.04). |
+| `oklab.gamutMapping` | true | Colors the grading pushes past the display (above paper white in SDR or the peak in HDR, or outside the sRGB gamut) keep their lightness (clamped to the display's range) and hue and lose chroma until they fit (bisection). Off: each channel is clipped, which shifts hues (about 11° on average where it clips, against under 1° with gamut mapping, in the sandbox scene with chroma 2). |
+
 `PostProcessConfig`: `hdrFormat` (`R16G16B16A16_SFLOAT`; also the TAA history format),
 `histogramMinLog2` and `histogramMaxLog2` (-12 and 18: the log2 luminance range of the
 histogram, starlight to sunlit snow).
@@ -1568,6 +1592,7 @@ Passes:
 | `post: spike streak` × lines × passes | Compute, half resolution: per line (`points / 2`), passes with steps 1, 4, 16, ... pixels (enough to reach 4 falloff lengths, at most 6), each 7 taps at -3..3 steps weighted by `exp(-distance / length)` per channel; outside the image counts as black. The passes compose into a long, smooth streak (Kawase). |
 | `post: spike combine` | Compute, half resolution: each line's streak minus its center weight times the source (the source itself), renormalized, summed and scaled to the share of light. |
 | `post: tonemap` | Compute: bloom blend, flare and spikes added, lens dirt (`dirt mask × dirtIntensity × (flare + spikes + bloom above dirtThreshold)`), `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
+| `post: oklab` | Compute, Oklab grading only: the tonemap pass writes into an FP16 image instead (no dither), so stretching it does not show 8-bit steps; this pass decodes to display-linear light, converts to Oklab and LCh, applies lightness, contrast, chroma, vibrance, hue and tints, gamut-maps or clips, encodes for the display and adds the anti-banding dither. |
 | `post: fxaa` | Compute, FXAA only. |
 | `post: quantize` | Compute, color quantization only, last: decodes the display values to display-linear light, clamps to paper white, sRGB-encodes, adds the dither threshold (Bayer, computed from the pixel coordinates, or the 64 × 64 void-and-cluster map, generated on the CPU the first time it is needed, about 0.1 s), rounds to levels or searches the palette (all colors, in Oklab or sRGB; the palette is written into a per-frame-slot buffer with its Oklab values), and encodes back. |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
@@ -1641,10 +1666,10 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 ## 25. Planned hooks
 
-Planned, by milestone (see [roadmap.md](roadmap.md)):
+Planned (see [roadmap.md](roadmap.md)):
 
-- **M17:** an Oklab pass after tonemapping (color adjustments in a perceptual space).
-- **Later:** an FFT starburst from a rendered aperture shape (spikes with their
+- **Later:** hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
+  for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
   specs or OS settings), custom render-pass registration between the scene's passes (today, add
