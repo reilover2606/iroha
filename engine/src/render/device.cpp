@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace iroha {
 
@@ -151,6 +152,14 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
                          phys.error().message());
     }
     const bool memoryBudget = phys->enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // Compressed texture families: optional, each enabled on its own when the GPU has it.
+    VkPhysicalDeviceFeatures bc{}, astc{}, etc2{};
+    bc.textureCompressionBC = VK_TRUE;
+    astc.textureCompressionASTC_LDR = VK_TRUE;
+    etc2.textureCompressionETC2 = VK_TRUE;
+    info_.textureCompressionBC = phys->enable_features_if_present(bc);
+    info_.textureCompressionASTC = phys->enable_features_if_present(astc);
+    info_.textureCompressionETC2 = phys->enable_features_if_present(etc2);
 
     // -- Logical device ----------------------------------------------------------
     vkb::DeviceBuilder db(*phys);
@@ -608,6 +617,67 @@ Expected<void> Device::uploadImage(const Image& dst, const void* data, u64 size,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
+    });
+    vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
+    return r;
+}
+
+Expected<void> Device::uploadImageLevels(const Image& dst, std::span<const ImageLevelUpload> levels) {
+    if (!dst.valid()) return makeError(ErrorCode::InvalidArgument, "uploadImageLevels: invalid image");
+    if (levels.empty()) return makeError(ErrorCode::InvalidArgument, "uploadImageLevels: no levels");
+    // Each level starts on a 16-byte boundary: a multiple of every supported texel block size.
+    constexpr u64 kAlign = 16;
+    std::vector<u64> offsets(levels.size());
+    u64 total = 0;
+    for (usize i = 0; i < levels.size(); ++i) {
+        const ImageLevelUpload& l = levels[i];
+        if (l.mip >= dst.mipLevels || !l.data || l.size == 0)
+            return makeError(ErrorCode::InvalidArgument, "uploadImageLevels: bad level {}", l.mip);
+        total = (total + kAlign - 1) & ~(kAlign - 1);
+        offsets[i] = total;
+        total += l.size;
+    }
+    auto staging = createBuffer({total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
+    if (!staging) return Unexpected(staging.error());
+    for (usize i = 0; i < levels.size(); ++i)
+        std::memcpy(static_cast<u8*>(staging->mapped) + offsets[i], levels[i].data, levels[i].size);
+    vmaFlushAllocation(allocator_, staging->allocation, 0, total);
+
+    std::vector<VkBufferImageCopy> copies(levels.size());
+    for (usize i = 0; i < levels.size(); ++i) {
+        const u32 m = levels[i].mip;
+        VkBufferImageCopy& c = copies[i];
+        c.bufferOffset = offsets[i];
+        c.imageSubresource = {dst.aspect, m, 0, dst.arrayLayers};
+        c.imageExtent = {std::max(dst.extent.width >> m, 1u), std::max(dst.extent.height >> m, 1u),
+                         std::max(dst.extent.depth >> m, 1u)};
+    }
+
+    auto barrier = [&](VkCommandBuffer cmd, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 srcStage,
+                       VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = srcStage;
+        b.srcAccessMask = srcAccess;
+        b.dstStageMask = dstStage;
+        b.dstAccessMask = dstAccess;
+        b.oldLayout = from;
+        b.newLayout = to;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = dst.image;
+        b.subresourceRange = {dst.aspect, 0, dst.mipLevels, 0, dst.arrayLayers};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    };
+    auto r = immediateSubmit([&](VkCommandBuffer cmd) {
+        barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE,
+                VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(cmd, staging->buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               static_cast<u32>(copies.size()), copies.data());
+        barrier(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     });
     vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
     return r;

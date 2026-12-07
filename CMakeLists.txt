@@ -41,6 +41,7 @@ find_package(imgui REQUIRED)
 find_package(tl-expected REQUIRED)
 find_package(fastgltf REQUIRED)
 find_package(stb REQUIRED)
+find_package(Ktx REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Targets

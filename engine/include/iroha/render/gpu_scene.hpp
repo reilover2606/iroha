@@ -406,6 +406,7 @@ struct GpuSceneStats {
     u64 verticesUsed = 0, vertexCapacity = 0;
     u64 indicesUsed = 0, indexCapacity = 0;
     u64 textureBytes = 0;
+    u32 compressedTextures = 0;  ///< block-compressed (BCn / ASTC / ETC2) textures
     /// Draws that survived culling, per bucket, read back from the GPU two frames late.
     std::array<u32, 8> visibleDraws{};
     u32 totalVisibleDraws = 0;
@@ -460,7 +461,14 @@ public:
     // -- Textures -------------------------------------------------------------------
     /// @brief Upload an image (blocking). `srgb` selects an _SRGB format for color data
     /// (base color, emissive); use false for normal, metallic-roughness and occlusion maps.
+    /// PixelFormat::Gpu images (KTX2) keep their format and mip levels; formats with an sRGB
+    /// twin take the color space from `srgb`. Mips are generated (`generateMips`) only for a
+    /// single-level image in a blittable format. Fails with ErrorCode::Unsupported if the GPU
+    /// cannot sample the format.
     [[nodiscard]] Expected<TextureHandle> createTexture(const ImageData& image, bool srgb, bool generateMips = true);
+    /// @brief The best block-compressed family this GPU samples (BC, then ASTC, then ETC2,
+    /// else None): pass it as ImageLoadOptions::compression when loading KTX2 files.
+    [[nodiscard]] TextureCompression textureCompression() const;
     /// @brief Free the texture (deferred). Materials that reference it lose the reference.
     void destroyTexture(TextureHandle texture);
     /// @brief Bindless index of a sampler with this description (created once, then cached).

@@ -136,15 +136,23 @@ ImageBytes imageBytes(const fg::Asset& asset, const fg::Image& image, const fs::
     return out;
 }
 
-/// Decode every image, in parallel. Failed images become 1x1 magenta with a warning.
-void decodeImages(const fg::Asset& asset, const fs::path& dir, u32 threads, ModelData& model) {
+/// Decode the images flagged in `wanted`, in parallel. The others stay empty. Returns one
+/// error message per image ("" on success).
+std::vector<std::string> decodeImages(const fg::Asset& asset, const fs::path& dir, u32 threads,
+                                      const ImageLoadOptions& options, const std::vector<u8>& wanted,
+                                      ModelData& model) {
     const usize count = asset.images.size();
     model.images.resize(count);
     std::vector<std::string> errors(count);
+    std::vector<usize> work;
+    for (usize i = 0; i < count; ++i) {
+        if (wanted[i] && !model.images[i].valid()) work.push_back(i);
+    }
     std::atomic<usize> next{0};
 
     auto worker = [&] {
-        for (usize i = next++; i < count; i = next++) {
+        for (usize w = next++; w < work.size(); w = next++) {
+            const usize i = work[w];
             const auto& image = asset.images[i];
             const std::string name = image.name.empty() ? "image " + std::to_string(i) : image.name;
             ImageBytes bytes = imageBytes(asset, image, dir);
@@ -152,7 +160,7 @@ void decodeImages(const fg::Asset& asset, const fs::path& dir, u32 threads, Mode
                 errors[i] = name + ": " + bytes.error;
                 continue;
             }
-            auto decoded = loadImageFromMemory(bytes.view, name);
+            auto decoded = loadImageFromMemory(bytes.view, name, options);
             if (!decoded) {
                 errors[i] = decoded.error().message;
                 continue;
@@ -162,14 +170,57 @@ void decodeImages(const fg::Asset& asset, const fs::path& dir, u32 threads, Mode
     };
 
     if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
-    threads = static_cast<u32>(std::min<usize>(threads, count));
+    threads = static_cast<u32>(std::clamp<usize>(work.size(), 1, threads));
     std::vector<std::thread> pool;
     for (u32 t = 1; t < threads; ++t) pool.emplace_back(worker);
     worker();
     for (auto& t : pool) t.join();
+    return errors;
+}
+
+/// Decode the images the textures use: the KHR_texture_basisu (KTX2) source when there is
+/// one, else `source`. A KTX2 image that fails falls back to the texture's `source`; images
+/// that still fail become 1x1 magenta with a warning. Unused images (fallbacks nobody needs)
+/// are never decoded.
+void loadImages(const fg::Asset& asset, const fs::path& dir, const GltfLoadOptions& options, ModelData& model) {
+    const usize count = asset.images.size();
+    const ImageLoadOptions imageOptions{.compression = options.textureCompression};
+    std::vector<u8> wanted(count, 0);
+    for (const auto& tex : model.textures) {
+        if (tex.image >= 0 && static_cast<usize>(tex.image) < count) wanted[tex.image] = 1;
+    }
+    std::vector<std::string> errors = decodeImages(asset, dir, options.decodeThreads, imageOptions, wanted, model);
+
+    // Fallbacks for failed KTX2 sources.
+    std::vector<u8> fallback(count, 0);
+    for (usize t = 0; t < model.textures.size(); ++t) {
+        const auto& src = asset.textures[t];
+        const i32 image = model.textures[t].image;
+        if (image < 0 || errors[image].empty() || !src.imageIndex || *src.imageIndex == static_cast<usize>(image))
+            continue;
+        if (*src.imageIndex < count) fallback[*src.imageIndex] = 1;
+    }
+    if (std::find(fallback.begin(), fallback.end(), u8(1)) != fallback.end()) {
+        std::vector<std::string> fallbackErrors =
+            decodeImages(asset, dir, options.decodeThreads, imageOptions, fallback, model);
+        for (usize t = 0; t < model.textures.size(); ++t) {
+            const auto& src = asset.textures[t];
+            TextureData& tex = model.textures[t];
+            if (tex.image < 0 || errors[tex.image].empty() || !src.imageIndex) continue;
+            const usize alt = *src.imageIndex;
+            if (alt < count && model.images[alt].valid()) {
+                model.warnings.push_back("KTX2 image failed (" + errors[tex.image] + "); texture '" + tex.name +
+                                         "' uses its fallback image");
+                tex.image = static_cast<i32>(alt);
+            }
+        }
+        for (usize i = 0; i < count; ++i) {
+            if (!fallbackErrors[i].empty()) errors[i] = fallbackErrors[i];
+        }
+    }
 
     for (usize i = 0; i < count; ++i) {
-        if (errors[i].empty()) continue;
+        if (errors[i].empty() || model.images[i].valid()) continue;
         model.warnings.push_back("image decode failed (" + errors[i] + "); using a placeholder");
         model.images[i] = solidImage(1, 1, 255, 0, 255);
         model.images[i].name = "missing";
@@ -242,10 +293,13 @@ void loadTextures(const fg::Asset& asset, ModelData& model) {
     for (const auto& t : asset.textures) {
         TextureData tex;
         tex.name = t.name;
-        if (t.imageIndex) {
+        // KHR_texture_basisu (KTX2) first; `source` (PNG / JPEG) is its fallback.
+        if (t.basisuImageIndex) {
+            tex.image = static_cast<i32>(*t.basisuImageIndex);
+        } else if (t.imageIndex) {
             tex.image = static_cast<i32>(*t.imageIndex);
         } else {
-            model.warnings.push_back("texture '" + t.name + "' has no PNG/JPEG image (KTX2/WebP/DDS are not supported)");
+            model.warnings.push_back("texture '" + t.name + "' has no PNG/JPEG/KTX2 image (WebP and DDS are not supported)");
         }
         if (t.samplerIndex) {
             const auto& s = asset.samplers[*t.samplerIndex];
@@ -427,8 +481,8 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
     if (!gltf.skins.empty()) model.warnings.push_back("skins are not supported yet");
     if (!gltf.animations.empty()) model.warnings.push_back("animations are not supported yet");
 
-    decodeImages(gltf, path.parent_path(), options.decodeThreads, model);
     loadTextures(gltf, model);
+    loadImages(gltf, path.parent_path(), options, model);
     loadMaterials(gltf, model);
 
     // Meshes: one MeshData per triangle primitive.

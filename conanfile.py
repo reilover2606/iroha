@@ -26,6 +26,8 @@ class IrohaConan(ConanFile):
         self.requires("tl-expected/1.2.0")
         self.requires("fastgltf/1.0.1")
         self.requires("stb/cci.20240531")
+        # KTX2 textures and the Basis Universal transcoder.
+        self.requires("ktx/4.4.2")
 
     def configure(self):
         # SDL is used for windowing, input and the Vulkan surface only.

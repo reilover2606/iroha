@@ -15,6 +15,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace iroha {
@@ -43,6 +44,18 @@ struct GpuInfo {
     VkPhysicalDeviceLimits limits{};
     bool debugUtils = false; ///< object names and command labels available
     bool memoryBudget = false;
+    // Block-compressed texture families (optional features, enabled when present).
+    bool textureCompressionBC = false;
+    bool textureCompressionASTC = false; ///< ASTC LDR
+    bool textureCompressionETC2 = false;
+};
+
+/// @brief One mip level for Device::uploadImageLevels: tightly packed rows (or blocks) of
+/// every array layer.
+struct ImageLevelUpload {
+    u32 mip = 0;
+    const void* data = nullptr;
+    u64 size = 0;
 };
 
 class Device {
@@ -97,6 +110,11 @@ public:
     /// SHADER_READ_ONLY_OPTIMAL. With `generateMips`, the remaining levels are filled
     /// by linear blits (the format must support linear blitting).
     Expected<void> uploadImage(const Image& dst, const void* data, u64 size, bool generateMips = false);
+
+    /// @brief Upload the given mip levels (e.g. a KTX2 file's, block-compressed or not) and
+    /// leave every level in SHADER_READ_ONLY_OPTIMAL. Levels not listed are left undefined.
+    /// The format's texel block must be 1, 2, 4, 8 or 16 bytes.
+    Expected<void> uploadImageLevels(const Image& dst, std::span<const ImageLevelUpload> levels);
 
     /// @brief Record commands into a one-shot command buffer, submit it, and wait.
     Expected<void> immediateSubmit(const std::function<void(VkCommandBuffer)>& record);

@@ -157,6 +157,7 @@ struct MeshRecord {
 struct TextureRecord {
     Image image;
     u64 bytes = 0;
+    bool compressed = false;
 };
 
 struct InstanceRecord {
@@ -374,6 +375,7 @@ struct GpuScene::Impl {
     u32 lastShadowMaps = 0;
     u32 lastVisibleLights = 0;
     u64 textureBytes = 0;
+    u32 compressedTextures = 0;
 
     /// The camera, the sun cascades, the spot shadows and the caustic view.
     [[nodiscard]] u32 maxViews() const { return 1 + kMaxCascades + config.maxSpotShadows + 1; }
@@ -1152,26 +1154,56 @@ std::optional<Aabb> GpuScene::meshBounds(MeshHandle mesh) const {
 Expected<TextureHandle> GpuScene::createTexture(const ImageData& image, bool srgb, bool generateMips) {
     Impl& s = *impl_;
     if (!image.valid()) return makeError(ErrorCode::InvalidArgument, "createTexture('{}'): empty image", image.name);
-    const VkFormat format = image.format == PixelFormat::Rgba32F ? VK_FORMAT_R32G32B32A32_SFLOAT
-                            : srgb                                ? VK_FORMAT_R8G8B8A8_SRGB
-                                                                  : VK_FORMAT_R8G8B8A8_UNORM;
-    // Mip generation blits with linear filtering, which not every format supports.
+    const bool gpuData = image.format == PixelFormat::Gpu;
+    if (gpuData && image.mips.empty())
+        return makeError(ErrorCode::InvalidArgument, "createTexture('{}'): no mip levels", image.name);
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (gpuData) {
+        format = withColorSpace(static_cast<VkFormat>(image.vkFormat), srgb);
+    } else if (image.format == PixelFormat::Rgba32F) {
+        format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    } else if (srgb) {
+        format = VK_FORMAT_R8G8B8A8_SRGB;
+    }
     VkFormatProperties props{};
     vkGetPhysicalDeviceFormatProperties(s.device.physicalDevice(), format, &props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        return makeError(ErrorCode::Unsupported, "createTexture('{}'): the GPU cannot sample VkFormat {}", image.name,
+                         static_cast<i32>(format));
+    // Mip generation blits with linear filtering, which not every format supports (and no
+    // block-compressed one does).
     const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    const bool mips = generateMips && (props.optimalTilingFeatures & needed) == needed;
+    const u32 levels = gpuData ? static_cast<u32>(image.mips.size()) : 1u;
+    const bool mips = generateMips && levels == 1 && (props.optimalTilingFeatures & needed) == needed;
 
     auto img = s.device.createImage({
         .format = format,
         .width = image.width,
         .height = image.height,
-        .mipLevels = mips ? 0u : 1u,
+        .mipLevels = mips ? 0u : levels,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .debugName = image.name.empty() ? "texture" : image.name.c_str(),
     });
     if (!img) return Unexpected(img.error());
-    if (auto up = s.device.uploadImage(*img, image.pixels.data(), image.pixels.size(), mips); !up) {
+    Expected<void> up{};
+    if (gpuData && !mips) {
+        std::vector<ImageLevelUpload> uploads;
+        uploads.reserve(levels);
+        for (u32 m = 0; m < levels; ++m) {
+            const ImageMip& mip = image.mips[m];
+            if (mip.offset + mip.size > image.pixels.size()) {
+                up = makeError(ErrorCode::InvalidArgument, "createTexture('{}'): mip {} out of range", image.name, m);
+                break;
+            }
+            uploads.push_back({m, image.pixels.data() + mip.offset, mip.size});
+        }
+        if (up) up = s.device.uploadImageLevels(*img, uploads);
+    } else {
+        const u64 size = gpuData ? image.mips[0].size : image.pixels.size();
+        up = s.device.uploadImage(*img, image.pixels.data(), size, mips);
+    }
+    if (!up) {
         Image dead = *img;
         s.device.destroyImage(dead);
         return Unexpected(up.error());
@@ -1179,8 +1211,18 @@ Expected<TextureHandle> GpuScene::createTexture(const ImageData& image, bool srg
     TextureRecord rec;
     rec.image = *img;
     rec.bytes = image.pixels.size() * (mips ? 4 : 3) / 3; // a full mip chain adds about a third
+    rec.compressed = gpuData && isBlockCompressed(format);
     s.textureBytes += rec.bytes;
+    if (rec.compressed) ++s.compressedTextures;
     return s.textures.add(std::move(rec));
+}
+
+TextureCompression GpuScene::textureCompression() const {
+    const GpuInfo& info = impl_->device.info();
+    if (info.textureCompressionBC) return TextureCompression::Bc;
+    if (info.textureCompressionASTC) return TextureCompression::Astc;
+    if (info.textureCompressionETC2) return TextureCompression::Etc2;
+    return TextureCompression::None;
 }
 
 void GpuScene::destroyTexture(TextureHandle texture) {
@@ -1188,6 +1230,7 @@ void GpuScene::destroyTexture(TextureHandle texture) {
     TextureRecord* rec = s.textures.get(texture);
     if (!rec) return;
     s.textureBytes -= rec->bytes;
+    if (rec->compressed) --s.compressedTextures;
     s.device.destroyImage(rec->image);
     s.textures.remove(texture);
     // Drop references so materials never sample a slot that gets reused.
@@ -1431,6 +1474,11 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         for (const bool srgb : {true, false}) {
             if (!(usage[i] & (srgb ? 1 : 2))) continue;
             auto t = createTexture(data.images[i], srgb);
+            if (!t && t.error().code == ErrorCode::Unsupported) {
+                // e.g. a pre-compressed ASTC KTX2 on a desktop GPU: drop the texture, keep the model.
+                log::warn("GpuScene: model '{}': {} (texture skipped)", data.name, t.error().message);
+                continue;
+            }
             if (!t) return fail(t.error());
             (srgb ? srgbImages : linearImages)[i] = *t;
             info.textures.push_back(*t);
@@ -2666,6 +2714,7 @@ GpuSceneStats GpuScene::stats() const {
     st.indicesUsed = s.indexRanges.used();
     st.indexCapacity = s.indexRanges.capacity();
     st.textureBytes = s.textureBytes;
+    st.compressedTextures = s.compressedTextures;
     for (u32 b = 0; b < kBucketCount; ++b) {
         st.visibleDraws[b] = std::min(s.visible[b], st.drawRecords);
         st.totalVisibleDraws += st.visibleDraws[b];

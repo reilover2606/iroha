@@ -43,7 +43,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Render passes | Lightweight render graph that places barriers and allocates transient images (M1) |
 | Frames in flight | 2; single-threaded command recording to start |
 | Simulation | Fixed-timestep `onFixedUpdate`, separate from per-frame `onUpdate` |
-| Assets | glTF 2.0 through fastgltf (Blender exports glTF natively); PNG/JPG through stb_image with mips generated at load; KTX2 later |
+| Assets | glTF 2.0 through fastgltf (Blender exports glTF natively); PNG/JPG through stb_image with mips generated at load; KTX2 through KTX-Software (Basis Universal transcoded to BC7 / ASTC / ETC2, mips kept) |
 | Materials | glTF PBR metallic-roughness, plus normal, emissive and occlusion maps |
 | Lighting | **Clustered** Forward+ (a 3D cluster grid shared with the volumetric fog froxels), target 1024 visible lights |
 | Light types | Directional sun, point ("flood"), spot; image-based lighting from the sky (or a hemispheric ambient) + skybox |
@@ -67,7 +67,7 @@ These were agreed before any code was written. They are listed here so later wor
  scene/      ECS (EnTT): entities, transform hierarchy, meshes, lights, cameras (M3)
  render/     device, resources, bindless, render graph, renderer (M1);
              GpuScene: GPU-driven drawing (M2), lights, clusters, shadows, sky (M3)
- assets/     images (stb_image) and glTF models (fastgltf) as plain CPU data (M2)
+ assets/     images (stb_image; KTX2 through libktx, M10) and glTF models (fastgltf) as plain CPU data (M2)
  platform/   window, events, input (SDL3)
  core/       types, log, assert, Expected, time, paths, math
 ```
@@ -498,6 +498,41 @@ Each layer may depend only on the layers below it.
   shadows get. The default sky dropped from 35 000 to 12 000 cd/m² (a clear sky): with
   the 110 000 lux sun, shadowed areas then receive about a fifth of the light of sunlit
   ones, as outdoors. The hemispheric ambient keeps its own intensity.
+
+## KTX2 textures (M10)
+
+```
+ CPU, at load (any thread)                          GPU upload (main thread)
+ -------------------------------------------------  ---------------------------------
+ KTX2 bytes -> libktx: undo Zstandard / zlib        createTexture: format = file's,
+   Basis Universal (ETC1S, UASTC)? transcode to       sRGB twin chosen by the slot
+   BC7 | ASTC 4x4 | ETC2 RGBA8 | RGBA8              uploadImageLevels: every level
+   -> ImageData{Gpu, vkFormat (UNORM), mips}          in one copy, no blits
+```
+
+- **Choosing the target.** Basis Universal is a supercompressed intermediate meant to be
+  transcoded to whatever the GPU samples. `Device` enables the optional
+  `textureCompressionBC`, `textureCompressionASTC_LDR` and `textureCompressionETC2`
+  features one by one when present, and `GpuScene::textureCompression()` picks BC7, then
+  ASTC 4x4, then ETC2, then uncompressed RGBA8. BC7 and ASTC 4x4 store 8 bits per texel
+  (a quarter of RGBA8); transcoding ETC1S to them keeps ETC1S quality, UASTC keeps
+  nearly all of its higher quality. The application passes the target to the loaders,
+  so loading stays pure CPU work and never touches the device.
+- **Color space.** The file's transfer function becomes `ImageData::srgb`, a hint only:
+  formats with an sRGB twin are stored as UNORM and `createTexture(image, srgb)`
+  chooses, exactly as for PNGs, so a glTF image used as both base color (sRGB) and a
+  data map (linear) still uploads once per use.
+- **Mips.** KTX2 files carry their mip chains (built offline with better filters than
+  a runtime blit), and block-compressed formats cannot be blitted anyway, so all levels
+  are copied in one `vkCmdCopyBufferToImage` with each level at a 16-byte-aligned
+  staging offset. A single-level, uncompressed KTX2 still gets blit mips.
+- **glTF.** `KHR_texture_basisu` points a texture at a KTX2 image and keeps a PNG / JPEG
+  `source` as the fallback for loaders without the extension. iroha prefers the KTX2
+  image and decodes only the images textures use, so the fallback costs nothing unless
+  the KTX2 image fails to load, and then it is decoded instead.
+- **Not yet.** Cube maps, arrays and 3D KTX2 textures (pre-filtered environment maps
+  from files would need them), and BC6H / ASTC HDR transcoding (Basis Universal's HDR
+  modes): HDR KTX2 files that are already BC6H or float load as they are.
 
 ## Threading
 

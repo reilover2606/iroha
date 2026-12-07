@@ -155,4 +155,11 @@ enum class DefaultSampler : BindlessIndex {
 [[nodiscard]] bool hasStencil(VkFormat format);
 [[nodiscard]] u32 fullMipCount(u32 width, u32 height, u32 depth = 1);
 
+/// @brief The sRGB (`srgb` true) or UNORM twin of a color format: 8-bit RGBA / BGRA / RGB,
+/// BC1-3, BC7, ETC2 and every ASTC block size. Formats without a twin come back unchanged.
+[[nodiscard]] VkFormat withColorSpace(VkFormat format, bool srgb);
+
+/// @brief True for BCn, ETC2 / EAC and ASTC (LDR and HDR) formats.
+[[nodiscard]] bool isBlockCompressed(VkFormat format);
+
 } // namespace iroha

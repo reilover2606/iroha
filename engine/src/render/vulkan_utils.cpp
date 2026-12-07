@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 namespace iroha {
 
@@ -59,6 +60,39 @@ bool hasStencil(VkFormat f) {
 u32 fullMipCount(u32 width, u32 height, u32 depth) {
     const u32 m = std::max({width, height, depth, 1u});
     return static_cast<u32>(std::bit_width(m));
+}
+
+VkFormat withColorSpace(VkFormat format, bool srgb) {
+    static constexpr std::pair<VkFormat, VkFormat> kPairs[] = {
+        {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB},
+        {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB},
+        {VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8_SRGB},
+        {VK_FORMAT_B8G8R8_UNORM, VK_FORMAT_B8G8R8_SRGB},
+        {VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC1_RGB_SRGB_BLOCK},
+        {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK},
+        {VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK},
+        {VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK},
+        {VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK},
+        {VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK},
+        {VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK},
+        {VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK},
+    };
+    for (const auto& [unorm, s] : kPairs) {
+        if (format == unorm || format == s) return srgb ? s : unorm;
+    }
+    // ASTC LDR formats come in UNORM / SRGB pairs from 4x4 to 12x12.
+    const auto v = static_cast<i32>(format);
+    if (v >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && v <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) {
+        const i32 unorm = v - ((v - VK_FORMAT_ASTC_4x4_UNORM_BLOCK) % 2);
+        return static_cast<VkFormat>(srgb ? unorm + 1 : unorm);
+    }
+    return format;
+}
+
+bool isBlockCompressed(VkFormat format) {
+    const auto v = static_cast<i64>(format);
+    return (v >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && v <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) ||
+           (v >= VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK && v <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK);
 }
 
 BlendState BlendState::premultipliedAlpha() {

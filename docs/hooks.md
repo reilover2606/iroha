@@ -536,11 +536,16 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 | `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). `SamplerDesc` has filters, mipmap mode, `addressModeU/V/W` (default `REPEAT`), anisotropy, compare op and LOD range; `SamplerDesc::withAddressMode(mode)` sets all three axes, and descriptions compare with `==`. |
 | `uploadBuffer(dst, data, size, offset)` | Blocking staging copy, followed by a barrier that makes the data visible to every later command. Load time only. |
 | `uploadImage(dst, data, size, generateMips)` | Blocking. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
+| `uploadImageLevels(dst, span<ImageLevelUpload>)` | Blocking. Uploads the listed mip levels (`ImageLevelUpload{mip, data, size}`, each tightly packed rows or blocks of every layer), e.g. a KTX2 file's pre-built, block-compressed mip chain, and leaves the whole image in `SHADER_READ_ONLY_OPTIMAL`. The format's texel block must be 1, 2, 4, 8 or 16 bytes (every 8-bit RGBA, half / float, BCn, ETC2 and ASTC format; not 3-channel 8-bit ones). |
 | `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit, wait. |
-| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`. |
+| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`, and the optional compressed texture families `textureCompressionBC`, `textureCompressionASTC` (LDR), `textureCompressionETC2`, each enabled when the GPU has it. |
 | `setDebugName`, `beginLabel`, `endLabel` | Debug-utils names and command labels (no-ops without the extension). |
 | `validationErrorCount()` | Validation errors seen so far. |
 | `instance()`, `physicalDevice()`, `handle()`, `graphicsQueue()`, `allocator()` | Raw handles for code that goes below the engine. Vulkan functions come from volk (`#include <volk.h>`, already done by the engine headers). |
+
+Format helpers in `resources.hpp`: `withColorSpace(format, srgb)` gives the `_SRGB` or
+`_UNORM` twin of an 8-bit RGBA / BGRA / RGB, BC1-3, BC7, ETC2 or ASTC format (others come
+back unchanged); `isBlockCompressed(format)` is true for BCn, ETC2 / EAC and ASTC.
 
 `IROHA_VK_CHECK(expr)` asserts on a non-success `VkResult`; `IROHA_VK_TRY(expr, "what")`
 returns an `Expected` error from the calling function (`iroha/render/vulkan.hpp`).
@@ -550,6 +555,7 @@ indexing (update-after-bind, partially bound, runtime arrays, non-uniform indexi
 buffer device address, timeline semaphores, scalar block layout, draw indirect count,
 multi-draw indirect, shader draw parameters, sampler anisotropy, storage image
 read/write without format and shader demote-to-helper-invocation. `Device::create` fails with `ErrorCode::Unsupported` otherwise.
+Block-compressed texture support (BC, ASTC LDR, ETC2) is optional.
 
 Threading: create and destroy resources on the main thread. `Device::defer` and
 `DeletionQueue::push` are thread-safe.
@@ -685,12 +691,33 @@ if (future.wait_for(0s) == std::future_status::ready) {
 
 | Function | Notes |
 |---|---|
-| `assets::loadImage(path)` | PNG, JPEG, TGA, BMP, PSD, GIF (first frame), HDR, PIC, PNM. 8-bit files become `PixelFormat::Rgba8`, `.hdr` files `Rgba32F`. |
-| `assets::loadImageFromMemory(bytes, name)` | The same from memory. |
+| `assets::loadImage(path, ImageLoadOptions)` | PNG, JPEG, TGA, BMP, PSD, GIF (first frame), HDR, PIC, PNM through stb_image, and KTX2 (recognized by its signature, whatever the extension). 8-bit files become `PixelFormat::Rgba8`, `.hdr` files `Rgba32F`, KTX2 files `Gpu`. |
+| `assets::loadImageFromMemory(bytes, name, ImageLoadOptions)` | The same from memory. |
+| `assets::loadKtx2FromMemory(bytes, name, ImageLoadOptions)` | A 2D KTX2 texture with any number of mips (cube maps, arrays and 3D textures fail with `ErrorCode::Unsupported`). Basis Universal payloads (ETC1S / BasisLZ and UASTC) are transcoded to `ImageLoadOptions::compression`; any other format (BCn, ASTC, ETC2, 8-bit, half or float, HDR ones included) is kept as stored. Zstandard and zlib supercompression are undone. |
+| `assets::isKtx2(bytes)` | True if the bytes start with the KTX2 signature. |
 | `assets::solidImage(w, h, r, g, b, a)` | A 1-color RGBA8 image (placeholders, defaults). |
 
-`ImageData{width, height, format, pixels, name}` is tightly packed RGBA, row 0 at the top.
-`valid()` checks it has pixels; `bytesPerPixel(format)` gives 4 or 16.
+`ImageData{width, height, format, pixels, name}`: for `Rgba8` and `Rgba32F`, tightly
+packed RGBA with row 0 at the top. `valid()` checks it has pixels; `bytesPerPixel(format)`
+gives 4, 16, or 0 for `Gpu`. More fields:
+
+| Field | Meaning |
+|---|---|
+| `vkFormat` | `PixelFormat::Gpu`: the `VkFormat` of `pixels`. Formats that have an sRGB twin are stored as the `_UNORM` one; `GpuScene::createTexture(image, srgb)` picks the color space. |
+| `mips` | `PixelFormat::Gpu`: `ImageMip{offset, size, width, height}` per level, level 0 first, all inside `pixels`. |
+| `srgb` | The KTX2 file says its colors are sRGB-encoded (its transfer function). A hint: glTF decides by texture slot instead. |
+| `hdr` | Float radiance: `Rgba32F`, or a half / float / B10G11R11 / E5B9G9R9 / BC6H / ASTC HDR KTX2. |
+| `transcoded` | A Basis Universal KTX2, transcoded at load. |
+
+`ImageLoadOptions::compression` is a `TextureCompression`: `Bc` (BC7, the default),
+`Astc` (ASTC 4x4), `Etc2` (ETC2 RGBA8) or `None` (uncompressed RGBA8, 4 times the memory).
+Pass `GpuScene::textureCompression()`, the best family the GPU samples.
+`textureCompressionName(c)` gives a display name.
+
+```cpp
+auto sky = iroha::assets::loadImage("sky.ktx2", {.compression = gpu.textureCompression()});
+auto tex = gpu.createTexture(*sky, /*srgb*/ sky->srgb);   // keeps the file's mips
+```
 
 ### glTF 2.0
 
@@ -702,23 +729,27 @@ buffers) and `.glb`. Blender's glTF exporter output loads as-is.
 | `generateTangents` | true | Compute tangents for primitives that have UVs but no `TANGENT`. |
 | `generateNormals` | true | Flat normals for primitives without `NORMAL`. |
 | `decodeThreads` | 0 | Image decode threads (0 = hardware concurrency). |
+| `textureCompression` | `Bc` | Transcode target for KTX2 images (`KHR_texture_basisu`); pass `GpuScene::textureCompression()`. |
 
 Supported: triangle primitives (indexed or not), `POSITION`, `NORMAL`, `TANGENT`,
 `TEXCOORD_0` in any accessor type (normalized or quantized), sparse accessors, PNG and
-JPEG images, samplers, the metallic-roughness model, node hierarchies with TRS or
+JPEG images, KTX2 images through `KHR_texture_basisu` (preferred over the texture's PNG /
+JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` is used
+instead), samplers, the metallic-roughness model, node hierarchies with TRS or
 matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
 `_transmission`, `_volume`, `_dispersion`, `KHR_mesh_quantization`.
 
 Skipped with a warning (logged once and listed in `ModelData::warnings`): non-triangle
 primitives, skins, morph targets, animations, `KHR_texture_transform`, texture coordinate
-sets other than 0, vertex colors, KTX2/WebP/DDS images, Draco and meshopt compression.
-An image that fails to decode is replaced by a magenta placeholder.
+sets other than 0, vertex colors, WebP and DDS images, Draco and meshopt compression.
+An image that fails to decode is replaced by a magenta placeholder. Images no texture
+uses are not decoded (they stay empty in `ModelData::images`).
 
 `ModelData` is index-based, mirroring glTF:
 
 | Field | Contents |
 |---|---|
-| `images` | `ImageData`, decoded. |
+| `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
 | `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds}`, one per glTF primitive. |
@@ -829,7 +860,8 @@ returns false.
 | `createMesh(vertices, indices, name)` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb`. |
-| `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. Mips are generated with blits where the format allows. |
+| `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
+| `textureCompression()` | The best block-compressed family the GPU samples: `Bc`, then `Astc`, then `Etc2`, else `None`. Pass it to `ImageLoadOptions` / `GltfLoadOptions` when loading KTX2 files. |
 | `destroyTexture(texture)` | Deferred. Materials that use it lose that texture. |
 | `sampler(SamplerDesc)` | Bindless index of a sampler with this description, created once and cached. |
 | `createMaterial(Material)` / `updateMaterial(handle, Material)` / `material(handle)` / `destroyMaterial(handle)` | Materials are edited by value; an update reaches the GPU on the next frame. Instances of a destroyed material fall back to `defaultMaterial()`. |
@@ -839,13 +871,13 @@ returns false.
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
 | `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
-| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
+| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). A texture whose format the GPU cannot sample (e.g. a pre-compressed ASTC KTX2 on a desktop GPU) is skipped with a warning. Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. Lights and cameras are not created: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
 | `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and motion blur. |
 | `addPasses(frame, SceneView, color, depth)` | The same with a transient velocity target, for when nothing reads it. |
-| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and `visibleDraws` per bucket (from the GPU, two frames late). The 8 buckets, in order: opaque, masked, blend, transmission, each single- then double-sided (`GpuScene::kBucketCount`). |
+| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, `compressedTextures` (block-compressed ones), and `visibleDraws` per bucket (from the GPU, two frames late). The 8 buckets, in order: opaque, masked, blend, transmission, each single- then double-sided (`GpuScene::kBucketCount`). |
 
 `Material` mirrors `MaterialData` with handles instead of indices: each texture slot is a
 `TextureBinding{texture, sampler}` where `sampler` is a bindless sampler index
@@ -1447,12 +1479,11 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M10:** KTX2 / Basis Universal textures (standalone and glTF `KHR_texture_basisu`),
-  transcoded to block-compressed formats.
 - **M11:** point-light shadows (cube shadow maps, filtered, lighting the fog too).
 - **M12:** HDR output (HDR10 PQ / BT.2020 and scRGB swapchains, paper-white and peak
   brightness settings, SDR fallback).
 - **Later:** custom render-pass registration between the scene's passes (today, add
   passes before or after `addPasses`), local reflection probes (parallax-corrected
   cube maps captured in the scene), screen-space reflections, caustics from more than
-  one light.
+  one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
+  files).

@@ -124,14 +124,14 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--model PATH` | Load a glTF 2.0 file (`.gltf` or `.glb`); repeatable. Default: `apps/sandbox/assets/test_scene.glb`. |
 | `--grid N` | Place an N x N grid of copies of every model (culling stress test). |
 | `--lights N` | Add N random point lights over the scene (clustered lighting stress test). |
-| `--sky PATH` | Use an equirectangular image (`.hdr` or LDR) as the sky. |
+| `--sky PATH` | Use an equirectangular image (`.hdr`, `.ktx2` or LDR) as the sky. |
 | `--sun AZ,EL` | Sun azimuth and elevation in degrees (default `50,50`). |
 | `--view X,Y,Z,TX,TY,TZ` | Start the editor camera at X,Y,Z looking at TX,TY,TZ (close-up captures). |
 | `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters, 13 fog transmittance, 14 caustics, 15 ambient light alone. |
 | `--no-cull` | Start with GPU frustum culling off. |
 | `--no-shadows` | Start with shadows off. |
 | `--paused` | Start with simulation time paused, so animated objects hold still (deterministic captures). |
-| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights, fog volumes and cameras, an orthographic camera, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off), the fog transmittance view, fog volume edits with the fog's shadows, local lights and the fog itself toggled, a material made transmissive and another blended with transmission (moving draws between buckets), order-independent transparency and refraction toggled off and back on, caustics checked to run (a region fitted around the glass) at the default and a short range, with the fog's caustic volume and then caustics off, a material given dispersion, image-based lighting checked to run, to skip refiltering on an intensity change and to refilter on a sky color change (in the ambient debug view), and the hemispheric ambient and the no-sky fallback. Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
+| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights, fog volumes and cameras, an orthographic camera, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off), the fog transmittance view, fog volume edits with the fog's shadows, local lights and the fog itself toggled, a material made transmissive and another blended with transmission (moving draws between buckets), order-independent transparency and refraction toggled off and back on, caustics checked to run (a region fitted around the glass) at the default and a short range, with the fog's caustic volume and then caustics off, a material given dispersion, image-based lighting checked to run, to skip refiltering on an intensity change and to refilter on a sky color change (in the ambient debug view), the hemispheric ambient and the no-sky fallback, and a KTX2 sky (`apps/sandbox/assets/test_sky.ktx2`, Basis Universal ETC1S transcoded at load: checked to be block-compressed unless the target is `none`, to refilter the environment and to be freed). Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
 | `--preset NAME` | Lighting and camera preset: `day` (default: 110 000 lux sun, f/16 1/125 s ISO 100), `sunset`, `night` (moonlight, f/1.4 1/8 s ISO 3200). |
 | `--tonemapper T` | `none`, `reinhard`, `aces`, `agx` (default), `neutral`. |
 | `--aa MODE` | `none`, `fxaa`, `taa` (default). |
@@ -149,6 +149,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-refraction` | Transmissive materials do not refract: no background copy, shaded as opaque. |
 | `--no-caustics` | Start with caustics off. |
 | `--hemisphere-ambient` | Light surfaces with the hemispheric ambient colors instead of image-based lighting from the sky. |
+| `--texture-compression C` | Transcode target for Basis Universal KTX2 textures: `bc` (BC7), `astc` (ASTC 4x4), `etc2`, `none` (uncompressed RGBA8). Default: the best the GPU supports (`GpuScene::textureCompression()`). A target the GPU cannot sample makes those textures fail to load (with a warning), which is useful only for testing. |
 | `--false-color` | Start with the exposure false-color view (stops from middle grey; an app-side shader). |
 
 Sandbox controls: hold the **right mouse button** and use **W A S D** (and **Q E** for
@@ -156,8 +157,8 @@ down and up) to fly the active camera, **Shift** to go faster and the **wheel** 
 speed. **C** switches to the next camera, **L** adds a point light in front of the
 camera, **F** frames every model, **Esc** quits, **F11** toggles fullscreen, **P** pauses
 simulation and **F5** recompiles all shaders. Drop a `.gltf` or `.glb` file on the window
-to load it (it is decoded on a worker thread), or an `.hdr` panorama to use it as the
-sky. The sandbox starts with an editor camera at the pose of the first glTF camera, and
+to load it (it is decoded on a worker thread), or an `.hdr` or `.ktx2` panorama to use it
+as the sky. The sandbox starts with an editor camera at the pose of the first glTF camera, and
 a shadow-casting sun in daylight units (see [hooks.md](hooks.md#physical-units)).
 
 The debug UI has panels for the view (debug views, presets, anti-aliasing and TAA
@@ -176,9 +177,12 @@ runs and the affected pipelines are rebuilt within a quarter of a second.
 ### The test scene
 
 `apps/sandbox/assets/test_scene.glb` is generated by `tools/assets/make_test_scene.py`
-(Python 3 with NumPy and Pillow). It covers textured ground with a normal map,
+(Python 3 with NumPy and Pillow, and the KTX-Software `ktx` tool on `PATH` or in
+`KTX_TOOL`; the Conan `ktx` package ships it in its `bin` folder). It covers textured ground with a normal map,
 dielectric and metal roughness ramps, a crate with every texture slot and
-`KHR_materials_emissive_strength`, a node hierarchy whose children share a mesh, alpha
+`KHR_materials_emissive_strength` (its base color is an ETC1S KTX2, its normal and
+metallic-roughness maps UASTC + Zstandard KTX2s, all with mips, through
+`KHR_texture_basisu` with PNG fallbacks), a node hierarchy whose children share a mesh, alpha
 masked and blended double-sided materials, refractive glass (a solid ball with
 `KHR_materials_transmission`, `_ior` and `_volume` absorption, and a rough frosted block
 with transmission and thickness maps), caustic casters (the ball with slight
@@ -187,10 +191,12 @@ with rainbow edges, and an aquarium: opaque walls, sand and pebbles, a blended g
 front, a single-sided water surface with a ripple normal map, and an empty
 `underwater fog` node), a non-indexed mesh without normals, a punctual light and a
 camera. The sandbox slides the node named `water` on a small Lissajous path (its
-caustics move) and gives the `underwater fog` node a fog volume (the shafts). Regenerate it with:
+caustics move) and gives the `underwater fog` node a fog volume (the shafts). The script
+also writes `apps/sandbox/assets/test_sky.ktx2`, a 512 x 256 LDR sky panorama (ETC1S,
+sRGB, with mips) used by `--self-test`. The output is deterministic. Regenerate both with:
 
 ```bash
-python3 tools/assets/make_test_scene.py
+KTX_TOOL=$(find ~/.conan2/p -path "*/bin/ktx" -type f | head -n 1) python3 tools/assets/make_test_scene.py
 ```
 
 Exit codes: 0 success, 1 initialization failure (no Vulkan 1.3 GPU, missing shaders),

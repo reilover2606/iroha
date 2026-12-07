@@ -1,6 +1,6 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M9 frame:
+// M10 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
@@ -32,13 +32,13 @@
 //   P                       pause / resume simulation time
 //   F5                      recompile every shader now
 //   drop a .gltf / .glb     load it (decoded on a worker thread)
-//   drop a .hdr             use it as the sky (equirectangular)
+//   drop a .hdr / .ktx2     use it as the sky (equirectangular)
 //
 // Command line:
 //   --model PATH    load a glTF model (repeatable; default: assets/test_scene.glb)
 //   --grid N        place an N x N grid of copies of every loaded model
 //   --lights N      add N random point lights over the scene (clustered lighting stress test)
-//   --sky PATH      equirectangular .hdr (or LDR) image for the sky
+//   --sky PATH      equirectangular .hdr, .ktx2 (or LDR) image for the sky
 //   --sun AZ,EL     sun azimuth and elevation in degrees (default 50,50)
 //   --view X,Y,Z,TX,TY,TZ  start the editor camera at X,Y,Z looking at TX,TY,TZ
 //   --frames N      quit after N frames (smoke tests / CI)
@@ -53,11 +53,14 @@
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
 //                   material edits, light, fog volume and camera add / remove,
 //                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode,
-//                   environment refiltering and the ambient fallbacks. Exits with code 4
+//                   environment refiltering, the ambient fallbacks and a KTX2 (Basis
+//                   Universal) sky. Exits with code 4
 //                   if a check fails. Use with --strict and --frames 40.
 //   --preset NAME   lighting and camera preset: day (default), sunset, night
 //   --tonemapper T  none, reinhard, aces, agx (default), neutral
 //   --aa MODE       none, fxaa, taa (default)
+//   --texture-compression C  KTX2 (Basis Universal) transcode target: bc, astc, etc2, none
+//                   (default: the best the GPU supports)
 //   --auto-exposure histogram-based exposure instead of the camera's settings
 //   --false-color   start with the exposure false-color view
 //   --aperture N    camera f-stop (e.g. 1.4 for shallow depth of field)
@@ -194,6 +197,7 @@ struct SandboxOptions {
     bool bloom = true;
     bool fog = true;
     std::optional<f32> fogDensity;
+    std::optional<TextureCompression> textureCompression;
     bool fogVolume = false;
     bool oit = true;
     bool refraction = true;
@@ -323,7 +327,7 @@ protected:
 
         // Load the requested models synchronously so the first frame shows them.
         for (const auto& path : options_.models) {
-            auto data = assets::loadGltf(path);
+            auto data = assets::loadGltf(path, gltfOptions());
             if (!data) {
                 log::error("{}", data.error().message);
                 return false;
@@ -359,7 +363,7 @@ protected:
             }
         }
         if (options_.lights > 0) addRandomLights(options_.lights);
-        if (!options_.sky.empty()) loadSky(options_.sky);
+        if (!options_.sky.empty()) (void)loadSky(options_.sky);
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
         reloadListener_ = r.pipelines().addReloadListener([this](const ShaderReloadEvent& e) {
@@ -379,8 +383,8 @@ protected:
             if (k.key == Key::L) addLightAtView(LightType::Point);
         });
         events().on<FileDropEvent>([this](const FileDropEvent& f) {
-            if (lowerExtension(f.path) == ".hdr") {
-                loadSky(f.path);
+            if (const std::string ext = lowerExtension(f.path); ext == ".hdr" || ext == ".ktx2") {
+                (void)loadSky(f.path);
             } else {
                 startLoad(f.path);
             }
@@ -575,7 +579,17 @@ private:
         }
         log::info("Loading '{}' in the background", path.string());
         // Decoding is CPU-only and thread-safe; the upload happens on the main thread.
-        pending_.push_back(std::async(std::launch::async, [path] { return assets::loadGltf(path); }));
+        pending_.push_back(
+            std::async(std::launch::async, [path, options = gltfOptions()] { return assets::loadGltf(path, options); }));
+    }
+
+    /// KTX2 (KHR_texture_basisu) images are transcoded to the GPU's best compressed format.
+    [[nodiscard]] assets::GltfLoadOptions gltfOptions() const {
+        return {.textureCompression = textureCompression()};
+    }
+
+    [[nodiscard]] TextureCompression textureCompression() const {
+        return options_.textureCompression.value_or(gpu_->textureCompression());
     }
 
     void pollPendingLoads() {
@@ -595,23 +609,27 @@ private:
         }
     }
 
-    void loadSky(const std::filesystem::path& path) {
-        auto image = assets::loadImage(path);
+    bool loadSky(const std::filesystem::path& path) {
+        auto image = assets::loadImage(path, {.compression = textureCompression()});
         if (!image) {
             log::error("Sky: {}", image.error().message);
-            return;
+            return false;
         }
-        const bool hdr = image->format == PixelFormat::Rgba32F;
-        auto texture = gpu_->createTexture(*image, !hdr);
+        const bool hdr = image->hdr;
+        // KTX2 files say how their colors are encoded; other LDR images are sRGB.
+        const bool srgb = image->format == PixelFormat::Gpu ? image->srgb : !hdr;
+        auto texture = gpu_->createTexture(*image, srgb);
         if (!texture) {
             log::error("Sky: {}", texture.error().message);
-            return;
+            return false;
         }
         SceneEnvironment& env = scene_->settings.environment;
         if (env.skyTexture.valid()) gpu_->destroyTexture(env.skyTexture);
         env.skyTexture = *texture;
         env.sky = SkyMode::Texture;
-        log::info("Sky: '{}' ({}x{}, {})", path.string(), image->width, image->height, hdr ? "HDR" : "LDR");
+        log::info("Sky: '{}' ({}x{}, {}{})", path.string(), image->width, image->height, hdr ? "HDR" : "LDR",
+                  image->transcoded ? ", Basis Universal transcoded" : "");
+        return true;
     }
 
     [[nodiscard]] Aabb sceneBounds() const {
@@ -996,7 +1014,32 @@ private:
             scene_->settings.transparency.refraction = options_.refraction;
             scene_->settings.caustics = CausticSettings{};
             scene_->settings.caustics.enabled = options_.caustics;
+#ifdef SANDBOX_ASSET_DIR
+            // A KTX2 sky (Basis Universal, transcoded at load) refilters the environment.
+            // (Skipped when --sky gave a panorama: loading replaces the app's texture.)
+            testKtxSky_ = !scene_->settings.environment.skyTexture.valid();
+            if (testKtxSky_) {
+                testCompressed_ = gpu_->stats().compressedTextures;
+                testEnvironmentUpdates_ = gpu_->stats().environmentUpdates;
+                check(loadSky(std::filesystem::path(SANDBOX_ASSET_DIR) / "test_sky.ktx2"), "load the KTX2 sky");
+            }
+#endif
             break;
+        case 29: {
+            SceneEnvironment& env = scene_->settings.environment;
+            if (testKtxSky_ && env.skyTexture.valid()) {
+                const GpuSceneStats st = gpu_->stats();
+                if (textureCompression() != TextureCompression::None)
+                    check(st.compressedTextures > testCompressed_, "KTX2 sky is block-compressed");
+                if (options_.environmentLighting)
+                    check(st.environmentUpdates > testEnvironmentUpdates_, "KTX2 sky refilters");
+                gpu_->destroyTexture(env.skyTexture);
+                env.skyTexture = {};
+                env.sky = testSky_;
+                check(gpu_->stats().compressedTextures == testCompressed_, "sky texture freed");
+            }
+            break;
+        }
         case 30: {
             post = PostSettings{};
             applyOptionSettings(post);
@@ -1009,9 +1052,10 @@ private:
             for (auto [e, f] : scene_->registry().view<FogVolume>().each()) shownFog += f.visible ? 1u : 0u;
             check(st.fogVolumes == shownFog, "GPU fog volumes match visible FogVolume components");
             log::info("Self-test: {} entities, {} models, {} instances, {} lights ({} visible), {} shadow maps, "
-                      "{} meshes, {} materials, {} / {} vertices",
+                      "{} meshes, {} materials, {} textures ({} block-compressed), {} / {} vertices",
                       scene_->entityCount(), st.models, st.instances, st.lights, st.visibleLights, st.shadowMaps,
-                      st.meshes, st.materials, st.verticesUsed, st.vertexCapacity);
+                      st.meshes, st.materials, st.textures, st.compressedTextures, st.verticesUsed,
+                      st.vertexCapacity);
             break;
         }
         default: break;
@@ -1292,7 +1336,7 @@ private:
         const char* skies[] = {"none (clear color)", "procedural", "texture"};
         if (ImGui::Combo("sky", &sky, skies, 3)) env.sky = static_cast<SkyMode>(sky);
         if (env.sky == SkyMode::Texture && !env.skyTexture.valid()) {
-            ImGui::TextDisabled("Drop an .hdr panorama on the window (or use --sky).");
+            ImGui::TextDisabled("Drop an .hdr or .ktx2 panorama on the window (or use --sky).");
         }
         ImGui::SliderFloat("sky intensity", &env.skyIntensity, 0.001f, 100000.f, "%.4g cd/m2",
                            ImGuiSliderFlags_Logarithmic);
@@ -1386,7 +1430,9 @@ private:
         ImGui::Text("geometry: %.2f / %.2f M vertices, %.2f / %.2f M indices",
                     static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.vertexCapacity) / 1e6,
                     static_cast<f64>(st.indicesUsed) / 1e6, static_cast<f64>(st.indexCapacity) / 1e6);
-        ImGui::Text("textures: %.1f MiB", static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0));
+        ImGui::Text("textures: %.1f MiB, %u block-compressed (KTX2 -> %s)",
+                    static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
+                    textureCompressionName(textureCompression()));
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
@@ -1745,6 +1791,8 @@ private:
     Entity testFogBall_ = kNullEntity;
     u32 testEnvironmentUpdates_ = 0;
     SkyMode testSky_ = SkyMode::Procedural;
+    u32 testCompressed_ = 0;
+    bool testKtxSky_ = false;
     Entity testCamera_ = kNullEntity;
 
     Buffer capture_;
@@ -1881,6 +1929,11 @@ int main(int argc, char** argv) {
             u32 t = 0;
             if (pick(argv[++i], kTonemapperArgs, t)) options.tonemapper = static_cast<Tonemapper>(t);
             else log::warn("Unknown tonemapper '{}'", argv[i]);
+        } else if (arg == "--texture-compression" && i + 1 < argc) {
+            static constexpr const char* kCompressionArgs[] = {"bc", "astc", "etc2", "none"};
+            u32 c = 0;
+            if (pick(argv[++i], kCompressionArgs, c)) options.textureCompression = static_cast<TextureCompression>(c);
+            else log::warn("Unknown texture compression '{}'", argv[i]);
         } else if (arg == "--aa" && i + 1 < argc) {
             u32 a = 0;
             if (pick(argv[++i], kAntiAliasingArgs, a)) options.antiAliasing = static_cast<AntiAliasing>(a);

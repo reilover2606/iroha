@@ -14,7 +14,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M7** | Weighted blended order-independent transparency, screen-space refraction (IOR, thickness, roughness; glTF transmission and volume extensions) | done |
 | **M8** | Caustics: light-space caustic map with photon splatting for the sun, chromatic dispersion (`KHR_materials_dispersion`), caustic volume lighting the fog (underwater shafts) | done |
 | **M9** | Image-based lighting: the sky (procedural or panorama) captured into a cube map, SH irradiance, GGX-prefiltered reflections with a split-sum BRDF table, specular occlusion, refiltered only when the sky changes | done |
-| **M10** | KTX2 / Basis Universal textures (standalone and glTF `KHR_texture_basisu`), transcoded to block-compressed formats | planned |
+| **M10** | KTX2 / Basis Universal textures (standalone and glTF `KHR_texture_basisu`), transcoded to block-compressed formats | done |
 | **M11** | Point-light shadows: cube shadow maps, filtered, also lighting the fog | planned |
 | **M12** | HDR output: HDR10 (PQ, BT.2020) and scRGB swapchains, paper-white and peak brightness settings, SDR fallback | planned |
 
