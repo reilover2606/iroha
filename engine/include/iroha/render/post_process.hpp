@@ -2,7 +2,8 @@
 
 /// @file post_process.hpp
 /// @brief From the HDR scene target to the display: depth of field, temporal
-/// anti-aliasing, motion blur, bloom, physical or histogram-based (auto) exposure,
+/// anti-aliasing, motion blur, bloom, lens flare, lens dirt, diffraction spikes, physical
+/// or histogram-based (auto) exposure,
 /// tonemapping, display encoding (SDR, HDR10 or scRGB), FXAA and dithering.
 ///
 /// The scene is rendered pre-exposed (radiance x SceneView::preExposure, so it fits in
@@ -28,7 +29,8 @@
 /// display's peak (see tonemapHdr in shaders/iroha/tonemap.slang).
 ///
 /// Passes (compute): "post: dof ..." (depth of field) -> "post: taa" (TAA) ->
-/// "post: motion blur ..." -> "post: bloom ..." -> "post: flare ..." -> "post: histogram" -> "post: exposure" ->
+/// "post: motion blur ..." -> "post: bloom ..." -> "post: flare ..." -> "post: spike ..." ->
+/// "post: histogram" -> "post: exposure" ->
 /// "post: tonemap" -> "post: fxaa" (FXAA only) -> "post: readback" (transfer).
 ///
 /// Depth of field and motion blur follow the camera (SceneView::lens): the f-stop, focal
@@ -36,7 +38,7 @@
 /// far moving things smear.
 ///
 /// With a debug view other than Lit, the image is shown as is: no depth of field, TAA,
-/// motion blur, bloom, lens flare, exposure or tonemapping curve. Main thread only.
+/// motion blur, bloom, lens flare, spikes, exposure or tonemapping curve. Main thread only.
 
 #include "iroha/core/expected.hpp"
 #include "iroha/core/types.hpp"
@@ -129,6 +131,30 @@ struct LensFlareSettings {
     u32 dirtTexture = ~0u;
 };
 
+struct DiffractionSpikeSettings {
+    /// Star-shaped spikes from diffraction at the aperture's straight blade edges, one
+    /// pair per edge direction. Image-based like the lens flare, with no threshold: every
+    /// pixel spikes by its brightness, so only very bright sources show them: the sun
+    /// (crisp when only a sliver of it shows past an edge), and bulbs and lamps at night,
+    /// where exposure makes them thousands of times scene white.
+    bool enabled = true;
+    /// Number of points: 4 (two pairs of parallel edges) or 6 (a hexagonal aperture).
+    /// Any even number from 2 to 8 works.
+    u32 points = 6;
+    /// Share of a source's light in the spikes, at f/8.
+    f32 intensity = 3e-3f;
+    /// Stopped-down lenses spike more: multiply by sqrt(f-number / 8), from 0.5 (f/2 and
+    /// wider) to 2 (f/32), with the f-number of SceneView::lens.
+    bool scaleWithAperture = true;
+    /// Falloff length, as a fraction of the image height: brightness drops by e over it.
+    f32 length = 0.08f;
+    /// Rotation of the star, radians. 0 puts a spike straight up.
+    f32 rotation = 0.f;
+    /// Red spikes reach farther than blue by this fraction (diffraction scales with
+    /// wavelength), so the tips turn warm.
+    f32 chromaticSpread = 0.2f;
+};
+
 enum class FocusMode : u8 {
     Manual, ///< the camera's focus distance (SceneView::lens.focusDistance)
     Auto,   ///< the depth under DepthOfFieldSettings::focusPoint, adapting over time
@@ -160,6 +186,7 @@ struct PostSettings {
     MotionBlurSettings motionBlur;
     BloomSettings bloom;
     LensFlareSettings lensFlare;
+    DiffractionSpikeSettings spikes;
     Tonemapper tonemapper = Tonemapper::AgX;
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     TaaSettings taa;
@@ -228,6 +255,7 @@ private:
                              glm::uvec2 size, f32 shutterFraction, f32 p22, f32 p32);
     GraphImage addBloom(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size, u32& levelsOut);
     GraphImage addLensFlare(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size);
+    GraphImage addSpikes(Impl& s, FrameContext& frame, const SceneView& view, GraphImage color, glm::uvec2 size);
     std::unique_ptr<Impl> impl_;
 };
 

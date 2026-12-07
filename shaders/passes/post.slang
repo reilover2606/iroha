@@ -4,7 +4,7 @@
 //   csTaa        temporal anti-aliasing resolve (8x8)
 //   csHistogram  log2-luminance histogram of the HDR image (16x16)
 //   csExposure   percentile-filtered average, auto-exposure adaptation (1 group of 256)
-//   csTonemap    bloom blend, lens flare and dirt, exposure, tonemapping curve, display encoding (sRGB, HDR10
+//   csTonemap    bloom blend, lens flare, spikes and dirt, exposure, tonemapping curve, display encoding (sRGB, HDR10
 //                PQ or scRGB), dithering (8x8)
 //   csFxaa       FXAA 3.11-style edge anti-aliasing on the display-encoded image (8x8)
 
@@ -254,6 +254,7 @@ static const uint TONEMAP_FLAG_PASSTHROUGH = 2u; // debug views: no exposure, no
 static const uint TONEMAP_FLAG_BLOOM = 4u;
 static const uint TONEMAP_FLAG_FLARE = 8u;
 static const uint TONEMAP_FLAG_DIRT = 16u;
+static const uint TONEMAP_FLAG_SPIKES = 32u;
 
 struct TonemapPush {
     ExposureState* state;
@@ -276,6 +277,8 @@ struct TonemapPush {
     uint dirt;           // sampled: lens dirt mask (red channel)
     float dirtIntensity;
     float dirtThreshold; // exposed brightness above which bloom lights the dirt
+    uint spikes;         // sampled: half-res diffraction spikes
+    uint pad;
 };
 
 [[vk::push_constant]] ConstantBuffer<TonemapPush> gTonemap;
@@ -306,6 +309,11 @@ void csTonemap(uint3 id: SV_DispatchThreadID) {
             float3 flare = sampleTexture2DLevel(pc.flare, pc.linearClamp, uv, 0.0).rgb;
             c += flare;
             scattered += flare;
+        }
+        if ((pc.flags & TONEMAP_FLAG_SPIKES) != 0u) {
+            float3 spikes = sampleTexture2DLevel(pc.spikes, pc.linearClamp, uv, 0.0).rgb;
+            c += spikes;
+            scattered += spikes;
         }
         if ((pc.flags & TONEMAP_FLAG_DIRT) != 0u) {
             float dirt = sampleTexture2DLevel(pc.dirt, pc.linearClamp, uv, 0.0).r;

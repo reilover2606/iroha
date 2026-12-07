@@ -955,6 +955,7 @@ described under [Transparency](#transparency).
 | `range` | 0 | Distance where the light reaches zero (point, spot). 0 derives it each frame from the intensity and `SceneView::preExposure`: the distance where the exposed light falls to 0.02. A lamp therefore reaches farther at night than in daylight. Smaller ranges mean fewer lights per cluster. |
 | `innerConeAngle`, `outerConeAngle` | 0, π/4 | Spot cone half-angles in radians; full intensity inside the inner one, zero outside the outer one. |
 | `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point: a cube shadow map while it is among the `maxPointShadows` nearest casting point lights in view (90-degree faces out to `range`, filtered like the others, also shadowing the fog). |
+| `sourceRadius` | 0 | Point and spot: radius of the visible emitter (a bulb), meters. The light is drawn as a disk facing the camera at its physical radiance, `intensity / (π r²)` cd/m² (a 140 cd bulb of 3 cm: about 50 000), depth-tested and dimmed by the fog, so it blooms, flares and casts diffraction spikes. Spots are dimmed by their cone toward the camera. Disks under 1 pixel are drawn at 1 pixel with their energy kept, so distant bulbs stay points. 0: not drawn (the light only lights the scene, e.g. when a mesh models the lamp). Directional lights ignore it (the sun disk is `SceneEnvironment::sunDiskAngle`). |
 
 Falloff follows the glTF recommendation: inverse square with a smooth window to zero at
 `range`. Before each frame the CPU drops point and spot lights whose bounds are outside
@@ -1287,6 +1288,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
 | `scene: oit composite` | Graphics, full-screen triangle over `color`: weighted average color with coverage 1 - revealage, straight alpha blending. |
 | `scene: blend` | Graphics, with `orderIndependent` off: the blend buckets alpha blended into `color`, in draw order. |
+| `scene: light sources` | Graphics, additive over `color`, testing `depth` without writing it, when point or spot lights in view have a `sourceRadius`: one camera-facing disk per light (6 vertices, instanced), at the light's radiance (pre-exposed, clamped to 30 000), with fog transmittance. |
 | `scene: sun shaft mask` | Compute, half resolution, with sun shafts on and the sun in front of the camera: the sky coverage of each 2 × 2 block of depth (reverse-Z 0 = sky), R16F. |
 | `scene: sun shaft blur`, `scene: sun shaft blur (fine)` | Compute, half resolution: the average coverage along the ray toward the sun, jittered per pixel and frame; the second pass steps between the first's samples. |
 | `scene: sun shafts` | Graphics, full-screen triangle over `color`, additive: the haze's in-scattered sunlight times the lit share. |
@@ -1294,7 +1296,8 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
 lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
-`environmentLighting`, `environmentUpdates` and `sunShafts`.
+`environmentLighting`, `environmentUpdates`, `sunShafts` and `lightSources` (point and spot
+lights in view drawn as emitters).
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1382,7 +1385,7 @@ the first four components below to every entity.
 | `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
-| `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows` | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
+| `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows`, `sourceRadius` (0 = no visible bulb) | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
 | `FogVolume` | `shape` (`Box`, `Ellipsoid`), `density` (0.5 /m), `albedo` (1), `emission` (0 cd/m² per m), `edgeFade` (0.25), `visible` | A `FogVolumeDesc` of size 1 m at the entity's world transform, so the entity's scale is its size in meters. `handle` is managed: the `GpuScene` fog volume, valid after `update()` while `visible`. |
 | `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); lens: `sensorHeight` (0.024 m), `focusDistance` (10 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. `lens()` gives the `CameraLens` for depth of field (aperture, focal length, focus distance) and motion blur (shutter speed); an orthographic camera's lens has no depth of field. |
 
@@ -1420,7 +1423,7 @@ Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 
 `iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
 depth of field and motion blur from the camera's lens and shutter, temporal
-anti-aliasing, bloom, lens flare and lens dirt, manual (camera) or histogram-based auto exposure, a tonemapping
+anti-aliasing, bloom, lens flare, lens dirt and diffraction spikes, manual (camera) or histogram-based auto exposure, a tonemapping
 curve, display encoding, FXAA and dithering. It writes values encoded for the display
 mode (`FrameContext::display`): sRGB for SDR, PQ / Rec.2020 for HDR10, linear scRGB.
 
@@ -1498,6 +1501,13 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `lensFlare.chromaticAberration` | 0.03 | Relative size difference between the red and blue copies of each ghost and of the halo (color fringes). |
 | `lensFlare.dirtIntensity` | 0.6 | Lens dirt: scattered light (the flare, and bloom from highlights) lights smudges and dust on the front element. 0 turns it off. |
 | `lensFlare.dirtThreshold` | 1 | Exposed brightness (1 = scene white) of the blurred image above which bloom lights the dirt, so an evenly bright scene does not show the smudges. |
+| `spikes.enabled` | true | Diffraction spikes: a star around very bright sources from the aperture's straight blade edges. Image-based with no threshold, like the flare: the sun (crisp when a sliver of it shows past an edge) and bulbs at night (with `LightDesc::sourceRadius`) show them, scene-white surfaces do not. |
+| `spikes.points` | 6 | 4 (two pairs of parallel edges) or 6 (a hexagonal aperture); any even number from 2 to 8. |
+| `spikes.intensity` | 3e-3 | Share of a source's light in the spikes, at f/8. |
+| `spikes.scaleWithAperture` | true | Multiply the share by `sqrt(f-number / 8)` from `SceneView::lens`, clamped to 0.5–2: stopped-down lenses spike more. |
+| `spikes.length` | 0.08 | Falloff length as a fraction of the image height: the brightness drops by e over it. |
+| `spikes.rotation` | 0 | Rotation of the star in radians; 0 puts a spike straight up. |
+| `spikes.chromaticSpread` | 0.2 | Red spikes reach farther than blue by this fraction (diffraction scales with wavelength). |
 | `lensFlare.dirtTexture` | `kInvalidBindlessIndex` | Bindless sampled index of your own dirt mask (red channel, stretched over the image); the default is a built-in procedural mask (640 × 360, R8). You keep the image alive. |
 
 `PostProcessConfig`: `hdrFormat` (`R16G16B16A16_SFLOAT`; also the TAA history format),
@@ -1524,7 +1534,10 @@ Passes:
 | `post: flare blur` × 2 | Compute, quarter resolution: separable 13-tap Gaussian, horizontal then vertical. |
 | `post: histogram` | Compute: 256-bin histogram of log2 luminance (shared-memory atomics, then global). |
 | `post: exposure` | Compute, one group: percentile-filtered average, target EV100, exponential adaptation (auto) or the camera EV100 (manual). Writes the exposure into a GPU buffer. |
-| `post: tonemap` | Compute: bloom blend, flare added, lens dirt (`dirt mask × dirtIntensity × (flare + bloom above dirtThreshold)`), `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
+| `post: spike downsample` | Compute, half resolution: 2 × 2 box average (one bilinear tap), clamped to 65 000. |
+| `post: spike streak` × lines × passes | Compute, half resolution: per line (`points / 2`), passes with steps 1, 4, 16, ... pixels (enough to reach 4 falloff lengths, at most 6), each 7 taps at -3..3 steps weighted by `exp(-distance / length)` per channel; outside the image counts as black. The passes compose into a long, smooth streak (Kawase). |
+| `post: spike combine` | Compute, half resolution: each line's streak minus its center weight times the source (the source itself), renormalized, summed and scaled to the share of light. |
+| `post: tonemap` | Compute: bloom blend, flare and spikes added, lens dirt (`dirt mask × dirtIntensity × (flare + spikes + bloom above dirtThreshold)`), `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
 | `post: fxaa` | Compute, FXAA only. |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
 
@@ -1597,11 +1610,10 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 ## 25. Planned hooks
 
-Planned, by milestone (see [roadmap.md](roadmap.md)):
+Planned (see [roadmap.md](roadmap.md)):
 
-- **M15:** diffraction spikes (4 and 6 point) for partly occluded bright lights such as
-  the sun, and for very bright lights in dark scenes.
-- **Later:** a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
+- **Later:** an FFT starburst from a rendered aperture shape (spikes with their
+  interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
   specs or OS settings), custom render-pass registration between the scene's passes (today, add
   passes before or after `addPasses`), local reflection probes (parallax-corrected

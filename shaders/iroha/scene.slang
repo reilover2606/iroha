@@ -132,7 +132,7 @@ public struct GpuLight {
     public int shadow;            // index into SceneGlobals.shadows, -1 = none
     public float spotScale;       // glTF cone attenuation: saturate(cos * scale + offset)^2
     public float spotOffset;
-    public float pad0;
+    public float sourceRadius;    // radius of the visible emitter (m), 0 = not drawn (light_sources.slang)
     public float pad1;
 };
 

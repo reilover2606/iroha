@@ -159,6 +159,12 @@ struct LightDesc {
     /// Point: up to GpuSceneConfig::maxPointShadows visible point lights get a cube shadow
     /// map (the nearest to the camera).
     bool castShadows = false;
+    /// Point and spot lights: radius of the visible emitter (a bulb) in meters. A light
+    /// with a radius is drawn as a disk facing the camera at its physical radiance
+    /// (intensity over the disk's area: a 140 cd bulb of 3 cm is ~50 000 cd/m²), so it
+    /// blooms, flares and casts diffraction spikes like the sun. 0 = not drawn (the light
+    /// only lights the scene, e.g. when a mesh models the lamp).
+    f32 sourceRadius = 0.f;
 };
 
 enum class FogVolumeShape : u8 {
@@ -451,7 +457,8 @@ struct GpuSceneStats {
     f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics
     bool environmentLighting = false; ///< last frame's ambient light was image-based
     u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
-    bool sunShafts = false;      ///< sun shafts were drawn last frame (on, sun in front of the camera)
+    bool sunShafts = false;
+    u32 lightSources = 0;        ///< point and spot lights in view drawn as emitters (sourceRadius > 0)      ///< sun shafts were drawn last frame (on, sun in front of the camera)
 };
 
 /// @brief What uploadModel created.

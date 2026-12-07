@@ -213,6 +213,7 @@ gpu::Light toGpuLight(const LightDesc& l, f32 preExposure) {
                                               : gpu::kLightPoint;
     g.color = l.color * l.intensity;
     g.shadow = -1;
+    g.sourceRadius = l.type == LightType::Directional ? 0.f : std::max(l.sourceRadius, 0.f);
     if (l.type == LightType::Spot) {
         const f32 outer = std::clamp(l.outerConeAngle, 0.001f, 1.5707f);
         const f32 inner = std::clamp(l.innerConeAngle, 0.f, outer - 0.0005f);
@@ -325,6 +326,7 @@ struct GpuScene::Impl {
     PipelineHandle fogScatterPso, fogIntegratePso;
     PipelineHandle oitPso[2], oitCompositePso;
     PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
+    PipelineHandle lightSourcePso;
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
     PipelineHandle causticPhotonPso, causticResolveMapPso, causticResolveVolumePso;
     PipelineHandle envCapturePso, envDownsamplePso, envPrefilterPso, envShPso, envLutPso;
@@ -344,6 +346,7 @@ struct GpuScene::Impl {
     u32 environmentUpdates = 0;
     bool lastEnvironmentLighting = false;
     bool lastSunShafts = false;
+    u32 lastLightSources = 0;
 
     // Caustics: the light's views, the photon sums and the results, created when caustics
     // first run.
@@ -436,6 +439,7 @@ struct GpuScene::Impl {
         pm.destroy(sunShaftMaskPso);
         pm.destroy(sunShaftBlurPso);
         pm.destroy(sunShaftCompositePso);
+        pm.destroy(lightSourcePso);
         pm.destroy(causticDepthPso);
         pm.destroy(causticDepthMaskedPso);
         for (auto& p : causticEmitPso) pm.destroy(p);
@@ -647,6 +651,20 @@ struct GpuScene::Impl {
         auto sc = pm.createGraphics(shaftComposite);
         if (!sc) return Unexpected(sc.error());
         sunShaftCompositePso = *sc;
+
+        GraphicsPipelineDesc sources;
+        sources.vertex = {"passes/light_sources", "vsSource"};
+        sources.fragment = {"passes/light_sources", "psSource"};
+        sources.colorFormats = {config.colorFormat};
+        sources.depthFormat = GpuScene::kDepthFormat;
+        sources.cullMode = VK_CULL_MODE_NONE;
+        sources.depthTest = true;
+        sources.depthWrite = false;
+        sources.blend = {BlendState::additive()};
+        sources.debugName = "scene light sources";
+        auto ls = pm.createGraphics(sources);
+        if (!ls) return Unexpected(ls.error());
+        lightSourcePso = *ls;
 
         // Caustics: the light's view of opaque depth (no bias: it is compared with exact
         // depths), of transmissive front and back faces, and the photon compute passes.
@@ -2779,6 +2797,32 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
+    // -- Light sources: the visible emitters of point and spot lights (light_sources.slang).
+    s.lastLightSources = 0;
+    if (view.debugView == SceneDebugView::Lit) {
+        u32 sources = 0;
+        for (usize i = directionalCount; i < lights.size(); ++i) {
+            if (lights[i].sourceRadius > 0.f) ++sources;
+        }
+        const u32 localCount = static_cast<u32>(lights.size()) - directionalCount;
+        if (sources > 0) {
+            s.lastLightSources = sources;
+            const gpu::LightSourcePush lp{fb.globals.address, directionalCount, 1.f, 30000.f, 0u};
+            const PipelineHandle pso = s.lightSourcePso;
+            graph.addGraphicsPass(
+                "scene: light sources",
+                [&](PassBuilder& b) {
+                    b.color(color, LoadOp::Load);
+                    b.depth(depth, LoadOp::Load, 0.f, false);
+                },
+                [=](PassContext& ctx) {
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(lp);
+                    vkCmdDraw(ctx.cmd(), 6, localCount, 0, 0);
+                });
+        }
+    }
+
     // -- Sun shafts: haze in front of the sun, lit where the screen ray toward the sun sees
     // open sky (sun_shafts.slang).
     s.lastSunShafts = false;
@@ -2920,6 +2964,7 @@ GpuSceneStats GpuScene::stats() const {
     st.environmentLighting = s.lastEnvironmentLighting;
     st.environmentUpdates = s.environmentUpdates;
     st.sunShafts = s.lastSunShafts;
+    st.lightSources = s.lastLightSources;
     return st;
 }
 

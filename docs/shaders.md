@@ -29,6 +29,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | Pass module | Entry points |
 |---|---|
 | `passes/fullscreen` | `vsMain` (fullscreen triangle), `psDebugUV` |
+| `passes/light_sources` | `vsSource` (instanced camera-facing disk per point / spot light), `psSource` (additive, fog-attenuated): the `GpuScene` visible light emitters |
 | `passes/sun_shafts` | `csMask`, `csBlur` (half resolution, two passes), `psComposite` (additive): the `GpuScene` sun shafts |
 | `passes/blit` | `psBlit` (used by `Renderer::addBlitPass`), `psBlitSdr` (`Renderer::addSdrBlitPass` and the debug UI composite: sRGB SDR content encoded for the display mode, optionally premultiplied) |
 | `passes/cull` | `csCull`: frustum culling and indirect command generation for every view (64 threads per group; dispatch y = view) |
@@ -44,6 +45,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/post_dof` | `csFocus` (one thread), `csPrefilter`, `csTiles`, `csDilate`, `csGather`, `csComposite`: depth of field |
 | `passes/post_motion_blur` | `csTiles`, `csNeighbor`, `csBlur`: motion blur |
 | `passes/post_bloom` | `csDownsample`, `csUpsample`: bloom |
+| `passes/post_spikes` | `csDownsample` (half resolution), `csStreak` (one pass of a line), `csCombine`: the `PostProcess` diffraction spikes |
 | `passes/post_flare` | `csDownsample` (quarter resolution), `csGhosts`, `csBlur` (separable): the `PostProcess` lens flare |
 
 ## Conventions
