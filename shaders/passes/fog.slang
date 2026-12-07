@@ -3,8 +3,9 @@
 // Entry points (compute, ScenePush):
 //   csScatter     one thread per froxel: participating media (height fog plus fog
 //                 volumes) at a jittered point of the froxel, lit by the directional
-//                 lights (sun cascades), the froxel's cluster lights (spot shadows) and
-//                 the ambient, then blended with the reprojected previous frame
+//                 lights (sun cascades; the caustic volume behind transmissive
+//                 surfaces), the froxel's cluster lights (spot shadows) and the
+//                 ambient, then blended with the reprojected previous frame
 //   csIntegrate   one thread per froxel column: accumulates in-scattered light and
 //                 transmittance from the camera outward
 
@@ -13,6 +14,7 @@ import iroha.bindless;
 import iroha.scene;
 import iroha.lighting;
 import iroha.fog;
+import iroha.caustics;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -58,7 +60,10 @@ void csScatter(uint3 id: SV_DispatchThreadID) {
         bool shadows = (f.flags & FOG_SHADOWS) != 0;
         for (uint i = 0; i < g.directionalCount; ++i) {
             GpuLight l = g.lights[i];
-            float visibility = shadows && int(i) == g.sunShadowLight ? sunShadowVolume(g, p, depth) : 1.0;
+            float shadow = shadows && int(i) == g.sunShadowLight ? sunShadowVolume(g, p, depth) : 1.0;
+            // Under water (behind transmissive surfaces) the caustic volume carries the
+            // light: shafts with the caustic pattern.
+            float3 visibility = int(i) == g.causticLight ? causticVolumeLight(g, p, shadow) : float3(shadow);
             light += l.color * (visibility * henyeyGreenstein(-dot(l.direction, dir), f.anisotropy));
         }
         if ((f.flags & FOG_LOCAL_LIGHTS) != 0) {

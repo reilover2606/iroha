@@ -94,6 +94,7 @@ struct MaterialData {
     TextureRef thicknessTexture;              ///< linear, G channel
     glm::vec3 attenuationColor{1.f};          ///< color white light turns after attenuationDistance
     f32 attenuationDistance = 0.f;            ///< 0 = infinite (no absorption)
+    f32 dispersion = 0.f;                     ///< KHR_materials_dispersion: 20 / Abbe number, 0 = none
 };
 
 enum class LightType : u8 { Directional, Point, Spot };

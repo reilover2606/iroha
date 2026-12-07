@@ -7,6 +7,7 @@ import iroha.common;
 import iroha.bindless;
 import iroha.scene;
 import iroha.pbr;
+import iroha.caustics;
 
 // -- Attenuation ----------------------------------------------------------------------
 
@@ -149,7 +150,10 @@ public float3 evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, fl
         GpuLight light = g.lights[i];
         float3 L = -light.direction;
         float shadow = int(i) == g.sunShadowLight ? sunShadow(g, worldPos, geometricNormal, L, viewDepth) : 1.0;
-        if (shadow > 0.0) color += evaluateLight(s, V, L, light.color) * shadow;
+        // Behind water and glass, the caustics carry this light (focused, tinted).
+        float3 visibility = int(i) == g.causticLight ? causticSurfaceLight(g, worldPos, geometricNormal, shadow)
+                                                     : float3(shadow);
+        if (any(visibility > 0.0)) color += evaluateLight(s, V, L, light.color) * visibility;
     }
 
     uint cluster = clusterIndex(g, pixel, viewDepth);

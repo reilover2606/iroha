@@ -221,6 +221,7 @@ void loadMaterials(const fg::Asset& asset, ModelData& model) {
         mat.doubleSided = m.doubleSided;
         mat.unlit = m.unlit;
         mat.ior = m.ior;
+        mat.dispersion = m.dispersion;
         if (m.transmission) {
             mat.transmissionFactor = m.transmission->transmissionFactor;
             mat.transmissionTexture = optionalRef(m.transmission->transmissionTexture, model, "transmissionTexture");

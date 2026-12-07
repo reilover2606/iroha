@@ -12,6 +12,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M5** | Compute bloom (Call of Duty: Advanced Warfare-style mip pyramid), depth of field driven by the camera f-stop (CoC from focal length, sensor and focus distance), per-object velocity buffer and shutter-driven motion blur | done |
 | **M6** | Froxel volumetric fog: height fog plus local fog volumes, lit by clustered lights and shadows, with temporal reprojection | done |
 | **M7** | Weighted blended order-independent transparency, screen-space refraction (IOR, thickness, roughness; glTF transmission and volume extensions) | done |
+| **M8** | Caustics: light-space caustic map with photon splatting for the sun, chromatic dispersion (`KHR_materials_dispersion`), caustic volume lighting the fog (underwater shafts) | done |
 
 ## Later
 

@@ -86,6 +86,9 @@ jobs:
           ${{ matrix.sandbox }} --frames 20 --strict --no-gui --preset night --fog-volume --lights 200
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-fog
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-oit --no-refraction
+          # Caustics: the debug view (sun light through glass and water), then caustics off.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --debug-view 14
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-caustics
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

@@ -565,6 +565,7 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     v.shadows = settings.shadows;
     v.fog = settings.fog;
     v.transparency = settings.transparency;
+    v.caustics = settings.caustics;
     if (!valid(camera) || !registry_.all_of<Camera>(camera)) {
         v.proj = perspectiveReverseZ(glm::radians(60.f), aspect, v.zNear);
         return v;

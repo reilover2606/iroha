@@ -19,6 +19,11 @@ public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
 public static const uint VIEW_SHADOW = 1u << 0;  // shadow view: skips blended draws and non-casters
 public static const uint VIEW_NO_CULL = 1u << 1; // frustum culling off
 public static const uint VIEW_NO_NEAR = 1u << 2; // ignore the near plane (depth-clamped cascades)
+public static const uint VIEW_CAUSTIC = 1u << 3; // caustic view: skips blended draws, keeps transmissive ones
+
+public static const uint CAUSTICS_ENABLED = 1u << 0;    // GpuCaustics.flags
+public static const uint CAUSTICS_VOLUMETRIC = 1u << 1;
+public static const float CAUSTIC_FIXED_SCALE = 1024.0; // accumulation buffers: irradiance ratio x this
 
 public static const uint DRAW_MATERIAL_MASK = 0x00FFFFFF;
 public static const uint DRAW_NO_SHADOW = 1u << 31;
@@ -78,6 +83,8 @@ public struct GpuMaterial {
     public float attenuationDistance; // 0 = no absorption
     public float3 attenuationColor;
     public uint thicknessTexture;     // packed, G channel
+    public float dispersion;          // KHR_materials_dispersion: 20 / Abbe number
+    public float pad[3];
 };
 
 public struct GpuDraw {
@@ -171,6 +178,34 @@ public struct GpuFog {
     public uint64_t pad2;
 };
 
+/// Caustics of the frame (CausticSettings, the light-space region and its images).
+public struct GpuCaustics {
+    public float4x4 viewProj;      // world to the caustic light's clip space (orthographic, reverse-Z)
+    public float4x4 invViewProj;
+    public float3 lightDir;        // direction the light travels
+    public float intensity;
+    public uint3 volumeGrid;
+    public uint flags;             // CAUSTICS_*
+    public uint resolution;        // photons and caustic map texels per side
+    public uint depthOpaque;       // sampled depth: opaque surfaces from the light
+    public uint depthFront;        // sampled depth: nearest of opaque and transmissive front faces
+    public uint depthBack;         // sampled depth: nearest of opaque and transmissive back faces
+    public uint frontNormal;       // sampled: front-face shading normal
+    public uint frontTint;         // sampled: transmitted color of the front face
+    public uint frontDraw;         // sampled: draw index + 1 of the front face, 0 = none
+    public uint backNormal;        // sampled: back-face outward normal
+    public uint mapOut;            // storage: caustic map
+    public uint map;               // sampled: caustic map (rgb irradiance ratio)
+    public uint volumeOut;         // storage: caustic volume
+    public uint volume;            // sampled: caustic volume
+    public float depthRange;       // meters between the light box's near and far planes
+    public float texelSize;        // meters per caustic map texel
+    public float volumeRatio;      // weight of a volume photon relative to the map
+    public uint volumeStride;      // every volumeStride-th photon in x and y lights the volume
+    public uint* accumMap;         // 3 planes x resolution^2 fixed-point sums
+    public uint* accumVolume;      // 3 planes x volume texels
+};
+
 public struct SceneGlobals {
     public float4x4 viewProj;
     public float4x4 view;
@@ -201,6 +236,7 @@ public struct SceneGlobals {
     public uint* clusterLights;    // CLUSTER_MAX_LIGHTS light indices per cluster
     public uint* clusterCounts;    // lights per cluster
     public GpuFog* fog;
+    public GpuCaustics* caustics;
     public uint drawCount;
     public uint viewCount;
     public uint lightCount;
@@ -214,6 +250,8 @@ public struct SceneGlobals {
     public uint shadowSampler;     // comparison sampler
     public uint sunLight;          // light shown as the sky's sun disk, NO_INDEX = none
     public uint bucketOffset[10];  // start of each bucket in a view's command region; [8] = total
+    public int causticLight;       // directional light carried by the caustics, -1 = none
+    public uint pad0;
 };
 
 public struct ScenePush {

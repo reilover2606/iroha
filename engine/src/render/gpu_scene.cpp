@@ -21,6 +21,10 @@ constexpr u32 kFrames = Renderer::kFramesInFlight;
 constexpr u32 kMaxCascades = 4;
 constexpr VkFormat kOitAccumFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kOitWeightFormat = VK_FORMAT_R16_SFLOAT;
+constexpr VkFormat kCausticNormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat kCausticTintFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat kCausticDrawFormat = VK_FORMAT_R32_SFLOAT; ///< draw index + 1, exact up to 2^24
+constexpr VkFormat kCausticMapFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
 /// First-fit allocator of [offset, offset + size) ranges in element units.
 class RangeAllocator {
@@ -301,9 +305,10 @@ struct GpuScene::Impl {
     u64 materialsVersion = 1;
 
     struct FrameBuffers {
-        Buffer globals, draws, materials, readback, views, lights, shadows, fog;
+        Buffer globals, draws, materials, readback, views, lights, shadows, fog, caustics;
         u64 drawsVersion = 0, materialsVersion = 0;
-        u32 readbackViews = 0; ///< views counted by the readback (0 = none yet)
+        u32 readbackViews = 0;       ///< views counted by the readback (0 = none yet)
+        u32 readbackShadowViews = 0; ///< of which shadow views (1 .. readbackShadowViews)
     };
     FrameBuffers frames[kFrames];
     Buffer commands, counts;
@@ -315,7 +320,20 @@ struct GpuScene::Impl {
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle fogScatterPso, fogIntegratePso;
     PipelineHandle oitPso[2], oitCompositePso;
+    PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
+    PipelineHandle causticPhotonPso, causticResolveMapPso, causticResolveVolumePso;
     Sampler shadowSampler;
+
+    // Caustics: the light's views, the photon sums and the results, created when caustics
+    // first run.
+    Buffer causticAccumMap, causticAccumVolume;
+    struct CausticImages {
+        Image depthOpaque, depthFront, depthBack;  ///< D32, nearest opaque / front / back face
+        Image frontNormal, frontTint, frontDraw;   ///< emitters (front faces)
+        Image backNormal;                          ///< back faces
+        Image map, volume;                         ///< results
+    } causticImages;
+    f32 lastCausticExtent = 0.f;
 
     // Volumetric fog: lit froxels (ping-pong with the previous frame) and the integrated
     // result, created when fog is first enabled.
@@ -335,13 +353,14 @@ struct GpuScene::Impl {
     bool blendedTransmission = false; ///< a drawn blended material has transmission (needs the background)
     u64 bucketDrawsVersion = 0, bucketMaterialsVersion = 0;
 
-    std::array<u32, 6> visible{};
+    std::array<u32, GpuScene::kBucketCount> visible{};
     u32 shadowDraws = 0;
     u32 lastShadowMaps = 0;
     u32 lastVisibleLights = 0;
     u64 textureBytes = 0;
 
-    [[nodiscard]] u32 maxViews() const { return 1 + kMaxCascades + config.maxSpotShadows; }
+    /// The camera, the sun cascades, the spot shadows and the caustic view.
+    [[nodiscard]] u32 maxViews() const { return 1 + kMaxCascades + config.maxSpotShadows + 1; }
 
     Impl(Renderer& r, const GpuSceneConfig& c) : renderer(r), device(r.device()), config(c) {}
 
@@ -355,9 +374,13 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.lights);
             device.destroyBuffer(f.shadows);
             device.destroyBuffer(f.fog);
+            device.destroyBuffer(f.caustics);
         }
         for (Image& img : fogScatter) device.destroyImage(img);
         device.destroyImage(fogIntegrated);
+        device.destroyBuffer(causticAccumMap);
+        device.destroyBuffer(causticAccumVolume);
+        destroyCausticImages();
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
         device.destroyBuffer(clusterLights);
@@ -379,6 +402,13 @@ struct GpuScene::Impl {
         pm.destroy(fogIntegratePso);
         for (auto& p : oitPso) pm.destroy(p);
         pm.destroy(oitCompositePso);
+        pm.destroy(causticDepthPso);
+        pm.destroy(causticDepthMaskedPso);
+        for (auto& p : causticEmitPso) pm.destroy(p);
+        pm.destroy(causticBackPso);
+        pm.destroy(causticPhotonPso);
+        pm.destroy(causticResolveMapPso);
+        pm.destroy(causticResolveVolumePso);
         for (auto& p : drawPso) pm.destroy(p);
     }
 
@@ -405,7 +435,9 @@ struct GpuScene::Impl {
                                            MemoryUsage::CpuToGpu, "scene shadows"});
             auto fg = device.createBuffer({sizeof(gpu::Fog) + u64(std::max(1u, config.maxFogVolumes)) * sizeof(gpu::FogVolume),
                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "scene fog"});
-            if (!g || !d || !m || !rb || !v || !l || !sh || !fg) {
+            auto ca = device.createBuffer({sizeof(gpu::Caustics), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                           MemoryUsage::CpuToGpu, "scene caustics"});
+            if (!g || !d || !m || !rb || !v || !l || !sh || !fg || !ca) {
                 return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
             }
             frames[i].globals = *g;
@@ -416,6 +448,7 @@ struct GpuScene::Impl {
             frames[i].lights = *l;
             frames[i].shadows = *sh;
             frames[i].fog = *fg;
+            frames[i].caustics = *ca;
         }
         if (auto r = ensureCommandCapacity(1024); !r) return r;
         auto cnt = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
@@ -548,7 +581,142 @@ struct GpuScene::Impl {
         auto cp = pm.createGraphics(composite);
         if (!cp) return Unexpected(cp.error());
         oitCompositePso = *cp;
+
+        // Caustics: the light's view of opaque depth (no bias: it is compared with exact
+        // depths), of transmissive front and back faces, and the photon compute passes.
+        GraphicsPipelineDesc causticDepth = shadow;
+        causticDepth.vertex = {"passes/shadow", "vsShadow"};
+        causticDepth.fragment = {};
+        causticDepth.depthBiasConstant = 0.f;
+        causticDepth.depthBiasSlope = 0.f;
+        causticDepth.debugName = "scene caustic depth";
+        auto cd = pm.createGraphics(causticDepth);
+        if (!cd) return Unexpected(cd.error());
+        causticDepthPso = *cd;
+        causticDepth.vertex = {"passes/shadow", "vsShadowMasked"};
+        causticDepth.fragment = {"passes/shadow", "psShadowMasked"};
+        causticDepth.debugName = "scene caustic depth masked";
+        auto cdm = pm.createGraphics(causticDepth);
+        if (!cdm) return Unexpected(cdm.error());
+        causticDepthMaskedPso = *cdm;
+        for (u32 k = 0; k < 2; ++k) {
+            GraphicsPipelineDesc emit;
+            emit.vertex = {"passes/caustics", "vsCaustic"};
+            emit.fragment = {"passes/caustics", "psCausticEmit"};
+            emit.colorFormats = {kCausticNormalFormat, kCausticTintFormat, kCausticDrawFormat};
+            emit.depthFormat = GpuScene::kDepthFormat;
+            emit.cullMode = k == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+            emit.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            emit.depthTest = true;
+            emit.depthWrite = true;
+            emit.depthClamp = true;
+            emit.debugName = k == 1 ? "scene caustic emitters 2-sided" : "scene caustic emitters";
+            auto e = pm.createGraphics(emit);
+            if (!e) return Unexpected(e.error());
+            causticEmitPso[k] = *e;
+        }
+        GraphicsPipelineDesc back;
+        back.vertex = {"passes/caustics", "vsCaustic"};
+        back.fragment = {"passes/caustics", "psCausticBack"};
+        back.colorFormats = {kCausticNormalFormat};
+        back.depthFormat = GpuScene::kDepthFormat;
+        back.cullMode = VK_CULL_MODE_FRONT_BIT;
+        back.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        back.depthTest = true;
+        back.depthWrite = true;
+        back.depthClamp = true;
+        back.debugName = "scene caustic back faces";
+        auto bp = pm.createGraphics(back);
+        if (!bp) return Unexpected(bp.error());
+        causticBackPso = *bp;
+        auto photons = pm.createCompute({.compute = {"passes/caustics", "csPhotons"}, .debugName = "scene caustic photons"});
+        if (!photons) return Unexpected(photons.error());
+        causticPhotonPso = *photons;
+        auto rm = pm.createCompute({.compute = {"passes/caustics", "csResolveMap"}, .debugName = "scene caustic map"});
+        if (!rm) return Unexpected(rm.error());
+        causticResolveMapPso = *rm;
+        auto rv = pm.createCompute({.compute = {"passes/caustics", "csResolveVolume"},
+                                    .debugName = "scene caustic volume"});
+        if (!rv) return Unexpected(rv.error());
+        causticResolveVolumePso = *rv;
         return {};
+    }
+
+    void destroyCausticImages() {
+        CausticImages& c = causticImages;
+        for (Image* img : {&c.depthOpaque, &c.depthFront, &c.depthBack, &c.frontNormal, &c.frontTint, &c.frontDraw,
+                           &c.backNormal, &c.map, &c.volume}) {
+            device.destroyImage(*img);
+            *img = Image{};
+        }
+    }
+
+    /// Create the caustic images and photon buffers on first use. False if they could not
+    /// be made.
+    bool ensureCausticResources() {
+        if (causticAccumMap.valid()) return true;
+        const u32 r = std::max(config.causticResolution, 1u);
+        const glm::uvec3 vg = glm::max(config.causticVolumeGrid, glm::uvec3(1));
+        CausticImages& c = causticImages;
+        const VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        const VkImageUsageFlags resultUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        struct Spec {
+            Image* image;
+            VkFormat format;
+            VkImageUsageFlags usage;
+            const char* name;
+        };
+        const Spec specs[] = {
+            {&c.depthOpaque, GpuScene::kDepthFormat, depthUsage, "caustic opaque depth"},
+            {&c.depthFront, GpuScene::kDepthFormat, depthUsage, "caustic front depth"},
+            {&c.depthBack, GpuScene::kDepthFormat, depthUsage, "caustic back depth"},
+            {&c.frontNormal, kCausticNormalFormat, colorUsage, "caustic front normals"},
+            {&c.frontTint, kCausticTintFormat, colorUsage, "caustic front tint"},
+            {&c.frontDraw, kCausticDrawFormat, colorUsage, "caustic front draws"},
+            {&c.backNormal, kCausticNormalFormat, colorUsage, "caustic back normals"},
+            {&c.map, kCausticMapFormat, resultUsage, "caustic map"},
+        };
+        for (const Spec& sp : specs) {
+            auto made = device.createImage(
+                {.format = sp.format, .width = r, .height = r, .usage = sp.usage, .debugName = sp.name});
+            if (!made) {
+                log::error("GpuScene: caustics: {}", made.error().message);
+                destroyCausticImages();
+                return false;
+            }
+            *sp.image = *made;
+        }
+        auto vol = device.createImage({.dimension = ImageDimension::Tex3D,
+                                       .format = kCausticMapFormat,
+                                       .width = vg.x,
+                                       .height = vg.y,
+                                       .depth = vg.z,
+                                       .usage = resultUsage,
+                                       .debugName = "caustic volume"});
+        if (!vol) {
+            log::error("GpuScene: caustics: {}", vol.error().message);
+            destroyCausticImages();
+            return false;
+        }
+        c.volume = *vol;
+        const u64 res = r;
+        const glm::u64vec3 grid(vg);
+        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        auto map = device.createBuffer({3 * res * res * sizeof(u32), usage, MemoryUsage::GpuOnly, "caustic photon sums"});
+        auto volSums = device.createBuffer(
+            {3 * grid.x * grid.y * grid.z * sizeof(u32), usage, MemoryUsage::GpuOnly, "caustic volume photon sums"});
+        if (!map || !volSums) {
+            log::error("GpuScene: caustic buffers: {}", (!map ? map.error() : volSums.error()).message);
+            if (map) device.destroyBuffer(*map);
+            if (volSums) device.destroyBuffer(*volSums);
+            destroyCausticImages();
+            return false;
+        }
+        causticAccumMap = *map;
+        causticAccumVolume = *volSums;
+        return true;
     }
 
     /// Make room for `count` indirect commands (all views together).
@@ -806,6 +974,7 @@ struct GpuScene::Impl {
         g.attenuationDistance = std::max(m.attenuationDistance, 0.f);
         g.attenuationColor = glm::clamp(m.attenuationColor, 0.f, 1.f);
         g.thicknessTexture = resolveTexture(m.thicknessTexture);
+        g.dispersion = std::max(m.dispersion, 0.f);
         ++materialsVersion;
     }
 };
@@ -1210,6 +1379,7 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.thicknessTexture = binding(m.thicknessTexture, false);
         mat.attenuationColor = m.attenuationColor;
         mat.attenuationDistance = m.attenuationDistance;
+        mat.dispersion = m.dispersion;
         auto h = createMaterial(mat);
         if (!h) return fail(h.error());
         info.materials.push_back(*h);
@@ -1298,7 +1468,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const auto* c = static_cast<const u32*>(fb.readback.mapped);
         for (u32 b = 0; b < kBucketCount; ++b) s.visible[b] = c[b];
         s.shadowDraws = 0;
-        for (u32 v = 1; v < fb.readbackViews; ++v) {
+        for (u32 v = 1; v < fb.readbackShadowViews; ++v) {
             for (u32 b = 0; b < 4; ++b) s.shadowDraws += c[v * gpu::kCountStride + b];
         }
     }
@@ -1462,6 +1632,114 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
     }
 
+    // -- Caustics: one more view, an orthographic box along the caustic light around the
+    // transmissive draws near the camera.
+    const u32 shadowViewCount = static_cast<u32>(views.size());
+    const CausticSettings& cs = view.caustics;
+    i32 causticLight = -1;
+    gpu::Caustics caustics{};
+    s.lastCausticExtent = 0.f;
+    const bool causticView = view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::Caustics;
+    if (cs.enabled && causticView && directionalCount > 0 && s.bucketOffset[8] > s.bucketOffset[6]) {
+        // The sun if it is a directional light, else the first casting directional light.
+        for (u32 i = 0; i < directionalCount; ++i) {
+            if (lightHandles[i] == env.sunLight) causticLight = static_cast<i32>(i);
+        }
+        for (u32 i = 0; i < directionalCount && causticLight < 0; ++i) {
+            if (s.lightPool.get(lightHandles[i])->castShadows) causticLight = static_cast<i32>(i);
+        }
+    }
+    if (causticLight >= 0) {
+        const glm::vec3 dir = lights[causticLight].direction;
+        const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
+        const f32 distance = std::max(cs.distance, 0.1f);
+        const f32 depthRange = std::max(cs.depthRange, 0.1f);
+        // Light-space bounds of the transmissive draws within `distance` of the camera.
+        glm::vec3 lo(1e30f), hi(-1e30f);
+        for (const gpu::Draw& d : s.draws) {
+            const u32 mi = d.material & gpu::kDrawMaterialMask;
+            if (mi >= s.gpuMaterials.size() || !(s.gpuMaterials[mi].flags & gpu::kMaterialTransmissive)) continue;
+            glm::mat4 model(1.f);
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 4; ++c) model[c][r] = d.model[r][c];
+            }
+            const glm::vec3 center(model * glm::vec4(glm::vec3(d.boundsSphere), 1.f));
+            const f32 radius = d.boundsSphere.w * maxScale(model);
+            if (glm::length(center - cameraPos) > distance + radius) continue;
+            const glm::vec3 lc(lightRot * glm::vec4(center, 1.f));
+            lo = glm::min(lo, lc - radius);
+            hi = glm::max(hi, lc + radius);
+        }
+        // Refracted light lands a little outside the surfaces' footprint.
+        const f32 margin = 0.1f * depthRange;
+        lo -= glm::vec3(margin, margin, 0.f);
+        hi += glm::vec3(margin, margin, 0.f);
+        // Only where the camera can see: the frustum out to `distance`, widened by the
+        // depth range (light reaching the visible surfaces from outside it).
+        {
+            const f32 zNear = std::max(view.zNear, 1e-3f);
+            const f32 zFar = std::max(view.zFar > 0.f ? std::min(distance, view.zFar) : distance, zNear * 2.f);
+            glm::vec2 flo(1e30f), fhi(-1e30f);
+            for (u32 k = 0; k < 8; ++k) {
+                const glm::vec2 ndc((k & 1) ? 1.f : -1.f, (k & 2) ? 1.f : -1.f);
+                const glm::vec3 w(invView * glm::vec4(viewPoint(view.proj, ndc, (k & 4) ? zFar : zNear), 1.f));
+                const glm::vec2 l(lightRot * glm::vec4(w, 1.f));
+                flo = glm::min(flo, l);
+                fhi = glm::max(fhi, l);
+            }
+            lo = glm::vec3(glm::max(glm::vec2(lo), flo - depthRange), lo.z);
+            hi = glm::vec3(glm::min(glm::vec2(hi), fhi + depthRange), hi.z);
+        }
+        const u32 res = std::max(s.config.causticResolution, 1u);
+        if (glm::all(glm::lessThan(lo, hi)) && s.ensureCausticResources()) {
+            // A square region; its size in steps of 0.5 m and its center on the texel grid
+            // keep the photons still while the camera moves.
+            const f32 extent = std::ceil(std::max(hi.x - lo.x, hi.y - lo.y) * 2.f) / 2.f;
+            const f32 texel = extent / static_cast<f32>(res);
+            glm::vec2 center = 0.5f * (glm::vec2(lo) + glm::vec2(hi));
+            center = glm::floor(center / texel) * texel;
+            const f32 zNear = -hi.z - 1.f;
+            const f32 zFar = -lo.z + depthRange;
+            const glm::mat4 proj = orthographicReverseZ(center.x - 0.5f * extent, center.x + 0.5f * extent,
+                                                        center.y - 0.5f * extent, center.y + 0.5f * extent, zNear, zFar);
+            const glm::mat4 vp = proj * lightRot;
+            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewCaustic | gpu::kViewNoNear));
+            const Impl::CausticImages& ci = s.causticImages;
+            const glm::uvec3 grid = glm::max(s.config.causticVolumeGrid, glm::uvec3(1));
+            // About 16 photons per volume texel and layer.
+            const u32 stride = std::max(1u, res / (4 * grid.x));
+            caustics.viewProj = vp;
+            caustics.invViewProj = glm::inverse(vp);
+            caustics.lightDir = dir;
+            caustics.intensity = std::max(cs.intensity, 0.f);
+            caustics.volumeGrid = grid;
+            caustics.flags = gpu::kCausticsEnabled | (cs.volumetric && view.fog.enabled ? gpu::kCausticsVolumetric : 0u);
+            caustics.resolution = res;
+            caustics.depthOpaque = ci.depthOpaque.sampledIndex;
+            caustics.depthFront = ci.depthFront.sampledIndex;
+            caustics.depthBack = ci.depthBack.sampledIndex;
+            caustics.frontNormal = ci.frontNormal.sampledIndex;
+            caustics.frontTint = ci.frontTint.sampledIndex;
+            caustics.frontDraw = ci.frontDraw.sampledIndex;
+            caustics.backNormal = ci.backNormal.sampledIndex;
+            caustics.mapOut = ci.map.storageIndex;
+            caustics.map = ci.map.sampledIndex;
+            caustics.volumeOut = ci.volume.storageIndex;
+            caustics.volume = ci.volume.sampledIndex;
+            caustics.depthRange = zFar - zNear;
+            caustics.texelSize = texel;
+            caustics.volumeRatio = static_cast<f32>(grid.x * grid.y) / (static_cast<f32>(res) * static_cast<f32>(res)) *
+                                   static_cast<f32>(stride * stride);
+            caustics.volumeStride = stride;
+            caustics.accumMap = s.causticAccumMap.address;
+            caustics.accumVolume = s.causticAccumVolume.address;
+            s.lastCausticExtent = extent;
+        } else {
+            causticLight = -1;
+        }
+    }
+    const bool causticsOn = causticLight >= 0;
+
     const u32 drawCount = static_cast<u32>(s.draws.size());
     const u32 viewCount = static_cast<u32>(views.size());
     for (u32 v = 0; v < viewCount; ++v) {
@@ -1472,7 +1750,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         log::error("GpuScene: {}", r.error().message);
         return;
     }
-    s.lastShadowMaps = viewCount - 1;
+    s.lastShadowMaps = shadowViewCount - 1;
     s.lastVisibleLights = static_cast<u32>(lights.size());
 
     auto upload = [&](Buffer& dst, const void* src, usize bytes) {
@@ -1620,6 +1898,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     std::memcpy(fb.fog.mapped, &fog, sizeof(fog));
     vmaFlushAllocation(s.device.allocator(), fb.fog.allocation, 0, VK_WHOLE_SIZE);
     g.fog = fb.fog.address;
+    std::memcpy(fb.caustics.mapped, &caustics, sizeof(caustics));
+    vmaFlushAllocation(s.device.allocator(), fb.caustics.allocation, 0, VK_WHOLE_SIZE);
+    g.caustics = fb.caustics.address;
+    g.causticLight = causticLight;
 
     std::memcpy(fb.globals.mapped, &g, sizeof(g));
     vmaFlushAllocation(s.device.allocator(), fb.globals.allocation, 0, VK_WHOLE_SIZE);
@@ -1693,7 +1975,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
 
     const PipelineHandle shadowPso = s.shadowPso;
     const PipelineHandle shadowMaskedPso = s.shadowMaskedPso;
-    for (u32 v = 1; v < viewCount; ++v) {
+    for (u32 v = 1; v < shadowViewCount; ++v) {
         const GraphImage shadowTarget = shadowTargets[v - 1];
         graph.addGraphicsPass(
             v <= cascadeCount ? "scene: sun shadow cascade" : "scene: spot shadow",
@@ -1708,6 +1990,142 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 // Opaque and masked buckets only; the cull pass skipped blended and
                 // transmissive draws.
                 drawBuckets(ctx, v, 0, 4, [&](u32 bucket) { return bucket < 2 ? shadowPso : shadowMaskedPso; });
+            });
+    }
+
+    // Caustics: the light's depth maps, its view of the transmissive surfaces, then the
+    // photons and their resolve.
+    GraphImage causticDepthOpaque, causticDepthFront, causticMap, causticVolume;
+    if (causticsOn) {
+        const Impl::CausticImages& ci = s.causticImages;
+        causticDepthOpaque = graph.importImage("caustic opaque depth", ci.depthOpaque);
+        causticDepthFront = graph.importImage("caustic front depth", ci.depthFront);
+        const GraphImage depthBack = graph.importImage("caustic back depth", ci.depthBack);
+        const GraphImage frontNormal = graph.importImage("caustic front normals", ci.frontNormal);
+        const GraphImage frontTint = graph.importImage("caustic front tint", ci.frontTint);
+        const GraphImage frontDraw = graph.importImage("caustic front draws", ci.frontDraw);
+        const GraphImage backNormal = graph.importImage("caustic back normals", ci.backNormal);
+        causticMap = graph.importImage("caustic map", ci.map);
+        causticVolume = graph.importImage("caustic volume", ci.volume);
+        const GraphBuffer accumMap = graph.importBuffer("caustic photon sums", s.causticAccumMap);
+        const GraphBuffer accumVolume = graph.importBuffer("caustic volume photon sums", s.causticAccumVolume);
+        const u32 cv = shadowViewCount; // the caustic view
+        const PipelineHandle depthPso = s.causticDepthPso;
+        const PipelineHandle depthMaskedPso = s.causticDepthMaskedPso;
+        const PipelineHandle emitPso[2] = {s.causticEmitPso[0], s.causticEmitPso[1]};
+        const PipelineHandle backPso = s.causticBackPso;
+        const PipelineHandle photonPso = s.causticPhotonPso;
+        const PipelineHandle resolveMapPso = s.causticResolveMapPso;
+        const PipelineHandle resolveVolumePso = s.causticResolveVolumePso;
+        const bool volumetric = (caustics.flags & gpu::kCausticsVolumetric) != 0;
+        const u32 res = caustics.resolution;
+        const glm::uvec3 grid = caustics.volumeGrid;
+        graph.addGraphicsPass(
+            "scene: caustic depth",
+            [&](PassBuilder& b) {
+                b.depth(causticDepthOpaque, LoadOp::Clear, 0.f, true);
+                b.buffer(commands, BufferAccess::Indirect);
+                b.buffer(counts, BufferAccess::Indirect);
+            },
+            [=](PassContext& ctx) {
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, cv, 0, 4, [&](u32 bucket) { return bucket < 2 ? depthPso : depthMaskedPso; });
+            });
+        const VkImage opaqueImage = ci.depthOpaque.image;
+        const VkImage frontImage = ci.depthFront.image;
+        const VkImage backImage = ci.depthBack.image;
+        graph.addTransferPass(
+            "scene: caustic depth copy",
+            [&](PassBuilder& b) {
+                b.transferSrc(causticDepthOpaque);
+                b.transferDst(causticDepthFront);
+                b.transferDst(depthBack);
+            },
+            [=](PassContext& ctx) {
+                VkImageCopy region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+                region.dstSubresource = region.srcSubresource;
+                region.extent = {res, res, 1};
+                for (VkImage dst : {frontImage, backImage}) {
+                    vkCmdCopyImage(ctx.cmd(), opaqueImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                }
+            });
+        graph.addGraphicsPass(
+            "scene: caustic emitters",
+            [&](PassBuilder& b) {
+                b.color(frontNormal, LoadOp::Clear, glm::vec4(0.f));
+                b.color(frontTint, LoadOp::Clear, glm::vec4(0.f));
+                b.color(frontDraw, LoadOp::Clear, glm::vec4(0.f));
+                b.depth(causticDepthFront, LoadOp::Load, 0.f, true);
+                b.buffer(commands, BufferAccess::Indirect);
+                b.buffer(counts, BufferAccess::Indirect);
+            },
+            [=](PassContext& ctx) {
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, cv, 6, 8, [&](u32 bucket) { return emitPso[bucket - 6]; });
+            });
+        graph.addGraphicsPass(
+            "scene: caustic back faces",
+            [&](PassBuilder& b) {
+                b.color(backNormal, LoadOp::Clear, glm::vec4(0.f));
+                b.depth(depthBack, LoadOp::Load, 0.f, true);
+                b.buffer(commands, BufferAccess::Indirect);
+                b.buffer(counts, BufferAccess::Indirect);
+            },
+            [=](PassContext& ctx) {
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                // Single-sided volumes only: a double-sided surface has no inside.
+                drawBuckets(ctx, cv, 6, 7, [&](u32) { return backPso; });
+            });
+        const VkBuffer accumMapBuffer = s.causticAccumMap.buffer;
+        const VkBuffer accumVolumeBuffer = s.causticAccumVolume.buffer;
+        graph.addTransferPass(
+            "scene: caustic clear",
+            [&](PassBuilder& b) {
+                b.buffer(accumMap, BufferAccess::TransferDst);
+                b.buffer(accumVolume, BufferAccess::TransferDst);
+            },
+            [=](PassContext& ctx) {
+                vkCmdFillBuffer(ctx.cmd(), accumMapBuffer, 0, VK_WHOLE_SIZE, 0);
+                if (volumetric) vkCmdFillBuffer(ctx.cmd(), accumVolumeBuffer, 0, VK_WHOLE_SIZE, 0);
+            });
+        graph.addComputePass(
+            "scene: caustic photons",
+            [&](PassBuilder& b) {
+                b.sampled(causticDepthOpaque, ShaderStages::Compute);
+                b.sampled(causticDepthFront, ShaderStages::Compute);
+                b.sampled(depthBack, ShaderStages::Compute);
+                b.sampled(frontNormal, ShaderStages::Compute);
+                b.sampled(frontTint, ShaderStages::Compute);
+                b.sampled(frontDraw, ShaderStages::Compute);
+                b.sampled(backNormal, ShaderStages::Compute);
+                b.buffer(accumMap, BufferAccess::StorageReadWrite, ShaderStages::Compute);
+                b.buffer(accumVolume, BufferAccess::StorageReadWrite, ShaderStages::Compute);
+            },
+            [=](PassContext& ctx) {
+                ctx.bindPipeline(photonPso);
+                ctx.pushConstants(basePush);
+                ctx.dispatchFor(res, res, 1, 8, 8, 1);
+            });
+        graph.addComputePass(
+            "scene: caustic resolve",
+            [&](PassBuilder& b) {
+                b.sampled(causticDepthOpaque, ShaderStages::Compute);
+                b.buffer(accumMap, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.buffer(accumVolume, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.storageWrite(causticMap, ShaderStages::Compute);
+                b.storageWrite(causticVolume, ShaderStages::Compute);
+            },
+            [=](PassContext& ctx) {
+                ctx.bindPipeline(resolveMapPso);
+                ctx.pushConstants(basePush);
+                ctx.dispatchFor(res, res, 1, 8, 8, 1);
+                if (volumetric) {
+                    ctx.bindPipeline(resolveVolumePso);
+                    ctx.pushConstants(basePush);
+                    ctx.dispatchFor(grid.x, grid.y, grid.z, 8, 8, 1);
+                }
             });
     }
 
@@ -1728,6 +2146,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Compute);
                 b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Compute);
                 for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Compute);
+                if (causticsOn) {
+                    b.sampled(causticDepthOpaque, ShaderStages::Compute);
+                    b.sampled(causticDepthFront, ShaderStages::Compute);
+                    b.sampled(causticVolume, ShaderStages::Compute);
+                }
             },
             [scatterPso, basePush, fogGrid](PassContext& ctx) {
                 ctx.bindPipeline(scatterPso);
@@ -1762,6 +2185,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Fragment);
         for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
         if (fogIntegrated.valid()) b.sampled(fogIntegrated, ShaderStages::Fragment);
+        if (causticsOn) {
+            b.sampled(causticDepthOpaque, ShaderStages::Fragment);
+            b.sampled(causticDepthFront, ShaderStages::Fragment);
+            b.sampled(causticMap, ShaderStages::Fragment);
+        }
     };
     graph.addGraphicsPass(
         "scene: draw",
@@ -1950,6 +2378,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             vkCmdPipelineBarrier2(ctx.cmd(), &dep);
         });
     fb.readbackViews = viewCount;
+    fb.readbackShadowViews = shadowViewCount;
 }
 
 GpuSceneStats GpuScene::stats() const {
@@ -1976,6 +2405,7 @@ GpuSceneStats GpuScene::stats() const {
     st.shadowDraws = s.shadowDraws;
     st.fogVolumes = s.fogPool.size();
     st.visibleFogVolumes = s.lastFogVolumes;
+    st.causticExtent = s.lastCausticExtent;
     return st;
 }
 
