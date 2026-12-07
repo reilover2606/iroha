@@ -105,6 +105,9 @@ jobs:
           # Sun shafts: a low sun behind the test scene's spheres, then a hazier day.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,4 --view 0,0.5,7,0,1.2,-10
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,12 --view 0,1,7,0,2,-10 --shaft-intensity 0.15
+          # Lens flare: the sun off-center (ghosts across the image), then a night without it.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,6 --view 0,0.5,7,-5,-1,-10 --flare-intensity 1e-3
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --no-lens-flare --aa fxaa
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

@@ -252,7 +252,10 @@ public float3 skyRadiance(SceneGlobals* g, float3 dir) {
         GpuLight sun = g.lights[g.sunLight];
         float cosAngle = dot(dir, -sun.direction);
         float diskCos = g.skyHorizon.w; // cos(sun angular radius)
-        if (cosAngle > diskCos) color += sun.color * 25.0;
+        // The disk's radiance gives the sun's illuminance over its solid angle (thousands
+        // of times scene white, so bloom, lens flare and spikes see a real highlight);
+        // clamped below the FP16 limit.
+        if (cosAngle > diskCos) color += min(sun.color / (TWO_PI * max(1.0 - diskCos, 1e-6)), 30000.0);
         color += sun.color * 0.08 * pow(saturate(cosAngle), 256.0); // glow
     }
     return color;

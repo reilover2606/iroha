@@ -18,7 +18,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M11** | Point-light shadows: cube shadow maps, filtered, also lighting the fog | done |
 | **M12** | HDR output: HDR10 (PQ, BT.2020) and scRGB swapchains, paper-white and peak brightness settings, SDR fallback | done |
 | **M13** | Sun shafts: screen-space crepuscular rays from the sun, lit by its physical light, shaded by occluders | done |
-| **M14** | Lens flare: ghosts, halo, chromatic aberration and lens dirt from bright sources | planned |
+| **M14** | Lens flare: ghosts, halo, chromatic aberration and lens dirt from bright sources | done |
 | **M15** | Diffraction spikes (4 and 6 point): partly occluded bright lights such as the sun, and very bright lights in dark scenes | planned |
 
 ## Later

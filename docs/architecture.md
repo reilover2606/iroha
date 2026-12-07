@@ -647,6 +647,42 @@ Each layer may depend only on the layers below it.
   maps, but at froxel resolution. The screen-space shafts add the sharp structure close
   to the sun; their haze is separate from the fog's density, set by `intensity`.
 
+## Lens flare (M14)
+
+```
+ HDR (full) --4x4 box--> 1/4 --13-tap--> 1/8 --> 1/16 --> 1/32     (blurred copies)
+ ghosts (1/4) = sum over 8 ghosts: copy(0.5 + (uv - 0.5) / s, blur = size / |s|) x tint x w / s²
+              + halo: copy(uv moved haloRadius toward the center)
+ --Gaussian x2--> flare (1/4)
+ tonemap: color += flare + dirt mask x (flare + bloom above the threshold) x dirtIntensity
+```
+
+- **Image-based, no threshold.** A ghost is a copy of the whole image, scaled through the
+  image center by a factor `s` (negative: mirrored), at a tiny share of the light (about
+  1e-4: two reflections off coated glass). Scene-white surfaces leave invisible ghosts;
+  the sun (thousands of times brighter) and lamps at night leave visible ones. Nothing
+  needs to know where the lights are: an occluded sun is not in the image and casts no
+  flare, a sun half behind a pole casts half a flare, and specular glints and emissive
+  surfaces flare too.
+- **Energy and defocus.** Each ghost is divided by `s²`, so it carries a fixed share of
+  its source's light whatever its size. A real ghost is defocused, a disc of its own
+  size: each ghost reads the blurred copy (of four, from quarter to 1/32 resolution)
+  whose blur, scaled by `|s|`, matches its size, blending the two nearest. Red and blue
+  are scaled slightly apart (chromatic aberration), which fringes the ghosts and the halo.
+- **Halo.** Each pixel reads the image `haloRadius` closer to the center (in square,
+  aspect-corrected units): a source at the center draws a full ring, an off-center one
+  an arc. Sources fade toward the corners (lenses flare less for light from the edges)
+  and nothing comes from outside the image.
+- **Lens dirt.** A mask on the front element lit by scattered light: the flare itself,
+  and the bloom where the blurred image is brighter than `dirtThreshold` (exposed), so
+  only highlights show the smudges. The built-in mask is generated at startup from a
+  fixed seed (dust specks with brighter rims, smudges, wipe streaks); any texture can
+  replace it.
+- **The sun disk.** For flare (and bloom) to see the sun as it is, the sky now draws the
+  disk at its physical radiance, the sun's illuminance over the disk's solid angle (about
+  3 700 times the illuminance for the default 0.0093 rad radius), clamped below the FP16
+  limit. It used to be a fixed 25 times.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

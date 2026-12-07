@@ -44,6 +44,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/post_dof` | `csFocus` (one thread), `csPrefilter`, `csTiles`, `csDilate`, `csGather`, `csComposite`: depth of field |
 | `passes/post_motion_blur` | `csTiles`, `csNeighbor`, `csBlur`: motion blur |
 | `passes/post_bloom` | `csDownsample`, `csUpsample`: bloom |
+| `passes/post_flare` | `csDownsample` (quarter resolution), `csGhosts`, `csBlur` (separable): the `PostProcess` lens flare |
 
 ## Conventions
 

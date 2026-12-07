@@ -1,6 +1,6 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M13 frame:
+// M14 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
@@ -15,8 +15,9 @@
 //     transmission (refracting surfaces) -> OIT accumulate and composite (blended
 //     surfaces, weighted blended order-independent transparency) -> sun shafts (sky coverage
 //     at half resolution, blurred toward the sun, added as lit haze)
-//   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> histogram ->
-//     exposure -> tonemap -> FXAA -> readback, into an image encoded for the display:
+//   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> lens flare
+//     (ghosts and halo at quarter resolution) -> histogram -> exposure -> tonemap (with lens
+//     dirt) -> FXAA -> readback, into an image encoded for the display:
 //     RGBA8 sRGB (SDR), A2B10G10R10 PQ / BT.2020 (HDR10) or RGBA16F linear (scRGB)
 //   hdr preview (compute, app shader, --hdr-preview or captures in HDR)  HDR10/scRGB ->
 //     RGBA8 sRGB, an SDR view of the HDR signal
@@ -73,6 +74,8 @@
 //   --auto-focus    focus on whatever is at the center of the screen
 //   --shutter S     camera shutter time in seconds (longer = more motion blur, brighter)
 //   --no-dof, --no-motion-blur, --no-bloom   turn an effect off
+//   --no-lens-flare, --no-lens-dirt          turn lens flare (ghosts, halo) or lens dirt off
+//   --flare-intensity X  share of a source's light per ghost (default 2e-4)
 //   --no-fog        start with volumetric fog off
 //   --fog-density D height fog extinction in 1/m (overrides the preset's)
 //   --fog-volume    add a glowing box of fog over the scene
@@ -219,6 +222,9 @@ struct SandboxOptions {
     bool depthOfField = true;
     bool motionBlur = true;
     bool bloom = true;
+    bool lensFlare = true;
+    bool lensDirt = true;
+    std::optional<f32> flareIntensity;
     bool fog = true;
     std::optional<f32> fogDensity;
     std::optional<TextureCompression> textureCompression;
@@ -594,6 +600,7 @@ protected:
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(falseColorPso_);
         r.pipelines().destroy(hdrPreviewPso_);
+        r.device().destroyImage(testDirt_);
         post_.reset();
         scene_.reset(); // removes its instances and lights from the GpuScene
         gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
@@ -890,6 +897,9 @@ private:
         post.depthOfField.focus = options_.autoFocus ? FocusMode::Auto : FocusMode::Manual;
         post.motionBlur.enabled = options_.motionBlur;
         post.bloom.enabled = options_.bloom;
+        post.lensFlare.enabled = options_.lensFlare;
+        if (!options_.lensDirt) post.lensFlare.dirtIntensity = 0.f;
+        if (options_.flareIntensity) post.lensFlare.ghostIntensity = *options_.flareIntensity;
     }
 
     /// Lens and exposure settings (glTF cameras have none).
@@ -1034,6 +1044,10 @@ private:
             check(gpu_->stats().sunShafts == options_.sunShafts, "sun shafts drawn toward a low sun");
             scene_->settings.sunShafts.samples = 6;
             scene_->settings.sunShafts.length = 0.4f;
+            // Lens flare toward the low sun: strong ghosts, no halo or color fringes.
+            post.lensFlare.ghostIntensity = 1e-3f;
+            post.lensFlare.haloIntensity = 0.f;
+            post.lensFlare.chromaticAberration = 0.f;
             r.setDisplayMode(DisplayMode::ScRgb);
             r.setDisplaySettings({.paperWhiteNits = 300.f, .peakNits = 600.f});
             hdrPreview_ = DisplayMode::ScRgb;
@@ -1047,6 +1061,21 @@ private:
                   "scRGB swapchain or SDR fallback");
             post.tonemapper = Tonemapper::Reinhard;
             r.setDisplaySettings({.paperWhiteNits = 100.f, .peakNits = 50.f}); // peak below white: clamped
+            // Lens dirt lit by bloom alone, from a user mask (a small checkerboard).
+            post.lensFlare.ghostIntensity = 0.f;
+            post.lensFlare.dirtIntensity = 2.f;
+            post.lensFlare.dirtThreshold = 0.5f;
+            if (auto img = r.device().createImage(
+                    {.format = VK_FORMAT_R8_UNORM, .width = 8, .height = 8, .debugName = "test lens dirt"})) {
+                std::array<u8, 64> pixels{};
+                for (u32 i = 0; i < 64; ++i) pixels[i] = ((i % 8 + i / 8) & 1) ? 255 : 32;
+                if (r.device().uploadImage(*img, pixels.data(), pixels.size())) {
+                    testDirt_ = *img;
+                    post.lensFlare.dirtTexture = testDirt_.sampledIndex;
+                } else {
+                    r.device().destroyImage(*img);
+                }
+            }
             check(r.displaySettings().peakNits >= r.displaySettings().paperWhiteNits, "peak clamped to paper white");
             break;
         }
@@ -1066,6 +1095,9 @@ private:
             hdrPreviewStops_ = options_.hdrPreviewStops;
             post.antiAliasing = options_.antiAliasing;
             post.tonemapper = options_.tonemapper;
+            post.lensFlare = LensFlareSettings{};
+            applyOptionSettings(post);
+            renderer()->device().destroyImage(testDirt_);
             break;
         case 20:
             if (!models_.empty()) placeGrid(models_.front(), 2);
@@ -1394,6 +1426,17 @@ private:
             ImGui::SliderFloat("filter radius", &ps.bloom.filterRadius, 0.5f, 3.f, "%.2f texels");
             int levels = static_cast<int>(ps.bloom.levels);
             if (ImGui::SliderInt("levels", &levels, 1, 10)) ps.bloom.levels = static_cast<u32>(levels);
+            ImGui::TreePop();
+        }
+        if (ImGui::TreeNode("Lens flare")) {
+            LensFlareSettings& lf = ps.lensFlare;
+            ImGui::Checkbox("enabled##flare", &lf.enabled);
+            ImGui::SliderFloat("ghosts", &lf.ghostIntensity, 0.f, 0.01f, "%.5f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("halo", &lf.haloIntensity, 0.f, 0.01f, "%.5f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("halo radius", &lf.haloRadius, 0.1f, 1.f, "%.2f");
+            ImGui::SliderFloat("chromatic aberration", &lf.chromaticAberration, 0.f, 0.2f, "%.3f");
+            ImGui::SliderFloat("lens dirt", &lf.dirtIntensity, 0.f, 4.f, "%.2f");
+            ImGui::SliderFloat("dirt threshold", &lf.dirtThreshold, 0.f, 8.f, "%.2f");
             ImGui::TreePop();
         }
     }
@@ -1995,6 +2038,7 @@ private:
 
     PipelineHandle hdrPreviewPso_;
     glm::vec2 testSunAngles_{0.f};
+    Image testDirt_; // user lens dirt mask (self-test)
     glm::mat4 testCameraMatrix_{1.f};
     Entity testActiveCamera_ = kNullEntity;
     DisplayMode hdrPreview_ = DisplayMode::Sdr;
@@ -2123,6 +2167,14 @@ int main(int argc, char** argv) {
             options.motionBlur = false;
         } else if (arg == "--no-bloom") {
             options.bloom = false;
+        } else if (arg == "--no-lens-flare") {
+            options.lensFlare = false;
+        } else if (arg == "--no-lens-dirt") {
+            options.lensDirt = false;
+        } else if (arg == "--flare-intensity" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.flareIntensity = v;
         } else if (arg == "--no-fog") {
             options.fog = false;
         } else if (arg == "--fog-density" && i + 1 < argc) {
