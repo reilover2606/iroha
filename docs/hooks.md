@@ -1234,6 +1234,35 @@ transmissive surfaces focus as if smooth. The region is a single square: a large
 with spread-out glass gets coarse texels (lower `distance`). Blended materials cast no
 caustics.
 
+### Sun shafts
+
+Crepuscular rays: haze in front of the sun scatters its light toward the camera, and
+whatever stands between the haze and the sun shades it, leaving darker streaks. Each
+pixel's screen ray toward the sun is checked for open sky, at half resolution, and the
+lit share of it sets how much of the haze's in-scattered sunlight the pixel gets:
+`sun light × intensity × HG(angle to the sun, anisotropy) × lit share`. The light comes
+from the sun itself (its illuminance, pre-exposed), so the shafts are strong by day,
+faint by moonlight, and need no tuning per preset. They fade out as the sun sets (from
+3.4° of elevation to 1° below the horizon) and as it leaves the screen (the sky beyond
+the edge is unknown), and are skipped with the sun behind the camera, an orthographic
+camera, no sun, or a debug view.
+
+`SunShaftSettings` (`SceneView::sunShafts`, `Scene::settings.sunShafts`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | Sun shafts on or off. |
+| `intensity` | 0.05 | Optical depth of the haze in front of the sun: the fraction of the sun's light a ray in full sunlight sends toward the camera, before the phase function. 0.02 is clear air, 0.1 a hazy afternoon. |
+| `anisotropy` | 0.8 | Henyey-Greenstein g of the haze: closer to 1 gathers the glow and the shafts more tightly around the sun. |
+| `length` | 0.9 | Fraction of the on-screen distance to the sun each pixel's ray covers. Shorter rays make shorter, crisper shafts that react only to nearby occluders. |
+| `samples` | 16 | Samples per ray in each of the two blur passes; the second refines between the first's samples, so the ray is resolved in `samples²` steps. Fewer is faster and noisier (TAA smooths the jitter). |
+
+`stats().sunShafts` is true when the shafts were drawn last frame.
+
+The occluders are what the depth buffer holds: blended surfaces (which write no depth)
+do not cast shafts, transmissive ones do. With the volumetric fog on, the fog adds its
+own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
+
 ### Passes added to the graph
 
 | Pass | Queue work |
@@ -1258,11 +1287,14 @@ caustics.
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
 | `scene: oit composite` | Graphics, full-screen triangle over `color`: weighted average color with coverage 1 - revealage, straight alpha blending. |
 | `scene: blend` | Graphics, with `orderIndependent` off: the blend buckets alpha blended into `color`, in draw order. |
+| `scene: sun shaft mask` | Compute, half resolution, with sun shafts on and the sun in front of the camera: the sky coverage of each 2 × 2 block of depth (reverse-Z 0 = sky), R16F. |
+| `scene: sun shaft blur`, `scene: sun shaft blur (fine)` | Compute, half resolution: the average coverage along the ray toward the sun, jittered per pixel and frame; the second pass steps between the first's samples. |
+| `scene: sun shafts` | Graphics, full-screen triangle over `color`, additive: the haze's in-scattered sunlight times the lit share. |
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
 lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
-`environmentLighting` and `environmentUpdates`.
+`environmentLighting`, `environmentUpdates` and `sunShafts`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1379,7 +1411,7 @@ components can live in the same registry (`scene.registry()`).
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes, lights and fog volumes to the `GpuScene`. |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics, sunShafts}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -1556,6 +1588,9 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
+- **M14:** lens flare (ghosts, halo, chromatic aberration, lens dirt).
+- **M15:** diffraction spikes (4 and 6 point) for partly occluded bright lights such as
+  the sun, and for very bright lights in dark scenes.
 - **Later:** a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
   specs or OS settings), custom render-pass registration between the scene's passes (today, add

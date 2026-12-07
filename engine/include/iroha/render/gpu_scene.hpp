@@ -300,6 +300,31 @@ struct CausticSettings {
     bool volumetric = true;
 };
 
+/// @brief Sun shafts (crepuscular rays): sunlight scattered toward the camera by haze in
+/// front of the sun, shaded by whatever stands between the haze and the sun. Per frame.
+///
+/// A screen-space effect: the share of each pixel's screen ray toward the sun that sees
+/// open sky decides how much of the haze along it is lit. It scales with the sun's own
+/// light (bright by day, faint by moonlight) and fades as the sun reaches the horizon or
+/// leaves the screen. Needs a perspective camera and a sun (SceneEnvironment::sunLight or
+/// the first directional light). The volumetric fog's shafts are physical but as coarse
+/// as its froxels; these add the sharp ones close to the sun.
+struct SunShaftSettings {
+    bool enabled = true;
+    /// Optical depth of the scattering haze in front of the sun: the fraction of the sun's
+    /// light a full-strength ray sends toward the camera, before the phase function.
+    f32 intensity = 0.05f;
+    /// Henyey-Greenstein anisotropy of the haze: closer to 1 gathers the glow and the
+    /// shafts more tightly around the sun.
+    f32 anisotropy = 0.8f;
+    /// Fraction of the on-screen distance to the sun each pixel's ray covers (0..1):
+    /// shorter rays give shorter, crisper shafts.
+    f32 length = 0.9f;
+    /// Coverage samples per ray in each of the two blur passes (the second refines
+    /// between the first's samples: samples² steps in all).
+    u32 samples = 16;
+};
+
 /// @brief How transparent surfaces are drawn, per frame.
 struct TransparencySettings {
     /// Blended materials (AlphaMode::Blend): weighted blended order-independent
@@ -339,6 +364,7 @@ struct SceneView {
     VolumetricFogSettings fog;
     TransparencySettings transparency;
     CausticSettings caustics;
+    SunShaftSettings sunShafts;
     /// Clear the color target to this before drawing (nullopt = keep its contents). The
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
@@ -425,6 +451,7 @@ struct GpuSceneStats {
     f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics
     bool environmentLighting = false; ///< last frame's ambient light was image-based
     u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
+    bool sunShafts = false;      ///< sun shafts were drawn last frame (on, sun in front of the camera)
 };
 
 /// @brief What uploadModel created.

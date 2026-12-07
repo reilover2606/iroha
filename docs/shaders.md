@@ -29,6 +29,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | Pass module | Entry points |
 |---|---|
 | `passes/fullscreen` | `vsMain` (fullscreen triangle), `psDebugUV` |
+| `passes/sun_shafts` | `csMask`, `csBlur` (half resolution, two passes), `psComposite` (additive): the `GpuScene` sun shafts |
 | `passes/blit` | `psBlit` (used by `Renderer::addBlitPass`), `psBlitSdr` (`Renderer::addSdrBlitPass` and the debug UI composite: sRGB SDR content encoded for the display mode, optionally premultiplied) |
 | `passes/cull` | `csCull`: frustum culling and indirect command generation for every view (64 threads per group; dispatch y = view) |
 | `passes/clusters` | `csClusterLights`: assigns point and spot lights to the light clusters (one thread per cluster) |

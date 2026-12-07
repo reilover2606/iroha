@@ -102,6 +102,9 @@ jobs:
           # composited, then the HDR10 and scRGB encodings through the SDR preview.
           ${{ matrix.sandbox }} --frames 10 --strict --display hdr10 --hdr-preview hdr10 --aa fxaa
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --hdr-preview scrgb --hdr-preview-stops -2 --tonemapper neutral
+          # Sun shafts: a low sun behind the test scene's spheres, then a hazier day.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,4 --view 0,0.5,7,0,1.2,-10
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,12 --view 0,1,7,0,2,-10 --shaft-intensity 0.15
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

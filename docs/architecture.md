@@ -616,6 +616,37 @@ Each layer may depend only on the layers below it.
   matches the SDR image to within one 8-bit step (AgX on the test scene: 99% of pixels
   within 1 of 255); `--hdr-preview-stops` brings the range above paper white into view.
 
+## Sun shafts (M13)
+
+```
+ depth (full) --mask--> sky coverage (half, R16F) --blur x2 toward the sun--> lit share
+ color += sun light (pre-exposed lux) x haze optical depth x HG(cos to sun, g) x lit share
+```
+
+- **What is approximated.** Light scattered by haze along a view ray is lit wherever the
+  sun is visible from that point. Screen space cannot see those points, but the screen
+  ray from a pixel toward the sun's projected position passes over the things that cast
+  shadows into the air in front of the pixel. The averaged sky coverage along that ray
+  stands in for the lit fraction of the haze: 1 with nothing in the way (the haze glow
+  around the sun), less behind and beside objects (the dark shafts between bright
+  ones). This is the classic radial-blur crepuscular ray (Mitchell, GPU Gems 3), with
+  the light made physical: no threshold, no bright pass, just the sun's illuminance
+  through a Henyey-Greenstein phase, so exposure, presets and the time of day need no
+  retuning.
+- **Two passes, jittered.** One pass of `n` samples spans the whole ray, a second pass
+  spans one step of the first over its result, so the ray is resolved in `n²` steps for
+  `2n` texture reads. Both jitter their start per pixel and frame (interleaved gradient
+  noise) and TAA removes the noise. Samples that leave the screen are not counted
+  rather than clamped, so an off-screen sun does not streak the screen edge; the effect
+  fades as the sun moves more than 0.6 screen widths away.
+- **Placement.** The passes run at the end of `GpuScene::addPasses`, after transparency,
+  so post-processing (TAA, bloom, exposure) treats the shafts like any other light. The
+  depth buffer is the occluder mask: transmissive surfaces occlude, blended ones (no
+  depth writes) do not.
+- **With the volumetric fog.** The froxel fog scatters the sun too, with real shadow
+  maps, but at froxel resolution. The screen-space shafts add the sharp structure close
+  to the sun; their haze is separate from the fog's density, set by `intensity`.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.
