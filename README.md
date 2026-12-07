@@ -2,15 +2,14 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M12 (HDR output). On top of the Vulkan core from M1, the
+**Status:** milestone M13 (sun shafts). On top of the Vulkan core from M1, the
 GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
 and refraction of M7, the caustics of M8, the image-based lighting of M9, the KTX2
-textures of M10 and the point-light shadows of M11, the engine now presents to HDR
-displays: HDR10 (PQ, BT.2020) and scRGB swapchains with paper-white and peak brightness
-settings, range-aware tonemapping, the debug UI composited at paper white, and SDR as the
-fallback.
+textures of M10, the point-light shadows of M11 and the HDR output of M12, the sun now
+casts crepuscular rays: haze in front of it glows with its light and objects in the way
+leave darker shafts.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set

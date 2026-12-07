@@ -44,6 +44,7 @@ struct SceneSettings {
     VolumetricFogSettings fog;
     TransparencySettings transparency;
     CausticSettings caustics;
+    SunShaftSettings sunShafts;
 };
 
 class Scene {

@@ -6,6 +6,7 @@
 #include "iroha/core/types.hpp"
 
 #include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
@@ -294,6 +295,18 @@ struct ScenePush {
     u32 layer;      ///< layered shadow passes: the cube face drawn
 };
 static_assert(sizeof(ScenePush) == 24);
+
+struct SunShaftPush {
+    u64 globals;
+    u32 source, target;
+    glm::vec2 sunUv;
+    glm::uvec2 size;
+    f32 length;
+    u32 frame, samples, pass;
+    f32 intensity, anisotropy, fade;
+    u32 pad;
+};
+static_assert(sizeof(SunShaftPush) == 64);
 
 struct OitCompositePush {
     u32 accum;  ///< sampled: sum of weighted premultiplied colors (rgb), revealage = product of (1 - alpha) (a)

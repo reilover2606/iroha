@@ -5,6 +5,7 @@
 #include "iroha/render/device.hpp"
 #include "iroha/render/renderer.hpp"
 
+#include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/matrix.hpp>
@@ -323,6 +324,7 @@ struct GpuScene::Impl {
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
     PipelineHandle fogScatterPso, fogIntegratePso;
     PipelineHandle oitPso[2], oitCompositePso;
+    PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
     PipelineHandle causticPhotonPso, causticResolveMapPso, causticResolveVolumePso;
     PipelineHandle envCapturePso, envDownsamplePso, envPrefilterPso, envShPso, envLutPso;
@@ -341,6 +343,7 @@ struct GpuScene::Impl {
     } env;
     u32 environmentUpdates = 0;
     bool lastEnvironmentLighting = false;
+    bool lastSunShafts = false;
 
     // Caustics: the light's views, the photon sums and the results, created when caustics
     // first run.
@@ -430,6 +433,9 @@ struct GpuScene::Impl {
         pm.destroy(fogIntegratePso);
         for (auto& p : oitPso) pm.destroy(p);
         pm.destroy(oitCompositePso);
+        pm.destroy(sunShaftMaskPso);
+        pm.destroy(sunShaftBlurPso);
+        pm.destroy(sunShaftCompositePso);
         pm.destroy(causticDepthPso);
         pm.destroy(causticDepthMaskedPso);
         for (auto& p : causticEmitPso) pm.destroy(p);
@@ -625,6 +631,22 @@ struct GpuScene::Impl {
         auto cp = pm.createGraphics(composite);
         if (!cp) return Unexpected(cp.error());
         oitCompositePso = *cp;
+
+        auto shaftMask = pm.createCompute({.compute = {"passes/sun_shafts", "csMask"}, .debugName = "sun shaft mask"});
+        if (!shaftMask) return Unexpected(shaftMask.error());
+        sunShaftMaskPso = *shaftMask;
+        auto shaftBlur = pm.createCompute({.compute = {"passes/sun_shafts", "csBlur"}, .debugName = "sun shaft blur"});
+        if (!shaftBlur) return Unexpected(shaftBlur.error());
+        sunShaftBlurPso = *shaftBlur;
+        GraphicsPipelineDesc shaftComposite;
+        shaftComposite.vertex = {"passes/fullscreen", "vsMain"};
+        shaftComposite.fragment = {"passes/sun_shafts", "psComposite"};
+        shaftComposite.colorFormats = {config.colorFormat};
+        shaftComposite.blend = {BlendState::additive()};
+        shaftComposite.debugName = "sun shaft composite";
+        auto sc = pm.createGraphics(shaftComposite);
+        if (!sc) return Unexpected(sc.error());
+        sunShaftCompositePso = *sc;
 
         // Caustics: the light's view of opaque depth (no bias: it is compared with exact
         // depths), of transmissive front and back faces, and the photon compute passes.
@@ -2757,6 +2779,93 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
+    // -- Sun shafts: haze in front of the sun, lit where the screen ray toward the sun sees
+    // open sky (sun_shafts.slang).
+    s.lastSunShafts = false;
+    const SunShaftSettings& ss = view.sunShafts;
+    if (ss.enabled && ss.intensity > 0.f && !ortho && g.sunLight != gpu::kNoIndex &&
+        view.debugView == SceneDebugView::Lit) {
+        const glm::vec3 toSun = -glm::normalize(lights[g.sunLight].direction);
+        // The sun is a point at infinity: w = 0.
+        const glm::vec4 clip = viewProj * glm::vec4(toSun, 0.f);
+        const glm::vec2 sunUv = clip.w > 1e-6f ? glm::vec2(clip) / clip.w * 0.5f + 0.5f : glm::vec2(0.f);
+        // Fade as the sun sets and as it moves off screen (rays toward it leave the
+        // screen sooner, and the sky beyond the edge is unknown).
+        const glm::vec2 outside = glm::max(glm::max(-sunUv, sunUv - 1.f), glm::vec2(0.f));
+        const f32 horizonFade = glm::smoothstep(-0.02f, 0.06f, toSun.y);
+        const f32 screenFade = std::clamp(1.f - glm::length(outside) / 0.6f, 0.f, 1.f);
+        const f32 fade = horizonFade * screenFade;
+        if (clip.w > 1e-6f && fade > 0.f) {
+            s.lastSunShafts = true;
+            const glm::uvec2 half{std::max(target.width / 2, 1u), std::max(target.height / 2, 1u)};
+            const GraphImage mask =
+                graph.createImage("sun shaft mask", {.format = VK_FORMAT_R16_SFLOAT, .width = half.x, .height = half.y});
+            const GraphImage blur0 =
+                graph.createImage("sun shaft blur", {.format = VK_FORMAT_R16_SFLOAT, .width = half.x, .height = half.y});
+            const GraphImage blur1 =
+                graph.createImage("sun shafts", {.format = VK_FORMAT_R16_SFLOAT, .width = half.x, .height = half.y});
+            gpu::SunShaftPush sp{};
+            sp.globals = fb.globals.address;
+            sp.sunUv = sunUv;
+            sp.size = half;
+            sp.length = std::clamp(ss.length, 0.f, 1.f);
+            sp.frame = static_cast<u32>(frame.frameIndex);
+            sp.samples = std::clamp(ss.samples, 1u, 64u);
+            sp.intensity = ss.intensity;
+            sp.anisotropy = std::clamp(ss.anisotropy, -0.95f, 0.95f);
+            sp.fade = fade;
+            const PipelineHandle maskPso = s.sunShaftMaskPso;
+            const PipelineHandle blurPso = s.sunShaftBlurPso;
+            const PipelineHandle compositePso = s.sunShaftCompositePso;
+            graph.addComputePass(
+                "scene: sun shaft mask",
+                [&](PassBuilder& b) {
+                    b.sampled(depth, ShaderStages::Compute);
+                    b.storageWrite(mask, ShaderStages::Compute);
+                },
+                [=](PassContext& ctx) {
+                    gpu::SunShaftPush p = sp;
+                    p.source = ctx.sampledIndex(depth);
+                    p.target = ctx.storageIndex(mask);
+                    ctx.bindPipeline(maskPso);
+                    ctx.pushConstants(p);
+                    ctx.dispatchFor(half.x, half.y);
+                });
+            const std::array<std::pair<GraphImage, GraphImage>, 2> blurs = {{{mask, blur0}, {blur0, blur1}}};
+            for (u32 pass = 0; pass < 2; ++pass) {
+                const auto [src, dst] = blurs[pass];
+                graph.addComputePass(
+                    pass == 0 ? "scene: sun shaft blur" : "scene: sun shaft blur (fine)",
+                    [&](PassBuilder& b) {
+                        b.sampled(src, ShaderStages::Compute);
+                        b.storageWrite(dst, ShaderStages::Compute);
+                    },
+                    [=](PassContext& ctx) {
+                        gpu::SunShaftPush p = sp;
+                        p.source = ctx.sampledIndex(src);
+                        p.target = ctx.storageIndex(dst);
+                        p.pass = pass;
+                        ctx.bindPipeline(blurPso);
+                        ctx.pushConstants(p);
+                        ctx.dispatchFor(half.x, half.y);
+                    });
+            }
+            graph.addGraphicsPass(
+                "scene: sun shafts",
+                [&](PassBuilder& b) {
+                    b.color(color, LoadOp::Load);
+                    b.sampled(blur1, ShaderStages::Fragment);
+                },
+                [=](PassContext& ctx) {
+                    gpu::SunShaftPush p = sp;
+                    p.source = ctx.sampledIndex(blur1);
+                    ctx.bindPipeline(compositePso);
+                    ctx.pushConstants(p);
+                    ctx.drawFullscreen();
+                });
+        }
+    }
+
     const VkBuffer readbackBuffer = fb.readback.buffer;
     graph.addTransferPass(
         "scene: stats readback",
@@ -2810,6 +2919,7 @@ GpuSceneStats GpuScene::stats() const {
     st.causticExtent = s.lastCausticExtent;
     st.environmentLighting = s.lastEnvironmentLighting;
     st.environmentUpdates = s.environmentUpdates;
+    st.sunShafts = s.lastSunShafts;
     return st;
 }
 

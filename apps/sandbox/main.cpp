@@ -1,6 +1,6 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M12 frame:
+// M13 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
@@ -13,7 +13,8 @@
 //     sky; fog applied) into an RGBA16F HDR target (pre-exposed radiance) and an RG16F
 //     velocity target -> refraction background (mipmapped copy of the HDR target) ->
 //     transmission (refracting surfaces) -> OIT accumulate and composite (blended
-//     surfaces, weighted blended order-independent transparency)
+//     surfaces, weighted blended order-independent transparency) -> sun shafts (sky coverage
+//     at half resolution, blurred toward the sun, added as lit haze)
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> histogram ->
 //     exposure -> tonemap -> FXAA -> readback, into an image encoded for the display:
 //     RGBA8 sRGB (SDR), A2B10G10R10 PQ / BT.2020 (HDR10) or RGBA16F linear (scRGB)
@@ -78,6 +79,8 @@
 //   --no-oit        alpha blend blended surfaces in draw order instead of weighted blended OIT
 //   --no-refraction transmissive surfaces do not refract (no background copy)
 //   --no-caustics   start with caustics off
+//   --no-sun-shafts start with sun shafts off
+//   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
 //   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 //   --display MODE  sdr (default), hdr10 or scrgb swapchain (SDR if the display has no HDR)
 //   --paper-white N brightness of scene white and the UI in HDR, in nits (default 203)
@@ -223,6 +226,8 @@ struct SandboxOptions {
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
+    bool sunShafts = true;
+    std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
     DisplayMode display = DisplayMode::Sdr;
@@ -340,6 +345,8 @@ protected:
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
         scene_->settings.caustics.enabled = options_.caustics;
+        scene_->settings.sunShafts.enabled = options_.sunShafts;
+        if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
         if (!options_.environmentLighting) scene_->settings.environment.ambient = AmbientMode::Hemisphere;
         if (options_.paused) togglePause();
 
@@ -1001,12 +1008,32 @@ private:
             // encode HDR10 regardless through the preview, with FXAA on the PQ signal.
             renderer()->setDisplayMode(DisplayMode::Hdr10);
             hdrPreview_ = DisplayMode::Hdr10;
+            // Sun shafts: level the editor camera and put a low sun in front of it.
+            testSunAngles_ = {sunAzimuth_, sunElevation_};
+            testCameraMatrix_ = fly_.worldMatrix();
+            testActiveCamera_ = scene_->activeCamera();
+            {
+                const glm::vec3 eye(testCameraMatrix_[3]);
+                glm::vec3 forward = -glm::vec3(testCameraMatrix_[2]);
+                forward.y = 0.f;
+                forward = glm::length(forward) > 1e-3f ? glm::normalize(forward) : glm::vec3(0.f, 0.f, -1.f);
+                const glm::vec3 target = eye + forward + glm::vec3(0.f, 0.1f, 0.f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+                sunAzimuth_ = glm::degrees(std::atan2(forward.x, forward.z));
+                sunElevation_ = 8.f;
+                aimSun();
+            }
             post.antiAliasing = AntiAliasing::Fxaa;
             break;
         case 17: {
             Renderer& r = *renderer();
             check(r.displayMode() == (r.displayModeSupported(DisplayMode::Hdr10) ? DisplayMode::Hdr10 : DisplayMode::Sdr),
                   "HDR10 swapchain or SDR fallback");
+            check(gpu_->stats().sunShafts == options_.sunShafts, "sun shafts drawn toward a low sun");
+            scene_->settings.sunShafts.samples = 6;
+            scene_->settings.sunShafts.length = 0.4f;
             r.setDisplayMode(DisplayMode::ScRgb);
             r.setDisplaySettings({.paperWhiteNits = 300.f, .peakNits = 600.f});
             hdrPreview_ = DisplayMode::ScRgb;
@@ -1024,6 +1051,15 @@ private:
             break;
         }
         case 19:
+            fly_.setFromTransform(testCameraMatrix_);
+            scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+            if (scene_->valid(testActiveCamera_)) scene_->setActiveCamera(testActiveCamera_);
+            sunAzimuth_ = testSunAngles_.x;
+            sunElevation_ = testSunAngles_.y;
+            aimSun();
+            scene_->settings.sunShafts = SunShaftSettings{};
+            scene_->settings.sunShafts.enabled = options_.sunShafts;
+            if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
             renderer()->setDisplayMode(options_.display);
             renderer()->setDisplaySettings(optionDisplaySettings());
             hdrPreview_ = options_.hdrPreview;
@@ -1582,6 +1618,17 @@ private:
         } else {
             ImGui::TextDisabled("inactive (no sun or no transmissive surface in range)");
         }
+
+        SunShaftSettings& shafts = scene_->settings.sunShafts;
+        ImGui::SeparatorText("Sun shafts");
+        ImGui::Checkbox("sun shafts", &shafts.enabled);
+        ImGui::SameLine();
+        ImGui::TextDisabled(gpu_->stats().sunShafts ? "(drawn)" : "(sun behind, below the horizon or off screen)");
+        ImGui::SliderFloat("haze", &shafts.intensity, 0.f, 0.2f, "%.3f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("haze anisotropy", &shafts.anisotropy, 0.f, 0.95f);
+        ImGui::SliderFloat("shaft length", &shafts.length, 0.1f, 1.f);
+        int samples = static_cast<int>(shafts.samples);
+        if (ImGui::SliderInt("shaft samples", &samples, 4, 32)) shafts.samples = static_cast<u32>(samples);
     }
 
     void guiScene() {
@@ -1947,6 +1994,9 @@ private:
     usize selectedMaterial_ = 0;
 
     PipelineHandle hdrPreviewPso_;
+    glm::vec2 testSunAngles_{0.f};
+    glm::mat4 testCameraMatrix_{1.f};
+    Entity testActiveCamera_ = kNullEntity;
     DisplayMode hdrPreview_ = DisplayMode::Sdr;
     f32 hdrPreviewStops_ = 0.f;
 
@@ -2085,6 +2135,12 @@ int main(int argc, char** argv) {
             options.oit = false;
         } else if (arg == "--no-caustics") {
             options.caustics = false;
+        } else if (arg == "--no-sun-shafts") {
+            options.sunShafts = false;
+        } else if (arg == "--shaft-intensity" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.shaftIntensity = v;
         } else if (arg == "--hemisphere-ambient") {
             options.environmentLighting = false;
         } else if (arg == "--no-refraction") {
