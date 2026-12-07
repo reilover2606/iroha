@@ -134,6 +134,19 @@ struct Material {
     /// with slightly different iors, which splits refractions and caustics into rainbows.
     /// Only bending volumes (thickness > 0) disperse.
     f32 dispersion = 0.f;
+    /// Vector displacement map (not a glTF feature): each vertex moves by the texture's
+    /// RGB (an object-space offset) times displacementScale, sampled at the vertex's UV
+    /// (mip 0) in every pass that draws it: camera, shadows and caustics. For surfaces
+    /// rewritten on the GPU every frame, such as ShallowWater's water and bed (see
+    /// GpuScene::importTexture). Use a float format and a clamping sampler; detail finer
+    /// than the mesh's vertices is lost, so pair it with a normal map. Velocity (motion
+    /// blur, TAA) follows the instance's motion only, not the displacement's.
+    TextureBinding displacementTexture;
+    f32 displacementScale = 1.f;
+    /// The longest offset the map can produce, in object units after displacementScale:
+    /// widens the mesh's bounds for culling. Too small and displaced parts vanish at the
+    /// screen's edges.
+    f32 displacementBound = 0.f;
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -494,6 +507,14 @@ public:
     /// @brief Upload a triangle list (blocking). Indices are relative to `vertices`.
     [[nodiscard]] Expected<MeshHandle> createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
                                                   std::string_view name = {});
+    /// @brief A flat grid in the XZ plane facing +Y: vertices.x by vertices.y vertices
+    /// (at least 2 each) spanning `size` meters, centered on the origin, with UVs from
+    /// uvMin to uvMax (u along +X, v along +Z) and tangents along +X. For displacement-
+    /// mapped surfaces: put uvMin and uvMax at the centers of the map's first and last
+    /// texels and every vertex samples exactly one texel.
+    [[nodiscard]] Expected<MeshHandle> createGridMesh(glm::uvec2 vertices, glm::vec2 size,
+                                                      glm::vec2 uvMin = glm::vec2(0.f),
+                                                      glm::vec2 uvMax = glm::vec2(1.f), std::string_view name = {});
     /// @brief Free the mesh (deferred until in-flight frames finish). Instances that use it are removed.
     void destroyMesh(MeshHandle mesh);
     [[nodiscard]] std::optional<Aabb> meshBounds(MeshHandle mesh) const;
@@ -509,6 +530,14 @@ public:
     /// @brief The best block-compressed family this GPU samples (BC, then ASTC, then ETC2,
     /// else None): pass it as ImageLoadOptions::compression when loading KTX2 files.
     [[nodiscard]] TextureCompression textureCompression() const;
+    /// @brief Use an image you own as a material texture, e.g. one a compute pass rewrites
+    /// every frame. It must be sampled-usage and, whenever scene passes draw, in
+    /// SHADER_READ_ONLY_OPTIMAL layout with its writes made visible to the vertex and
+    /// fragment shaders (end the passes that write it with a render-graph pass that
+    /// declares it sampled). destroyTexture forgets it without destroying the image;
+    /// destroy the image after that, and only once the frames in flight are done with it
+    /// (Device::destroyImage defers).
+    [[nodiscard]] Expected<TextureHandle> importTexture(const Image& image);
     /// @brief Free the texture (deferred). Materials that reference it lose the reference.
     void destroyTexture(TextureHandle texture);
     /// @brief Bindless index of a sampler with this description (created once, then cached).

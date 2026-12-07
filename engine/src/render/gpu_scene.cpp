@@ -159,6 +159,7 @@ struct TextureRecord {
     Image image;
     u64 bytes = 0;
     bool compressed = false;
+    bool external = false; ///< importTexture: the caller owns the image
 };
 
 struct InstanceRecord {
@@ -422,7 +423,9 @@ struct GpuScene::Impl {
         device.destroySampler(shadowSampler);
         device.destroyBuffer(vertexBuffer);
         device.destroyBuffer(indexBuffer);
-        textures.forEach([&](TextureHandle, TextureRecord& t) { device.destroyImage(t.image); });
+        textures.forEach([&](TextureHandle, TextureRecord& t) {
+            if (!t.external) device.destroyImage(t.image);
+        });
         for (auto& [desc, s] : samplers) device.destroySampler(s);
         auto& pm = renderer.pipelines();
         pm.destroy(cullPso);
@@ -1135,6 +1138,9 @@ struct GpuScene::Impl {
         g.attenuationColor = glm::clamp(m.attenuationColor, 0.f, 1.f);
         g.thicknessTexture = resolveTexture(m.thicknessTexture);
         g.dispersion = std::max(m.dispersion, 0.f);
+        g.displacementTexture = resolveTexture(m.displacementTexture);
+        g.displacementScale = m.displacementScale;
+        g.displacementBound = g.displacementTexture != gpu::kNoTexture ? std::max(m.displacementBound, 0.f) : 0.f;
         ++materialsVersion;
     }
 };
@@ -1160,6 +1166,39 @@ Expected<std::unique_ptr<GpuScene>> GpuScene::create(Renderer& renderer, const G
 }
 
 // -- Meshes -------------------------------------------------------------------------------
+
+Expected<MeshHandle> GpuScene::createGridMesh(glm::uvec2 vertices, glm::vec2 size, glm::vec2 uvMin, glm::vec2 uvMax,
+                                              std::string_view name) {
+    if (vertices.x < 2 || vertices.y < 2)
+        return makeError(ErrorCode::InvalidArgument, "createGridMesh('{}'): need at least 2 x 2 vertices", name);
+    std::vector<Vertex> verts;
+    verts.reserve(static_cast<usize>(vertices.x) * vertices.y);
+    for (u32 j = 0; j < vertices.y; ++j) {
+        for (u32 i = 0; i < vertices.x; ++i) {
+            const glm::vec2 t(static_cast<f32>(i) / static_cast<f32>(vertices.x - 1),
+                              static_cast<f32>(j) / static_cast<f32>(vertices.y - 1));
+            Vertex v;
+            v.position = glm::vec3((t.x - 0.5f) * size.x, 0.f, (t.y - 0.5f) * size.y);
+            v.normal = glm::vec3(0.f, 1.f, 0.f);
+            v.tangent = glm::vec4(1.f, 0.f, 0.f, 1.f);
+            v.uv = uvMin + t * (uvMax - uvMin);
+            verts.push_back(v);
+        }
+    }
+    std::vector<u32> indices;
+    indices.reserve(static_cast<usize>(vertices.x - 1) * (vertices.y - 1) * 6);
+    for (u32 j = 0; j + 1 < vertices.y; ++j) {
+        for (u32 i = 0; i + 1 < vertices.x; ++i) {
+            const u32 a = j * vertices.x + i; // (i, j)
+            const u32 b = a + vertices.x;     // (i, j + 1): +Z
+            const u32 c = a + 1;              // (i + 1, j): +X
+            const u32 d = b + 1;
+            // Counter-clockwise seen from +Y.
+            indices.insert(indices.end(), {a, b, c, c, b, d});
+        }
+    }
+    return createMesh(verts, indices, name);
+}
 
 Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
                                           std::string_view name) {
@@ -1281,6 +1320,15 @@ Expected<TextureHandle> GpuScene::createTexture(const ImageData& image, bool srg
     return s.textures.add(std::move(rec));
 }
 
+Expected<TextureHandle> GpuScene::importTexture(const Image& image) {
+    if (image.sampledIndex == kInvalidBindlessIndex)
+        return makeError(ErrorCode::InvalidArgument, "importTexture: the image has no sampled bindless index");
+    TextureRecord rec;
+    rec.image = image;
+    rec.external = true;
+    return impl_->textures.add(std::move(rec));
+}
+
 TextureCompression GpuScene::textureCompression() const {
     const GpuInfo& info = impl_->device.info();
     if (info.textureCompressionBC) return TextureCompression::Bc;
@@ -1295,14 +1343,14 @@ void GpuScene::destroyTexture(TextureHandle texture) {
     if (!rec) return;
     s.textureBytes -= rec->bytes;
     if (rec->compressed) --s.compressedTextures;
-    s.device.destroyImage(rec->image);
+    if (!rec->external) s.device.destroyImage(rec->image);
     s.textures.remove(texture);
     // Drop references so materials never sample a slot that gets reused.
     s.materials.forEach([&](MaterialHandle h, Material& m) {
         bool touched = false;
         for (TextureBinding* b : {&m.baseColorTexture, &m.metallicRoughnessTexture, &m.normalTexture,
                                   &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
-                                  &m.thicknessTexture}) {
+                                  &m.thicknessTexture, &m.displacementTexture}) {
             if (b->texture == texture) {
                 b->texture = {};
                 touched = true;
@@ -1919,7 +1967,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 for (int c = 0; c < 4; ++c) model[c][r] = d.model[r][c];
             }
             const glm::vec3 center(model * glm::vec4(glm::vec3(d.boundsSphere), 1.f));
-            const f32 radius = d.boundsSphere.w * maxScale(model);
+            const f32 radius = (d.boundsSphere.w + s.gpuMaterials[mi].displacementBound) * maxScale(model);
             if (glm::length(center - cameraPos) > distance + radius) continue;
             const glm::vec3 lc(lightRot * glm::vec4(center, 1.f));
             lo = glm::min(lo, lc - radius);

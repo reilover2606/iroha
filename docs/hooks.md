@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#25-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#26-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -28,8 +28,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [21. GPU scene: meshes, textures, materials, instances](#21-gpu-scene-meshes-textures-materials-instances)
 - [22. Scene (ECS): entities, transforms, lights, cameras](#22-scene-ecs-entities-transforms-lights-cameras)
 - [23. Post-processing: lens effects, exposure, tonemapping, anti-aliasing](#23-post-processing-lens-effects-exposure-tonemapping-anti-aliasing)
-- [24. Build hooks (CMake)](#24-build-hooks-cmake)
-- [25. Planned hooks](#25-planned-hooks)
+- [24. Shallow water](#24-shallow-water)
+- [25. Build hooks (CMake)](#25-build-hooks-cmake)
+- [26. Planned hooks](#26-planned-hooks)
 
 ---
 
@@ -935,11 +936,13 @@ returns false.
 | Method | Notes |
 |---|---|
 | `createMesh(vertices, indices, name)` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. |
+| `createGridMesh(vertices, size, uvMin = 0, uvMax = 1, name)` | A flat grid in the XZ plane facing +Y: `vertices.x` × `vertices.y` vertices (at least 2 each) spanning `size` meters, centered on the origin, UVs from `uvMin` to `uvMax` (u along +X, v along +Z), tangents along +X. For [displacement-mapped](#displacement-maps) surfaces put `uvMin` and `uvMax` at the centers of the map's first and last texels, so every vertex samples exactly one texel. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb`. |
 | `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
 | `textureCompression()` | The best block-compressed family the GPU samples: `Bc`, then `Astc`, then `Etc2`, else `None`. Pass it to `ImageLoadOptions` / `GltfLoadOptions` when loading KTX2 files. |
-| `destroyTexture(texture)` | Deferred. Materials that use it lose that texture. |
+| `importTexture(image)` | Use an `Image` you own as a material texture, e.g. one a compute pass rewrites every frame. It must have sampled usage and, whenever the scene passes draw, be in `SHADER_READ_ONLY_OPTIMAL` with its writes visible to the vertex and fragment shaders: end the passes that write it with a graph pass that declares it `sampled(image, ShaderStages::All)`. |
+| `destroyTexture(texture)` | Deferred. Materials that use it lose that texture. An imported texture is forgotten, not destroyed: destroy its image yourself afterwards (`Device::destroyImage` defers until the frames in flight are done). |
 | `sampler(SamplerDesc)` | Bindless index of a sampler with this description, created once and cached. |
 | `createMaterial(Material)` / `updateMaterial(handle, Material)` / `material(handle)` / `destroyMaterial(handle)` | Materials are edited by value; an update reaches the GPU on the next frame. Instances of a destroyed material fall back to `defaultMaterial()`. |
 | `defaultMaterial()` | White dielectric, roughness 0.5. Never destroyed. |
@@ -960,6 +963,22 @@ returns false.
 `TextureBinding{texture, sampler}` where `sampler` is a bindless sampler index
 (`LinearRepeat` by default, or one from `sampler(desc)`). Its transmission fields are
 described under [Transparency](#transparency).
+
+### Displacement maps
+
+Not a glTF feature: a vector displacement map moves each vertex by an object-space offset,
+in every pass that draws the mesh (camera, shadow maps, caustics), so a heightfield
+rewritten on the GPU every frame needs no mesh upload. `ShallowWater` uses it for its
+water surface and bed.
+
+| `Material` field | Default | Meaning |
+|---|---|---|
+| `displacementTexture` | none | RGB = offset added to the vertex position (object units), sampled at the vertex's UV at mip 0. Use a float format (`RGBA32F` or `RGBA16F`) and a clamping sampler (`NearestClamp` when each vertex sits on a texel center). |
+| `displacementScale` | 1 | Multiplies the offset. |
+| `displacementBound` | 0 | The longest offset the map produces, after the scale: added to the mesh's bounding sphere for culling (and to the caustic region). Too small and displaced parts vanish at the screen's edges. |
+
+Detail finer than the mesh's vertices is lost, so pair it with a normal map. Velocity
+(TAA, motion blur) follows the instance's motion only, not the displacement's.
 
 ### Lights
 
@@ -1640,7 +1659,103 @@ With a debug view other than `Lit`, the image is shown as is: no lens effects, T
 bloom, exposure or curve (in HDR, 0..1 at paper white), and auto exposure keeps its last
 state. Main thread only.
 
-## 24. Build hooks (CMake)
+## 24. Shallow water
+
+`iroha/render/shallow_water.hpp`. `ShallowWater` simulates water that is shallow compared
+to its extent (ponds, rivers, floods, puddles, waves running up a beach) on the GPU with
+the 2D shallow water equations, over a bed heightfield. It creates two meshes in a
+`GpuScene` and rewrites their textures every frame: the water surface (transmissive, so
+it refracts, absorbs by its simulated depth and casts caustics) and the bed (opaque,
+displaced ground). Place both with the same transform.
+
+```cpp
+iroha::ShallowWaterDesc desc;
+desc.resolution = {256, 256};
+desc.cellSize = 0.1f;          // a 25.6 m square
+desc.bed = heights;            // 256 × 256 bed heights in meters, x fastest (empty = flat at 0)
+desc.level = 0.5f;             // fill up to y = 0.5 wherever the bed is lower
+water_ = std::move(*iroha::ShallowWater::create(*renderer(), *gpu_, desc));
+gpu_->addInstance(water_->surfaceMesh(), water_->surfaceMaterial(), transform);
+gpu_->addInstance(water_->bedMesh(), water_->bedMaterial(), transform);
+
+// onRender, before GpuScene::addPasses:
+water_->addPasses(f, time().delta);
+water_->addWater({2.f, 0.f}, 0.5f, 0.2f); // a splash: 0.2 m³ over a 0.5 m disk
+```
+
+With the ECS `Scene`, give an entity each mesh with `Scene::setMesh(entity, mesh,
+material)`.
+
+Coordinates are the simulation's local meters: x and z from the domain's center (the
+meshes' origin), y up. Cell (i, j) covers x in [i, i + 1] × `cellSize` − `size().x` / 2,
+and likewise z with j.
+
+`ShallowWaterDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `resolution` | (256, 256) | Cells along x and z, 2 to 4096 each. |
+| `cellSize` | 0.1 | Meters. |
+| `bed` | empty | Bed height per cell (m), x fastest, `resolution.x × resolution.y` values. Empty = flat at 0. |
+| `depth` | empty | Initial water depth per cell (m), x fastest. Empty = water up to `level` wherever the bed is below it. |
+| `level` | 0 | See `depth`. |
+| `name` | "shallow water" | Prefix of the meshes', materials' and images' debug names. |
+
+`ShallowWaterSettings` (the public `settings` member, read every `addPasses`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `paused` | false | Stop time; the meshes keep the last state. |
+| `timeScale` | 1 | Simulated seconds per real second. |
+| `gravity` | 9.81 | m/s². |
+| `friction` | 0.1 | Bottom friction (1/s): velocity decays by exp(−friction × t). 0 = waves bounce forever, 0.5 = still within seconds. |
+| `maxTimeStep` | 1/120 | Longest substep (s). Substeps also shrink so the fastest wave (√(g × depth) plus the flow) crosses at most 0.4 cells per step (from the depth and speed read back a few frames ago). |
+| `maxSubsteps` | 16 | Substeps per frame at most; past that the simulation runs slower than real time. |
+| `boundary` | `Wall` | `Wall`: water reflects at the domain's edges (a closed basin). `Open`: water flows out freely and none flows in (a river leaving the domain). |
+| `dryDepth` | 0.001 | Cells shallower than this (m) are dry: no water leaves them. The surface is cut away (alpha test) where the water is shallower than 10 × `dryDepth`, at least 5 mm. |
+
+API:
+
+| Method | Notes |
+|---|---|
+| `create(renderer, scene, desc)` | Creates the images, the two grid meshes (one vertex per cell center), their textures (imported into `scene`) and materials. Fails with `InvalidArgument` for a resolution outside 2 to 4096, a cell size ≤ 0, or `bed` / `depth` of the wrong size. `scene` must outlive it. |
+| `addPasses(frame, deltaTime)` | Advance by `deltaTime × timeScale` in substeps and update the meshes' textures. Once per frame, before `GpuScene::addPasses`. |
+| `addWater(position, radius, volume)` | Add (or, negative, remove) `volume` m³ at once as a cosine bump over a disk: a splash or a dropped bucket, sending out waves. Applied in the next `addPasses`. Removal stops at empty cells. |
+| `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. Up to 256 sources and pending `addWater` calls per frame. |
+| `setBed(heights)` | Replace the bed (same size); the water keeps its depth. |
+| `setDepth(depth, level = 0)` | Replace the water at rest (empty = up to `level`). Resets `simulatedTime` and `addedVolume`. |
+| `resolution()`, `cellSize()`, `size()`, `bed()` | The grid, its extent in meters, and the CPU copy of the bed. |
+| `stats()` | `ShallowWaterStats` from the GPU, a few frames old: `volume` (m³), `maxDepth`, `maxSpeed`, `wetCells`, plus `substeps` and `timeStep` of the last `addPasses`, `simulatedTime` and `addedVolume` (water added by sources and `addWater` minus drains, as asked). With walls, `volume` = initial volume + `addedVolume`. `valid` is false until the first readback. |
+| `surfaceMesh()`, `surfaceMaterial()` | The water: transmissive, `ior` 1.33, roughness 0.04, double-sided, absorbing toward green-blue by its depth (`thicknessTexture` = the simulated depth). Edit it with `GpuScene::updateMaterial`, keeping its textures and alpha mode. |
+| `bedMesh()`, `bedMaterial()` | The bed: opaque and sandy by default; give it any base color texture (UVs span the domain), keeping the displacement and normal textures. |
+| `textures()` | The imported textures: `displacement` (`RGBA32F`, (0, surface height, 0)), `normal` (tangent space, `RGBA16F`), `flow` (R speed m/s, G depth m), `coverage` (alpha: 1 where the water shows, the surface's alpha-tested base color texture), `bedDisplacement`, `bedNormal`. |
+
+The scheme: a staggered grid (depth at cell centers, velocity on the faces), semi-
+Lagrangian advection of the velocity, a flux-form upwind depth update whose outflow is
+scaled so that no cell goes below zero (the volume is conserved to rounding), then
+gravity along the surface slope, friction and wet/dry handling on the faces. Sources are
+normalized on the CPU so the volume added is exact.
+
+Passes (compute, 8 × 8 groups; the first four once per substep):
+
+| Pass | Work |
+|---|---|
+| `shallow water: sources` | Adds the sources' water this substep (and `addWater` on the first substep). Only when there are sources. |
+| `shallow water: advect` | Semi-Lagrangian advection of the face velocities. |
+| `shallow water: height` | Depth update from the face fluxes. |
+| `shallow water: velocity` | Gravity, friction, wet/dry and boundary handling on the faces. |
+| `shallow water: surface` | Surface height, normals, flow and coverage textures. |
+| `shallow water: bed` | Bed height and normals, when the bed changed. |
+| `shallow water: stats` | Per-16 × 16 sums (volume, wet cells, max depth and speed) into a host-visible buffer, read when the frame slot comes back. |
+| `shallow water: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
+
+Limitations: one layer of water with a single velocity per column, so no breaking waves,
+overturning or waterfalls (water falling off a cliff arrives as a steep, fast flow);
+velocity is clamped to half a cell per substep; the surface is a heightfield of the grid's
+resolution (no detail between cells beyond the normals). Objects do not push the water
+yet: add or remove water with `addWater` and sources.
+
+## 25. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -1664,10 +1779,13 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 25. Planned hooks
+## 26. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
+- **M19:** FFT ocean for large bodies of water (a spectrum of waves evaluated with FFTs on
+  the GPU, displacement, normals and foam), driven by a global wind setting (speed and
+  direction) that vegetation can also follow later.
 - **Later:** hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
   for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
@@ -1676,4 +1794,5 @@ Planned (see [roadmap.md](roadmap.md)):
   passes before or after `addPasses`), local reflection probes (parallax-corrected
   cube maps captured in the scene), screen-space reflections, caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
-  files).
+  files), shallow water that objects push (two-way coupling), foam and spray on
+  shallow water, and a level of detail for large shallow water domains.
