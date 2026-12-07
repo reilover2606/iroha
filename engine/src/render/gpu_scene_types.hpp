@@ -134,7 +134,7 @@ struct Light {
     i32 shadow;          ///< index into SceneGlobals::shadows, -1 = none
     f32 spotScale;
     f32 spotOffset;
-    f32 pad0;
+    f32 sourceRadius; ///< radius of the visible emitter (m), 0 = not drawn
     f32 pad1;
 };
 static_assert(sizeof(Light) == 64);
@@ -295,6 +295,16 @@ struct ScenePush {
     u32 layer;      ///< layered shadow passes: the cube face drawn
 };
 static_assert(sizeof(ScenePush) == 24);
+
+// passes/light_sources.slang
+struct LightSourcePush {
+    VkDeviceAddress globals;
+    u32 firstLight;
+    f32 minRadiusPixels;
+    f32 maxRadiance;
+    u32 pad;
+};
+static_assert(sizeof(LightSourcePush) == 24);
 
 struct SunShaftPush {
     u64 globals;

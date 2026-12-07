@@ -81,6 +81,7 @@ struct Light {
     f32 innerConeAngle = 0.f;       ///< spot, radians
     f32 outerConeAngle = 0.785398f; ///< spot, radians
     bool castShadows = false;
+    f32 sourceRadius = 0.f;         ///< visible emitter radius, meters (LightDesc::sourceRadius)
 
     // Managed by Scene.
     LightHandle handle;

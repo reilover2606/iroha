@@ -1,6 +1,6 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M14 frame:
+// M15 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
@@ -13,11 +13,13 @@
 //     sky; fog applied) into an RGBA16F HDR target (pre-exposed radiance) and an RG16F
 //     velocity target -> refraction background (mipmapped copy of the HDR target) ->
 //     transmission (refracting surfaces) -> OIT accumulate and composite (blended
-//     surfaces, weighted blended order-independent transparency) -> sun shafts (sky coverage
-//     at half resolution, blurred toward the sun, added as lit haze)
+//     surfaces, weighted blended order-independent transparency) -> light sources (bulbs
+//     of point and spot lights) -> sun shafts (sky coverage at half resolution, blurred
+//     toward the sun, added as lit haze)
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> lens flare
-//     (ghosts and halo at quarter resolution) -> histogram -> exposure -> tonemap (with lens
-//     dirt) -> FXAA -> readback, into an image encoded for the display:
+//     (ghosts and halo at quarter resolution) -> diffraction spikes (half-resolution
+//     streaks) -> histogram -> exposure -> tonemap (with lens dirt) -> FXAA -> readback,
+//     into an image encoded for the display:
 //     RGBA8 sRGB (SDR), A2B10G10R10 PQ / BT.2020 (HDR10) or RGBA16F linear (scRGB)
 //   hdr preview (compute, app shader, --hdr-preview or captures in HDR)  HDR10/scRGB ->
 //     RGBA8 sRGB, an SDR view of the HDR signal
@@ -76,6 +78,10 @@
 //   --no-dof, --no-motion-blur, --no-bloom   turn an effect off
 //   --no-lens-flare, --no-lens-dirt          turn lens flare (ghosts, halo) or lens dirt off
 //   --flare-intensity X  share of a source's light per ghost (default 2e-4)
+//   --no-spikes     start with diffraction spikes off
+//   --spike-points N     4 or 6 point diffraction spikes (default 6)
+//   --light-source-radius X  radius of the visible bulb of point and spot lights in meters
+//                   (default 0.03; 0 = lights not drawn)
 //   --no-fog        start with volumetric fog off
 //   --fog-density D height fog extinction in 1/m (overrides the preset's)
 //   --fog-volume    add a glowing box of fog over the scene
@@ -223,6 +229,9 @@ struct SandboxOptions {
     bool motionBlur = true;
     bool bloom = true;
     bool lensFlare = true;
+    bool spikes = true;
+    std::optional<u32> spikePoints;
+    f32 lightSourceRadius = 0.03f;
     bool lensDirt = true;
     std::optional<f32> flareIntensity;
     bool fog = true;
@@ -647,12 +656,15 @@ private:
     }
 
     /// Hook up the test scene's animated and decorated nodes: spinners, the drifting water
-    /// surface and the aquarium's fog. glTF point and spot lights cast shadows (the file
-    /// format has no such flag).
+    /// surface and the aquarium's fog. glTF point and spot lights cast shadows and get a
+    /// visible bulb (the file format has neither).
     void collectSpinners(Entity e) {
         const std::string& name = scene_->name(e);
         if (const Light* l = scene_->registry().try_get<Light>(e); l && l->type != LightType::Directional) {
-            scene_->patch<Light>(e, [](Light& light) { light.castShadows = true; });
+            scene_->patch<Light>(e, [r = options_.lightSourceRadius](Light& light) {
+                light.castShadows = true;
+                light.sourceRadius = r;
+            });
         }
         if (name == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
         if (name == "water") drifters_.push_back({e, scene_->transform(e).position});
@@ -815,6 +827,7 @@ private:
         // 140 cd: bright at night, invisible next to the sun.
         light.intensity = 400.f;
         light.castShadows = type != LightType::Directional;
+        light.sourceRadius = type != LightType::Directional ? options_.lightSourceRadius : 0.f;
         if (type == LightType::Spot) {
             light.intensity = 4000.f;
             light.innerConeAngle = glm::radians(20.f);
@@ -865,7 +878,8 @@ private:
                                 Light{.type = LightType::Point,
                                       .color = color,
                                       .intensity = 2.f + 8.f * unit(rng_), // candela: small lamps
-                                      .range = 2.5f + 2.5f * unit(rng_)},
+                                      .range = 2.5f + 2.5f * unit(rng_),
+                                      .sourceRadius = options_.lightSourceRadius * 0.5f},
                                 Transform{.position = p}, randomLights_);
         }
         log::info("Added {} random point lights", count);
@@ -900,6 +914,8 @@ private:
         post.lensFlare.enabled = options_.lensFlare;
         if (!options_.lensDirt) post.lensFlare.dirtIntensity = 0.f;
         if (options_.flareIntensity) post.lensFlare.ghostIntensity = *options_.flareIntensity;
+        post.spikes.enabled = options_.spikes;
+        if (options_.spikePoints) post.spikes.points = *options_.spikePoints;
     }
 
     /// Lens and exposure settings (glTF cameras have none).
@@ -1035,6 +1051,13 @@ private:
                 sunElevation_ = 8.f;
                 aimSun();
             }
+            // A point light with a visible bulb in front of the camera (diffraction spikes).
+            {
+                const Entity selected = selected_;
+                testLight_ = addLightAtView(LightType::Point);
+                scene_->patch<Light>(testLight_, [](Light& l) { l.sourceRadius = 0.02f; });
+                selected_ = selected;
+            }
             post.antiAliasing = AntiAliasing::Fxaa;
             break;
         case 17: {
@@ -1048,6 +1071,11 @@ private:
             post.lensFlare.ghostIntensity = 1e-3f;
             post.lensFlare.haloIntensity = 0.f;
             post.lensFlare.chromaticAberration = 0.f;
+            check(gpu_->stats().lightSources >= 1, "light source drawn");
+            // Four rotated spikes of a fixed share, without the aperture.
+            post.spikes.points = 4;
+            post.spikes.rotation = 0.3f;
+            post.spikes.scaleWithAperture = false;
             r.setDisplayMode(DisplayMode::ScRgb);
             r.setDisplaySettings({.paperWhiteNits = 300.f, .peakNits = 600.f});
             hdrPreview_ = DisplayMode::ScRgb;
@@ -1061,6 +1089,14 @@ private:
                   "scRGB swapchain or SDR fallback");
             post.tonemapper = Tonemapper::Reinhard;
             r.setDisplaySettings({.paperWhiteNits = 100.f, .peakNits = 50.f}); // peak below white: clamped
+            // Eight long spikes without color, a spot light seen from behind (dark bulb).
+            post.spikes.points = 8;
+            post.spikes.length = 0.3f;
+            post.spikes.chromaticSpread = 0.f;
+            scene_->patch<Light>(testLight_, [](Light& l) {
+                l.type = LightType::Spot;
+                l.castShadows = false;
+            });
             // Lens dirt lit by bloom alone, from a user mask (a small checkerboard).
             post.lensFlare.ghostIntensity = 0.f;
             post.lensFlare.dirtIntensity = 2.f;
@@ -1096,7 +1132,9 @@ private:
             post.antiAliasing = options_.antiAliasing;
             post.tonemapper = options_.tonemapper;
             post.lensFlare = LensFlareSettings{};
+            post.spikes = DiffractionSpikeSettings{};
             applyOptionSettings(post);
+            if (scene_->valid(testLight_)) scene_->destroyEntity(testLight_);
             renderer()->device().destroyImage(testDirt_);
             break;
         case 20:
@@ -1439,6 +1477,18 @@ private:
             ImGui::SliderFloat("dirt threshold", &lf.dirtThreshold, 0.f, 8.f, "%.2f");
             ImGui::TreePop();
         }
+        if (ImGui::TreeNode("Diffraction spikes")) {
+            DiffractionSpikeSettings& sp = ps.spikes;
+            ImGui::Checkbox("enabled##spikes", &sp.enabled);
+            int points = static_cast<int>(sp.points);
+            if (ImGui::SliderInt("points", &points, 2, 8)) sp.points = static_cast<u32>(points & ~1);
+            ImGui::SliderFloat("intensity##spikes", &sp.intensity, 0.f, 0.05f, "%.4f", ImGuiSliderFlags_Logarithmic);
+            ImGui::Checkbox("scale with aperture", &sp.scaleWithAperture);
+            ImGui::SliderFloat("length##spikes", &sp.length, 0.01f, 0.4f, "%.3f");
+            ImGui::SliderAngle("rotation", &sp.rotation, -90.f, 90.f);
+            ImGui::SliderFloat("chromatic spread", &sp.chromaticSpread, 0.f, 0.5f, "%.2f");
+            ImGui::TreePop();
+        }
     }
 
     /// Returns true if the camera was edited.
@@ -1539,6 +1589,10 @@ private:
                                           "%.0f deg");
         }
         changed |= ImGui::Checkbox("cast shadows", &l.castShadows);
+        if (l.type != LightType::Directional) {
+            changed |= ImGui::DragFloat("source radius", &l.sourceRadius, 0.001f, 0.f, 1.f,
+                                        l.sourceRadius <= 0.f ? "not drawn" : "%.3f m");
+        }
         return changed;
     }
 
@@ -2038,7 +2092,8 @@ private:
 
     PipelineHandle hdrPreviewPso_;
     glm::vec2 testSunAngles_{0.f};
-    Image testDirt_; // user lens dirt mask (self-test)
+    Image testDirt_;      // user lens dirt mask (self-test)
+    Entity testLight_{};  // point light with a visible bulb (self-test)
     glm::mat4 testCameraMatrix_{1.f};
     Entity testActiveCamera_ = kNullEntity;
     DisplayMode hdrPreview_ = DisplayMode::Sdr;
@@ -2167,6 +2222,14 @@ int main(int argc, char** argv) {
             options.motionBlur = false;
         } else if (arg == "--no-bloom") {
             options.bloom = false;
+        } else if (arg == "--no-spikes") {
+            options.spikes = false;
+        } else if (arg == "--spike-points" && i + 1 < argc) {
+            u32 v = 6;
+            parseNumber(argv[++i], v);
+            options.spikePoints = v;
+        } else if (arg == "--light-source-radius" && i + 1 < argc) {
+            parseNumber(argv[++i], options.lightSourceRadius);
         } else if (arg == "--no-lens-flare") {
             options.lensFlare = false;
         } else if (arg == "--no-lens-dirt") {

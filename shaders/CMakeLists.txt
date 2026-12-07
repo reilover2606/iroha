@@ -20,7 +20,9 @@ iroha_add_shaders(iroha_engine_shaders
         passes/post_motion_blur.slang
         passes/post_bloom.slang
         passes/post_flare.slang
+        passes/post_spikes.slang
         passes/sun_shafts.slang
+        passes/light_sources.slang
 )
 
 # Make the library modules visible in IDEs.

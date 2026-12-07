@@ -494,7 +494,8 @@ void Scene::syncLight(Entity e) {
                          .range = l.range,
                          .innerConeAngle = l.innerConeAngle,
                          .outerConeAngle = l.outerConeAngle,
-                         .castShadows = l.castShadows};
+                         .castShadows = l.castShadows,
+                         .sourceRadius = l.sourceRadius};
     if (l.handle.valid() && gpu_.updateLight(l.handle, desc)) return;
     auto handle = gpu_.addLight(desc);
     if (!handle) {

@@ -683,6 +683,40 @@ Each layer may depend only on the layers below it.
   3 700 times the illuminance for the default 0.0093 rad radius), clamped below the FP16
   limit. It used to be a fixed 25 times.
 
+## Diffraction spikes (M15)
+
+```
+ HDR (full) --2x2 box--> source (1/2)
+ per line k (points / 2, rotated by pi / lines): streak = source * K(step 1) * K(4) * K(16) ...
+     K(step) = 7 taps at -3..3 steps, weights exp(-|offset| / length) (per channel)
+ spikes (1/2) = share x sum_k (streak_k - c0 source) / (1 - c0) / lines
+ tonemap: color += spikes  (and they light the lens dirt)
+```
+
+- **Why straight lines.** Light passing a straight edge spreads perpendicular to it. An
+  aperture made of blades has a few edge directions, each spreading a point source into
+  a line through it, so the source becomes a star: 4 points from two pairs of parallel
+  edges, 6 from a hexagon (an odd number of blades would give twice as many). A real
+  spike also carries interference fringes; at screen resolution an exponential falloff,
+  longer in red than in blue, is what remains visible.
+- **No threshold, physical share.** As with the flare, every pixel spreads the same small
+  share of its light (3e-3 at f/8, more when stopped down). Scene white leaves nothing
+  visible; the sun (about 3 700 times its illuminance) and bulbs at night (a 140 cd, 3 cm
+  bulb is ~50 000 cd/m², thousands of times scene white at night exposures) leave long
+  spikes. A sun partly behind an edge is a small sliver: its spikes are crisp and
+  unmistakable, where a full disk gives broader ones inside its glow.
+- **Streaks in log passes.** A streak of length L in one pass would cost L taps per
+  pixel. Passes of 7 taps at steps 1, 4, 16, ... compose to every offset up to `4^n - 1`
+  with weights that multiply to a smooth exponential (Kawase's streak filter), so a
+  200-pixel spike costs 4 passes. The composed kernel sums to 1 and has a known center
+  weight `c0` (the product of each pass's), so subtracting `c0 × source` leaves exactly
+  the spread light. Taps outside the image count as black, so edges do not streak.
+- **Visible lights.** Point and spot lights had no visible source. `LightDesc::sourceRadius`
+  draws a camera-facing disk at the light's radiance, after transparency and before sun
+  shafts, depth-tested. A disk smaller than a pixel is drawn at one pixel with its
+  radiance lowered by the area ratio, so its total light, and its spikes and ghosts,
+  stay the same at any distance.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

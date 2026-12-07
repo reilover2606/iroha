@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <glm/common.hpp>
+#include <glm/exponential.hpp>
 
 namespace iroha {
 
@@ -57,8 +58,9 @@ struct TonemapPush {
     f32 paperWhiteNits, headroom, ditherScale;
     u32 flare, dirt;
     f32 dirtIntensity, dirtThreshold;
+    u32 spikes, pad;
 };
-static_assert(sizeof(TonemapPush) == 88);
+static_assert(sizeof(TonemapPush) == 96);
 
 // passes/post_dof.slang
 struct FocusPush {
@@ -149,6 +151,20 @@ struct FlarePush {
 };
 static_assert(sizeof(FlarePush) == 64);
 
+// passes/post_spikes.slang
+struct SpikePush {
+    u32 source, target;
+    glm::uvec2 size;
+    glm::vec2 texel, direction;
+    f32 step;
+    u32 lines;
+    f32 weight;
+    u32 pad;
+    glm::vec4 decay, center; // rgb
+    u32 streaks[4];
+};
+static_assert(offsetof(SpikePush, decay) == 48 && sizeof(SpikePush) == 96);
+
 struct FxaaPush {
     u32 source, target, linearClamp, display;
     glm::uvec2 size;
@@ -160,6 +176,7 @@ constexpr u32 kFlagPassthrough = 2;
 constexpr u32 kFlagBloom = 4;
 constexpr u32 kFlagFlare = 8;
 constexpr u32 kFlagDirt = 16;
+constexpr u32 kFlagSpikes = 32;
 constexpr u32 kLinearClamp = 1; // DefaultSampler::LinearClamp
 
 // GPU state buffer: PostState (iroha/postfx.slang), the accumulating histogram, the last
@@ -248,6 +265,7 @@ struct PostProcess::Impl {
     PipelineHandle motionTilesPso, motionNeighborPso, motionBlurPso;
     PipelineHandle bloomDownPso, bloomUpPso;
     PipelineHandle flareDownPso, flareGhostsPso, flareBlurPso;
+    PipelineHandle spikeDownPso, spikeStreakPso, spikeCombinePso;
     Image dirt;                                       // built-in lens dirt mask
     Buffer exposure;                                  // GPU state + histograms
     Buffer readback[Renderer::kFramesInFlight];       // host copies of `exposure`
@@ -276,7 +294,7 @@ struct PostProcess::Impl {
         for (PipelineHandle h : {taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso, focusPso, cocPso, dofTilesPso,
                                  dofDilatePso, gatherPso, compositePso, motionTilesPso, motionNeighborPso,
                                  motionBlurPso, bloomDownPso, bloomUpPso, flareDownPso, flareGhostsPso,
-                                 flareBlurPso}) {
+                                 flareBlurPso, spikeDownPso, spikeStreakPso, spikeCombinePso}) {
             if (h.valid()) pm.destroy(h);
         }
         device.destroyImage(dirt);
@@ -313,6 +331,9 @@ struct PostProcess::Impl {
             {&flareDownPso, "passes/post_flare", "csDownsample", "post flare down"},
             {&flareGhostsPso, "passes/post_flare", "csGhosts", "post flare ghosts"},
             {&flareBlurPso, "passes/post_flare", "csBlur", "post flare blur"},
+            {&spikeDownPso, "passes/post_spikes", "csDownsample", "post spike down"},
+            {&spikeStreakPso, "passes/post_spikes", "csStreak", "post spike streak"},
+            {&spikeCombinePso, "passes/post_spikes", "csCombine", "post spike combine"},
         };
         for (const Entry& e : entries) {
             auto p = pm.createCompute({.compute = {e.module, e.entry}, .debugName = e.name});
@@ -520,6 +541,11 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
     if (lit && lf.enabled && (lf.ghostIntensity > 0.f || lf.haloIntensity > 0.f) && size.x >= 32 && size.y >= 32) {
         flare = addLensFlare(s, frame, resolved, size);
     }
+    GraphImage spikes{};
+    if (lit && ps.spikes.enabled && ps.spikes.intensity > 0.f && ps.spikes.length > 0.f && size.x >= 16 &&
+        size.y >= 16) {
+        spikes = addSpikes(s, frame, view, resolved, size);
+    }
 
     // -- Histogram and exposure (skipped for debug views: the state keeps its last value).
     const f32 minLog2 = s.config.histogramMinLog2;
@@ -602,7 +628,8 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
         tp.bloomWeight = tp.bloomIntensity / static_cast<f32>(bloomLevels);
     }
     if (flare.valid()) tp.flags |= kFlagFlare;
-    const bool dirt = lit && lf.enabled && lf.dirtIntensity > 0.f && (bloom.valid() || flare.valid());
+    if (spikes.valid()) tp.flags |= kFlagSpikes;
+    const bool dirt = lit && lf.enabled && lf.dirtIntensity > 0.f && (bloom.valid() || flare.valid() || spikes.valid());
     if (dirt) {
         tp.flags |= kFlagDirt;
         tp.dirt = lf.dirtTexture != kInvalidBindlessIndex ? lf.dirtTexture : s.dirt.sampledIndex;
@@ -616,6 +643,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             b.sampled(resolved, ShaderStages::Compute);
             if (bloom.valid()) b.sampled(bloom, ShaderStages::Compute);
             if (flare.valid()) b.sampled(flare, ShaderStages::Compute);
+            if (spikes.valid()) b.sampled(spikes, ShaderStages::Compute);
             b.buffer(exposure, BufferAccess::StorageRead, ShaderStages::Compute);
             b.storageWrite(ldr, ShaderStages::Compute);
         },
@@ -624,6 +652,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             p.source = ctx.sampledIndex(resolved);
             p.bloom = bloom.valid() ? ctx.sampledIndex(bloom) : 0u;
             p.flare = flare.valid() ? ctx.sampledIndex(flare) : 0u;
+            p.spikes = spikes.valid() ? ctx.sampledIndex(spikes) : 0u;
             p.target = ctx.storageIndex(ldr);
             ctx.bindPipeline(tonemapPso);
             ctx.pushConstants(p);
@@ -1063,6 +1092,115 @@ GraphImage PostProcess::addLensFlare(Impl& s, FrameContext& frame, GraphImage co
         result = dst;
     }
     return result; // quarter resolution, added by the tonemap pass
+}
+
+GraphImage PostProcess::addSpikes(Impl& s, FrameContext& frame, const SceneView& view, GraphImage color,
+                                  glm::uvec2 size) {
+    RenderGraph& graph = frame.graph;
+    const DiffractionSpikeSettings& ds = settings.spikes;
+    const glm::uvec2 half = glm::max(divideUp(size, 2), glm::uvec2(1));
+    const glm::vec2 halfTexel = 1.f / glm::vec2(half);
+
+    const GraphImage source =
+        graph.createImage("post spike source", {.format = kWorkFormat, .width = half.x, .height = half.y});
+    graph.addComputePass(
+        "post: spike downsample",
+        [&](PassBuilder& b) {
+            b.sampled(color, ShaderStages::Compute);
+            b.storageWrite(source, ShaderStages::Compute);
+        },
+        [=, pso = s.spikeDownPso](PassContext& ctx) {
+            SpikePush p{};
+            p.source = ctx.sampledIndex(color);
+            p.target = ctx.storageIndex(source);
+            p.size = half;
+            p.texel = halfTexel;
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(half.x, half.y);
+        });
+
+    // Falloff length in half-resolution pixels, per channel (red longest).
+    const f32 length = std::max(ds.length, 1e-3f) * static_cast<f32>(half.y);
+    const f32 spread = std::clamp(ds.chromaticSpread, 0.f, 0.9f);
+    const glm::vec3 lengths = length * glm::vec3(1.f + spread, 1.f, 1.f - spread);
+    const glm::vec3 decay = 1.f / glm::max(lengths, glm::vec3(0.25f));
+    // Passes with steps 1, 4, 16, ...: n passes reach 4^n - 1 pixels; go to ~4 lengths.
+    u32 passes = 1;
+    while (passes < 6 && static_cast<f32>((1u << (2 * passes)) - 1) < 4.f * lengths.r) ++passes;
+    // Weight of the center tap in the composed kernel: the product of each pass's.
+    glm::vec3 center(1.f);
+    for (u32 p = 0; p < passes; ++p) {
+        const f32 step = static_cast<f32>(1u << (2 * p));
+        glm::vec3 sum(0.f);
+        for (int t = -3; t <= 3; ++t) sum += glm::exp(-std::abs(static_cast<f32>(t)) * step * decay);
+        center /= sum;
+    }
+
+    const u32 lines = std::clamp(ds.points / 2, 1u, 4u);
+    GraphImage streaks[4];
+    for (u32 line = 0; line < lines; ++line) {
+        // One spike straight up at rotation 0, the others evenly spaced.
+        const f32 angle = 1.5707963f + ds.rotation + static_cast<f32>(line) * 3.14159265f / static_cast<f32>(lines);
+        const glm::vec2 direction(std::cos(angle), -std::sin(angle)); // pixels: y down
+        GraphImage current = source;
+        for (u32 p = 0; p < passes; ++p) {
+            const GraphImage src = current;
+            const GraphImage dst =
+                graph.createImage("post spike streak", {.format = kWorkFormat, .width = half.x, .height = half.y});
+            const f32 step = static_cast<f32>(1u << (2 * p));
+            graph.addComputePass(
+                "post: spike streak",
+                [&](PassBuilder& b) {
+                    b.sampled(src, ShaderStages::Compute);
+                    b.storageWrite(dst, ShaderStages::Compute);
+                },
+                [=, pso = s.spikeStreakPso](PassContext& ctx) {
+                    SpikePush q{};
+                    q.source = ctx.sampledIndex(src);
+                    q.target = ctx.storageIndex(dst);
+                    q.size = half;
+                    q.texel = halfTexel;
+                    q.direction = direction;
+                    q.step = step;
+                    q.decay = glm::vec4(decay, 0.f);
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(q);
+                    ctx.dispatchFor(half.x, half.y);
+                });
+            current = dst;
+        }
+        streaks[line] = current;
+    }
+
+    f32 share = std::max(ds.intensity, 0.f);
+    if (ds.scaleWithAperture && view.lens.aperture > 0.f) {
+        share *= std::clamp(std::sqrt(view.lens.aperture / 8.f), 0.5f, 2.f);
+    }
+    const GraphImage result =
+        graph.createImage("post spikes", {.format = kWorkFormat, .width = half.x, .height = half.y});
+    graph.addComputePass(
+        "post: spike combine",
+        [&](PassBuilder& b) {
+            b.sampled(source, ShaderStages::Compute);
+            for (u32 i = 0; i < lines; ++i) b.sampled(streaks[i], ShaderStages::Compute);
+            b.storageWrite(result, ShaderStages::Compute);
+        },
+        [=, pso = s.spikeCombinePso](PassContext& ctx) {
+            SpikePush q{};
+            q.source = ctx.sampledIndex(source);
+            q.target = ctx.storageIndex(result);
+            q.size = half;
+            q.texel = halfTexel;
+            q.lines = lines;
+            q.weight = share / static_cast<f32>(lines);
+            q.center = glm::vec4(center, 0.f);
+            for (u32 i = 0; i < lines; ++i) q.streaks[i] = ctx.sampledIndex(streaks[i]);
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(q);
+            ctx.dispatchFor(half.x, half.y);
+        });
+    return result; // half resolution, added by the tonemap pass
 }
 
 void PostProcess::resetHistory() {

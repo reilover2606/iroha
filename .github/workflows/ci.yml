@@ -108,6 +108,9 @@ jobs:
           # Lens flare: the sun off-center (ghosts across the image), then a night without it.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,6 --view 0,0.5,7,-5,-1,-10 --flare-intensity 1e-3
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --no-lens-flare --aa fxaa
+          # Diffraction spikes: 4 points on a sun half behind a sphere, then bulbs at night.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sun 180,5 --view 0,0.5,7,0,1.2,-10 --spike-points 4
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --light-source-radius 0.1
 
       - name: Upload captured frame
         if: matrix.sandbox != ''
