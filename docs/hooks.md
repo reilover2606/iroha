@@ -733,8 +733,9 @@ what Blender bakes).
 ## 21. GPU scene: meshes, textures, materials, instances
 
 `iroha/render/gpu_scene.hpp`. `GpuScene` owns GPU geometry, textures, materials,
-instances and lights, and draws them with GPU frustum culling, indirect-count draws,
-clustered (Forward+) lighting and shadow maps (see
+instances, lights and fog volumes, and draws them with GPU frustum culling,
+indirect-count draws, clustered (Forward+) lighting, shadow maps and froxel volumetric
+fog (see
 [architecture.md](architecture.md#gpu-driven-scene-m2)). It is the rendering backend of
 the ECS [Scene](#22-scene-ecs-entities-transforms-lights-cameras), which most
 applications use instead; it can also be driven directly, as below.
@@ -798,13 +799,15 @@ class Game : public iroha::Application {
 | `spotShadowResolution` | 1024 | Size of each spot light shadow map. |
 | `maxSpotShadows` | 8 | Spot shadow maps per frame. The nearest casting spot lights in view get them. |
 | `clusterDepthRange` | 500 | Depth covered by the light clusters; the last slice extends to infinity. |
+| `fogGrid` | (160, 90, 128) | Froxels of the volumetric fog: screen tiles across, down, and depth slices. Three 3D `RGBA16F` images of this size (8 bytes per froxel each, 14 MiB at the default) are created when fog is first enabled. Cost scales with the product. |
+| `maxFogVolumes` | 256 | Fog volumes drawn per frame; the nearest ones in range are kept. |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
 
 ### Handles
 
-`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle`, `ModelHandle` and `LightHandle` are
+`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle`, `ModelHandle`, `LightHandle` and `FogVolumeHandle` are
 `Handle<Tag>{index, generation}`. A default-constructed handle is invalid (`valid()`).
 Destroying an object bumps its slot's generation, so a stale handle is detected: getters
 return `nullptr` or `std::nullopt`, setters and destroys do nothing, and `updateMaterial`
@@ -826,11 +829,12 @@ returns false.
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended materials never do. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
+| `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
 | `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. Lights and cameras are not created: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
-| `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and, later, motion blur. |
+| `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and motion blur. |
 | `addPasses(frame, SceneView, color, depth)` | The same with a transient velocity target, for when nothing reads it. |
 | `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and visible draws per bucket (from the GPU, two frames late). |
 
@@ -884,9 +888,10 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
+| `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
@@ -920,6 +925,60 @@ Per-frame input to `addPasses`:
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
 
+### Volumetric fog
+
+Fog fills a grid of froxels (frustum voxels: `GpuSceneConfig::fogGrid`, 160 × 90 screen
+tiles by 128 depth slices) from the camera to `range`. Each frame a compute pass finds
+the medium at a jittered point of every froxel (the height fog plus every fog volume
+there), lights it with the directional lights (the sun through its shadow cascades), the
+point and spot lights of the froxel's light cluster (spot lights through their shadow
+maps) and the ambient, and blends it with last frame's result reprojected to the same
+world point. A second pass integrates the froxels along each view ray. The draw pass
+then attenuates every opaque, masked and blended surface and the sky by the fog in
+front of it and adds the light the fog scatters toward the camera. Beyond `range` the
+height fog continues analytically, lit by the directional lights and the ambient without
+shadows, up to `maxDistance`; this is what fogs the horizon.
+
+The fog is applied in the `Lit` and `FogTransmittance` debug views only. Changing the
+fog's settings takes effect on the next frame; the temporal blend fades the change in
+over a few frames.
+
+`VolumetricFogSettings` (`SceneView::fog`, `Scene::settings.fog`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | false | Froxel passes and fog on or off. While off, the passes are skipped and nothing is allocated. |
+| `density` | 0.01 | Extinction coefficient of the height fog, in 1/m, at and below `baseHeight`. Visibility is about `3 / density` meters: 0.0003 clear air, 0.003 haze, 0.03 mist, 0.3 thick fog. 0 leaves only the fog volumes. |
+| `baseHeight` | 0 | World Y below which the height fog is uniform. |
+| `heightFalloff` | 0.2 | Above `baseHeight` the density is `density · exp(-heightFalloff · (y - baseHeight))`: it halves every `0.69 / heightFalloff` meters. 0 = uniform fog everywhere. |
+| `albedo` | 0.9 | Fraction of the extinguished light that is scattered (the rest is absorbed), per channel. |
+| `anisotropy` | 0.6 | Henyey-Greenstein `g`, -1 to 1. Positive values scatter light forward, so the fog glows around lights the camera looks toward; 0 scatters it evenly. |
+| `ambientScale` | 1 | Multiplier of the scene's hemispheric ambient lighting the fog. |
+| `range` | 100 | View depth covered by the froxels, in meters (at most the camera's far plane). Slices are spaced quadratically: thin near the camera, thick far away. |
+| `maxDistance` | 5000 | The analytic height fog beyond `range` ends here; the sky counts as this far away. |
+| `temporalBlend` | 0.9 | Weight of the reprojected previous frame. Higher is smoother but trails behind moving lights and objects; 0 turns the temporal filter (and the jitter) off. |
+| `shadows` | true | Shadow maps darken the fog: light shafts. |
+| `localLights` | true | Point and spot lights light the fog. |
+
+`FogVolumeDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `shape` | `FogVolumeShape::Box` | `Box` (the cube [-1, 1]³ of `transform`) or `Ellipsoid` (its unit sphere). |
+| `transform` | identity | Unit shape to world. Rotation and non-uniform scale are fine. |
+| `density` | 0.5 | Extinction coefficient in 1/m, added to the height fog's. |
+| `albedo` | 1 | Scattered fraction of the extinguished light, per channel (a colored cloud). |
+| `emission` | 0 | Light the medium emits, in cd/m² per meter of thickness (glowing gas, fire smoke). |
+| `edgeFade` | 0.25 | Fraction of the volume's half-size over which the density fades to zero at its boundary (smoothstep); 0 is a hard edge. |
+
+Volumes outside the camera frustum or beyond `range` are skipped on the CPU;
+`stats().visibleFogVolumes` counts the rest. Every froxel tests every remaining volume,
+so keep the count in the tens. Limitations: fog is computed at froxel resolution, so a
+thin object can leak a little light or shadow into the fog next to it; shadows in the
+fog use one shadow-map sample per froxel; blended surfaces are fogged by the fog in
+front of them, but do not change the fog behind them; point lights cast no shadows into
+the fog (they cast none at all yet).
+
 ### Passes added to the graph
 
 | Pass | Queue work |
@@ -928,11 +987,13 @@ Per-frame input to `addPasses`:
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended materials and instances that do not cast shadows. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane), then blend, blend double-sided. |
+| `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
+| `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane), then blend, blend double-sided. |
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
-lights), `shadowMaps` and `shadowDraws`.
+lights), `shadowMaps`, `shadowDraws`, `fogVolumes` and `visibleFogVolumes`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -940,8 +1001,9 @@ UV minus previous UV, without jitter). Opaque and masked draws and the sky write
 camera and from each instance's last `setTransform`, so call `setTransform` once per
 frame for moving instances.
 
-Shadow maps are persistent `D32_SFLOAT` images, created the first time they are needed
-and kept for later frames.
+Shadow maps are persistent `D32_SFLOAT` images, and the fog froxels persistent 3D
+`RGBA16F` images (two for the lit froxels, alternating between frames, and one
+integrated), created the first time they are needed and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
 graph as usual.
@@ -954,8 +1016,8 @@ levels, not every frame.
 
 `iroha/scene/scene.hpp`, `iroha/scene/components.hpp`. `Scene` is an
 [EnTT](https://github.com/skypjack/entt) registry with a transform hierarchy, kept in
-sync with a `GpuScene`: meshes become GPU instances, lights become GPU lights, and the
-active camera gives the `SceneView`.
+sync with a `GpuScene`: meshes become GPU instances, lights become GPU lights, fog
+volumes become GPU fog volumes, and the active camera gives the `SceneView`.
 
 ```cpp
 class Game : public iroha::Application {
@@ -973,6 +1035,11 @@ class Game : public iroha::Application {
         sun_ = scene_->createLight("sun", {.type = iroha::LightType::Directional,
                                            .intensity = 110000.f, .castShadows = true}); // lux
         scene_->lookAt(sun_, {-0.4f, -1.f, -0.3f});  // aim -Z (from the origin)
+
+        scene_->settings.fog.enabled = true;         // a light morning mist
+        scene_->settings.fog.density = 0.02f;
+        scene_->createFogVolume("smoke", {.shape = iroha::FogVolumeShape::Ellipsoid, .density = 2.f},
+                                {.position = {4.f, 1.f, 0.f}, .scale = {3.f, 2.f, 3.f}}); // 3 x 2 x 3 m
 
         player_ = scene_->createEntity("player");
         iroha::Entity cam = scene_->createCamera("eyes", {.fovY = glm::radians(75.f)},
@@ -1014,6 +1081,7 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows` | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
+| `FogVolume` | `shape` (`Box`, `Ellipsoid`), `density` (0.5 /m), `albedo` (1), `emission` (0 cd/m² per m), `edgeFade` (0.25), `visible` | A `FogVolumeDesc` of size 1 m at the entity's world transform, so the entity's scale is its size in meters. `handle` is managed: the `GpuScene` fog volume, valid after `update()` while `visible`. |
 | `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); lens: `sensorHeight` (0.024 m), `focusDistance` (10 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. `lens()` gives the `CameraLens` for depth of field (aperture, focal length, focus distance) and motion blur (shutter speed); an orthographic camera's lens has no depth of field. |
 
 Change engine components through the Scene (setters, or `scene.patch<T>(entity, fn)`), so
@@ -1025,7 +1093,7 @@ components can live in the same registry (`scene.registry()`).
 | Method | Notes |
 |---|---|
 | `createEntity(name, parent, transform)` | All arguments optional. |
-| `destroyEntity(e)` | Destroys the entity and all of its descendants, with their GPU instances and lights. |
+| `destroyEntity(e)` | Destroys the entity and all of its descendants, with their GPU instances, lights and fog volumes. |
 | `valid(e)`, `find(name)`, `name(e)`, `setName(e, name)`, `entityCount()` | `find` returns the first entity created with that name, or `kNullEntity`. |
 | `setParent(child, parent, keepWorldTransform = true)` | `kNullEntity` makes it a root. Returns false (and changes nothing) if `parent` is the child or one of its descendants. |
 | `parent(e)`, `children(e)`, `roots()` | `roots()` is in creation order. |
@@ -1035,12 +1103,13 @@ components can live in the same registry (`scene.registry()`).
 | `patch<T>(e, fn)` | Edit a component in place and mark it changed. |
 | `setMesh(e, mesh, material)`, `removeMesh(e)` | Add or change the `MeshRenderer`. |
 | `setLight(e, Light)`, `removeLight(e)`, `createLight(name, Light, transform, parent)` | Add, change or remove a light. |
+| `setFogVolume(e, FogVolume)`, `removeFogVolume(e)`, `createFogVolume(name, FogVolume, transform, parent)` | Add, change or remove a fog volume. |
 | `createCamera(name, Camera, transform, parent)` | The first camera created becomes the active one. |
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. Returns the root. |
-| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes and lights to the `GpuScene`. |
+| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees and pushes changed meshes, lights and fog volumes to the `GpuScene`. |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -1197,5 +1266,6 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M6–M7:** settings structs for froxel fog, OIT and refraction, plus custom render-pass
-  registration in the render graph.
+- **M7:** settings structs for order-independent transparency and refraction (the glTF
+  transmission and volume material fields), plus custom render-pass registration in the
+  render graph.

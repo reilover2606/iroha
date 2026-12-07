@@ -1,8 +1,8 @@
 #pragma once
 
 /// @file scene.hpp
-/// @brief The ECS scene: entities with a transform hierarchy, meshes, lights and
-/// cameras, kept in sync with a GpuScene.
+/// @brief The ECS scene: entities with a transform hierarchy, meshes, lights, fog
+/// volumes and cameras, kept in sync with a GpuScene.
 ///
 /// @code
 /// iroha::Scene scene(*gpuScene);
@@ -41,6 +41,7 @@ namespace iroha {
 struct SceneSettings {
     SceneEnvironment environment;
     ShadowSettings shadows;
+    VolumetricFogSettings fog;
 };
 
 class Scene {
@@ -107,6 +108,12 @@ public:
     /// @brief New entity with a Light.
     Entity createLight(std::string_view name, const Light& light, const Transform& transform = {},
                        Entity parent = kNullEntity);
+    /// @brief Add or replace the entity's FogVolume.
+    void setFogVolume(Entity entity, const FogVolume& volume);
+    void removeFogVolume(Entity entity);
+    /// @brief New entity with a FogVolume; the transform's scale is its size in meters.
+    Entity createFogVolume(std::string_view name, const FogVolume& volume, const Transform& transform = {},
+                           Entity parent = kNullEntity);
 
     // -- Cameras --------------------------------------------------------------------
     Entity createCamera(std::string_view name, const Camera& camera = {}, const Transform& transform = {},
@@ -125,8 +132,8 @@ public:
     Entity instantiate(ModelHandle model, const Transform& transform = {}, Entity parent = kNullEntity);
 
     // -- Frame ------------------------------------------------------------------------
-    /// @brief Propagate changed transforms and push changed meshes and lights to the
-    /// GpuScene. Call once per frame before rendering.
+    /// @brief Propagate changed transforms and push changed meshes, lights and fog
+    /// volumes to the GpuScene. Call once per frame before rendering.
     void update();
     /// @brief A SceneView from the active camera (identity when there is none), with the
     /// scene's settings. Adjust it (debug view, culling) before GpuScene::addPasses.
@@ -142,11 +149,14 @@ private:
     void onMeshDestroyed(entt::registry& r, Entity e);
     void onLightChanged(entt::registry& r, Entity e);
     void onLightDestroyed(entt::registry& r, Entity e);
+    void onFogChanged(entt::registry& r, Entity e);
+    void onFogDestroyed(entt::registry& r, Entity e);
     void onCameraCreated(entt::registry& r, Entity e);
     void onCameraDestroyed(entt::registry& r, Entity e);
     void refreshWorld(Entity e, const glm::mat4& parentWorld);
     void syncMesh(Entity e);
     void syncLight(Entity e);
+    void syncFogVolume(Entity e);
 
     GpuScene& gpu_;
     entt::registry registry_;

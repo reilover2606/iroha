@@ -1,6 +1,6 @@
 // Scene lighting: punctual light attenuation, light clusters (Forward+), shadow lookups
-// and the procedural sky. Used by passes/mesh.slang, passes/clusters.slang and
-// passes/sky.slang.
+// and the procedural sky. Used by passes/mesh.slang, passes/clusters.slang,
+// passes/sky.slang and passes/fog.slang.
 module lighting;
 
 import iroha.common;
@@ -113,6 +113,29 @@ public float spotShadow(SceneGlobals* g, GpuLight light, float3 worldPos, float3
     float NoL = saturate(dot(normal, L));
     float3 p = worldPos + normal * (s.texelScale * distance * g.shadowParams.x * (1.5 - NoL));
     return sampleShadow(g, s, p, g.shadowParams.y);
+}
+
+/// One bilinear comparison (no filter, no bias): shadows in participating media, where
+/// the many samples along a ray do the filtering. 1 = lit.
+public float shadowVisibility(SceneGlobals* g, GpuShadow s, float3 worldPos) {
+    float4 clip = mul(s.viewProj, float4(worldPos, 1.0));
+    float3 p = clip.xyz / clip.w;
+    float2 uv = p.xy * 0.5 + 0.5;
+    if (clip.w <= 0.0 || any(uv < 0.0) || any(uv > 1.0) || p.z < 0.0) return 1.0;
+    return sampleDepthCompare(s.texture, g.shadowSampler, uv, min(p.z, 1.0));
+}
+
+/// Sun cascade visibility of a point in the air (see shadowVisibility).
+public float sunShadowVolume(SceneGlobals* g, float3 worldPos, float viewDepth) {
+    uint c = cascadeIndex(g, viewDepth);
+    if (c >= g.cascadeCount) return 1.0;
+    float shadow = shadowVisibility(g, g.shadows[c], worldPos);
+    if (c == g.cascadeCount - 1) {
+        float end = g.cascadeSplits[c];
+        float fadeStart = end * (1.0 - g.shadowParams.z);
+        shadow = lerp(shadow, 1.0, saturate((viewDepth - fadeStart) / max(end - fadeStart, 1e-4)));
+    }
+    return shadow;
 }
 
 // -- Direct lighting ------------------------------------------------------------------

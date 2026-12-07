@@ -15,9 +15,14 @@
 ///   2. a compute pass assigns the visible point and spot lights to a 16 x 9 x 24 grid
 ///      of view-space clusters;
 ///   3. each shadow map is drawn with indirect-count draws from its view's commands;
-///   4. the camera view draws opaque and masked buckets, the sky, then blended buckets,
-///      each fragment shading the lights of its cluster, into an HDR color target
-///      (pre-exposed radiance) and a velocity target (for TAA and motion blur).
+///   4. with volumetric fog on, a compute pass lights a 160 x 90 x 128 froxel grid
+///      (height fog and fog volumes, lit by the sun, the cluster lights and their
+///      shadows, blended with the reprojected previous frame) and a second pass
+///      integrates it along each view ray;
+///   5. the camera view draws opaque and masked buckets, the sky, then blended buckets,
+///      each fragment shading the lights of its cluster and applying the fog, into an
+///      HDR color target (pre-exposed radiance) and a velocity target (for TAA and
+///      motion blur).
 ///
 /// The CPU never issues per-object draw calls: 10 or 100 000 instances cost the same
 /// few draws per view.
@@ -78,6 +83,7 @@ using MaterialHandle = Handle<struct MaterialTag>;
 using InstanceHandle = Handle<struct InstanceTag>;
 using ModelHandle = Handle<struct ModelTag>;
 using LightHandle = Handle<struct LightTag>;
+using FogVolumeHandle = Handle<struct FogVolumeTag>;
 
 /// @brief A texture plus the bindless sampler it is read with.
 struct TextureBinding {
@@ -134,6 +140,53 @@ struct LightDesc {
     bool castShadows = false;
 };
 
+enum class FogVolumeShape : u8 {
+    Box,       ///< the cube [-1, 1]^3 of FogVolumeDesc::transform
+    Ellipsoid, ///< the unit sphere of FogVolumeDesc::transform
+};
+
+/// @brief A local volume of participating media (a patch of mist, smoke, a glowing
+/// cloud), added to the height fog. Only drawn while SceneView::fog is enabled.
+///
+/// Units are physical: `density` is the extinction coefficient in 1/m (light travelling
+/// 1 m keeps exp(-density) of its energy; visibility is about 3 / density meters), and
+/// `emission` is the luminance (cd/m²) that each meter of the medium adds.
+struct FogVolumeDesc {
+    FogVolumeShape shape = FogVolumeShape::Box;
+    /// Unit shape to world: the volume is the cube [-1, 1]^3 or unit sphere mapped by it.
+    glm::mat4 transform{1.f};
+    f32 density = 0.5f;       ///< extinction coefficient (1/m)
+    glm::vec3 albedo{1.f};    ///< scattered fraction of the extinguished light, per channel
+    glm::vec3 emission{0.f};  ///< cd/m² added per meter
+    /// Density falls to 0 toward the boundary over this fraction of the size (0 = hard edge).
+    f32 edgeFade = 0.25f;
+};
+
+/// @brief Froxel volumetric fog of a view: an exponential height fog plus the scene's
+/// fog volumes, lit by the lights (with their shadows) and the ambient. Beyond `range`,
+/// the height fog continues analytically (sun and ambient, no shadows) to `maxDistance`.
+struct VolumetricFogSettings {
+    bool enabled = false;
+    /// Extinction coefficient (1/m) of the height fog at and below `baseHeight`; 0 = only
+    /// fog volumes. 0.001 is a light haze, 0.01 a mist, 0.1 a thick fog.
+    f32 density = 0.01f;
+    f32 baseHeight = 0.f;      ///< world Y where the height fog is densest
+    /// Density above baseHeight is density * exp(-heightFalloff * (y - baseHeight)): it
+    /// halves every ln(2) / heightFalloff meters.
+    f32 heightFalloff = 0.2f;
+    glm::vec3 albedo{0.9f};    ///< scattered fraction of the extinguished light (1 = no absorption)
+    /// Henyey-Greenstein anisotropy, -1 to 1: positive scatters forward (bright halos
+    /// looking toward a light), 0 is isotropic.
+    f32 anisotropy = 0.6f;
+    f32 ambientScale = 1.f;    ///< multiplier of the scene ambient lighting the fog
+    f32 range = 100.f;         ///< view depth covered by the froxel grid (meters)
+    f32 maxDistance = 5000.f;  ///< the analytic height fog (and the sky's fog) ends here
+    /// Weight of the reprojected previous frame (0 = none; more is smoother but lags).
+    f32 temporalBlend = 0.9f;
+    bool shadows = true;       ///< shadow maps darken the fog (light shafts)
+    bool localLights = true;   ///< point and spot lights light the fog
+};
+
 enum class SkyMode : u8 {
     None,       ///< keep SceneView::clearColor (or the target's contents)
     Procedural, ///< zenith / horizon / ground gradient with a sun disk
@@ -187,6 +240,7 @@ enum class SceneDebugView : u32 {
     LightCount,     ///< lights per cluster (heat map)
     ShadowCascades, ///< tinted by sun cascade
     Clusters,       ///< one color per light cluster
+    FogTransmittance, ///< fraction of the surface's light that reaches the camera through the fog
 };
 
 /// @brief Per-frame camera and options for GpuScene::addPasses. Scene::view builds one
@@ -213,6 +267,7 @@ struct SceneView {
     SceneDebugView debugView = SceneDebugView::Lit;
     SceneEnvironment environment;
     ShadowSettings shadows;
+    VolumetricFogSettings fog;
     /// Clear the color target to this before drawing (nullopt = keep its contents). The
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
@@ -251,6 +306,11 @@ struct GpuSceneConfig {
     /// Depth range covered by the exponential cluster slices (the camera's far plane when
     /// closer). The last slice extends to infinity.
     f32 clusterDepthRange = 500.f;
+    /// Froxels of the volumetric fog: screen tiles across and down, and depth slices
+    /// (quadratically spaced up to VolumetricFogSettings::range). The grid's three 3D
+    /// RGBA16F images (8 bytes per froxel each) are created when fog is first enabled.
+    glm::uvec3 fogGrid{160, 90, 128};
+    u32 maxFogVolumes = 256;              ///< fog volumes drawn per frame (nearest first)
 };
 
 struct GpuSceneStats {
@@ -270,6 +330,8 @@ struct GpuSceneStats {
     u32 visibleLights = 0;       ///< directional lights plus point / spot lights in the view
     u32 shadowMaps = 0;          ///< cascades plus spot shadow maps rendered last frame
     u32 shadowDraws = 0;         ///< draws in all shadow views (two frames late)
+    u32 fogVolumes = 0;          ///< all fog volumes
+    u32 visibleFogVolumes = 0;   ///< fog volumes inside the fog range of the view, last frame
 };
 
 /// @brief What uploadModel created.
@@ -350,6 +412,14 @@ public:
     void removeLight(LightHandle handle);
     [[nodiscard]] std::vector<LightHandle> lights() const;
 
+    // -- Fog volumes ----------------------------------------------------------------
+    [[nodiscard]] Expected<FogVolumeHandle> addFogVolume(const FogVolumeDesc& volume);
+    /// @return false if the handle is stale
+    bool updateFogVolume(FogVolumeHandle handle, const FogVolumeDesc& volume);
+    [[nodiscard]] const FogVolumeDesc* fogVolume(FogVolumeHandle handle) const;
+    void removeFogVolume(FogVolumeHandle handle);
+    [[nodiscard]] std::vector<FogVolumeHandle> fogVolumes() const;
+
     // -- Models ---------------------------------------------------------------------
     /// @brief Upload every mesh, texture and material of a loaded model (blocking).
     /// Images used as base color or emissive are uploaded as sRGB, others as linear.
@@ -364,8 +434,9 @@ public:
 
     // -- Rendering ------------------------------------------------------------------
     /// @brief Add the scene passes to this frame's graph: reset counters, cull, assign
-    /// lights to clusters, render shadow maps, draw (opaque, masked, sky, then blended),
-    /// and read back statistics. `color` must have GpuSceneConfig::colorFormat, `depth`
+    /// lights to clusters, render shadow maps, light and integrate the fog froxels (when
+    /// SceneView::fog is enabled), draw (opaque, masked, sky, then blended), and read
+    /// back statistics. `color` must have GpuSceneConfig::colorFormat, `depth`
     /// kDepthFormat and `velocity` GpuSceneConfig::velocityFormat, all the same size.
     /// Velocity is cleared to 0 and written by opaque and masked geometry and the sky.
     void addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth,

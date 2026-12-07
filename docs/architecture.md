@@ -312,6 +312,47 @@ Each layer may depend only on the layers below it.
   aligned inside push constant blocks. The C++ mirrors carry explicit padding and
   `static_assert` their offsets (see [shaders.md](shaders.md#conventions)).
 
+## Volumetric fog (M6)
+
+```
+ CPU, per frame                           GPU, per frame (fog enabled, Lit view)
+ -----------------------------------      ------------------------------------------------
+ fog volumes: frustum + range culled,     scene: light clusters, shadow maps   (M3)
+   nearest first, pre-exposed             scene: fog scatter   160 x 90 x 128 froxels:
+ GpuFog: settings, invView, last frame's    media + lights + shadows + ambient, blended
+   view and range, Halton(2,3,5) jitter,    with last frame (reprojected) -> RGBA16F 3D
+   history weight and pre-exposure ratio  scene: fog integrate  per column, front to back
+                                            -> rgb in-scattered light, a transmittance
+                                          scene: draw          surfaces and sky:
+                                            color * T + L, analytic fog past the grid
+```
+
+- **Grid.** Froxels share the screen with the light clusters, so a froxel finds its
+  lights with the same `clusterIndex` lookup as a pixel. Depth slices are spaced
+  quadratically (`depth = range · t²`): close slices are a few centimeters thick, so
+  shafts near the camera stay sharp, while the far ones are a few meters. The images
+  are 3D `RGBA16F` (8 bytes per froxel): two for the lit froxels (this frame's and last
+  frame's, alternating) and one for the integrated result.
+- **Lighting.** Media are described physically, as extinction coefficients (1/m) and a
+  scattering albedo, so `density` maps directly to visibility (about 3 / density
+  meters). In-scattering uses the Henyey-Greenstein phase function for the lights and an
+  isotropic average of the hemispheric ambient. Shadows in the air use a single
+  hardware-filtered comparison per froxel (no bias, no PCF): the integration along the
+  ray does the filtering.
+- **Temporal filter.** Each frame samples a different point inside every froxel
+  (Halton 2, 3, 5); the result is blended with last frame's value at the same world
+  point, found through last frame's view-projection and fog range (Wronski 2014,
+  Hillaire 2015). The history is rescaled when the pre-exposure changes, and ignored
+  after a cut, a fog toggle or when the point was outside last frame's grid.
+- **Integration.** Energy-conserving per slice: in-scattered light `S` over a slice of
+  length `l` with extinction `σ` adds `T · S · (1 - e^(-σl)) / σ` (Hillaire 2015), so the
+  result does not depend on the slice thickness.
+- **Applying it.** The forward shaders sample the integrated image at the pixel and
+  depth (trilinear) and compute `color · T + L`, so opaque, masked and blended surfaces
+  and the sky are all fogged in the same pass, with no full-screen pass. Beyond `range`,
+  the exact integral of the exponential height fog along the ray gives the remaining
+  transmittance, lit by the directional lights and the ambient.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

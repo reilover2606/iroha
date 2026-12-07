@@ -226,6 +226,37 @@ Sphere lightBounds(const gpu::Light& l) {
     return Sphere(l.position + l.direction * r, r);
 }
 
+/// Halton low-discrepancy sequence (fog froxel jitter).
+f32 halton(u32 index, u32 base) {
+    f32 f = 1.f, r = 0.f;
+    while (index > 0) {
+        f /= static_cast<f32>(base);
+        r += f * static_cast<f32>(index % base);
+        index /= base;
+    }
+    return r;
+}
+
+/// World-to-unit-shape rows and a bounding sphere of a fog volume.
+gpu::FogVolume toGpuFogVolume(const FogVolumeDesc& v, f32 preExposure) {
+    gpu::FogVolume g{};
+    const glm::mat4 inv = glm::inverse(v.transform);
+    for (int r = 0; r < 3; ++r) g.worldToLocal[r] = glm::vec4(inv[0][r], inv[1][r], inv[2][r], inv[3][r]);
+    const f32 density = std::max(v.density, 0.f);
+    g.extinction = density;
+    g.scattering = glm::clamp(v.albedo, 0.f, 1.f) * density;
+    g.emission = glm::max(v.emission, glm::vec3(0.f)) * preExposure;
+    g.shape = v.shape == FogVolumeShape::Ellipsoid ? gpu::kFogVolumeEllipsoid : gpu::kFogVolumeBox;
+    g.edgeFade = std::clamp(v.edgeFade, 0.f, 1.f);
+    return g;
+}
+
+Sphere fogVolumeBounds(const FogVolumeDesc& v) {
+    // The unit cube's corners reach sqrt(3) x the largest axis; the unit sphere's 1 x.
+    const f32 r = maxScale(v.transform) * (v.shape == FogVolumeShape::Box ? 1.7320508f : 1.f);
+    return Sphere(glm::vec3(v.transform[3]), r);
+}
+
 glm::vec3 upFor(const glm::vec3& dir) {
     return std::abs(dir.y) > 0.99f ? glm::vec3(1.f, 0.f, 0.f) : glm::vec3(0.f, 1.f, 0.f);
 }
@@ -249,6 +280,7 @@ struct GpuScene::Impl {
     Pool<InstanceRecord, InstanceTag> instances;
     Pool<ModelRecord, ModelTag> models;
     Pool<LightDesc, LightTag> lightPool;
+    Pool<FogVolumeDesc, FogVolumeTag> fogPool;
 
     // Geometry.
     Buffer vertexBuffer, indexBuffer;
@@ -267,7 +299,7 @@ struct GpuScene::Impl {
     u64 materialsVersion = 1;
 
     struct FrameBuffers {
-        Buffer globals, draws, materials, readback, views, lights, shadows;
+        Buffer globals, draws, materials, readback, views, lights, shadows, fog;
         u64 drawsVersion = 0, materialsVersion = 0;
         u32 readbackViews = 0; ///< views counted by the readback (0 = none yet)
     };
@@ -279,7 +311,19 @@ struct GpuScene::Impl {
     PipelineHandle cullPso, clusterPso, skyPso;
     PipelineHandle drawPso[GpuScene::kBucketCount];
     PipelineHandle shadowPso, shadowMaskedPso;
+    PipelineHandle fogScatterPso, fogIntegratePso;
     Sampler shadowSampler;
+
+    // Volumetric fog: lit froxels (ping-pong with the previous frame) and the integrated
+    // result, created when fog is first enabled.
+    Image fogScatter[2];
+    Image fogIntegrated;
+    u32 fogWrite = 0;             ///< fogScatter image written this frame
+    bool fogHistoryValid = false;
+    glm::mat4 fogPrevView{1.f};
+    f32 fogPrevRange = 0.f;
+    f32 fogPrevPreExposure = 0.f;
+    u32 lastFogVolumes = 0;
     std::vector<Image> cascadeMaps;
     std::vector<Image> spotMaps;
 
@@ -306,7 +350,10 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.views);
             device.destroyBuffer(f.lights);
             device.destroyBuffer(f.shadows);
+            device.destroyBuffer(f.fog);
         }
+        for (Image& img : fogScatter) device.destroyImage(img);
+        device.destroyImage(fogIntegrated);
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
         device.destroyBuffer(clusterLights);
@@ -324,6 +371,8 @@ struct GpuScene::Impl {
         pm.destroy(skyPso);
         pm.destroy(shadowPso);
         pm.destroy(shadowMaskedPso);
+        pm.destroy(fogScatterPso);
+        pm.destroy(fogIntegratePso);
         for (auto& p : drawPso) pm.destroy(p);
     }
 
@@ -348,7 +397,9 @@ struct GpuScene::Impl {
                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "scene lights"});
             auto sh = device.createBuffer({u64(maxViews()) * sizeof(gpu::Shadow), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                            MemoryUsage::CpuToGpu, "scene shadows"});
-            if (!g || !d || !m || !rb || !v || !l || !sh) {
+            auto fg = device.createBuffer({sizeof(gpu::Fog) + u64(std::max(1u, config.maxFogVolumes)) * sizeof(gpu::FogVolume),
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "scene fog"});
+            if (!g || !d || !m || !rb || !v || !l || !sh || !fg) {
                 return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
             }
             frames[i].globals = *g;
@@ -358,6 +409,7 @@ struct GpuScene::Impl {
             frames[i].views = *v;
             frames[i].lights = *l;
             frames[i].shadows = *sh;
+            frames[i].fog = *fg;
         }
         if (auto r = ensureCommandCapacity(1024); !r) return r;
         auto cnt = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
@@ -391,6 +443,13 @@ struct GpuScene::Impl {
                                           .debugName = "scene light clusters"});
         if (!clusters) return Unexpected(clusters.error());
         clusterPso = *clusters;
+        auto fogScatterMade = pm.createCompute({.compute = {"passes/fog", "csScatter"}, .debugName = "scene fog scatter"});
+        if (!fogScatterMade) return Unexpected(fogScatterMade.error());
+        fogScatterPso = *fogScatterMade;
+        auto fogIntegrateMade =
+            pm.createCompute({.compute = {"passes/fog", "csIntegrate"}, .debugName = "scene fog integrate"});
+        if (!fogIntegrateMade) return Unexpected(fogIntegrateMade.error());
+        fogIntegratePso = *fogIntegrateMade;
 
         GraphicsPipelineDesc shadow;
         shadow.vertex = {"passes/shadow", "vsShadow"};
@@ -482,6 +541,32 @@ struct GpuScene::Impl {
             img = *made;
         }
         return &img;
+    }
+
+    /// Create the froxel images on first use. False if they could not be made.
+    bool ensureFogImages() {
+        if (fogIntegrated.valid()) return true;
+        const glm::uvec3 grid = glm::max(config.fogGrid, glm::uvec3(1));
+        const char* names[] = {"fog scatter 0", "fog scatter 1", "fog integrated"};
+        Image* targets[] = {&fogScatter[0], &fogScatter[1], &fogIntegrated};
+        for (u32 i = 0; i < 3; ++i) {
+            auto made = device.createImage({.dimension = ImageDimension::Tex3D,
+                                            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                            .width = grid.x,
+                                            .height = grid.y,
+                                            .depth = grid.z,
+                                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            .debugName = names[i]});
+            if (!made) {
+                log::error("GpuScene: fog froxels: {}", made.error().message);
+                for (Image& img : fogScatter) device.destroyImage(img);
+                fogScatter[0] = fogScatter[1] = Image{};
+                return false;
+            }
+            *targets[i] = *made;
+        }
+        fogHistoryValid = false;
+        return true;
     }
 
     /// Recompute where each bucket starts inside a view's command region.
@@ -970,6 +1055,29 @@ std::vector<LightHandle> GpuScene::lights() const {
     return out;
 }
 
+// -- Fog volumes --------------------------------------------------------------------------
+
+Expected<FogVolumeHandle> GpuScene::addFogVolume(const FogVolumeDesc& volume) {
+    return impl_->fogPool.add(volume);
+}
+
+bool GpuScene::updateFogVolume(FogVolumeHandle handle, const FogVolumeDesc& volume) {
+    FogVolumeDesc* v = impl_->fogPool.get(handle);
+    if (!v) return false;
+    *v = volume;
+    return true;
+}
+
+const FogVolumeDesc* GpuScene::fogVolume(FogVolumeHandle handle) const { return impl_->fogPool.get(handle); }
+
+void GpuScene::removeFogVolume(FogVolumeHandle handle) { impl_->fogPool.remove(handle); }
+
+std::vector<FogVolumeHandle> GpuScene::fogVolumes() const {
+    std::vector<FogVolumeHandle> out;
+    impl_->fogPool.forEach([&](FogVolumeHandle h, const FogVolumeDesc&) { out.push_back(h); });
+    return out;
+}
+
 // -- Models -------------------------------------------------------------------------------
 
 Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
@@ -1384,6 +1492,77 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         if (lightHandles[i] == env.sunLight) g.sunLight = i;
     }
     std::copy(s.bucketOffset.begin(), s.bucketOffset.end(), g.bucketOffset);
+
+    // -- Volumetric fog.
+    const VolumetricFogSettings& fs = view.fog;
+    const bool fogView = view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::FogTransmittance;
+    const bool fogOn = fs.enabled && fogView && s.ensureFogImages();
+    gpu::Fog fog{};
+    const glm::uvec3 fogGrid = glm::max(s.config.fogGrid, glm::uvec3(1));
+    s.lastFogVolumes = 0;
+    if (fogOn) {
+        f32 range = std::max(fs.range, 0.1f);
+        if (view.zFar > 0.f) range = std::min(range, std::max(view.zFar, 0.1f));
+        // Fog volumes that reach into the froxel range, nearest first.
+        std::vector<std::pair<f32, gpu::FogVolume>> candidates;
+        s.fogPool.forEach([&](FogVolumeHandle, const FogVolumeDesc& v) {
+            if (v.density <= 0.f && glm::all(glm::lessThanEqual(v.emission, glm::vec3(0.f)))) return;
+            const Sphere b = fogVolumeBounds(v);
+            if (!sphereInFrustum(cameraPlanes, b)) return;
+            const glm::vec3 center(b);
+            const f32 viewZ = -(view.view * glm::vec4(center, 1.f)).z;
+            if (viewZ - b.w > range) return;
+            candidates.emplace_back(glm::length(center - cameraPos) - b.w, toGpuFogVolume(v, pre));
+        });
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        if (candidates.size() > s.config.maxFogVolumes) candidates.resize(s.config.maxFogVolumes);
+        s.lastFogVolumes = static_cast<u32>(candidates.size());
+        auto* volumes = reinterpret_cast<gpu::FogVolume*>(static_cast<u8*>(fb.fog.mapped) + sizeof(gpu::Fog));
+        for (usize i = 0; i < candidates.size(); ++i) volumes[i] = candidates[i].second;
+
+        const u32 write = s.fogWrite;
+        const u32 read = write ^ 1u;
+        const f32 blend = std::clamp(fs.temporalBlend, 0.f, 0.98f);
+        fog.invView = invView;
+        fog.prevView = s.fogPrevView;
+        fog.albedo = glm::clamp(fs.albedo, 0.f, 1.f);
+        fog.density = std::max(fs.density, 0.f);
+        fog.baseHeight = fs.baseHeight;
+        fog.heightFalloff = std::max(fs.heightFalloff, 0.f);
+        fog.anisotropy = std::clamp(fs.anisotropy, -0.99f, 0.99f);
+        fog.ambientScale = std::max(fs.ambientScale, 0.f);
+        // A new point inside each froxel every frame (Halton 2, 3, 5); the history blend
+        // integrates them. Without history, sample the centers.
+        const u32 j = static_cast<u32>(frame.frameIndex % 16) + 1;
+        fog.jitter = blend > 0.f ? glm::vec3(halton(j, 2), halton(j, 3), halton(j, 5)) : glm::vec3(0.5f);
+        fog.range = range;
+        fog.prevRange = s.fogPrevRange;
+        fog.historyWeight = s.fogHistoryValid && !view.resetHistory ? blend : 0.f;
+        fog.historyScale = s.fogPrevPreExposure > 0.f ? pre / s.fogPrevPreExposure : 1.f;
+        fog.maxDistance = std::max(fs.maxDistance, range);
+        fog.grid = fogGrid;
+        fog.flags = gpu::kFogEnabled | (fs.shadows ? gpu::kFogShadows : 0u) |
+                    (fs.localLights ? gpu::kFogLocalLights : 0u);
+        fog.scatterOut = s.fogScatter[write].storageIndex;
+        fog.historyIn = s.fogScatter[read].sampledIndex;
+        fog.scatterIn = s.fogScatter[write].sampledIndex;
+        fog.integratedOut = s.fogIntegrated.storageIndex;
+        fog.integrated = s.fogIntegrated.sampledIndex;
+        fog.volumeCount = static_cast<u32>(candidates.size());
+        fog.volumes = fb.fog.address + sizeof(gpu::Fog);
+
+        s.fogPrevView = view.view;
+        s.fogPrevRange = range;
+        s.fogPrevPreExposure = pre;
+        s.fogHistoryValid = true;
+    } else {
+        s.fogHistoryValid = false;
+    }
+    std::memcpy(fb.fog.mapped, &fog, sizeof(fog));
+    vmaFlushAllocation(s.device.allocator(), fb.fog.allocation, 0, VK_WHOLE_SIZE);
+    g.fog = fb.fog.address;
+
     std::memcpy(fb.globals.mapped, &g, sizeof(g));
     vmaFlushAllocation(s.device.allocator(), fb.globals.allocation, 0, VK_WHOLE_SIZE);
 
@@ -1470,6 +1649,42 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
+    GraphImage fogIntegrated;
+    if (fogOn) {
+        const u32 write = s.fogWrite;
+        s.fogWrite ^= 1u;
+        const GraphImage scatter = graph.importImage("fog scatter", s.fogScatter[write]);
+        const GraphImage history = graph.importImage("fog history", s.fogScatter[write ^ 1u]);
+        fogIntegrated = graph.importImage("fog integrated", s.fogIntegrated);
+        const PipelineHandle scatterPso = s.fogScatterPso;
+        const PipelineHandle integratePso = s.fogIntegratePso;
+        graph.addComputePass(
+            "scene: fog scatter",
+            [&](PassBuilder& b) {
+                b.storageWrite(scatter, ShaderStages::Compute);
+                b.sampled(history, ShaderStages::Compute);
+                b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Compute);
+                for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Compute);
+            },
+            [scatterPso, basePush, fogGrid](PassContext& ctx) {
+                ctx.bindPipeline(scatterPso);
+                ctx.pushConstants(basePush);
+                ctx.dispatchFor(fogGrid.x, fogGrid.y, fogGrid.z, 8, 8, 1);
+            });
+        graph.addComputePass(
+            "scene: fog integrate",
+            [&](PassBuilder& b) {
+                b.sampled(scatter, ShaderStages::Compute);
+                b.storageWrite(fogIntegrated, ShaderStages::Compute);
+            },
+            [integratePso, basePush, fogGrid](PassContext& ctx) {
+                ctx.bindPipeline(integratePso);
+                ctx.pushConstants(basePush);
+                ctx.dispatchFor(fogGrid.x, fogGrid.y, 1, 8, 8, 1);
+            });
+    }
+
     std::array<PipelineHandle, kBucketCount> psos;
     std::copy(std::begin(s.drawPso), std::end(s.drawPso), psos.begin());
     const PipelineHandle skyPso = s.skyPso;
@@ -1491,6 +1706,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Fragment);
             b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Fragment);
             for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
+            if (fogIntegrated.valid()) b.sampled(fogIntegrated, ShaderStages::Fragment);
         },
         [=](PassContext& ctx) {
             auto pipelineFor = [&](u32 bucket) { return psos[bucket]; };
@@ -1551,6 +1767,8 @@ GpuSceneStats GpuScene::stats() const {
     st.visibleLights = s.lastVisibleLights;
     st.shadowMaps = s.lastShadowMaps;
     st.shadowDraws = s.shadowDraws;
+    st.fogVolumes = s.fogPool.size();
+    st.visibleFogVolumes = s.lastFogVolumes;
     return st;
 }
 

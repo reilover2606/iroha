@@ -4,6 +4,7 @@
 // (with cascaded shadows for one of them), then the point and spot lights of the
 // fragment's cluster, then hemispheric ambient. Radiance is pre-exposed (the CPU scales
 // light, sky and ambient colors by SceneGlobals.exposure.x) so it stays in FP16 range.
+// Volumetric fog (iroha/fog.slang) is applied to the shaded color in the Lit view.
 // Target 1 receives screen-space velocity (UV units, current minus previous position)
 // for temporal anti-aliasing and motion blur.
 //
@@ -17,6 +18,7 @@ import iroha.bindless;
 import iroha.scene;
 import iroha.pbr;
 import iroha.lighting;
+import iroha.fog;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -142,6 +144,7 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         return float4(s.albedo * 0.3 + tints[min(c, 4u)] * 0.7, 1.0);
     }
     case 12: return float4(hashColor(clusterIndex(g, i.position.xy, viewDepth)), 1.0);
+    case 13: return float4(fogAtPoint(g, i.worldPos, i.position.xy, viewDepth).aaa, 1.0);
     default: break;
     }
 
@@ -155,6 +158,8 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         color += evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
     }
     color += s.emissive * g.exposure.y;
+    float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
+    color = color * fog.a + fog.rgb;
     return float4(color, baseColor.a);
 }
 

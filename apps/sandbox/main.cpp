@@ -1,12 +1,14 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M5 frame:
-//   Scene::update() pushes changed transforms, meshes and lights to the GpuScene, then
-//   PostProcess::prepare picks the TAA jitter and pre-exposure of the view, and
-//   GpuScene::addPasses records:
+// M6 frame:
+//   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
+//   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
+//   view, and GpuScene::addPasses records:
 //     reset counts -> cull (camera + shadow views) -> light clusters -> sun cascades and
-//     spot shadow maps -> draw (opaque, masked, sky, blended) into an RGBA16F HDR target
-//     (pre-exposed radiance) and an RG16F velocity target
+//     spot shadow maps -> fog scatter (froxels lit by the lights, shadows and ambient,
+//     blended with the reprojected last frame) -> fog integrate -> draw (opaque, masked,
+//     sky, blended; fog applied) into an RGBA16F HDR target (pre-exposed radiance) and an
+//     RG16F velocity target
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> histogram ->
 //     exposure -> tonemap -> FXAA -> readback, into an RGBA8 image (sRGB-encoded)
 //   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
@@ -38,13 +40,13 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 12)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 13)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
-//                   material edits, light and camera add / remove, re-parenting, every
-//                   anti-aliasing mode, tonemapper and exposure mode. Exits with code 4
+//                   material edits, light, fog volume and camera add / remove,
+//                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode. Exits with code 4
 //                   if a check fails. Use with --strict and --frames 40.
 //   --preset NAME   lighting and camera preset: day (default), sunset, night
 //   --tonemapper T  none, reinhard, aces, agx (default), neutral
@@ -57,6 +59,9 @@
 //   --auto-focus    focus on whatever is at the center of the screen
 //   --shutter S     camera shutter time in seconds (longer = more motion blur, brighter)
 //   --no-dof, --no-motion-blur, --no-bloom   turn an effect off
+//   --no-fog        start with volumetric fog off
+//   --fog-density D height fog extinction in 1/m (overrides the preset's)
+//   --fog-volume    add a glowing box of fog over the scene
 
 #include "fly_camera.hpp"
 
@@ -118,7 +123,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
-                                       "light count", "shadow cascades", "clusters"};
+                                       "light count", "shadow cascades", "clusters", "fog transmittance"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",
                                     "masked 2-sided", "blend",          "blend 2-sided"};
@@ -138,15 +143,16 @@ struct LightingPreset {
     f32 ambientIntensity;  ///< cd/m²
     f32 emissiveLuminance; ///< cd/m²
     f32 aperture, shutter, iso;
+    f32 fogDensity;        ///< 1/m at ground level
 };
 
 constexpr LightingPreset kPresetValues[] = {
     // Sunny 16: f/16, 1/125 s, ISO 100 (EV100 15).
-    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 35000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f},
+    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 35000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f, 0.004f},
     // Low sun, warm light: f/5.6, 1/125 s, ISO 100 (EV100 12).
-    {4.f, {1.f, 0.55f, 0.3f}, 12000.f, 2500.f, 1200.f, 3000.f, 5.6f, 1.f / 125.f, 100.f},
+    {4.f, {1.f, 0.55f, 0.3f}, 12000.f, 2500.f, 1200.f, 3000.f, 5.6f, 1.f / 125.f, 100.f, 0.01f},
     // Moonlight: f/1.4, 1/8 s, ISO 3200 (EV100 -1). Lamps and emissives dominate.
-    {40.f, {0.65f, 0.75f, 1.f}, 0.25f, 0.03f, 0.02f, 150.f, 1.4f, 1.f / 8.f, 3200.f},
+    {40.f, {0.65f, 0.75f, 1.f}, 0.25f, 0.03f, 0.02f, 150.f, 1.4f, 1.f / 8.f, 3200.f, 0.015f},
 };
 
 struct SandboxOptions {
@@ -174,6 +180,9 @@ struct SandboxOptions {
     bool depthOfField = true;
     bool motionBlur = true;
     bool bloom = true;
+    bool fog = true;
+    std::optional<f32> fogDensity;
+    bool fogVolume = false;
 };
 
 struct LoadedModel {
@@ -258,6 +267,8 @@ protected:
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
         scene_->settings.shadows.enabled = options_.shadows;
+        scene_->settings.fog.enabled = options_.fog;
+        scene_->settings.fog.heightFalloff = 0.15f;
         if (options_.paused) togglePause();
 
         sunAzimuth_ = options_.sun.x;
@@ -280,6 +291,7 @@ protected:
             sunElevation_ = options_.sun.y;
         }
         aimSun();
+        if (options_.fogDensity) scene_->settings.fog.density = std::max(*options_.fogDensity, 0.f);
 
         // Load the requested models synchronously so the first frame shows them.
         for (const auto& path : options_.models) {
@@ -290,6 +302,7 @@ protected:
             }
             addModel(*data, options_.grid);
         }
+        if (options_.fogVolume) addFogVolume(true);
         // Start from the first glTF camera's pose and FOV when there is one.
         Entity gltfCamera = kNullEntity;
         for (Entity c : scene_->cameras()) {
@@ -648,6 +661,25 @@ private:
         return e;
     }
 
+    /// A box of fog in front of the camera (or over the scene), glowing faintly.
+    Entity addFogVolume(bool overScene) {
+        glm::vec3 pos = fly_.position + fly_.forward() * 4.f;
+        glm::vec3 size(3.f, 1.5f, 3.f);
+        if (overScene) {
+            Aabb box = sceneBounds();
+            if (box.empty()) box = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+            pos = glm::vec3(box.center().x, box.min.y + 0.6f, box.center().z);
+            size = glm::vec3(box.extent().x * 0.6f, 1.2f, box.extent().z * 0.6f);
+        }
+        // Emission in cd/m² per meter, scaled with the preset so it glows at any time of day.
+        const f32 glow = kPresetValues[preset_].ambientIntensity * 0.02f;
+        const Entity e = scene_->createFogVolume(
+            "fog volume", FogVolume{.density = 0.6f, .albedo = {0.9f, 0.95f, 1.f}, .emission = glm::vec3(0.4f, 0.6f, 1.f) * glow},
+            Transform{.position = pos, .scale = glm::max(size, glm::vec3(0.5f))});
+        selected_ = e;
+        return e;
+    }
+
     void addRandomLights(u32 count) {
         Aabb box = sceneBounds();
         if (box.empty()) box = Aabb{glm::vec3(-10.f, 0.f, -10.f), glm::vec3(10.f, 2.f, 10.f)};
@@ -713,6 +745,7 @@ private:
         env.skyIntensity = p.skyIntensity;
         env.ambientIntensity = p.ambientIntensity;
         env.emissiveLuminance = p.emissiveLuminance;
+        scene_->settings.fog.density = p.fogDensity;
         const Entity cam = scene_->activeCamera();
         if (scene_->valid(cam)) {
             scene_->patch<Camera>(cam, [&](Camera& c) {
@@ -741,6 +774,7 @@ private:
         case 3:
             post.antiAliasing = AntiAliasing::Fxaa;
             post.tonemapper = Tonemapper::Aces;
+            scene_->settings.fog.enabled = true;
             break;
         case 4: {
             // Shallow depth of field with auto focus, long shutter, few bloom levels.
@@ -759,7 +793,11 @@ private:
             post.antiAliasing = AntiAliasing::None;
             post.tonemapper = Tonemapper::Reinhard;
             break;
+        case 7:
+            debugView_ = SceneDebugView::FogTransmittance;
+            break;
         case 8:
+            debugView_ = SceneDebugView::Lit;
             post.antiAliasing = AntiAliasing::Taa;
             post.tonemapper = Tonemapper::KhronosNeutral;
             post.exposure.mode = ExposureMode::Auto;
@@ -809,8 +847,18 @@ private:
             scene_->destroyEntity(a);
             check(!scene_->valid(b), "children destroyed with their parent");
             addRandomLights(64);
+            testFogBox_ = addFogVolume(true);
+            testFogBall_ = addFogVolume(false);
+            scene_->setParent(testFogBall_, testSpot_);
             break;
         }
+        case 24:
+            // Orthographic view: fog froxels, clusters and the lens effects take another path.
+            scene_->patch<Camera>(testCamera_, [](Camera& c) {
+                c.projection = Projection::Orthographic;
+                c.orthoHeight = 12.f;
+            });
+            break;
         case 26: {
             scene_->removeLight(testPoint_);
             const glm::vec3 before = scene_->worldPosition(testSpot_);
@@ -819,8 +867,27 @@ private:
             scene_->destroyEntity(testCamera_);
             check(scene_->activeCamera() == editorCamera_, "active camera falls back");
             scene_->destroyEntity(randomLights_);
+            // Fog: edit a volume, hide one, toggle fog off and back on (history reset).
+            scene_->patch<FogVolume>(testFogBox_, [](FogVolume& f) {
+                f.shape = FogVolumeShape::Ellipsoid;
+                f.density = 2.f;
+            });
+            scene_->patch<FogVolume>(testFogBall_, [](FogVolume& f) { f.visible = false; });
+            scene_->settings.fog.enabled = false;
+            scene_->settings.fog.shadows = false;
             break;
         }
+        case 27:
+            scene_->settings.fog.enabled = true;
+            scene_->settings.fog.localLights = false;
+            scene_->destroyEntity(testFogBall_);
+            break;
+        case 28:
+            scene_->settings.fog = VolumetricFogSettings{};
+            scene_->settings.fog.enabled = options_.fog;
+            scene_->settings.fog.heightFalloff = 0.15f;
+            scene_->settings.fog.density = options_.fogDensity.value_or(kPresetValues[preset_].fogDensity);
+            break;
         case 30: {
             post = PostSettings{};
             applyOptionSettings(post);
@@ -829,6 +896,9 @@ private:
             check(st.lights == lightEntities, "GPU lights match Light components");
             check(st.instances == static_cast<u32>(scene_->registry().view<MeshRenderer>().size()),
                   "GPU instances match MeshRenderer components");
+            u32 shownFog = 0;
+            for (auto [e, f] : scene_->registry().view<FogVolume>().each()) shownFog += f.visible ? 1u : 0u;
+            check(st.fogVolumes == shownFog, "GPU fog volumes match visible FogVolume components");
             log::info("Self-test: {} entities, {} models, {} instances, {} lights ({} visible), {} shadow maps, "
                       "{} meshes, {} materials, {} / {} vertices",
                       scene_->entityCount(), st.models, st.instances, st.lights, st.visibleLights, st.shadowMaps,
@@ -1138,6 +1208,30 @@ private:
         ImGui::SliderFloat("normal bias", &sh.normalBias, 0.f, 4.f, "%.2f texels");
         ImGui::SliderFloat("filter radius", &sh.filterRadius, 0.f, 4.f, "%.2f texels");
         ImGui::SliderFloat("cascade fade", &sh.cascadeFade, 0.f, 0.5f);
+
+        VolumetricFogSettings& fog = scene_->settings.fog;
+        ImGui::SeparatorText("Volumetric fog");
+        ImGui::PushID("fog");
+        ImGui::Checkbox("enabled", &fog.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("shadows", &fog.shadows);
+        ImGui::SameLine();
+        ImGui::Checkbox("local lights", &fog.localLights);
+        ImGui::SliderFloat("density", &fog.density, 0.f, 1.f, "%.4f /m", ImGuiSliderFlags_Logarithmic);
+        ImGui::TextDisabled("visibility about %.0f m at the base height", 3.f / std::max(fog.density, 1e-5f));
+        ImGui::SliderFloat("base height", &fog.baseHeight, -50.f, 50.f, "%.1f m");
+        ImGui::SliderFloat("height falloff", &fog.heightFalloff, 0.f, 2.f, "%.3f /m", ImGuiSliderFlags_Logarithmic);
+        ImGui::ColorEdit3("albedo", &fog.albedo.x);
+        ImGui::SliderFloat("anisotropy", &fog.anisotropy, -0.95f, 0.95f);
+        ImGui::SliderFloat("ambient scale", &fog.ambientScale, 0.f, 4.f);
+        ImGui::SliderFloat("range", &fog.range, 5.f, 500.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("max distance", &fog.maxDistance, 10.f, 100000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("temporal blend", &fog.temporalBlend, 0.f, 0.98f);
+        const GpuSceneStats gst = gpu_->stats();
+        ImGui::Text("%u fog volumes, %u in range", gst.fogVolumes, gst.visibleFogVolumes);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+ fog volume")) addFogVolume(false);
+        ImGui::PopID();
     }
 
     void guiScene() {
@@ -1278,6 +1372,27 @@ private:
             if (ImGui::Button("remove light")) scene_->removeLight(e);
         } else if (ImGui::Button("add light component")) {
             scene_->setLight(e, Light{});
+        }
+        if (reg.all_of<FogVolume>(e)) {
+            ImGui::SeparatorText("Fog volume");
+            FogVolume f = reg.get<FogVolume>(e);
+            bool changed = false;
+            int shape = static_cast<int>(f.shape);
+            const char* shapes[] = {"box", "ellipsoid"};
+            if (ImGui::Combo("shape", &shape, shapes, 2)) {
+                f.shape = static_cast<FogVolumeShape>(shape);
+                changed = true;
+            }
+            changed |= ImGui::Checkbox("visible##fog", &f.visible);
+            changed |= ImGui::SliderFloat("density##fog", &f.density, 0.f, 20.f, "%.3f /m", ImGuiSliderFlags_Logarithmic);
+            changed |= ImGui::ColorEdit3("albedo##fog", &f.albedo.x);
+            changed |= ImGui::ColorEdit3("emission##fog", &f.emission.x, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
+            changed |= ImGui::SliderFloat("edge fade", &f.edgeFade, 0.f, 1.f);
+            ImGui::TextDisabled("size = the entity's scale (meters)");
+            if (changed) scene_->setFogVolume(e, f);
+            if (ImGui::Button("remove fog volume")) scene_->removeFogVolume(e);
+        } else if (ImGui::Button("add fog volume component")) {
+            scene_->setFogVolume(e, FogVolume{});
         }
         if (reg.all_of<Camera>(e)) {
             ImGui::SeparatorText("Camera");
@@ -1472,6 +1587,8 @@ private:
     u32 selfTestFrame_ = 0;
     Entity testPoint_ = kNullEntity;
     Entity testSpot_ = kNullEntity;
+    Entity testFogBox_ = kNullEntity;
+    Entity testFogBall_ = kNullEntity;
     Entity testCamera_ = kNullEntity;
 
     Buffer capture_;
@@ -1576,6 +1693,14 @@ int main(int argc, char** argv) {
             options.motionBlur = false;
         } else if (arg == "--no-bloom") {
             options.bloom = false;
+        } else if (arg == "--no-fog") {
+            options.fog = false;
+        } else if (arg == "--fog-density" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.fogDensity = v;
+        } else if (arg == "--fog-volume") {
+            options.fogVolume = true;
         } else if (arg == "--preset" && i + 1 < argc) {
             if (!pick(argv[++i], kPresets, options.preset)) log::warn("Unknown preset '{}'", argv[i]);
         } else if (arg == "--tonemapper" && i + 1 < argc) {

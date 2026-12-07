@@ -11,6 +11,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/clusters.slang
         passes/shadow.slang
         passes/sky.slang
+        passes/fog.slang
         passes/post.slang
         passes/post_dof.slang
         passes/post_motion_blur.slang
@@ -24,5 +25,6 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/pbr.slang
     iroha/scene.slang
     iroha/lighting.slang
+    iroha/fog.slang
     iroha/tonemap.slang
     iroha/postfx.slang)

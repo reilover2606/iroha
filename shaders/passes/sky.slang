@@ -1,9 +1,11 @@
 // Sky background: a fullscreen triangle at the far plane (depth 0 with reverse-Z), drawn
 // after opaque geometry with a GREATER_OR_EQUAL depth test, so it only covers pixels no
-// geometry wrote.
+// geometry wrote. Volumetric fog is applied as at an infinite distance (up to the fog's
+// maxDistance).
 
 import iroha.scene;
 import iroha.lighting;
+import iroha.fog;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -35,7 +37,15 @@ SkyOutput psSky(SkyVaryings i) {
     float4 b = mul(g.invViewProj, float4(i.ndc, 0.5, 1.0));
     float3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
     SkyOutput o;
-    o.color = float4(skyRadiance(g, dir), 1.0);
+    float3 color = skyRadiance(g, dir);
+    if (g.debugView == 0 || g.debugView == 13) {
+        float3 origin = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? a.xyz / a.w : g.cameraPosition.xyz;
+        float3 forward = -normalize(g.view[2].xyz);
+        const float far = 1e8;
+        float4 fog = evaluateFog(g, i.ndc * 0.5 + 0.5, origin, dir, far, far * max(dot(dir, forward), 1e-3));
+        color = g.debugView == 0 ? color * fog.a + fog.rgb : fog.aaa;
+    }
+    o.color = float4(color, 1.0);
     // The sky is infinitely far away: only camera rotation moves it (w = 0 drops translation).
     float4 curr = mul(g.viewProjNoJitter, float4(dir, 0.0));
     float4 prev = mul(g.prevViewProj, float4(dir, 0.0));

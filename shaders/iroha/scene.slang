@@ -32,6 +32,12 @@ public static const uint CLUSTER_Z = 24;
 public static const uint CLUSTER_COUNT = CLUSTER_X * CLUSTER_Y * CLUSTER_Z;
 public static const uint CLUSTER_MAX_LIGHTS = 128;
 
+public static const uint FOG_ENABLED = 1u << 0;      // GpuFog.flags
+public static const uint FOG_SHADOWS = 1u << 1;
+public static const uint FOG_LOCAL_LIGHTS = 1u << 2;
+public static const uint FOG_VOLUME_BOX = 0;
+public static const uint FOG_VOLUME_ELLIPSOID = 1;
+
 public static const uint SKY_NONE = 0;
 public static const uint SKY_PROCEDURAL = 1;
 public static const uint SKY_TEXTURE = 2;
@@ -120,6 +126,47 @@ public struct GpuShadow {
     public float pad;
 };
 
+/// A local fog volume (GpuScene::addFogVolume).
+public struct GpuFogVolume {
+    public float4 worldToLocal[3]; // rows: world to the unit shape ([-1, 1]^3 or unit sphere)
+    public float3 scattering;      // albedo * density (1/m)
+    public float extinction;       // density (1/m)
+    public float3 emission;        // pre-exposed radiance added per meter
+    public uint shape;             // FOG_VOLUME_*
+    public float edgeFade;
+    public float pad[3];
+};
+
+/// Volumetric fog of the frame (VolumetricFogSettings and the froxel images).
+public struct GpuFog {
+    public float4x4 invView;
+    public float4x4 prevView;      // last frame's view (reprojection)
+    public float3 albedo;
+    public float density;          // height fog extinction at baseHeight (1/m)
+    public float baseHeight;
+    public float heightFalloff;
+    public float anisotropy;       // Henyey-Greenstein g
+    public float ambientScale;
+    public float3 jitter;          // sample offset inside each froxel this frame, 0..1
+    public float range;            // view depth covered by the froxels
+    public float prevRange;
+    public float historyWeight;    // 0 = no usable history
+    public float historyScale;     // pre-exposure change since last frame
+    public float maxDistance;      // the analytic height fog ends here
+    public uint3 grid;
+    public uint flags;             // FOG_*
+    public uint scatterOut;        // storage: this frame's lit froxels (rgb in-scattering per meter, a extinction)
+    public uint historyIn;         // sampled: last frame's lit froxels
+    public uint scatterIn;         // sampled: this frame's lit froxels
+    public uint integratedOut;     // storage: integrated fog (rgb in-scattered light, a transmittance)
+    public uint integrated;        // sampled: integrated fog
+    public uint volumeCount;
+    public uint pad0;
+    public uint pad1;
+    public GpuFogVolume* volumes;
+    public uint64_t pad2;
+};
+
 public struct SceneGlobals {
     public float4x4 viewProj;
     public float4x4 view;
@@ -149,6 +196,7 @@ public struct SceneGlobals {
     public GpuShadow* shadows;     // sun cascades first, then spot shadows
     public uint* clusterLights;    // CLUSTER_MAX_LIGHTS light indices per cluster
     public uint* clusterCounts;    // lights per cluster
+    public GpuFog* fog;
     public uint drawCount;
     public uint viewCount;
     public uint lightCount;

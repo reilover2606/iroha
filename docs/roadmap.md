@@ -10,8 +10,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M3** | ECS scene (EnTT) with a transform hierarchy, clustered Forward+ lighting, sun / point / spot lights (add, remove, edit), cascaded shadows for the sun, spot shadows, ambient + skybox, multiple cameras (add, remove, switch, FOV, transform) | done |
 | **M4** | R16G16B16A16_SFLOAT HDR target, physical camera exposure (EV100 from f-stop, shutter and ISO), optional histogram auto-exposure, selectable ACES / AgX / Khronos Neutral tonemapping, TAA (FXAA fallback) | done |
 | **M5** | Compute bloom (Call of Duty: Advanced Warfare-style mip pyramid), depth of field driven by the camera f-stop (CoC from focal length, sensor and focus distance), per-object velocity buffer and shutter-driven motion blur | done |
-| **M6** | Froxel volumetric fog: height fog plus local fog volumes, lit by clustered lights and shadows, with temporal reprojection | next |
-| **M7** | Weighted blended order-independent transparency, screen-space refraction (IOR, thickness, roughness; glTF transmission and volume extensions) | |
+| **M6** | Froxel volumetric fog: height fog plus local fog volumes, lit by clustered lights and shadows, with temporal reprojection | done |
+| **M7** | Weighted blended order-independent transparency, screen-space refraction (IOR, thickness, roughness; glTF transmission and volume extensions) | next |
 
 ## Later
 
