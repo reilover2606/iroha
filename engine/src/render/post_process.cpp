@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -54,8 +55,10 @@ struct TonemapPush {
     f32 bloomWeight, bloomIntensity;
     u32 display;
     f32 paperWhiteNits, headroom, ditherScale;
+    u32 flare, dirt;
+    f32 dirtIntensity, dirtThreshold;
 };
-static_assert(sizeof(TonemapPush) == 72);
+static_assert(sizeof(TonemapPush) == 88);
 
 // passes/post_dof.slang
 struct FocusPush {
@@ -135,6 +138,17 @@ static_assert(sizeof(UpPush) == 40);
 constexpr u32 kDofTile = 8;     // half-res pixels (post_dof.slang TILE)
 constexpr u32 kMotionTile = 16; // full-res pixels (post_motion_blur.slang TILE)
 
+// passes/post_flare.slang
+struct FlarePush {
+    u32 source, target;
+    glm::uvec2 size;
+    glm::vec2 texel;
+    u32 levels[4];
+    f32 aspect, ghostIntensity, haloIntensity, haloRadius, chromaticAberration;
+    u32 direction;
+};
+static_assert(sizeof(FlarePush) == 64);
+
 struct FxaaPush {
     u32 source, target, linearClamp, display;
     glm::uvec2 size;
@@ -144,6 +158,8 @@ static_assert(sizeof(FxaaPush) == 24);
 constexpr u32 kFlagDither = 1;
 constexpr u32 kFlagPassthrough = 2;
 constexpr u32 kFlagBloom = 4;
+constexpr u32 kFlagFlare = 8;
+constexpr u32 kFlagDirt = 16;
 constexpr u32 kLinearClamp = 1; // DefaultSampler::LinearClamp
 
 // GPU state buffer: PostState (iroha/postfx.slang), the accumulating histogram, the last
@@ -154,6 +170,60 @@ constexpr u64 kHistogramBytes = PostProcess::kHistogramBins * sizeof(u32);
 constexpr u64 kHistogramOffset = kStateBytes;
 constexpr u64 kLastHistogramOffset = kStateBytes + kHistogramBytes;
 constexpr u64 kExposureBytes = kStateBytes + 2 * kHistogramBytes;
+
+constexpr u32 kDirtWidth = 640;
+constexpr u32 kDirtHeight = 360;
+
+/// The built-in lens dirt mask: soft dust spots with brighter rims (out-of-focus specks),
+/// large faint smudges and a few wipe streaks, from a fixed seed.
+std::vector<u8> makeLensDirt() {
+    std::vector<f32> m(static_cast<size_t>(kDirtWidth) * kDirtHeight, 0.02f);
+    u32 state = 0x9e3779b9u;
+    auto rnd = [&state] { // xorshift32 -> [0, 1)
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return static_cast<f32>(state >> 8) / 16777216.f;
+    };
+    auto splat = [&](f32 cx, f32 cy, f32 rx, f32 ry, f32 angle, f32 value, f32 rim, f32 hardness) {
+        const f32 ca = std::cos(angle), sa = std::sin(angle);
+        const f32 extent = std::max(rx, ry) + 1.f;
+        const i32 x0 = std::max(0, static_cast<i32>(cx - extent));
+        const i32 x1 = std::min(static_cast<i32>(kDirtWidth) - 1, static_cast<i32>(cx + extent));
+        const i32 y0 = std::max(0, static_cast<i32>(cy - extent));
+        const i32 y1 = std::min(static_cast<i32>(kDirtHeight) - 1, static_cast<i32>(cy + extent));
+        for (i32 y = y0; y <= y1; ++y) {
+            for (i32 x = x0; x <= x1; ++x) {
+                const f32 dx = static_cast<f32>(x) + 0.5f - cx, dy = static_cast<f32>(y) + 0.5f - cy;
+                const f32 u = (dx * ca + dy * sa) / rx, v = (-dx * sa + dy * ca) / ry;
+                const f32 r = std::sqrt(u * u + v * v);
+                if (r >= 1.f) continue;
+                // Flat body fading out at the edge, plus a ring just inside it.
+                const f32 body = 1.f - std::pow(r, hardness);
+                const f32 ring = std::exp(-std::pow((r - 0.85f) / 0.1f, 2.f));
+                m[static_cast<size_t>(y) * kDirtWidth + x] += value * (body + rim * ring);
+            }
+        }
+    };
+    const f32 w = static_cast<f32>(kDirtWidth), h = static_cast<f32>(kDirtHeight);
+    for (int i = 0; i < 14; ++i) { // smudges
+        const f32 r = 40.f + rnd() * 90.f;
+        splat(rnd() * w, rnd() * h, r, r * (0.5f + rnd() * 0.5f), rnd() * 3.14159f, 0.08f + rnd() * 0.12f, 0.f, 1.f);
+    }
+    for (int i = 0; i < 5; ++i) { // streaks
+        const f32 len = 60.f + rnd() * 120.f;
+        splat(rnd() * w, rnd() * h, len, 2.f + rnd() * 4.f, rnd() * 3.14159f, 0.12f + rnd() * 0.1f, 0.f, 2.f);
+    }
+    for (int i = 0; i < 90; ++i) { // dust
+        const f32 r = 2.5f + std::pow(rnd(), 2.f) * 12.f;
+        splat(rnd() * w, rnd() * h, r, r, 0.f, 0.2f + rnd() * 0.5f, 0.6f, 6.f);
+    }
+    std::vector<u8> out(m.size());
+    for (size_t i = 0; i < m.size(); ++i) {
+        out[i] = static_cast<u8>(std::clamp(m[i], 0.f, 1.f) * 255.f + 0.5f);
+    }
+    return out;
+}
 
 } // namespace
 
@@ -177,6 +247,8 @@ struct PostProcess::Impl {
     PipelineHandle focusPso, cocPso, dofTilesPso, dofDilatePso, gatherPso, compositePso;
     PipelineHandle motionTilesPso, motionNeighborPso, motionBlurPso;
     PipelineHandle bloomDownPso, bloomUpPso;
+    PipelineHandle flareDownPso, flareGhostsPso, flareBlurPso;
+    Image dirt;                                       // built-in lens dirt mask
     Buffer exposure;                                  // GPU state + histograms
     Buffer readback[Renderer::kFramesInFlight];       // host copies of `exposure`
     bool readbackPending[Renderer::kFramesInFlight]{};
@@ -203,9 +275,11 @@ struct PostProcess::Impl {
         PipelineManager& pm = renderer.pipelines();
         for (PipelineHandle h : {taaPso, histogramPso, exposurePso, tonemapPso, fxaaPso, focusPso, cocPso, dofTilesPso,
                                  dofDilatePso, gatherPso, compositePso, motionTilesPso, motionNeighborPso,
-                                 motionBlurPso, bloomDownPso, bloomUpPso}) {
+                                 motionBlurPso, bloomDownPso, bloomUpPso, flareDownPso, flareGhostsPso,
+                                 flareBlurPso}) {
             if (h.valid()) pm.destroy(h);
         }
+        device.destroyImage(dirt);
         device.destroyBuffer(exposure);
         for (Buffer& b : readback) device.destroyBuffer(b);
         for (Image& img : history) device.destroyImage(img);
@@ -236,6 +310,9 @@ struct PostProcess::Impl {
             {&motionBlurPso, "passes/post_motion_blur", "csBlur", "post motion blur"},
             {&bloomDownPso, "passes/post_bloom", "csDownsample", "post bloom down"},
             {&bloomUpPso, "passes/post_bloom", "csUpsample", "post bloom up"},
+            {&flareDownPso, "passes/post_flare", "csDownsample", "post flare down"},
+            {&flareGhostsPso, "passes/post_flare", "csGhosts", "post flare ghosts"},
+            {&flareBlurPso, "passes/post_flare", "csBlur", "post flare blur"},
         };
         for (const Entry& e : entries) {
             auto p = pm.createCompute({.compute = {e.module, e.entry}, .debugName = e.name});
@@ -253,6 +330,14 @@ struct PostProcess::Impl {
             if (!r) return Unexpected(r.error());
             rb = *r;
         }
+        auto img = device.createImage({.format = VK_FORMAT_R8_UNORM,
+                                       .width = kDirtWidth,
+                                       .height = kDirtHeight,
+                                       .debugName = "post lens dirt"});
+        if (!img) return Unexpected(img.error());
+        dirt = *img;
+        const std::vector<u8> pixels = makeLensDirt();
+        if (auto r = device.uploadImage(dirt, pixels.data(), pixels.size()); !r) return Unexpected(r.error());
         return {};
     }
 
@@ -430,6 +515,11 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
     if (lit && ps.bloom.enabled && ps.bloom.intensity > 0.f) {
         bloom = addBloom(s, frame, resolved, size, bloomLevels);
     }
+    GraphImage flare{};
+    const LensFlareSettings& lf = ps.lensFlare;
+    if (lit && lf.enabled && (lf.ghostIntensity > 0.f || lf.haloIntensity > 0.f) && size.x >= 32 && size.y >= 32) {
+        flare = addLensFlare(s, frame, resolved, size);
+    }
 
     // -- Histogram and exposure (skipped for debug views: the state keeps its last value).
     const f32 minLog2 = s.config.histogramMinLog2;
@@ -511,12 +601,21 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
         tp.bloomIntensity = std::clamp(ps.bloom.intensity, 0.f, 1.f);
         tp.bloomWeight = tp.bloomIntensity / static_cast<f32>(bloomLevels);
     }
+    if (flare.valid()) tp.flags |= kFlagFlare;
+    const bool dirt = lit && lf.enabled && lf.dirtIntensity > 0.f && (bloom.valid() || flare.valid());
+    if (dirt) {
+        tp.flags |= kFlagDirt;
+        tp.dirt = lf.dirtTexture != kInvalidBindlessIndex ? lf.dirtTexture : s.dirt.sampledIndex;
+        tp.dirtIntensity = lf.dirtIntensity;
+        tp.dirtThreshold = std::max(lf.dirtThreshold, 0.f);
+    }
     const PipelineHandle tonemapPso = s.tonemapPso;
     graph.addComputePass(
         "post: tonemap",
         [&](PassBuilder& b) {
             b.sampled(resolved, ShaderStages::Compute);
             if (bloom.valid()) b.sampled(bloom, ShaderStages::Compute);
+            if (flare.valid()) b.sampled(flare, ShaderStages::Compute);
             b.buffer(exposure, BufferAccess::StorageRead, ShaderStages::Compute);
             b.storageWrite(ldr, ShaderStages::Compute);
         },
@@ -524,6 +623,7 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
             TonemapPush p = tp;
             p.source = ctx.sampledIndex(resolved);
             p.bloom = bloom.valid() ? ctx.sampledIndex(bloom) : 0u;
+            p.flare = flare.valid() ? ctx.sampledIndex(flare) : 0u;
             p.target = ctx.storageIndex(ldr);
             ctx.bindPipeline(tonemapPso);
             ctx.pushConstants(p);
@@ -860,6 +960,109 @@ GraphImage PostProcess::addBloom(Impl& s, FrameContext& frame, GraphImage color,
         lower = up;
     }
     return lower; // half resolution: the sum of `levels` blurred levels
+}
+
+GraphImage PostProcess::addLensFlare(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size) {
+    RenderGraph& graph = frame.graph;
+    const LensFlareSettings& lf = settings.lensFlare;
+    const glm::uvec2 quarter = glm::max(divideUp(size, 4), glm::uvec2(1));
+
+    // Quarter resolution, then three halvings: the copies the ghosts are blurred from.
+    GraphImage levels[4];
+    glm::uvec2 sizes[4];
+    sizes[0] = quarter;
+    levels[0] = graph.createImage("post flare level", {.format = kWorkFormat, .width = quarter.x, .height = quarter.y});
+    {
+        const GraphImage dst = levels[0];
+        const glm::vec2 texel = 1.f / glm::vec2(size);
+        graph.addComputePass(
+            "post: flare downsample",
+            [&](PassBuilder& b) {
+                b.sampled(color, ShaderStages::Compute);
+                b.storageWrite(dst, ShaderStages::Compute);
+            },
+            [=, pso = s.flareDownPso](PassContext& ctx) {
+                FlarePush p{};
+                p.source = ctx.sampledIndex(color);
+                p.target = ctx.storageIndex(dst);
+                p.size = quarter;
+                p.texel = texel;
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(quarter.x, quarter.y);
+            });
+    }
+    for (u32 i = 1; i < 4; ++i) {
+        sizes[i] = glm::max(divideUp(sizes[i - 1], 2), glm::uvec2(1));
+        levels[i] =
+            graph.createImage("post flare level", {.format = kWorkFormat, .width = sizes[i].x, .height = sizes[i].y});
+        const GraphImage src = levels[i - 1];
+        const GraphImage dst = levels[i];
+        const glm::vec2 texel = 1.f / glm::vec2(sizes[i - 1]);
+        const glm::uvec2 dstSize = sizes[i];
+        graph.addComputePass(
+            "post: flare downsample",
+            [&](PassBuilder& b) {
+                b.sampled(src, ShaderStages::Compute);
+                b.storageWrite(dst, ShaderStages::Compute);
+            },
+            [=, pso = s.bloomDownPso](PassContext& ctx) {
+                const DownPush p{ctx.sampledIndex(src), ctx.storageIndex(dst), kLinearClamp, 0u, texel, dstSize};
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(dstSize.x, dstSize.y);
+            });
+    }
+
+    FlarePush base{};
+    base.size = quarter;
+    base.texel = 1.f / glm::vec2(quarter);
+    base.aspect = static_cast<f32>(size.x) / static_cast<f32>(size.y);
+    base.ghostIntensity = std::max(lf.ghostIntensity, 0.f);
+    base.haloIntensity = std::max(lf.haloIntensity, 0.f);
+    base.haloRadius = std::max(lf.haloRadius, 0.f);
+    base.chromaticAberration = std::clamp(lf.chromaticAberration, 0.f, 0.5f);
+
+    const GraphImage ghosts =
+        graph.createImage("post flare ghosts", {.format = kWorkFormat, .width = quarter.x, .height = quarter.y});
+    graph.addComputePass(
+        "post: flare ghosts",
+        [&](PassBuilder& b) {
+            for (const GraphImage& l : levels) b.sampled(l, ShaderStages::Compute);
+            b.storageWrite(ghosts, ShaderStages::Compute);
+        },
+        [=, pso = s.flareGhostsPso](PassContext& ctx) {
+            FlarePush p = base;
+            for (u32 i = 0; i < 4; ++i) p.levels[i] = ctx.sampledIndex(levels[i]);
+            p.target = ctx.storageIndex(ghosts);
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(p);
+            ctx.dispatchFor(quarter.x, quarter.y);
+        });
+
+    GraphImage result = ghosts;
+    for (u32 direction = 0; direction < 2; ++direction) {
+        const GraphImage src = result;
+        const GraphImage dst =
+            graph.createImage("post flare blur", {.format = kWorkFormat, .width = quarter.x, .height = quarter.y});
+        graph.addComputePass(
+            "post: flare blur",
+            [&](PassBuilder& b) {
+                b.sampled(src, ShaderStages::Compute);
+                b.storageWrite(dst, ShaderStages::Compute);
+            },
+            [=, pso = s.flareBlurPso](PassContext& ctx) {
+                FlarePush p = base;
+                p.source = ctx.sampledIndex(src);
+                p.target = ctx.storageIndex(dst);
+                p.direction = direction;
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(quarter.x, quarter.y);
+            });
+        result = dst;
+    }
+    return result; // quarter resolution, added by the tonemap pass
 }
 
 void PostProcess::resetHistory() {

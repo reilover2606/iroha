@@ -28,7 +28,7 @@
 /// display's peak (see tonemapHdr in shaders/iroha/tonemap.slang).
 ///
 /// Passes (compute): "post: dof ..." (depth of field) -> "post: taa" (TAA) ->
-/// "post: motion blur ..." -> "post: bloom ..." -> "post: histogram" -> "post: exposure" ->
+/// "post: motion blur ..." -> "post: bloom ..." -> "post: flare ..." -> "post: histogram" -> "post: exposure" ->
 /// "post: tonemap" -> "post: fxaa" (FXAA only) -> "post: readback" (transfer).
 ///
 /// Depth of field and motion blur follow the camera (SceneView::lens): the f-stop, focal
@@ -36,7 +36,7 @@
 /// far moving things smear.
 ///
 /// With a debug view other than Lit, the image is shown as is: no depth of field, TAA,
-/// motion blur, bloom, exposure or tonemapping curve. Main thread only.
+/// motion blur, bloom, lens flare, exposure or tonemapping curve. Main thread only.
 
 #include "iroha/core/expected.hpp"
 #include "iroha/core/types.hpp"
@@ -105,6 +105,30 @@ struct BloomSettings {
     u32 levels = 6;
 };
 
+struct LensFlareSettings {
+    /// Ghosts and a halo from light reflected between lens surfaces. Image-based: every
+    /// pixel flares in proportion to its brightness (no threshold), so only very bright
+    /// sources such as the sun or lamps at night leave visible ghosts, and an occluded
+    /// source leaves none.
+    bool enabled = true;
+    /// Share of a source's light in a ghost of weight 1 (coated lenses: around 1e-4).
+    f32 ghostIntensity = 2e-4f;
+    /// Brightness of the halo ring relative to its source.
+    f32 haloIntensity = 3e-4f;
+    /// Radius of the halo, as a fraction of the image height.
+    f32 haloRadius = 0.45f;
+    /// Relative size difference between the red and blue copies of a ghost (color fringes).
+    f32 chromaticAberration = 0.03f;
+    /// Lens dirt: scattered light (flare, and bloom above `dirtThreshold`) lights up smudges
+    /// on the front element. 0 turns it off.
+    f32 dirtIntensity = 0.6f;
+    /// Brightness, in exposed units (1 = scene white), above which bloom lights the dirt.
+    f32 dirtThreshold = 1.f;
+    /// Dirt mask (bindless sampled index of an R or RGB texture, stretched over the image);
+    /// kInvalidBindlessIndex uses the built-in procedural mask.
+    u32 dirtTexture = ~0u;
+};
+
 enum class FocusMode : u8 {
     Manual, ///< the camera's focus distance (SceneView::lens.focusDistance)
     Auto,   ///< the depth under DepthOfFieldSettings::focusPoint, adapting over time
@@ -135,6 +159,7 @@ struct PostSettings {
     DepthOfFieldSettings depthOfField;
     MotionBlurSettings motionBlur;
     BloomSettings bloom;
+    LensFlareSettings lensFlare;
     Tonemapper tonemapper = Tonemapper::AgX;
     AntiAliasing antiAliasing = AntiAliasing::Taa;
     TaaSettings taa;
@@ -202,6 +227,7 @@ private:
     GraphImage addMotionBlur(Impl& s, FrameContext& frame, GraphImage color, GraphImage depth, GraphImage velocity,
                              glm::uvec2 size, f32 shutterFraction, f32 p22, f32 p32);
     GraphImage addBloom(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size, u32& levelsOut);
+    GraphImage addLensFlare(Impl& s, FrameContext& frame, GraphImage color, glm::uvec2 size);
     std::unique_ptr<Impl> impl_;
 };
 

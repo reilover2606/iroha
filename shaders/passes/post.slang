@@ -4,7 +4,7 @@
 //   csTaa        temporal anti-aliasing resolve (8x8)
 //   csHistogram  log2-luminance histogram of the HDR image (16x16)
 //   csExposure   percentile-filtered average, auto-exposure adaptation (1 group of 256)
-//   csTonemap    bloom blend, exposure, tonemapping curve, display encoding (sRGB, HDR10
+//   csTonemap    bloom blend, lens flare and dirt, exposure, tonemapping curve, display encoding (sRGB, HDR10
 //                PQ or scRGB), dithering (8x8)
 //   csFxaa       FXAA 3.11-style edge anti-aliasing on the display-encoded image (8x8)
 
@@ -252,6 +252,8 @@ void csExposure(uint index: SV_GroupIndex) {
 static const uint TONEMAP_FLAG_DITHER = 1u;
 static const uint TONEMAP_FLAG_PASSTHROUGH = 2u; // debug views: no exposure, no curve
 static const uint TONEMAP_FLAG_BLOOM = 4u;
+static const uint TONEMAP_FLAG_FLARE = 8u;
+static const uint TONEMAP_FLAG_DIRT = 16u;
 
 struct TonemapPush {
     ExposureState* state;
@@ -270,6 +272,10 @@ struct TonemapPush {
     float paperWhiteNits;
     float headroom;      // peak / paper white (1 in SDR)
     float ditherScale;   // one step of the target's quantization (0: no dither)
+    uint flare;          // sampled: quarter-res lens flare (ghosts and halo)
+    uint dirt;           // sampled: lens dirt mask (red channel)
+    float dirtIntensity;
+    float dirtThreshold; // exposed brightness above which bloom lights the dirt
 };
 
 [[vk::push_constant]] ConstantBuffer<TonemapPush> gTonemap;
@@ -283,13 +289,29 @@ void csTonemap(uint3 id: SV_DispatchThreadID) {
     if ((pc.flags & TONEMAP_FLAG_PASSTHROUGH) != 0u) {
         c = saturate(c);
     } else {
+        float exposure = pc.state.exposure * pc.invPreExposure;
+        float2 uv = (float2(id.xy) + 0.5) / float2(pc.size);
+        float3 scattered = float3(0.0); // light that lights the lens dirt
         if ((pc.flags & TONEMAP_FLAG_BLOOM) != 0u) {
             // Energy-conserving blend: a little of every pixel's light is spread around.
-            float2 uv = (float2(id.xy) + 0.5) / float2(pc.size);
-            float3 bloom = sampleTexture2DLevel(pc.bloom, pc.linearClamp, uv, 0.0).rgb;
-            c = c * (1.0 - pc.bloomIntensity) + bloom * pc.bloomWeight;
+            float3 bloom = sampleTexture2DLevel(pc.bloom, pc.linearClamp, uv, 0.0).rgb * pc.bloomWeight;
+            c = c * (1.0 - pc.bloomIntensity) + bloom;
+            // Only bloom from highlights (blurred brightness above the threshold) lights
+            // the dirt, so a plain bright scene does not show the smudges.
+            float l = luminance(bloom) * exposure;
+            float limit = pc.dirtThreshold * pc.bloomIntensity;
+            scattered = l > limit ? bloom * (1.0 - limit / l) : float3(0.0);
         }
-        c = tonemapHdr(c * (pc.state.exposure * pc.invPreExposure), pc.tonemapper, pc.headroom);
+        if ((pc.flags & TONEMAP_FLAG_FLARE) != 0u) {
+            float3 flare = sampleTexture2DLevel(pc.flare, pc.linearClamp, uv, 0.0).rgb;
+            c += flare;
+            scattered += flare;
+        }
+        if ((pc.flags & TONEMAP_FLAG_DIRT) != 0u) {
+            float dirt = sampleTexture2DLevel(pc.dirt, pc.linearClamp, uv, 0.0).r;
+            c += scattered * (dirt * pc.dirtIntensity);
+        }
+        c = tonemapHdr(c * exposure, pc.tonemapper, pc.headroom);
     }
     float3 e = encodeDisplay(c, pc.display, pc.paperWhiteNits);
     if ((pc.flags & TONEMAP_FLAG_DITHER) != 0u && pc.ditherScale > 0.0) {

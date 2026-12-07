@@ -19,6 +19,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/post_dof.slang
         passes/post_motion_blur.slang
         passes/post_bloom.slang
+        passes/post_flare.slang
         passes/sun_shafts.slang
 )
 

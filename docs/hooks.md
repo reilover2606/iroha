@@ -1010,7 +1010,7 @@ Per-frame input to `addPasses`:
 | `skyIntensity` | 12000 | Sky luminance in cd/m²: scales the procedural colors or the texture. With image-based lighting it also sets the ambient light, so it changes how dark shadows are. |
 | `skyTexture` | none | Panorama for `SkyMode::Texture`. Create it with `createTexture(image, srgb = false)` for `.hdr` files. Sampled at mip 0: +Y is up, the image's center column looks down -Z. |
 | `sunLight` | none | A directional light: it gets the cascaded shadows and is drawn as a disk in the sky. Without one, no directional light casts shadows. |
-| `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. |
+| `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. The disk's radiance is the sun's illuminance over its solid angle (thousands of times scene white; clamped to 30 000 pre-exposed, below the FP16 limit), so bloom and lens flare see a real highlight; a larger disk is dimmer per pixel. |
 | `ambient` | `AmbientMode::Environment` | Where ambient light comes from. `Environment`: image-based lighting from the sky without its sun (see [Image-based lighting](#image-based-lighting)); falls back to `Hemisphere` when `sky` is `None`. `Hemisphere`: the colors below. |
 | `environmentIntensity` | 1 | Multiplier of the image-based ambient light (1 = the sky's own radiance). |
 | `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 15000 | Hemispherical ambient light in cd/m² (sky from above, ground from below), for `AmbientMode::Hemisphere` or no sky. |
@@ -1420,7 +1420,7 @@ Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 
 `iroha/render/post_process.hpp`. `PostProcess` takes the HDR scene target to the display:
 depth of field and motion blur from the camera's lens and shutter, temporal
-anti-aliasing, bloom, manual (camera) or histogram-based auto exposure, a tonemapping
+anti-aliasing, bloom, lens flare and lens dirt, manual (camera) or histogram-based auto exposure, a tonemapping
 curve, display encoding, FXAA and dithering. It writes values encoded for the display
 mode (`FrameContext::display`): sRGB for SDR, PQ / Rec.2020 for HDR10, linear scRGB.
 
@@ -1491,6 +1491,14 @@ void onShutdown() override { post_.reset(); /* then the scene */ }
 | `bloom.intensity` | 0.04 | Fraction of the light that is spread out. Energy-conserving: `color × (1 - intensity) + blur × intensity`, so there is no threshold and nothing gets brighter overall. |
 | `bloom.filterRadius` | 1 | Radius of the upsampling tent filter, in texels of the smaller level. |
 | `bloom.levels` | 6 | Half-size levels in the chain; each doubles the reach. Fewer are used on small targets. |
+| `lensFlare.enabled` | true | Ghosts and a halo from light reflected between lens surfaces, and lens dirt. |
+| `lensFlare.ghostIntensity` | 2e-4 | Share of a source's light in a ghost of weight 1 (coated lenses reflect about 1e-4 into each ghost). Image-based with no threshold: every pixel flares by its brightness, so only very bright sources (the sun, lamps against a night sky) leave visible ghosts, and an occluded source leaves none. |
+| `lensFlare.haloIntensity` | 3e-4 | Brightness of the halo ring relative to its source. |
+| `lensFlare.haloRadius` | 0.45 | Radius of the halo, as a fraction of the image height. |
+| `lensFlare.chromaticAberration` | 0.03 | Relative size difference between the red and blue copies of each ghost and of the halo (color fringes). |
+| `lensFlare.dirtIntensity` | 0.6 | Lens dirt: scattered light (the flare, and bloom from highlights) lights smudges and dust on the front element. 0 turns it off. |
+| `lensFlare.dirtThreshold` | 1 | Exposed brightness (1 = scene white) of the blurred image above which bloom lights the dirt, so an evenly bright scene does not show the smudges. |
+| `lensFlare.dirtTexture` | `kInvalidBindlessIndex` | Bindless sampled index of your own dirt mask (red channel, stretched over the image); the default is a built-in procedural mask (640 × 360, R8). You keep the image alive. |
 
 `PostProcessConfig`: `hdrFormat` (`R16G16B16A16_SFLOAT`; also the TAA history format),
 `histogramMinLog2` and `histogramMaxLog2` (-12 and 18: the log2 luminance range of the
@@ -1511,9 +1519,12 @@ Passes:
 | `post: motion blur` | Compute: McGuire-style reconstruction along the neighborhood's dominant direction, weighing samples by depth order and blur length, so moving objects smear over the background and not the other way round. |
 | `post: bloom downsample` × levels | Compute: 13-tap filter (Call of Duty: Advanced Warfare), with a Karis average on the first level against fireflies. |
 | `post: bloom upsample` × (levels - 1) | Compute: 3 × 3 tent of the smaller level plus the level's own downsample. |
+| `post: flare downsample` × 4 | Compute: quarter resolution (4 × 4 box average, energy kept), then three halvings with the bloom's 13-tap filter (no Karis average, so the sun keeps its energy). |
+| `post: flare ghosts` | Compute, quarter resolution: eight ghosts, each a copy of the image scaled through the center (most of them mirrored), tinted by its coating, divided by its scale squared (each carries a fixed share of the light), and read from the blurred copy whose blur matches its defocus size; red and blue scaled slightly apart. Plus the halo: each pixel reads the image `haloRadius` closer to the center. Sources fade toward the image corners. |
+| `post: flare blur` × 2 | Compute, quarter resolution: separable 13-tap Gaussian, horizontal then vertical. |
 | `post: histogram` | Compute: 256-bin histogram of log2 luminance (shared-memory atomics, then global). |
 | `post: exposure` | Compute, one group: percentile-filtered average, target EV100, exponential adaptation (auto) or the camera EV100 (manual). Writes the exposure into a GPU buffer. |
-| `post: tonemap` | Compute: bloom blend, `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
+| `post: tonemap` | Compute: bloom blend, flare added, lens dirt (`dirt mask × dirtIntensity × (flare + bloom above dirtThreshold)`), `× exposure / preExposure`, the curve (range-aware in HDR), display encoding, dithering. |
 | `post: fxaa` | Compute, FXAA only. |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
 
@@ -1588,7 +1599,6 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
-- **M14:** lens flare (ghosts, halo, chromatic aberration, lens dirt).
 - **M15:** diffraction spikes (4 and 6 point) for partly occluded bright lights such as
   the sun, and for very bright lights in dark scenes.
 - **Later:** a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
