@@ -1,11 +1,12 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M8 frame:
+// M11 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
-//     reset counts -> cull (camera, shadow and caustic views) -> light clusters -> sun
-//     cascades and spot shadow maps -> caustics (the sun's view of opaque depth and of the
+//     environment (when the sky changed: the sky captured into a cube map, prefiltered
+//     reflections and SH irradiance for image-based ambient light) -> reset counts -> cull (camera, shadow and caustic views) -> light clusters -> sun
+//     cascades, spot shadow maps and point-light cube maps (six faces in one layered pass) -> caustics (the sun's view of opaque depth and of the
 //     transmissive surfaces, photons refracted and splatted into the caustic map and
 //     volume) -> fog scatter (froxels lit by the lights, shadows, caustics and ambient,
 //     blended with the reprojected last frame) -> fog integrate -> draw (opaque, masked,
@@ -18,7 +19,7 @@
 //   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
 //   present (blit)     RGBA8 -> swapchain, then the engine draws the debug UI on top
 //
-// Light is in physical units: the sun is ~110 000 lux, the sky ~35 000 cd/m², and the
+// Light is in physical units: the sun is ~110 000 lux, the sky ~12 000 cd/m², and the
 // camera (aperture, shutter, ISO) or auto exposure maps them to the display.
 //
 // Controls:
@@ -31,13 +32,13 @@
 //   P                       pause / resume simulation time
 //   F5                      recompile every shader now
 //   drop a .gltf / .glb     load it (decoded on a worker thread)
-//   drop a .hdr             use it as the sky (equirectangular)
+//   drop a .hdr / .ktx2     use it as the sky (equirectangular)
 //
 // Command line:
 //   --model PATH    load a glTF model (repeatable; default: assets/test_scene.glb)
 //   --grid N        place an N x N grid of copies of every loaded model
 //   --lights N      add N random point lights over the scene (clustered lighting stress test)
-//   --sky PATH      equirectangular .hdr (or LDR) image for the sky
+//   --sky PATH      equirectangular .hdr, .ktx2 (or LDR) image for the sky
 //   --sun AZ,EL     sun azimuth and elevation in degrees (default 50,50)
 //   --view X,Y,Z,TX,TY,TZ  start the editor camera at X,Y,Z looking at TX,TY,TZ
 //   --frames N      quit after N frames (smoke tests / CI)
@@ -45,17 +46,21 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 14)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 15)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
 //                   material edits, light, fog volume and camera add / remove,
-//                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode. Exits with code 4
+//                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode,
+//                   environment refiltering, the ambient fallbacks and a KTX2 (Basis
+//                   Universal) sky. Exits with code 4
 //                   if a check fails. Use with --strict and --frames 40.
 //   --preset NAME   lighting and camera preset: day (default), sunset, night
 //   --tonemapper T  none, reinhard, aces, agx (default), neutral
 //   --aa MODE       none, fxaa, taa (default)
+//   --texture-compression C  KTX2 (Basis Universal) transcode target: bc, astc, etc2, none
+//                   (default: the best the GPU supports)
 //   --auto-exposure histogram-based exposure instead of the camera's settings
 //   --false-color   start with the exposure false-color view
 //   --aperture N    camera f-stop (e.g. 1.4 for shallow depth of field)
@@ -70,6 +75,7 @@
 //   --no-oit        alpha blend blended surfaces in draw order instead of weighted blended OIT
 //   --no-refraction transmissive surfaces do not refract (no background copy)
 //   --no-caustics   start with caustics off
+//   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 
 #include "fly_camera.hpp"
 
@@ -132,7 +138,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics"};
+                                       "caustics",  "ambient"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -157,7 +163,7 @@ struct LightingPreset {
 
 constexpr LightingPreset kPresetValues[] = {
     // Sunny 16: f/16, 1/125 s, ISO 100 (EV100 15).
-    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 35000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f, 0.004f},
+    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 12000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f, 0.004f},
     // Low sun, warm light: f/5.6, 1/125 s, ISO 100 (EV100 12).
     {4.f, {1.f, 0.55f, 0.3f}, 12000.f, 2500.f, 1200.f, 3000.f, 5.6f, 1.f / 125.f, 100.f, 0.01f},
     // Moonlight: f/1.4, 1/8 s, ISO 3200 (EV100 -1). Lamps and emissives dominate.
@@ -191,10 +197,12 @@ struct SandboxOptions {
     bool bloom = true;
     bool fog = true;
     std::optional<f32> fogDensity;
+    std::optional<TextureCompression> textureCompression;
     bool fogVolume = false;
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
+    bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
 };
 
@@ -292,6 +300,7 @@ protected:
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
         scene_->settings.caustics.enabled = options_.caustics;
+        if (!options_.environmentLighting) scene_->settings.environment.ambient = AmbientMode::Hemisphere;
         if (options_.paused) togglePause();
 
         sunAzimuth_ = options_.sun.x;
@@ -318,7 +327,7 @@ protected:
 
         // Load the requested models synchronously so the first frame shows them.
         for (const auto& path : options_.models) {
-            auto data = assets::loadGltf(path);
+            auto data = assets::loadGltf(path, gltfOptions());
             if (!data) {
                 log::error("{}", data.error().message);
                 return false;
@@ -354,7 +363,7 @@ protected:
             }
         }
         if (options_.lights > 0) addRandomLights(options_.lights);
-        if (!options_.sky.empty()) loadSky(options_.sky);
+        if (!options_.sky.empty()) (void)loadSky(options_.sky);
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
         reloadListener_ = r.pipelines().addReloadListener([this](const ShaderReloadEvent& e) {
@@ -374,8 +383,8 @@ protected:
             if (k.key == Key::L) addLightAtView(LightType::Point);
         });
         events().on<FileDropEvent>([this](const FileDropEvent& f) {
-            if (lowerExtension(f.path) == ".hdr") {
-                loadSky(f.path);
+            if (const std::string ext = lowerExtension(f.path); ext == ".hdr" || ext == ".ktx2") {
+                (void)loadSky(f.path);
             } else {
                 startLoad(f.path);
             }
@@ -541,9 +550,13 @@ private:
     }
 
     /// Hook up the test scene's animated and decorated nodes: spinners, the drifting water
-    /// surface and the aquarium's fog.
+    /// surface and the aquarium's fog. glTF point and spot lights cast shadows (the file
+    /// format has no such flag).
     void collectSpinners(Entity e) {
         const std::string& name = scene_->name(e);
+        if (const Light* l = scene_->registry().try_get<Light>(e); l && l->type != LightType::Directional) {
+            scene_->patch<Light>(e, [](Light& light) { light.castShadows = true; });
+        }
         if (name == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
         if (name == "water") drifters_.push_back({e, scene_->transform(e).position});
         if (name == "underwater fog") {
@@ -570,7 +583,17 @@ private:
         }
         log::info("Loading '{}' in the background", path.string());
         // Decoding is CPU-only and thread-safe; the upload happens on the main thread.
-        pending_.push_back(std::async(std::launch::async, [path] { return assets::loadGltf(path); }));
+        pending_.push_back(
+            std::async(std::launch::async, [path, options = gltfOptions()] { return assets::loadGltf(path, options); }));
+    }
+
+    /// KTX2 (KHR_texture_basisu) images are transcoded to the GPU's best compressed format.
+    [[nodiscard]] assets::GltfLoadOptions gltfOptions() const {
+        return {.textureCompression = textureCompression()};
+    }
+
+    [[nodiscard]] TextureCompression textureCompression() const {
+        return options_.textureCompression.value_or(gpu_->textureCompression());
     }
 
     void pollPendingLoads() {
@@ -590,23 +613,27 @@ private:
         }
     }
 
-    void loadSky(const std::filesystem::path& path) {
-        auto image = assets::loadImage(path);
+    bool loadSky(const std::filesystem::path& path) {
+        auto image = assets::loadImage(path, {.compression = textureCompression()});
         if (!image) {
             log::error("Sky: {}", image.error().message);
-            return;
+            return false;
         }
-        const bool hdr = image->format == PixelFormat::Rgba32F;
-        auto texture = gpu_->createTexture(*image, !hdr);
+        const bool hdr = image->hdr;
+        // KTX2 files say how their colors are encoded; other LDR images are sRGB.
+        const bool srgb = image->format == PixelFormat::Gpu ? image->srgb : !hdr;
+        auto texture = gpu_->createTexture(*image, srgb);
         if (!texture) {
             log::error("Sky: {}", texture.error().message);
-            return;
+            return false;
         }
         SceneEnvironment& env = scene_->settings.environment;
         if (env.skyTexture.valid()) gpu_->destroyTexture(env.skyTexture);
         env.skyTexture = *texture;
         env.sky = SkyMode::Texture;
-        log::info("Sky: '{}' ({}x{}, {})", path.string(), image->width, image->height, hdr ? "HDR" : "LDR");
+        log::info("Sky: '{}' ({}x{}, {}{})", path.string(), image->width, image->height, hdr ? "HDR" : "LDR",
+                  image->transcoded ? ", Basis Universal transcoded" : "");
+        return true;
     }
 
     [[nodiscard]] Aabb sceneBounds() const {
@@ -690,11 +717,11 @@ private:
         // Candela for point and spot lights, lux for directional ones. A 100 W bulb is about
         // 140 cd: bright at night, invisible next to the sun.
         light.intensity = 400.f;
+        light.castShadows = type != LightType::Directional;
         if (type == LightType::Spot) {
             light.intensity = 4000.f;
             light.innerConeAngle = glm::radians(20.f);
             light.outerConeAngle = glm::radians(30.f);
-            light.castShadows = true;
             name = "spot light";
         } else if (type == LightType::Directional) {
             light.intensity = 10000.f;
@@ -842,6 +869,8 @@ private:
         case 6:
             // Caustics ran on frame 5: the test scene has glass and water near the camera.
             if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted");
+            check(gpu_->stats().environmentLighting == options_.environmentLighting, "image-based ambient light");
+            testEnvironmentUpdates_ = gpu_->stats().environmentUpdates;
             break;
         case 7:
             debugView_ = SceneDebugView::FogTransmittance;
@@ -862,6 +891,8 @@ private:
             applyPreset(2); // night
             break;
         case 13: {
+            // The night preset changed only the sky's intensity: a shading-time scale.
+            check(gpu_->stats().environmentUpdates == testEnvironmentUpdates_, "sky intensity needs no refilter");
             const PostStats& st = post_->stats();
             check(st.valid && std::isfinite(st.ev100) && st.exposure > 0.f, "auto exposure read back");
             check(std::isfinite(st.focusDistance) && st.focusDistance > 0.f, "auto focus read back");
@@ -928,6 +959,7 @@ private:
             break;
         case 24:
             if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted (short range)");
+            if (options_.shadows) check(gpu_->stats().pointShadowMaps > 0, "point light cube shadow map drawn");
             // Orthographic view: fog froxels, clusters and the lens effects take another path.
             scene_->patch<Camera>(testCamera_, [](Camera& c) {
                 c.projection = Projection::Orthographic;
@@ -936,8 +968,14 @@ private:
             break;
         case 25:
             scene_->settings.caustics.enabled = false;
+            // Image-based lighting: a new sky color refilters the maps.
+            scene_->settings.environment.zenithColor += glm::vec3(0.05f);
+            debugView_ = SceneDebugView::Ambient;
             break;
         case 26: {
+            if (options_.environmentLighting)
+                check(gpu_->stats().environmentUpdates > testEnvironmentUpdates_, "sky color change refilters");
+            scene_->settings.environment.ambient = AmbientMode::Hemisphere;
             scene_->removeLight(testPoint_);
             const glm::vec3 before = scene_->worldPosition(testSpot_);
             check(scene_->setParent(testSpot_, kNullEntity), "unparent spot");
@@ -959,11 +997,20 @@ private:
             break;
         }
         case 27:
+            check(!gpu_->stats().environmentLighting, "hemispheric ambient light");
+            scene_->settings.environment.ambient = options_.environmentLighting ? AmbientMode::Environment
+                                                                                : AmbientMode::Hemisphere;
+            testSky_ = scene_->settings.environment.sky;
+            scene_->settings.environment.sky = SkyMode::None;
             scene_->settings.fog.enabled = true;
             scene_->settings.fog.localLights = false;
             scene_->destroyEntity(testFogBall_);
             break;
         case 28:
+            check(!gpu_->stats().environmentLighting, "no sky: hemispheric fallback");
+            scene_->settings.environment.sky = testSky_;
+            scene_->settings.environment.zenithColor = SceneEnvironment{}.zenithColor;
+            debugView_ = SceneDebugView::Lit;
             scene_->settings.fog = VolumetricFogSettings{};
             scene_->settings.fog.enabled = options_.fog;
             scene_->settings.fog.heightFalloff = 0.15f;
@@ -972,7 +1019,32 @@ private:
             scene_->settings.transparency.refraction = options_.refraction;
             scene_->settings.caustics = CausticSettings{};
             scene_->settings.caustics.enabled = options_.caustics;
+#ifdef SANDBOX_ASSET_DIR
+            // A KTX2 sky (Basis Universal, transcoded at load) refilters the environment.
+            // (Skipped when --sky gave a panorama: loading replaces the app's texture.)
+            testKtxSky_ = !scene_->settings.environment.skyTexture.valid();
+            if (testKtxSky_) {
+                testCompressed_ = gpu_->stats().compressedTextures;
+                testEnvironmentUpdates_ = gpu_->stats().environmentUpdates;
+                check(loadSky(std::filesystem::path(SANDBOX_ASSET_DIR) / "test_sky.ktx2"), "load the KTX2 sky");
+            }
+#endif
             break;
+        case 29: {
+            SceneEnvironment& env = scene_->settings.environment;
+            if (testKtxSky_ && env.skyTexture.valid()) {
+                const GpuSceneStats st = gpu_->stats();
+                if (textureCompression() != TextureCompression::None)
+                    check(st.compressedTextures > testCompressed_, "KTX2 sky is block-compressed");
+                if (options_.environmentLighting)
+                    check(st.environmentUpdates > testEnvironmentUpdates_, "KTX2 sky refilters");
+                gpu_->destroyTexture(env.skyTexture);
+                env.skyTexture = {};
+                env.sky = testSky_;
+                check(gpu_->stats().compressedTextures == testCompressed_, "sky texture freed");
+            }
+            break;
+        }
         case 30: {
             post = PostSettings{};
             applyOptionSettings(post);
@@ -985,9 +1057,10 @@ private:
             for (auto [e, f] : scene_->registry().view<FogVolume>().each()) shownFog += f.visible ? 1u : 0u;
             check(st.fogVolumes == shownFog, "GPU fog volumes match visible FogVolume components");
             log::info("Self-test: {} entities, {} models, {} instances, {} lights ({} visible), {} shadow maps, "
-                      "{} meshes, {} materials, {} / {} vertices",
+                      "{} meshes, {} materials, {} textures ({} block-compressed), {} / {} vertices",
                       scene_->entityCount(), st.models, st.instances, st.lights, st.visibleLights, st.shadowMaps,
-                      st.meshes, st.materials, st.verticesUsed, st.vertexCapacity);
+                      st.meshes, st.materials, st.textures, st.compressedTextures, st.verticesUsed,
+                      st.vertexCapacity);
             break;
         }
         default: break;
@@ -1228,16 +1301,15 @@ private:
             changed |= ImGui::SliderAngle("inner cone", &l.innerConeAngle, 0.f, glm::degrees(l.outerConeAngle),
                                           "%.0f deg");
         }
-        if (l.type != LightType::Point) changed |= ImGui::Checkbox("cast shadows", &l.castShadows);
-        else ImGui::TextDisabled("point light shadows: not supported yet");
+        changed |= ImGui::Checkbox("cast shadows", &l.castShadows);
         return changed;
     }
 
     void guiLighting() {
         if (!ImGui::CollapsingHeader("Lighting and sky", ImGuiTreeNodeFlags_DefaultOpen)) return;
         const GpuSceneStats st = gpu_->stats();
-        ImGui::Text("%u lights, %u in view, %u shadow maps (%u shadow draws)", st.lights, st.visibleLights,
-                    st.shadowMaps, st.shadowDraws);
+        ImGui::Text("%u lights, %u in view, %u shadow maps (%u point cubes, %u shadow draws)", st.lights,
+                    st.visibleLights, st.shadowMaps, st.pointShadowMaps, st.shadowDraws);
         if (ImGui::Button("+ point (L)")) addLightAtView(LightType::Point);
         ImGui::SameLine();
         if (ImGui::Button("+ spot")) addLightAtView(LightType::Spot);
@@ -1268,7 +1340,7 @@ private:
         const char* skies[] = {"none (clear color)", "procedural", "texture"};
         if (ImGui::Combo("sky", &sky, skies, 3)) env.sky = static_cast<SkyMode>(sky);
         if (env.sky == SkyMode::Texture && !env.skyTexture.valid()) {
-            ImGui::TextDisabled("Drop an .hdr panorama on the window (or use --sky).");
+            ImGui::TextDisabled("Drop an .hdr or .ktx2 panorama on the window (or use --sky).");
         }
         ImGui::SliderFloat("sky intensity", &env.skyIntensity, 0.001f, 100000.f, "%.4g cd/m2",
                            ImGuiSliderFlags_Logarithmic);
@@ -1276,12 +1348,26 @@ private:
         ImGui::ColorEdit3("horizon", &env.horizonColor.x);
         ImGui::ColorEdit3("ground", &env.groundColor.x);
         ImGui::SliderAngle("sun disk", &env.sunDiskAngle, 0.f, 5.f, "%.2f deg");
-        ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.001f, 100000.f, "%.4g cd/m2",
-                           ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("emissive", &env.emissiveLuminance, 0.1f, 100000.f, "%.4g cd/m2 per unit",
                            ImGuiSliderFlags_Logarithmic);
-        ImGui::ColorEdit3("ambient sky", &env.ambientSkyColor.x);
-        ImGui::ColorEdit3("ambient ground", &env.ambientGroundColor.x);
+        int ambient = static_cast<int>(env.ambient);
+        const char* ambients[] = {"image-based (sky)", "hemisphere"};
+        if (ImGui::Combo("ambient light", &ambient, ambients, 2)) env.ambient = static_cast<AmbientMode>(ambient);
+        if (env.ambient == AmbientMode::Environment) {
+            ImGui::SliderFloat("environment", &env.environmentIntensity, 0.f, 4.f, "x %.2f");
+            const GpuSceneStats gst = gpu_->stats();
+            if (gst.environmentLighting) {
+                ImGui::TextDisabled("Maps refiltered %u times (on sky color or texture changes).", gst.environmentUpdates);
+            } else {
+                ImGui::TextDisabled("No sky: using the hemisphere below.");
+            }
+        }
+        if (env.ambient == AmbientMode::Hemisphere || env.sky == SkyMode::None) {
+            ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.001f, 100000.f, "%.4g cd/m2",
+                               ImGuiSliderFlags_Logarithmic);
+            ImGui::ColorEdit3("ambient sky", &env.ambientSkyColor.x);
+            ImGui::ColorEdit3("ambient ground", &env.ambientGroundColor.x);
+        }
 
         ShadowSettings& sh = scene_->settings.shadows;
         ImGui::SeparatorText("Shadows");
@@ -1348,7 +1434,9 @@ private:
         ImGui::Text("geometry: %.2f / %.2f M vertices, %.2f / %.2f M indices",
                     static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.vertexCapacity) / 1e6,
                     static_cast<f64>(st.indicesUsed) / 1e6, static_cast<f64>(st.indexCapacity) / 1e6);
-        ImGui::Text("textures: %.1f MiB", static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0));
+        ImGui::Text("textures: %.1f MiB, %u block-compressed (KTX2 -> %s)",
+                    static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
+                    textureCompressionName(textureCompression()));
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
@@ -1705,6 +1793,10 @@ private:
     Entity testSpot_ = kNullEntity;
     Entity testFogBox_ = kNullEntity;
     Entity testFogBall_ = kNullEntity;
+    u32 testEnvironmentUpdates_ = 0;
+    SkyMode testSky_ = SkyMode::Procedural;
+    u32 testCompressed_ = 0;
+    bool testKtxSky_ = false;
     Entity testCamera_ = kNullEntity;
 
     Buffer capture_;
@@ -1831,6 +1923,8 @@ int main(int argc, char** argv) {
             options.oit = false;
         } else if (arg == "--no-caustics") {
             options.caustics = false;
+        } else if (arg == "--hemisphere-ambient") {
+            options.environmentLighting = false;
         } else if (arg == "--no-refraction") {
             options.refraction = false;
         } else if (arg == "--preset" && i + 1 < argc) {
@@ -1839,6 +1933,11 @@ int main(int argc, char** argv) {
             u32 t = 0;
             if (pick(argv[++i], kTonemapperArgs, t)) options.tonemapper = static_cast<Tonemapper>(t);
             else log::warn("Unknown tonemapper '{}'", argv[i]);
+        } else if (arg == "--texture-compression" && i + 1 < argc) {
+            static constexpr const char* kCompressionArgs[] = {"bc", "astc", "etc2", "none"};
+            u32 c = 0;
+            if (pick(argv[++i], kCompressionArgs, c)) options.textureCompression = static_cast<TextureCompression>(c);
+            else log::warn("Unknown texture compression '{}'", argv[i]);
         } else if (arg == "--aa" && i + 1 < argc) {
             u32 a = 0;
             if (pick(argv[++i], kAntiAliasingArgs, a)) options.antiAliasing = static_cast<AntiAliasing>(a);

@@ -32,6 +32,10 @@ public static const uint LIGHT_DIRECTIONAL = 0;
 public static const uint LIGHT_POINT = 1;
 public static const uint LIGHT_SPOT = 2;
 
+public static const uint SHADOW_ORTHOGRAPHIC = 0; // GpuShadow.kind: a sun cascade
+public static const uint SHADOW_PERSPECTIVE = 1;  // a spot light's map
+public static const uint SHADOW_CUBE = 2;         // a point light's cube map
+
 // Light clusters: CLUSTER_X x CLUSTER_Y screen tiles, CLUSTER_Z exponential depth slices.
 public static const uint CLUSTER_X = 16;
 public static const uint CLUSTER_Y = 9;
@@ -48,6 +52,9 @@ public static const uint FOG_VOLUME_ELLIPSOID = 1;
 public static const uint SKY_NONE = 0;
 public static const uint SKY_PROCEDURAL = 1;
 public static const uint SKY_TEXTURE = 2;
+
+public static const uint AMBIENT_HEMISPHERE = 0;  // ambientSky / ambientGround
+public static const uint AMBIENT_ENVIRONMENT = 1; // image-based: environmentSH and environmentCube
 
 /// Packed texture reference: bindless sampled-image index in bits 0-23, bindless
 /// sampler index in bits 24-31. 0xFFFFFFFF = no texture.
@@ -130,10 +137,12 @@ public struct GpuLight {
 };
 
 public struct GpuShadow {
-    public float4x4 viewProj;     // world to the shadow map's clip space
-    public uint texture;          // bindless sampled index of the depth map
-    public float texelScale;      // world size of a texel (ortho) or per unit distance (perspective)
-    public uint perspective;
+    // World to the shadow map's clip space. SHADOW_CUBE: column 0 holds (a, b, near, far),
+    // the depth stored for a point at distance m along a face's axis being a + b / m.
+    public float4x4 viewProj;
+    public uint texture;          // bindless sampled index of the depth map (cube for SHADOW_CUBE)
+    public float texelScale;      // world size of a texel (ortho) or per unit distance (perspective, cube)
+    public uint kind;             // SHADOW_*
     public float pad;
 };
 
@@ -225,6 +234,7 @@ public struct SceneGlobals {
     public float4 ambientGround;
     public float4 shadowParams;    // normal bias (texels), filter radius (texels), cascade fade, unused
     public float4 exposure;        // pre-exposure, emissive scale, unused, unused
+    public float4 environment;     // radiance scale of the environment maps, last specular mip, unused, unused
     public Vertex* vertices;
     public GpuDraw* draws;
     public GpuMaterial* materials;
@@ -232,11 +242,12 @@ public struct SceneGlobals {
     public uint* counts;
     public GpuView* views;
     public GpuLight* lights;       // directional lights first, then visible point and spot lights
-    public GpuShadow* shadows;     // sun cascades first, then spot shadows
+    public GpuShadow* shadows;     // sun cascades first, then spot shadows, then point (cube) shadows
     public uint* clusterLights;    // CLUSTER_MAX_LIGHTS light indices per cluster
     public uint* clusterCounts;    // lights per cluster
     public GpuFog* fog;
     public GpuCaustics* caustics;
+    public float4* environmentSH;  // 9 L2 SH coefficients (rgb): irradiance / pi of the environment, unscaled
     public uint drawCount;
     public uint viewCount;
     public uint lightCount;
@@ -251,15 +262,23 @@ public struct SceneGlobals {
     public uint sunLight;          // light shown as the sky's sun disk, NO_INDEX = none
     public uint bucketOffset[10];  // start of each bucket in a view's command region; [8] = total
     public int causticLight;       // directional light carried by the caustics, -1 = none
-    public uint pad0;
+    public uint environmentCube;   // sampled cube: GGX-prefiltered environment, roughness = mip / last mip
+    public uint brdfLut;           // sampled 2D: split-sum scale (r) and bias (g) by (NoV, roughness)
+    public uint ambientMode;       // AMBIENT_*
 };
+
+/// Mean radiance of the ambient light over the sphere (what isotropic fog scatters).
+public float3 ambientAverage(SceneGlobals* g) {
+    if (g.ambientMode == AMBIENT_ENVIRONMENT) return max(g.environmentSH[0].rgb, float3(0.0)) * (0.2820948 * g.environment.x);
+    return 0.5 * (g.ambientSky.rgb + g.ambientGround.rgb);
+}
 
 public struct ScenePush {
     public SceneGlobals* globals;
     public uint bucket;
     public uint view;
     public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
-    public uint pad;
+    public uint layer;             // layered shadow passes: the cube face drawn
 };
 
 public float3 transformPoint(GpuDraw d, float3 p) {

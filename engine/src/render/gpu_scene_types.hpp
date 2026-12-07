@@ -39,6 +39,10 @@ inline constexpr u32 kLightDirectional = 0;
 inline constexpr u32 kLightPoint = 1;
 inline constexpr u32 kLightSpot = 2;
 
+inline constexpr u32 kShadowOrthographic = 0; ///< Shadow::kind: a sun cascade
+inline constexpr u32 kShadowPerspective = 1;  ///< a spot light's map
+inline constexpr u32 kShadowCube = 2;         ///< a point light's cube map
+
 inline constexpr u32 kClusterX = 16;
 inline constexpr u32 kClusterY = 9;
 inline constexpr u32 kClusterZ = 24;
@@ -48,6 +52,9 @@ inline constexpr u32 kClusterMaxLights = 128;
 inline constexpr u32 kSkyNone = 0;
 inline constexpr u32 kSkyProcedural = 1;
 inline constexpr u32 kSkyTexture = 2;
+
+inline constexpr u32 kAmbientHemisphere = 0;
+inline constexpr u32 kAmbientEnvironment = 1;
 
 inline constexpr u32 kCountStride = 8; ///< counters per view (6 buckets, padded)
 
@@ -132,10 +139,12 @@ struct Light {
 static_assert(sizeof(Light) == 64);
 
 struct Shadow {
+    /// World to clip space. kShadowCube: column 0 holds (a, b, near, far), the depth stored
+    /// for a point at distance m along a face's axis being a + b / m.
     glm::mat4 viewProj;
-    u32 texture;     ///< bindless sampled index of the depth map
-    f32 texelScale;  ///< world size of a texel (orthographic) or per unit of distance (perspective)
-    u32 perspective;
+    u32 texture;     ///< bindless sampled index of the depth map (a cube for kShadowCube)
+    f32 texelScale;  ///< world size of a texel (orthographic) or per unit of distance (perspective, cube)
+    u32 kind;        ///< kShadow*
     f32 pad;
 };
 static_assert(sizeof(Shadow) == 80);
@@ -228,6 +237,7 @@ struct SceneGlobals {
     glm::vec4 ambientGround;
     glm::vec4 shadowParams;  ///< normal bias (texels), filter radius (texels), cascade fade fraction, unused
     glm::vec4 exposure;      ///< pre-exposure, emissive scale (luminance per unit * pre-exposure), unused, unused
+    glm::vec4 environment;   ///< radiance scale of the environment maps, last specular mip, unused, unused
     u64 vertices;
     u64 draws;
     u64 materials;
@@ -240,6 +250,7 @@ struct SceneGlobals {
     u64 clusterCounts;
     u64 fog;                ///< Fog
     u64 caustics;           ///< Caustics
+    u64 environmentSH;      ///< vec4 x 9: L2 SH of the environment's irradiance / pi (unscaled)
     u32 drawCount;
     u32 viewCount;
     u32 lightCount;
@@ -254,16 +265,33 @@ struct SceneGlobals {
     u32 sunLight;       ///< light drawn as the sun disk, kNoIndex = none
     u32 bucketOffset[10];///< start of each bucket inside a view's command region; [8] = total
     i32 causticLight;   ///< directional light whose light the caustics carry, -1 = none
-    u32 pad0;
+    u32 environmentCube;///< sampled cube: GGX-prefiltered environment
+    u32 brdfLut;        ///< sampled 2D: split-sum scale and bias
+    u32 ambientMode;    ///< kAmbient*
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 12 + 8 * 12 + 4 * 12 + 4 * 10 + 8);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 13 + 8 * 13 + 4 * 12 + 4 * 10 + 16);
+
+/// Push constants of the environment passes (passes/environment.slang).
+struct EnvironmentPush {
+    u64 globals;
+    u64 sh;            ///< vec4 x 9 output
+    u32 source;        ///< capture: unused; downsample: storage, previous mip; prefilter / SH: sampled cube
+    u32 target;        ///< storage: the mip written
+    u32 size;          ///< face size of the mip written
+    u32 sourceSize;    ///< face size of the source's mip 0
+    f32 roughness;     ///< prefilter
+    f32 lod;           ///< capture: panorama level; SH: source level read
+    u32 sampleCount;   ///< prefilter
+    u32 pad;
+};
+static_assert(sizeof(EnvironmentPush) == 48);
 
 struct ScenePush {
     u64 globals;
     u32 bucket;
     u32 view;
     u32 background; ///< sampled index of the refraction background (mipmapped), kNoIndex = none
-    u32 pad;
+    u32 layer;      ///< layered shadow passes: the cube face drawn
 };
 static_assert(sizeof(ScenePush) == 24);
 

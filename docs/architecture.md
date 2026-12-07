@@ -43,11 +43,11 @@ These were agreed before any code was written. They are listed here so later wor
 | Render passes | Lightweight render graph that places barriers and allocates transient images (M1) |
 | Frames in flight | 2; single-threaded command recording to start |
 | Simulation | Fixed-timestep `onFixedUpdate`, separate from per-frame `onUpdate` |
-| Assets | glTF 2.0 through fastgltf (Blender exports glTF natively); PNG/JPG through stb_image with mips generated at load; KTX2 later |
+| Assets | glTF 2.0 through fastgltf (Blender exports glTF natively); PNG/JPG through stb_image with mips generated at load; KTX2 through KTX-Software (Basis Universal transcoded to BC7 / ASTC / ETC2, mips kept) |
 | Materials | glTF PBR metallic-roughness, plus normal, emissive and occlusion maps |
 | Lighting | **Clustered** Forward+ (a 3D cluster grid shared with the volumetric fog froxels), target 1024 visible lights |
-| Light types | Directional sun, point ("flood"), spot; ambient + skybox; IBL later |
-| Shadows | Cascaded shadow maps for the sun, shadow maps for spots; point shadows later |
+| Light types | Directional sun, point ("flood"), spot; image-based lighting from the sky (or a hemispheric ambient) + skybox |
+| Shadows | Cascaded shadow maps for the sun, shadow maps for spots, cube shadow maps for point lights (M11, one layered pass each) |
 | HDR | `VK_FORMAT_R16G16B16A16_SFLOAT` scene target; selectable ACES / AgX / Khronos Neutral tonemapping; SDR swapchain |
 | Camera | Physical model: focal length, sensor size, f-stop, shutter speed, ISO -> EV100 exposure, depth-of-field circle of confusion, motion-blur length; optional histogram auto-exposure |
 | Motion blur | Per-object velocity buffer |
@@ -67,7 +67,7 @@ These were agreed before any code was written. They are listed here so later wor
  scene/      ECS (EnTT): entities, transform hierarchy, meshes, lights, cameras (M3)
  render/     device, resources, bindless, render graph, renderer (M1);
              GpuScene: GPU-driven drawing (M2), lights, clusters, shadows, sky (M3)
- assets/     images (stb_image) and glTF models (fastgltf) as plain CPU data (M2)
+ assets/     images (stb_image; KTX2 through libktx, M10) and glTF models (fastgltf) as plain CPU data (M2)
  platform/   window, events, input (SDL3)
  core/       types, log, assert, Expected, time, paths, math
 ```
@@ -167,7 +167,7 @@ Each layer may depend only on the layers below it.
   index.
 - **Shading.** GGX specular with height-correlated Smith visibility and Schlick
   Fresnel, Lambert diffuse, and a sky/ground hemispheric ambient with an analytic
-  split-sum approximation. Normal maps use the glTF convention (+Y up in the texture,
+  split-sum approximation (image-based lighting replaces it in M9). Normal maps use the glTF convention (+Y up in the texture,
   tangent `w` = bitangent sign). Lights arrive in M3, below.
 - **Projection.** Reverse-Z with an infinite far plane (`perspectiveReverseZ`): depth
   clears to 0 and tests with `GREATER_OR_EQUAL`, which keeps float depth precise far away.
@@ -225,6 +225,40 @@ Each layer may depend only on the layers below it.
   before the transparent ones, so glass shows it. The procedural sky is a zenith / horizon /
   ground gradient; the texture sky samples an equirectangular panorama. The sun light
   adds a disk and a glow.
+
+## Point-light shadows (M11)
+
+```
+ CPU, per frame                               GPU, per frame
+ -------------------------------------------  ---------------------------------------------
+ nearest casting point lights in view         scene: cull         6 more views per light
+   (up to maxPointShadows)                    scene: point shadow x N   one layered pass:
+ per light: 6 views, 90 degrees, out to range   face f's draws -> layer f of the cube
+   (+X -X +Y -Y +Z -Z, Vulkan cube layout)    scene: draw / fog scatter  cube compare
+ GpuShadow{kind = cube, a, b, texel size}       lookups, 3 x 3 tent in the facing plane
+```
+
+- **One pass per light.** A point light's shadow is a `D32_SFLOAT` cube map. Its six
+  faces are six ordinary culling views, so each face draws only what it sees, but they
+  share one render pass: the depth attachment is a 2D-array view of the six layers
+  (`Image::attachmentView`, `VkRenderingInfo::layerCount = 6`), and the pass draws each
+  face's buckets with `ScenePush::layer` set, which the layered vertex shaders write to
+  `SV_RenderTargetArrayIndex`. That needs `shaderOutputLayer`, which every Vulkan 1.3
+  desktop driver offers; multiview would avoid the feature but render every draw into
+  all six faces, losing per-face culling.
+- **Orientation.** Each face is a 90-degree perspective view (reverse-Z, far plane at
+  the light's range) whose projection keeps +Y up in NDC, with the up vectors of the
+  usual cube map table, so its texels land where cube sampling looks them up and the
+  hardware's seamless cube filtering works across face edges.
+- **Lookup.** The depth a face stores for a point at distance m along its axis is
+  `a + b / m`, so the receiver's reference needs only the major axis of the vector from
+  the light, not a face index or matrix: the shadow record carries `a` and `b`. The
+  3 × 3 tent of bilinear comparisons is laid out in the plane facing the light, one
+  texel apart at unit distance; receivers move along their normal by `normalBias`
+  texels scaled by distance, as for spots. The fog takes one comparison per froxel.
+- **Cost.** Six views add six rows to the cull dispatch, and the depth pass draws what
+  each face sees. On lavapipe (a CPU rasterizer), the test scene's one lamp with a 512²
+  cube adds about 30 ms per frame (not yet measured on a GPU).
 
 ## Exposure, tonemapping and anti-aliasing (M4)
 
@@ -340,7 +374,8 @@ Each layer may depend only on the layers below it.
 - **Lighting.** Media are described physically, as extinction coefficients (1/m) and a
   scattering albedo, so `density` maps directly to visibility (about 3 / density
   meters). In-scattering uses the Henyey-Greenstein phase function for the lights and an
-  isotropic average of the hemispheric ambient. Shadows in the air use a single
+  isotropic average of the ambient (the image-based environment's SH constant term, or
+  the hemisphere's mean). Shadows in the air use a single
   hardware-filtered comparison per froxel (no bias, no PCF): the integration along the
   ray does the filtering.
 - **Temporal filter.** Each frame samples a different point inside every froxel
@@ -457,6 +492,81 @@ Each layer may depend only on the layers below it.
   On lavapipe (a CPU rasterizer) the sandbox's test scene adds about 0.13 s per frame
   (not yet measured on a GPU). Lower
   `causticResolution` (and `causticVolumeGrid`) to trade sharpness for time.
+
+## Image-based lighting (M9)
+
+```
+ GPU, when the sky changes (first pass of the frame)
+ ------------------------------------------------------------------------------------
+ csCapture     sky without the sun / skyIntensity -> source cube mip 0 (RGBA16F)
+ csDownsample  x (mips - 1)   2 x 2 box -> full mip chain
+ csPrefilter   x mips         GGX filtered importance sampling -> specular cube
+ csSH          1 group        L2 SH irradiance / pi -> 9 x vec4 buffer
+ csBrdfLut     once           split-sum scale and bias, 128^2
+```
+
+- **Source.** The environment is the sky the camera sees, minus the sun disk and glow:
+  the sun is already a directional light with shadows, and keeping it out of the maps
+  also keeps the SH free of ringing. The capture is divided by `skyIntensity`, so
+  intensity, pre-exposure and `environmentIntensity` scale the maps while shading, and
+  changing the time-of-day preset or auto exposure refilters nothing. A CPU-side key of
+  the sky's mode, procedural colors and panorama (image id and level) decides when to
+  refilter.
+- **Diffuse.** L2 spherical harmonics (Ramamoorthi and Hanrahan 2001), projected from a
+  ≤ 32² mip of the capture by one 64-thread workgroup with a shared-memory reduction,
+  stored already convolved with the clamped cosine and divided by pi, so shading is a
+  9-term dot product. The constant term is also the ambient seen by the fog.
+- **Specular.** The split-sum approximation (Karis 2013): one cube mip per roughness
+  step (roughness = mip / last mip, down to 4² texels), prefiltered with N = V = R by
+  filtered importance sampling (Krivanek and Colbert 2008), which reads the source mip
+  whose texels match each sample's share of the lobe, so 64 samples stay smooth. Rough
+  reflections lean toward the normal (dominant direction), and the diffuse lobe gets
+  what the specular lobe does not reflect.
+- **Synchronization.** The maps are persistent and live outside the render graph. The
+  environment pass, when it runs, records its own barriers: it waits for earlier
+  frames' fragment and compute reads before overwriting, keeps every mip in `GENERAL`
+  while writing (one storage view per mip, `Device::createImageView`), and leaves the
+  maps in `SHADER_READ_ONLY_OPTIMAL` for every later fragment and compute shader, so the
+  passes that sample them need no graph declarations.
+- **Units.** With the sky as the ambient source, the sky's luminance sets how much light
+  shadows get. The default sky dropped from 35 000 to 12 000 cd/m² (a clear sky): with
+  the 110 000 lux sun, shadowed areas then receive about a fifth of the light of sunlit
+  ones, as outdoors. The hemispheric ambient keeps its own intensity.
+
+## KTX2 textures (M10)
+
+```
+ CPU, at load (any thread)                          GPU upload (main thread)
+ -------------------------------------------------  ---------------------------------
+ KTX2 bytes -> libktx: undo Zstandard / zlib        createTexture: format = file's,
+   Basis Universal (ETC1S, UASTC)? transcode to       sRGB twin chosen by the slot
+   BC7 | ASTC 4x4 | ETC2 RGBA8 | RGBA8              uploadImageLevels: every level
+   -> ImageData{Gpu, vkFormat (UNORM), mips}          in one copy, no blits
+```
+
+- **Choosing the target.** Basis Universal is a supercompressed intermediate meant to be
+  transcoded to whatever the GPU samples. `Device` enables the optional
+  `textureCompressionBC`, `textureCompressionASTC_LDR` and `textureCompressionETC2`
+  features one by one when present, and `GpuScene::textureCompression()` picks BC7, then
+  ASTC 4x4, then ETC2, then uncompressed RGBA8. BC7 and ASTC 4x4 store 8 bits per texel
+  (a quarter of RGBA8); transcoding ETC1S to them keeps ETC1S quality, UASTC keeps
+  nearly all of its higher quality. The application passes the target to the loaders,
+  so loading stays pure CPU work and never touches the device.
+- **Color space.** The file's transfer function becomes `ImageData::srgb`, a hint only:
+  formats with an sRGB twin are stored as UNORM and `createTexture(image, srgb)`
+  chooses, exactly as for PNGs, so a glTF image used as both base color (sRGB) and a
+  data map (linear) still uploads once per use.
+- **Mips.** KTX2 files carry their mip chains (built offline with better filters than
+  a runtime blit), and block-compressed formats cannot be blitted anyway, so all levels
+  are copied in one `vkCmdCopyBufferToImage` with each level at a 16-byte-aligned
+  staging offset. A single-level, uncompressed KTX2 still gets blit mips.
+- **glTF.** `KHR_texture_basisu` points a texture at a KTX2 image and keeps a PNG / JPEG
+  `source` as the fallback for loaders without the extension. iroha prefers the KTX2
+  image and decodes only the images textures use, so the fallback costs nothing unless
+  the KTX2 image fails to load, and then it is decoded instead.
+- **Not yet.** Cube maps, arrays and 3D KTX2 textures (pre-filtered environment maps
+  from files would need them), and BC6H / ASTC HDR transcoding (Basis Universal's HDR
+  modes): HDR KTX2 files that are already BC6H or float load as they are.
 
 ## Threading
 

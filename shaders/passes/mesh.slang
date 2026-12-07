@@ -211,9 +211,11 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
-        color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth);
-        color += evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
+        float3 ambient = evaluateAmbientLight(g, s, V);
+        if (g.debugView == 15) return float4(ambient, 1.0);
+        color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth) + ambient;
     }
+    if (g.debugView == 15) return float4(0.0, 0.0, 0.0, 1.0);
     color += s.emissive * g.exposure.y;
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
     color = color * fog.a + fog.rgb;

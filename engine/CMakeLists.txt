@@ -28,6 +28,7 @@ add_library(iroha STATIC
     src/render/vulkan_utils.cpp
     src/assets/gltf_loader.cpp
     src/assets/image.cpp
+    src/assets/ktx.cpp
     src/app/application.cpp
 )
 add_library(iroha::iroha ALIAS iroha)
@@ -65,7 +66,8 @@ target_link_libraries(iroha
         vk-bootstrap::vk-bootstrap
         SDL3::SDL3
         fastgltf::fastgltf
-        stb::stb)
+        stb::stb
+        KTX::ktx)
 
 target_compile_definitions(iroha
     PUBLIC

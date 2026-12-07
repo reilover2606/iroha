@@ -26,6 +26,8 @@ class IrohaConan(ConanFile):
         self.requires("tl-expected/1.2.0")
         self.requires("fastgltf/1.0.1")
         self.requires("stb/cci.20240531")
+        # KTX2 textures and the Basis Universal transcoder.
+        self.requires("ktx/4.4.2")
 
     def configure(self):
         # SDL is used for windowing, input and the Vulkan surface only.
@@ -37,6 +39,12 @@ class IrohaConan(ConanFile):
             self.options["sdl"].alsa = False
             self.options["sdl"].sndio = False
             self.options["sdl"].opengles = False
+        if self.settings.os == "Windows":
+            # The engine links only libktx. The ktx command-line tools (used offline by
+            # tools/assets/make_test_scene.py) refuse to build above C++17, and ConanCenter
+            # has no prebuilt Windows binary with them for every MSVC version, so build
+            # the library alone there. Linux keeps the defaults, which have prebuilt binaries.
+            self.options["ktx"].tools = False
 
     def layout(self):
         cmake_layout(self)

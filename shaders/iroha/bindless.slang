@@ -26,6 +26,7 @@ module bindless;
 
 // Depth textures for comparison sampling (shadow maps) alias the sampled-image binding.
 [[vk::binding(0, 0)]] public Texture2D<float> gDepthTextures2D[];
+[[vk::binding(0, 0)]] public TextureCube<float> gDepthTexturesCube[];
 
 [[vk::binding(2, 0)]] public SamplerState gSamplers[];
 // Comparison samplers (SamplerDesc::compareEnable) alias the sampler binding.
@@ -56,6 +57,12 @@ public float sampleDepthCompare(uint texture, uint comparisonSampler, float2 uv,
         gComparisonSamplers[NonUniformResourceIndex(comparisonSampler)], uv, reference);
 }
 
+/// The same for a cube depth map (point-light shadows), looked up by direction.
+public float sampleDepthCubeCompare(uint texture, uint comparisonSampler, float3 dir, float reference) {
+    return gDepthTexturesCube[NonUniformResourceIndex(texture)].SampleCmpLevelZero(
+        gComparisonSamplers[NonUniformResourceIndex(comparisonSampler)], dir, reference);
+}
+
 public float4 loadTexture2D(uint texture, int2 pixel, int mip = 0) {
     return gTextures2D[NonUniformResourceIndex(texture)].Load(int3(pixel, mip));
 }
@@ -78,6 +85,19 @@ public uint2 imageSize2D(uint image) {
     uint w, h;
     gStorage2D[NonUniformResourceIndex(image)].GetDimensions(w, h);
     return uint2(w, h);
+}
+
+public void storeImage2DArray(uint image, uint3 texel, float4 value) {
+    gStorage2DArray[NonUniformResourceIndex(image)][texel] = value;
+}
+
+public float4 loadImage2DArray(uint image, uint3 texel) {
+    return gStorage2DArray[NonUniformResourceIndex(image)][texel];
+}
+
+public float4 sampleTextureCubeLevel(uint texture, uint samplerIndex, float3 dir, float lod) {
+    return gTexturesCube[NonUniformResourceIndex(texture)].SampleLevel(
+        gSamplers[NonUniformResourceIndex(samplerIndex)], dir, lod);
 }
 
 public float4 sampleTexture3DLevel(uint texture, uint samplerIndex, float3 uvw, float lod) {

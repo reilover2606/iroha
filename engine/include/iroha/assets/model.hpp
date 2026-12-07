@@ -159,18 +159,22 @@ struct GltfLoadOptions {
     bool generateNormals = true;
     /// Threads used to decode images (0 = hardware concurrency).
     u32 decodeThreads = 0;
+    /// Transcode target for KHR_texture_basisu (KTX2) images: GpuScene::textureCompression().
+    TextureCompression textureCompression = TextureCompression::Bc;
 };
 
 /// @brief Load a glTF 2.0 file (.gltf with external or embedded buffers, or .glb).
 ///
 /// Supported: triangle primitives (indexed or not), POSITION / NORMAL / TANGENT /
 /// TEXCOORD_0 in any accessor type (normalized, quantized), sparse accessors, PNG and
-/// JPEG images (embedded, data URI or external), samplers, the metallic-roughness model,
+/// JPEG images (embedded, data URI or external), KTX2 images through KHR_texture_basisu
+/// (preferred over the PNG / JPEG fallback, which is then not decoded; Basis Universal is
+/// transcoded to `options.textureCompression`), samplers, the metallic-roughness model,
 /// node hierarchies with TRS or matrices, KHR_lights_punctual, KHR_materials_emissive_strength,
 /// _unlit, _ior, _transmission, _volume, KHR_mesh_quantization.
 /// Skipped with a warning: non-triangle primitives, skins, morph targets, animations,
 /// KHR_texture_transform, texture coordinate sets other than 0, vertex colors,
-/// KTX2/WebP/DDS images, Draco and meshopt compression.
+/// WebP and DDS images, Draco and meshopt compression.
 [[nodiscard]] Expected<ModelData> loadGltf(const std::filesystem::path& path, const GltfLoadOptions& options = {});
 
 /// @brief Compute per-vertex tangents for a triangle list (accumulated per-triangle UV

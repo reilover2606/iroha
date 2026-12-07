@@ -62,7 +62,7 @@ public float heightFogOpticalDepth(GpuFog* f, float ya, float yb, float len) {
 /// unit of extinction of the height fog, without shadows (the analytic far fog). `dir`
 /// is the view ray direction.
 public float3 farFogRadiance(SceneGlobals* g, GpuFog* f, float3 dir) {
-    float3 light = 0.5 * (g.ambientSky.rgb + g.ambientGround.rgb) * f.ambientScale;
+    float3 light = ambientAverage(g) * f.ambientScale;
     for (uint i = 0; i < g.directionalCount; ++i) {
         GpuLight l = g.lights[i];
         light += l.color * henyeyGreenstein(-dot(l.direction, dir), f.anisotropy);

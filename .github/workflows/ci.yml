@@ -89,6 +89,15 @@ jobs:
           # Caustics: the debug view (sun light through glass and water), then caustics off.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --debug-view 14
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-caustics
+          # Image-based lighting: the ambient debug view, then the hemispheric ambient.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --debug-view 15
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --hemisphere-ambient
+          # KTX2: a Basis Universal sky (transcoded to BC7), then the uncompressed transcode path.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sky apps/sandbox/assets/test_sky.ktx2
+          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --self-test --texture-compression none
+          # Point-light shadows: the lamp's cube map seen from above at night, then lighting the fog.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --view 0.5,9,7,0,0,-1
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --fog-density 0.08
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

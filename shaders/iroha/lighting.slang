@@ -116,6 +116,49 @@ public float spotShadow(SceneGlobals* g, GpuLight light, float3 worldPos, float3
     return sampleShadow(g, s, p, g.shadowParams.y);
 }
 
+/// Depth stored in a point light's cube map for `d` (light to point): a + b / m, m being
+/// the distance along the major axis (the cube face's view axis).
+float cubeShadowDepth(GpuShadow s, float3 d) {
+    float3 a = abs(d);
+    float m = max(a.x, max(a.y, a.z));
+    return s.viewProj[0][0] + s.viewProj[1][0] / max(m, 1e-6);
+}
+
+/// Point-light shadow from its cube map: 1 = lit. The same 3x3 tent filter as
+/// sampleShadow, with the offsets in the plane facing the light; seamless cube filtering
+/// handles the face edges.
+public float pointShadow(SceneGlobals* g, GpuLight light, float3 worldPos, float3 normal, float3 L) {
+    GpuShadow s = g.shadows[light.shadow];
+    float distance = length(light.position - worldPos);
+    float NoL = saturate(dot(normal, L));
+    float3 p = worldPos + normal * (s.texelScale * distance * g.shadowParams.x * (1.5 - NoL));
+    float3 d = p - light.position;
+    float reference = cubeShadowDepth(s, d);
+    if (reference <= 0.0) return 1.0; // beyond the far plane (the light's range)
+    reference = min(reference, 1.0);
+    float3 dir = d / max(max(abs(d.x), max(abs(d.y), abs(d.z))), 1e-6); // on the unit cube
+    float3 t = normalize(cross(abs(dir.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), dir));
+    float3 b = cross(dir, t);
+    float step = s.texelScale * g.shadowParams.y; // a texel at unit distance along the axis
+    float sum = 0.0;
+    float weight = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float w = (2.0 - abs(float(x))) * (2.0 - abs(float(y)));
+            float3 o = dir + (t * float(x) + b * float(y)) * step;
+            sum += w * sampleDepthCubeCompare(s.texture, g.shadowSampler, o, reference);
+            weight += w;
+        }
+    }
+    return sum / weight;
+}
+
+/// Shadow of a point or spot light at a surface (light.shadow must be valid).
+public float localLightShadow(SceneGlobals* g, GpuLight light, float3 worldPos, float3 normal, float3 L) {
+    return light.type == LIGHT_POINT ? pointShadow(g, light, worldPos, normal, L)
+                                     : spotShadow(g, light, worldPos, normal, L);
+}
+
 /// One bilinear comparison (no filter, no bias): shadows in participating media, where
 /// the many samples along a ray do the filtering. 1 = lit.
 public float shadowVisibility(SceneGlobals* g, GpuShadow s, float3 worldPos) {
@@ -124,6 +167,21 @@ public float shadowVisibility(SceneGlobals* g, GpuShadow s, float3 worldPos) {
     float2 uv = p.xy * 0.5 + 0.5;
     if (clip.w <= 0.0 || any(uv < 0.0) || any(uv > 1.0) || p.z < 0.0) return 1.0;
     return sampleDepthCompare(s.texture, g.shadowSampler, uv, min(p.z, 1.0));
+}
+
+/// Point-light (cube) visibility of a point in the air (see shadowVisibility).
+public float cubeShadowVisibility(SceneGlobals* g, GpuShadow s, float3 lightPos, float3 worldPos) {
+    float3 d = worldPos - lightPos;
+    float reference = cubeShadowDepth(s, d);
+    if (reference <= 0.0) return 1.0;
+    return sampleDepthCubeCompare(s.texture, g.shadowSampler, d, min(reference, 1.0));
+}
+
+/// Visibility of a point in the air from a shadowed point or spot light.
+public float localLightShadowVolume(SceneGlobals* g, GpuLight light, float3 worldPos) {
+    GpuShadow s = g.shadows[light.shadow];
+    return s.kind == SHADOW_CUBE ? cubeShadowVisibility(g, s, light.position, worldPos)
+                                 : shadowVisibility(g, s, worldPos);
 }
 
 /// Sun cascade visibility of a point in the air (see shadowVisibility).
@@ -166,7 +224,7 @@ public float3 evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, fl
         float attenuation = distanceAttenuation(d2, light.range);
         if (light.type == LIGHT_SPOT) attenuation *= spotAttenuation(light, L);
         if (attenuation <= 0.0) continue;
-        if (light.shadow >= 0) attenuation *= spotShadow(g, light, worldPos, geometricNormal, L);
+        if (light.shadow >= 0) attenuation *= localLightShadow(g, light, worldPos, geometricNormal, L);
         color += evaluateLight(s, V, L, light.color * attenuation);
     }
     return color;
@@ -174,22 +232,22 @@ public float3 evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, fl
 
 // -- Sky ------------------------------------------------------------------------------
 
-/// Radiance of the sky in direction `dir` (procedural gradient plus sun disk, or an
-/// equirectangular texture).
-public float3 skyRadiance(SceneGlobals* g, float3 dir) {
-    float3 color;
+/// Radiance of the sky in direction `dir` without the sun (procedural gradient, or an
+/// equirectangular texture read at level `lod`).
+public float3 skyBackground(SceneGlobals* g, float3 dir, float lod = 0.0) {
     if (g.skyMode == SKY_TEXTURE && g.skyTexture != NO_TEXTURE) {
         float2 uv = float2(atan2(dir.x, -dir.z) * (0.5 * INV_PI) + 0.5, acos(clamp(dir.y, -1.0, 1.0)) * INV_PI);
-        color = sampleTexture2DLevel(textureIndex(g.skyTexture), samplerIndex(g.skyTexture), uv, 0.0).rgb *
-                g.skyZenith.w;
-    } else {
-        float h = dir.y;
-        if (h >= 0.0) {
-            color = lerp(g.skyHorizon.rgb, g.skyZenith.rgb, pow(saturate(h), 0.45));
-        } else {
-            color = lerp(g.skyHorizon.rgb, g.skyGround.rgb, saturate(-h * 6.0));
-        }
+        return sampleTexture2DLevel(textureIndex(g.skyTexture), samplerIndex(g.skyTexture), uv, lod).rgb *
+               g.skyZenith.w;
     }
+    float h = dir.y;
+    if (h >= 0.0) return lerp(g.skyHorizon.rgb, g.skyZenith.rgb, pow(saturate(h), 0.45));
+    return lerp(g.skyHorizon.rgb, g.skyGround.rgb, saturate(-h * 6.0));
+}
+
+/// Radiance of the sky in direction `dir`: the background plus the sun disk and glow.
+public float3 skyRadiance(SceneGlobals* g, float3 dir) {
+    float3 color = skyBackground(g, dir);
     if (g.sunLight != NO_INDEX) {
         GpuLight sun = g.lights[g.sunLight];
         float cosAngle = dot(dir, -sun.direction);
@@ -198,4 +256,43 @@ public float3 skyRadiance(SceneGlobals* g, float3 dir) {
         color += sun.color * 0.08 * pow(saturate(cosAngle), 256.0); // glow
     }
     return color;
+}
+
+// -- Ambient light --------------------------------------------------------------------
+
+/// Irradiance / pi of the environment arriving at a surface facing `n` (pre-exposed):
+/// the diffuse light of a white Lambertian surface.
+public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
+    float4* c = g.environmentSH;
+    float3 e = c[0].rgb * 0.2820948;
+    e += c[1].rgb * (0.4886025 * n.y) + c[2].rgb * (0.4886025 * n.z) + c[3].rgb * (0.4886025 * n.x);
+    e += c[4].rgb * (1.0925484 * n.x * n.y) + c[5].rgb * (1.0925484 * n.y * n.z);
+    e += c[6].rgb * (0.3153916 * (3.0 * n.z * n.z - 1.0)) + c[7].rgb * (1.0925484 * n.x * n.z);
+    e += c[8].rgb * (0.5462742 * (n.x * n.x - n.y * n.y));
+    return max(e, float3(0.0)) * g.environment.x;
+}
+
+/// Light reflected toward V from the ambient light: image-based (the sky's SH irradiance
+/// and GGX-prefiltered cube with the split-sum BRDF) or hemispheric.
+public float3 evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V) {
+    if (g.ambientMode != AMBIENT_ENVIRONMENT) return evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
+    float3 N = s.normal;
+    float NoV = max(dot(N, V), 1e-4);
+    float a = s.roughness * s.roughness;
+    // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014).
+    float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
+    float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
+    float3 specularAlbedo = f0 * ab.x + ab.y;
+    float3 prefiltered = gTexturesCube[g.environmentCube]
+                             .SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, s.roughness * g.environment.y)
+                             .rgb * g.environment.x;
+    float3 specular = prefiltered * specularAlbedo;
+    // The diffuse lobe gets what the specular lobe does not reflect.
+    float3 diffuse = environmentIrradiance(g, N) * s.albedo * (1.0 - s.metallic) * (1.0 - s.transmission) *
+                     (1.0 - specularAlbedo);
+    // Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).
+    float ao = s.occlusion;
+    float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao);
+    return diffuse * ao + specular * specularAO;
 }

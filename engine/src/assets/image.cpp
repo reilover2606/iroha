@@ -28,7 +28,24 @@
 
 namespace iroha {
 
-u32 bytesPerPixel(PixelFormat format) { return format == PixelFormat::Rgba32F ? 16u : 4u; }
+u32 bytesPerPixel(PixelFormat format) {
+    switch (format) {
+    case PixelFormat::Rgba8: return 4u;
+    case PixelFormat::Rgba32F: return 16u;
+    case PixelFormat::Gpu: break;
+    }
+    return 0u;
+}
+
+const char* textureCompressionName(TextureCompression compression) {
+    switch (compression) {
+    case TextureCompression::Bc: return "BC7";
+    case TextureCompression::Astc: return "ASTC 4x4";
+    case TextureCompression::Etc2: return "ETC2";
+    case TextureCompression::None: break;
+    }
+    return "RGBA8";
+}
 
 namespace assets {
 
@@ -42,6 +59,7 @@ Expected<ImageData> decode(const stbi_uc* data, int size, std::string name) {
         f32* px = stbi_loadf_from_memory(data, size, &w, &h, &channels, 4);
         if (!px) return makeError(ErrorCode::ParseError, "'{}': {}", img.name, stbi_failure_reason());
         img.format = PixelFormat::Rgba32F;
+        img.hdr = true;
         img.pixels.resize(usize(w) * usize(h) * 16);
         std::memcpy(img.pixels.data(), px, img.pixels.size());
         stbi_image_free(px);
@@ -59,7 +77,7 @@ Expected<ImageData> decode(const stbi_uc* data, int size, std::string name) {
 
 } // namespace
 
-Expected<ImageData> loadImage(const std::filesystem::path& path) {
+Expected<ImageData> loadImage(const std::filesystem::path& path, const ImageLoadOptions& options) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return makeError(ErrorCode::NotFound, "cannot open '{}'", path.string());
     const auto size = static_cast<usize>(file.tellg());
@@ -67,11 +85,13 @@ Expected<ImageData> loadImage(const std::filesystem::path& path) {
     file.seekg(0);
     file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
     if (!file) return makeError(ErrorCode::IoError, "cannot read '{}'", path.string());
-    return loadImageFromMemory(bytes, path.filename().string());
+    return loadImageFromMemory(bytes, path.filename().string(), options);
 }
 
-Expected<ImageData> loadImageFromMemory(std::span<const std::byte> bytes, std::string name) {
+Expected<ImageData> loadImageFromMemory(std::span<const std::byte> bytes, std::string name,
+                                        const ImageLoadOptions& options) {
     if (bytes.empty()) return makeError(ErrorCode::InvalidArgument, "'{}': no image data", name);
+    if (isKtx2(bytes)) return loadKtx2FromMemory(bytes, std::move(name), options);
     if (bytes.size() > static_cast<usize>(INT32_MAX)) return makeError(ErrorCode::InvalidArgument, "'{}': too large", name);
     return decode(reinterpret_cast<const stbi_uc*>(bytes.data()), static_cast<int>(bytes.size()), std::move(name));
 }

@@ -400,6 +400,13 @@ void onRender(iroha::FrameContext& f) override {
 |---|---|
 | `createImage(name, GraphImageDesc)` | Transient image for this frame. Usage flags are inferred from the passes. Pooled across frames (matched by description and usage, freed after 3 unused frames). Contents are undefined at first use each frame. |
 | `importImage(name, image, layoutIfUnknown, finalLayout)` | A persistent `Image` whose layout changes (history buffers, shadow maps). Its state is tracked across frames by `Image::id`. |
+
+Layered rendering: an attachment image with more than one layer (a cube map or an array
+created with attachment usage) has `Image::attachmentView`, a 2D-array view of mip 0's
+layers. A pass that uses it as an attachment renders with every layer
+(`VkRenderingInfo::layerCount`); the vertex shader picks the layer with
+`SV_RenderTargetArrayIndex` (needs `shaderOutputLayer`, which the device requires). Point
+light cube shadow maps are drawn this way, six faces in one pass.
 | `importBuffer(name, buffer)` | A persistent `Buffer`, so the graph can place buffer barriers. |
 | `desc(image)`, `isWritten(image)` | Queries while building. |
 
@@ -531,14 +538,21 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 | `destroyBuffer(Buffer&)` | Deferred until every recorded frame has finished; resets the handle. |
 | `createImage(ImageDesc)` | Creates the image and a view of all mips and layers. With more than one mip and `TRANSFER_DST` usage, `TRANSFER_SRC` is added so `uploadImage` can blit the mip chain. `SAMPLED` usage registers a bindless sampled slot (`sampledIndex`); `STORAGE` registers a storage slot (`storageIndex`, view of mip 0). `mipLevels = 0` means a full chain. `ImageDimension::Tex2D`, `Tex3D`, `Cube` (6 layers). |
 | `destroyImage(Image&)` | Deferred, and releases the bindless slots. |
+| `createImageView(Image, ImageViewDesc)` | An extra view of mips `[baseMip, baseMip + mipCount)` of an image, all layers, with its own bindless slot (`ImageView::index`). `ImageViewUsage::Storage` (default): a 2D-array view for cubes and arrays, 2D or 3D otherwise, layout `GENERAL`; `Sampled`: the image's default view type, layout `SHADER_READ_ONLY_OPTIMAL`. The image needs the matching usage. Use it to write a mip chain from compute, one storage view per mip. |
+| `destroyImageView(ImageView&)` | Deferred, and releases the slot. Destroy views before (or with) their image. |
 | `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). `SamplerDesc` has filters, mipmap mode, `addressModeU/V/W` (default `REPEAT`), anisotropy, compare op and LOD range; `SamplerDesc::withAddressMode(mode)` sets all three axes, and descriptions compare with `==`. |
 | `uploadBuffer(dst, data, size, offset)` | Blocking staging copy, followed by a barrier that makes the data visible to every later command. Load time only. |
 | `uploadImage(dst, data, size, generateMips)` | Blocking. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
+| `uploadImageLevels(dst, span<ImageLevelUpload>)` | Blocking. Uploads the listed mip levels (`ImageLevelUpload{mip, data, size}`, each tightly packed rows or blocks of every layer), e.g. a KTX2 file's pre-built, block-compressed mip chain, and leaves the whole image in `SHADER_READ_ONLY_OPTIMAL`. The format's texel block must be 1, 2, 4, 8 or 16 bytes (every 8-bit RGBA, half / float, BCn, ETC2 and ASTC format; not 3-channel 8-bit ones). |
 | `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit, wait. |
-| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`. |
+| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`, and the optional compressed texture families `textureCompressionBC`, `textureCompressionASTC` (LDR), `textureCompressionETC2`, each enabled when the GPU has it. |
 | `setDebugName`, `beginLabel`, `endLabel` | Debug-utils names and command labels (no-ops without the extension). |
 | `validationErrorCount()` | Validation errors seen so far. |
 | `instance()`, `physicalDevice()`, `handle()`, `graphicsQueue()`, `allocator()` | Raw handles for code that goes below the engine. Vulkan functions come from volk (`#include <volk.h>`, already done by the engine headers). |
+
+Format helpers in `resources.hpp`: `withColorSpace(format, srgb)` gives the `_SRGB` or
+`_UNORM` twin of an 8-bit RGBA / BGRA / RGB, BC1-3, BC7, ETC2 or ASTC format (others come
+back unchanged); `isBlockCompressed(format)` is true for BCn, ETC2 / EAC and ASTC.
 
 `IROHA_VK_CHECK(expr)` asserts on a non-success `VkResult`; `IROHA_VK_TRY(expr, "what")`
 returns an `Expected` error from the calling function (`iroha/render/vulkan.hpp`).
@@ -547,7 +561,9 @@ Device requirements: Vulkan 1.3 with dynamic rendering, synchronization2, descri
 indexing (update-after-bind, partially bound, runtime arrays, non-uniform indexing),
 buffer device address, timeline semaphores, scalar block layout, draw indirect count,
 multi-draw indirect, shader draw parameters, sampler anisotropy, storage image
-read/write without format and shader demote-to-helper-invocation. `Device::create` fails with `ErrorCode::Unsupported` otherwise.
+read/write without format, shader demote-to-helper-invocation and `shaderOutputLayer`
+(layer selection from the vertex shader). `Device::create` fails with `ErrorCode::Unsupported` otherwise.
+Block-compressed texture support (BC, ASTC LDR, ETC2) is optional.
 
 Threading: create and destroy resources on the main thread. `Device::defer` and
 `DeletionQueue::push` are thread-safe.
@@ -576,7 +592,10 @@ Default samplers, registered first: `DefaultSampler::LinearRepeat` (0), `LinearC
 
 Slang helpers: `sampleTexture2D(tex, sampler, uv)`, `sampleTexture2DLevel(...)`,
 `loadTexture2D(tex, pixel, mip)`, `textureSize2D(tex)`, `storeImage2D(img, pixel, v)`,
-`loadImage2D(img, pixel)`, `imageSize2D(img)`. All wrap the index in
+`loadImage2D(img, pixel)`, `imageSize2D(img)`, `storeImage2DArray(img, texel, v)`,
+`loadImage2DArray(img, texel)` (texel.z = layer or cube face),
+`sampleTextureCubeLevel(tex, sampler, dir, lod)`, `sampleTexture3DLevel(...)`,
+`loadTexture3D(...)`, `storeImage3D(...)`. All wrap the index in
 `NonUniformResourceIndex`. `INVALID_INDEX` is `0xFFFFFFFF`.
 
 ```slang
@@ -680,12 +699,33 @@ if (future.wait_for(0s) == std::future_status::ready) {
 
 | Function | Notes |
 |---|---|
-| `assets::loadImage(path)` | PNG, JPEG, TGA, BMP, PSD, GIF (first frame), HDR, PIC, PNM. 8-bit files become `PixelFormat::Rgba8`, `.hdr` files `Rgba32F`. |
-| `assets::loadImageFromMemory(bytes, name)` | The same from memory. |
+| `assets::loadImage(path, ImageLoadOptions)` | PNG, JPEG, TGA, BMP, PSD, GIF (first frame), HDR, PIC, PNM through stb_image, and KTX2 (recognized by its signature, whatever the extension). 8-bit files become `PixelFormat::Rgba8`, `.hdr` files `Rgba32F`, KTX2 files `Gpu`. |
+| `assets::loadImageFromMemory(bytes, name, ImageLoadOptions)` | The same from memory. |
+| `assets::loadKtx2FromMemory(bytes, name, ImageLoadOptions)` | A 2D KTX2 texture with any number of mips (cube maps, arrays and 3D textures fail with `ErrorCode::Unsupported`). Basis Universal payloads (ETC1S / BasisLZ and UASTC) are transcoded to `ImageLoadOptions::compression`; any other format (BCn, ASTC, ETC2, 8-bit, half or float, HDR ones included) is kept as stored. Zstandard and zlib supercompression are undone. |
+| `assets::isKtx2(bytes)` | True if the bytes start with the KTX2 signature. |
 | `assets::solidImage(w, h, r, g, b, a)` | A 1-color RGBA8 image (placeholders, defaults). |
 
-`ImageData{width, height, format, pixels, name}` is tightly packed RGBA, row 0 at the top.
-`valid()` checks it has pixels; `bytesPerPixel(format)` gives 4 or 16.
+`ImageData{width, height, format, pixels, name}`: for `Rgba8` and `Rgba32F`, tightly
+packed RGBA with row 0 at the top. `valid()` checks it has pixels; `bytesPerPixel(format)`
+gives 4, 16, or 0 for `Gpu`. More fields:
+
+| Field | Meaning |
+|---|---|
+| `vkFormat` | `PixelFormat::Gpu`: the `VkFormat` of `pixels`. Formats that have an sRGB twin are stored as the `_UNORM` one; `GpuScene::createTexture(image, srgb)` picks the color space. |
+| `mips` | `PixelFormat::Gpu`: `ImageMip{offset, size, width, height}` per level, level 0 first, all inside `pixels`. |
+| `srgb` | The KTX2 file says its colors are sRGB-encoded (its transfer function). A hint: glTF decides by texture slot instead. |
+| `hdr` | Float radiance: `Rgba32F`, or a half / float / B10G11R11 / E5B9G9R9 / BC6H / ASTC HDR KTX2. |
+| `transcoded` | A Basis Universal KTX2, transcoded at load. |
+
+`ImageLoadOptions::compression` is a `TextureCompression`: `Bc` (BC7, the default),
+`Astc` (ASTC 4x4), `Etc2` (ETC2 RGBA8) or `None` (uncompressed RGBA8, 4 times the memory).
+Pass `GpuScene::textureCompression()`, the best family the GPU samples.
+`textureCompressionName(c)` gives a display name.
+
+```cpp
+auto sky = iroha::assets::loadImage("sky.ktx2", {.compression = gpu.textureCompression()});
+auto tex = gpu.createTexture(*sky, /*srgb*/ sky->srgb);   // keeps the file's mips
+```
 
 ### glTF 2.0
 
@@ -697,23 +737,27 @@ buffers) and `.glb`. Blender's glTF exporter output loads as-is.
 | `generateTangents` | true | Compute tangents for primitives that have UVs but no `TANGENT`. |
 | `generateNormals` | true | Flat normals for primitives without `NORMAL`. |
 | `decodeThreads` | 0 | Image decode threads (0 = hardware concurrency). |
+| `textureCompression` | `Bc` | Transcode target for KTX2 images (`KHR_texture_basisu`); pass `GpuScene::textureCompression()`. |
 
 Supported: triangle primitives (indexed or not), `POSITION`, `NORMAL`, `TANGENT`,
 `TEXCOORD_0` in any accessor type (normalized or quantized), sparse accessors, PNG and
-JPEG images, samplers, the metallic-roughness model, node hierarchies with TRS or
+JPEG images, KTX2 images through `KHR_texture_basisu` (preferred over the texture's PNG /
+JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` is used
+instead), samplers, the metallic-roughness model, node hierarchies with TRS or
 matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
 `_transmission`, `_volume`, `_dispersion`, `KHR_mesh_quantization`.
 
 Skipped with a warning (logged once and listed in `ModelData::warnings`): non-triangle
 primitives, skins, morph targets, animations, `KHR_texture_transform`, texture coordinate
-sets other than 0, vertex colors, KTX2/WebP/DDS images, Draco and meshopt compression.
-An image that fails to decode is replaced by a magenta placeholder.
+sets other than 0, vertex colors, WebP and DDS images, Draco and meshopt compression.
+An image that fails to decode is replaced by a magenta placeholder. Images no texture
+uses are not decoded (they stay empty in `ModelData::images`).
 
 `ModelData` is index-based, mirroring glTF:
 
 | Field | Contents |
 |---|---|
-| `images` | `ImageData`, decoded. |
+| `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
 | `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds}`, one per glTF primitive. |
@@ -798,11 +842,15 @@ class Game : public iroha::Application {
 | `sunShadowResolution` | 2048 | Size of each sun cascade shadow map. |
 | `spotShadowResolution` | 1024 | Size of each spot light shadow map. |
 | `maxSpotShadows` | 8 | Spot shadow maps per frame. The nearest casting spot lights in view get them. |
+| `pointShadowResolution` | 512 | Face size of each point light's cube shadow map. |
+| `maxPointShadows` | 4 | Point-light cube shadow maps per frame. The nearest casting point lights in view get them; each costs six culled views and one layered depth pass. |
 | `clusterDepthRange` | 500 | Depth covered by the light clusters; the last slice extends to infinity. |
 | `fogGrid` | (160, 90, 128) | Froxels of the volumetric fog: screen tiles across, down, and depth slices. Three 3D `RGBA16F` images of this size (8 bytes per froxel each, 14 MiB at the default) are created when fog is first enabled. Cost scales with the product. |
 | `maxFogVolumes` | 256 | Fog volumes drawn per frame; the nearest ones in range are kept. |
 | `causticResolution` | 1024 | Photons per side of the caustic map: one leaves each texel of the sun's view of the transmissive surfaces, and the caustic map and the sun's depth maps have this size. Cost scales with its square. Images (three `D32` depth maps, three `RGBA16F` and one `R32F` view of the transmissive surfaces, the `RGBA16F` map: 48 MiB at the default) and 12 MiB of photon sums are created the first time caustics run. |
 | `causticVolumeGrid` | (128, 128, 32) | Caustic light in the air, for the fog: texels across and down the caustic map and depth layers along the sun. A 3D `RGBA16F` image of this size plus a photon buffer (12 bytes per texel). |
+| `environmentResolution` | 256 | Face size of the image-based lighting cube maps: the sky capture (full mip chain) and the prefiltered reflections (one mip per roughness step down to 4 texels, at most 8). Both `RGBA16F`, about 8.5 MiB at the default with the 128² BRDF table, created the first time image-based lighting runs. |
+| `environmentSamples` | 64 | GGX samples per texel when prefiltering the reflections (filtered importance sampling, so few are needed). |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
@@ -822,7 +870,8 @@ returns false.
 | `createMesh(vertices, indices, name)` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb`. |
-| `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. Mips are generated with blits where the format allows. |
+| `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
+| `textureCompression()` | The best block-compressed family the GPU samples: `Bc`, then `Astc`, then `Etc2`, else `None`. Pass it to `ImageLoadOptions` / `GltfLoadOptions` when loading KTX2 files. |
 | `destroyTexture(texture)` | Deferred. Materials that use it lose that texture. |
 | `sampler(SamplerDesc)` | Bindless index of a sampler with this description, created once and cached. |
 | `createMaterial(Material)` / `updateMaterial(handle, Material)` / `material(handle)` / `destroyMaterial(handle)` | Materials are edited by value; an update reaches the GPU on the next frame. Instances of a destroyed material fall back to `defaultMaterial()`. |
@@ -832,13 +881,13 @@ returns false.
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
 | `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
-| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
+| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). A texture whose format the GPU cannot sample (e.g. a pre-compressed ASTC KTX2 on a desktop GPU) is skipped with a warning. Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Returns the instances; call it as often as you like. Lights and cameras are not created: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
 | `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and motion blur. |
 | `addPasses(frame, SceneView, color, depth)` | The same with a transient velocity target, for when nothing reads it. |
-| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, and `visibleDraws` per bucket (from the GPU, two frames late). The 8 buckets, in order: opaque, masked, blend, transmission, each single- then double-sided (`GpuScene::kBucketCount`). |
+| `stats()` | `GpuSceneStats`: counts, geometry and texture memory, `compressedTextures` (block-compressed ones), and `visibleDraws` per bucket (from the GPU, two frames late). The 8 buckets, in order: opaque, masked, blend, transmission, each single- then double-sided (`GpuScene::kBucketCount`). |
 
 `Material` mirrors `MaterialData` with handles instead of indices: each texture slot is a
 `TextureBinding{texture, sampler}` where `sampler` is a bindless sampler index
@@ -858,7 +907,7 @@ described under [Transparency](#transparency).
 | `intensity` | 1 | Candela (point, spot) or lux (directional), as in glTF `KHR_lights_punctual`. See [physical units](#physical-units). |
 | `range` | 0 | Distance where the light reaches zero (point, spot). 0 derives it each frame from the intensity and `SceneView::preExposure`: the distance where the exposed light falls to 0.02. A lamp therefore reaches farther at night than in daylight. Smaller ranges mean fewer lights per cluster. |
 | `innerConeAngle`, `outerConeAngle` | 0, π/4 | Spot cone half-angles in radians; full intensity inside the inner one, zero outside the outer one. |
-| `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point light shadows are not supported yet. |
+| `castShadows` | false | Directional: the light chosen as the sun gets cascaded shadows (see `SceneEnvironment::sunLight`). Spot: a shadow map while it is among the `maxSpotShadows` nearest casting spots in view. Point: a cube shadow map while it is among the `maxPointShadows` nearest casting point lights in view (90-degree faces out to `range`, filtered like the others, also shadowing the fog). |
 
 Falloff follows the glTF recommendation: inverse square with a smooth window to zero at
 `range`. Before each frame the CPU drops point and spot lights whose bounds are outside
@@ -873,7 +922,7 @@ Light is specified in photometric units, and a camera exposure maps it to the di
 |---|---|---|
 | Directional light | lux | direct sun 100 000–120 000, overcast 1 000–10 000, full moon 0.1–0.3 |
 | Point and spot lights | candela | candle 1, 60 W bulb 70, 100 W bulb 140, car headlight 10 000+ |
-| Sky, ambient, emissive | cd/m² | clear sky 5 000–35 000, night sky 0.001–0.05, monitor 100–300 |
+| Sky, ambient, emissive | cd/m² | clear sky 5 000–15 000 (bright haze up to 30 000), night sky 0.001–0.05, monitor 100–300 |
 
 `SceneView::preExposure` multiplies every light, sky and ambient value on the CPU (and
 emissive through `emissiveLuminance`) so the color target holds exposed values that fit
@@ -891,7 +940,7 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
@@ -911,11 +960,13 @@ Per-frame input to `addPasses`:
 |---|---|---|
 | `sky` | `SkyMode::Procedural` | `None` (keep the clear color), `Procedural` (zenith, horizon and ground gradient) or `Texture` (equirectangular panorama). |
 | `zenithColor`, `horizonColor`, `groundColor` | blue, pale blue, brown | Procedural sky colors (linear). |
-| `skyIntensity` | 35000 | Sky luminance in cd/m²: scales the procedural colors or the texture. |
+| `skyIntensity` | 12000 | Sky luminance in cd/m²: scales the procedural colors or the texture. With image-based lighting it also sets the ambient light, so it changes how dark shadows are. |
 | `skyTexture` | none | Panorama for `SkyMode::Texture`. Create it with `createTexture(image, srgb = false)` for `.hdr` files. Sampled at mip 0: +Y is up, the image's center column looks down -Z. |
 | `sunLight` | none | A directional light: it gets the cascaded shadows and is drawn as a disk in the sky. Without one, no directional light casts shadows. |
 | `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. |
-| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 15000 | Hemispherical ambient light in cd/m² (sky from above, ground from below). Image-based lighting replaces it in a later milestone. |
+| `ambient` | `AmbientMode::Environment` | Where ambient light comes from. `Environment`: image-based lighting from the sky without its sun (see [Image-based lighting](#image-based-lighting)); falls back to `Hemisphere` when `sky` is `None`. `Hemisphere`: the colors below. |
+| `environmentIntensity` | 1 | Multiplier of the image-based ambient light (1 = the sky's own radiance). |
+| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 15000 | Hemispherical ambient light in cd/m² (sky from above, ground from below), for `AmbientMode::Hemisphere` or no sky. |
 | `emissiveLuminance` | 10000 | Luminance (cd/m²) of an emissive value of 1 (glTF emissive factor × texture × `KHR_materials_emissive_strength`). |
 
 `ShadowSettings`:
@@ -929,6 +980,38 @@ Per-frame input to `addPasses`:
 | `normalBias` | 1 | Receiver offset along the surface normal, in shadow-map texels. Raise it for acne, lower it for peter-panning. |
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
+
+### Image-based lighting
+
+With `SceneEnvironment::ambient = AmbientMode::Environment` (the default) and a sky,
+surfaces are lit by the sky instead of the hemispheric ambient colors:
+
+1. **Capture.** The sky without its sun disk and glow (the sun is a light) is rendered
+   into a cube map (`environmentResolution`² per face, `RGBA16F`) and box-filtered down
+   to a full mip chain. A panorama is read at the level whose texels match the cube's.
+2. **Diffuse.** The cube's spherical harmonics up to L2 (9 coefficients), convolved
+   with the clamped cosine: the irradiance arriving at any normal.
+3. **Reflections.** A second cube with one mip per roughness step (roughness =
+   mip / last mip), each GGX-prefiltered from the capture by filtered importance
+   sampling (`environmentSamples` per texel), read along the reflection vector at the
+   surface's roughness, and a 128² table of the split-sum BRDF scale and bias (made once).
+4. **Shading.** Diffuse = albedo × irradiance × (1 − specular albedo); specular =
+   prefiltered radiance × (F0 × scale + bias). Material occlusion darkens the diffuse
+   part, and the specular part by the same occlusion adjusted for view angle and roughness
+   (Lagarde and de Rousiers 2014).
+
+The maps hold the sky relative to `skyIntensity`; intensity, `environmentIntensity` and
+pre-exposure scale them while shading. They are refiltered only when the sky changes:
+mode, procedural colors or panorama. Changing intensity or the time-of-day preset is
+free. `stats().environmentLighting` says whether last frame used image-based lighting,
+and `stats().environmentUpdates` counts refilters. The `Ambient` debug view shows the
+result.
+
+Limitations: one environment for the whole scene, seen from infinitely far away. The
+scene does not shadow or reflect itself in it: interiors and the undersides of objects
+get sky light only darkened by material occlusion, and mirrors show the sky's ground
+color, not the floor. Bright panorama suns ring slightly in the L2 irradiance: keep the
+sun as a directional light and out of the panorama (or dim it there).
 
 ### Volumetric fog
 
@@ -958,7 +1041,7 @@ over a few frames.
 | `heightFalloff` | 0.2 | Above `baseHeight` the density is `density · exp(-heightFalloff · (y - baseHeight))`: it halves every `0.69 / heightFalloff` meters. 0 = uniform fog everywhere. |
 | `albedo` | 0.9 | Fraction of the extinguished light that is scattered (the rest is absorbed), per channel. |
 | `anisotropy` | 0.6 | Henyey-Greenstein `g`, -1 to 1. Positive values scatter light forward, so the fog glows around lights the camera looks toward; 0 scatters it evenly. |
-| `ambientScale` | 1 | Multiplier of the scene's hemispheric ambient lighting the fog. |
+| `ambientScale` | 1 | Multiplier of the scene's ambient light in the fog: the mean over the sphere of the image-based environment (its SH constant term) or of the hemisphere. |
 | `range` | 100 | View depth covered by the froxels, in meters (at most the camera's far plane). Slices are spaced quadratically: thin near the camera, thick far away. |
 | `maxDistance` | 5000 | The analytic height fog beyond `range` ends here; the sky counts as this far away. |
 | `temporalBlend` | 0.9 | Weight of the reprojected previous frame. Higher is smoother but trails behind moving lights and objects; 0 turns the temporal filter (and the jitter) off. |
@@ -1108,10 +1191,11 @@ caustics.
 
 | Pass | Queue work |
 |---|---|
+| `scene: environment` | Compute, when the sky changed (and on first use): capture the sky into the cube map, downsample its mips, prefilter the reflection mips, project the SH irradiance, and (once) compute the BRDF table. The pass records its own barriers on these persistent maps and leaves them readable by every later fragment and compute shader. |
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
-| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
+| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
-| `scene: sun shadow cascade` / `scene: spot shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. |
+| `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
 | `scene: caustic depth` | Graphics, with caustics: depth of the opaque and masked buckets from the caustic light (no bias, depth clamped). |
 | `scene: caustic depth copy` | Transfer: copy that depth into the front-face and back-face depth maps. |
 | `scene: caustic emitters` | Graphics: the transmission buckets' front faces (all faces when double-sided) over the opaque depth into three targets: normal and thickness, transmitted color, draw id. |
@@ -1130,8 +1214,8 @@ caustics.
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
-lights), `shadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes` and
-`causticExtent`.
+lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
+`environmentLighting` and `environmentUpdates`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1141,7 +1225,7 @@ frame for moving instances.
 
 Shadow maps are persistent `D32_SFLOAT` images, the fog froxels persistent 3D
 `RGBA16F` images (two for the lit froxels, alternating between frames, and one
-integrated), and the caustic images and photon buffers persistent too; all are created
+integrated), and the caustic images and photon buffers and the environment maps persistent too; all are created
 the first time they are needed and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
@@ -1405,6 +1489,10 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
+- **M12:** HDR output (HDR10 PQ / BT.2020 and scRGB swapchains, paper-white and peak
+  brightness settings, SDR fallback).
 - **Later:** custom render-pass registration between the scene's passes (today, add
-  passes before or after `addPasses`), image-based lighting, point-light shadows,
-  caustics from more than one light.
+  passes before or after `addPasses`), local reflection probes (parallax-corrected
+  cube maps captured in the scene), screen-space reflections, caustics from more than
+  one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
+  files).

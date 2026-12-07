@@ -25,6 +25,7 @@ constexpr VkFormat kCausticNormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticTintFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticDrawFormat = VK_FORMAT_R32_SFLOAT; ///< draw index + 1, exact up to 2^24
 constexpr VkFormat kCausticMapFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr u32 kBrdfLutSize = 128;
 
 /// First-fit allocator of [offset, offset + size) ranges in element units.
 class RangeAllocator {
@@ -156,6 +157,7 @@ struct MeshRecord {
 struct TextureRecord {
     Image image;
     u64 bytes = 0;
+    bool compressed = false;
 };
 
 struct InstanceRecord {
@@ -318,11 +320,27 @@ struct GpuScene::Impl {
     PipelineHandle cullPso, clusterPso, skyPso;
     PipelineHandle drawPso[GpuScene::kBucketCount];
     PipelineHandle shadowPso, shadowMaskedPso;
+    PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
     PipelineHandle fogScatterPso, fogIntegratePso;
     PipelineHandle oitPso[2], oitCompositePso;
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
     PipelineHandle causticPhotonPso, causticResolveMapPso, causticResolveVolumePso;
+    PipelineHandle envCapturePso, envDownsamplePso, envPrefilterPso, envShPso, envLutPso;
     Sampler shadowSampler;
+
+    // Image-based lighting: the sky captured into a cube (full mip chain), its GGX-
+    // prefiltered reflections, its SH irradiance and the split-sum BRDF table, created
+    // when first needed and refiltered when the sky changes.
+    struct EnvironmentMaps {
+        Image source, specular, brdfLut;
+        Buffer sh;                                   ///< vec4 x 9
+        std::vector<ImageView> sourceMips, specularMips; ///< storage, one per mip
+        bool lutReady = false;
+        bool valid = false;                          ///< the maps hold `key`'s sky
+        u64 key = 0;
+    } env;
+    u32 environmentUpdates = 0;
+    bool lastEnvironmentLighting = false;
 
     // Caustics: the light's views, the photon sums and the results, created when caustics
     // first run.
@@ -347,6 +365,7 @@ struct GpuScene::Impl {
     u32 lastFogVolumes = 0;
     std::vector<Image> cascadeMaps;
     std::vector<Image> spotMaps;
+    std::vector<Image> pointMaps; ///< cube depth maps
 
     // Bucket layout of the draw table (recomputed when draws or materials change).
     std::array<u32, 10> bucketOffset{};
@@ -356,11 +375,16 @@ struct GpuScene::Impl {
     std::array<u32, GpuScene::kBucketCount> visible{};
     u32 shadowDraws = 0;
     u32 lastShadowMaps = 0;
+    u32 lastPointShadowMaps = 0;
     u32 lastVisibleLights = 0;
     u64 textureBytes = 0;
+    u32 compressedTextures = 0;
 
-    /// The camera, the sun cascades, the spot shadows and the caustic view.
-    [[nodiscard]] u32 maxViews() const { return 1 + kMaxCascades + config.maxSpotShadows + 1; }
+    /// The camera, the sun cascades, the spot shadows, six faces per point shadow and the
+    /// caustic view.
+    [[nodiscard]] u32 maxViews() const {
+        return 1 + kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows + 1;
+    }
 
     Impl(Renderer& r, const GpuSceneConfig& c) : renderer(r), device(r.device()), config(c) {}
 
@@ -381,12 +405,14 @@ struct GpuScene::Impl {
         device.destroyBuffer(causticAccumMap);
         device.destroyBuffer(causticAccumVolume);
         destroyCausticImages();
+        destroyEnvironmentMaps();
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
         device.destroyBuffer(clusterLights);
         device.destroyBuffer(clusterCounts);
         for (auto& img : cascadeMaps) device.destroyImage(img);
         for (auto& img : spotMaps) device.destroyImage(img);
+        for (auto& img : pointMaps) device.destroyImage(img);
         device.destroySampler(shadowSampler);
         device.destroyBuffer(vertexBuffer);
         device.destroyBuffer(indexBuffer);
@@ -398,6 +424,8 @@ struct GpuScene::Impl {
         pm.destroy(skyPso);
         pm.destroy(shadowPso);
         pm.destroy(shadowMaskedPso);
+        pm.destroy(shadowLayeredPso);
+        pm.destroy(shadowMaskedLayeredPso);
         pm.destroy(fogScatterPso);
         pm.destroy(fogIntegratePso);
         for (auto& p : oitPso) pm.destroy(p);
@@ -409,6 +437,8 @@ struct GpuScene::Impl {
         pm.destroy(causticPhotonPso);
         pm.destroy(causticResolveMapPso);
         pm.destroy(causticResolveVolumePso);
+        for (PipelineHandle* p : {&envCapturePso, &envDownsamplePso, &envPrefilterPso, &envShPso, &envLutPso})
+            pm.destroy(*p);
         for (auto& p : drawPso) pm.destroy(p);
     }
 
@@ -509,6 +539,20 @@ struct GpuScene::Impl {
         auto spm = pm.createGraphics(shadow);
         if (!spm) return Unexpected(spm.error());
         shadowMaskedPso = *spm;
+        // Point lights: all six cube faces in one layered pass (the vertex shader picks the face).
+        GraphicsPipelineDesc layered = shadow;
+        layered.vertex = {"passes/shadow", "vsShadowLayered"};
+        layered.fragment = {};
+        layered.debugName = "scene shadow layered";
+        auto sl = pm.createGraphics(layered);
+        if (!sl) return Unexpected(sl.error());
+        shadowLayeredPso = *sl;
+        layered.vertex = {"passes/shadow", "vsShadowMaskedLayered"};
+        layered.fragment = {"passes/shadow", "psShadowMasked"};
+        layered.debugName = "scene shadow masked layered";
+        auto sml = pm.createGraphics(layered);
+        if (!sml) return Unexpected(sml.error());
+        shadowMaskedLayeredPso = *sml;
 
         GraphicsPipelineDesc sky;
         sky.vertex = {"passes/sky", "vsSky"};
@@ -639,7 +683,82 @@ struct GpuScene::Impl {
                                     .debugName = "scene caustic volume"});
         if (!rv) return Unexpected(rv.error());
         causticResolveVolumePso = *rv;
+
+        const std::pair<PipelineHandle*, const char*> envPsos[] = {
+            {&envCapturePso, "csCapture"}, {&envDownsamplePso, "csDownsample"}, {&envPrefilterPso, "csPrefilter"},
+            {&envShPso, "csSH"},           {&envLutPso, "csBrdfLut"},
+        };
+        for (const auto& [pso, entry] : envPsos) {
+            auto envPso = pm.createCompute({.compute = {"passes/environment", entry}, .debugName = "scene environment"});
+            if (!envPso) return Unexpected(envPso.error());
+            *pso = *envPso;
+        }
         return {};
+    }
+
+    void destroyEnvironmentMaps() {
+        for (ImageView& v : env.sourceMips) device.destroyImageView(v);
+        for (ImageView& v : env.specularMips) device.destroyImageView(v);
+        device.destroyImage(env.source);
+        device.destroyImage(env.specular);
+        device.destroyImage(env.brdfLut);
+        device.destroyBuffer(env.sh);
+        env = EnvironmentMaps{};
+    }
+
+    /// Mips of the prefiltered reflections: down to 4 texels (at most 8 roughness steps).
+    [[nodiscard]] u32 specularMipCount() const {
+        const u32 res = std::max(config.environmentResolution, 4u);
+        return std::min(fullMipCount(res, res) - 2u, 8u);
+    }
+
+    /// Create the environment maps on first use. False if they could not be made.
+    bool ensureEnvironmentMaps() {
+        if (env.source.valid()) return true;
+        const u32 res = std::max(config.environmentResolution, 4u);
+        const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        auto fail = [&](const Error& e) {
+            log::error("GpuScene: environment maps: {}", e.message);
+            destroyEnvironmentMaps();
+            return false;
+        };
+        auto source = device.createImage({.dimension = ImageDimension::Cube,
+                                          .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                          .width = res,
+                                          .height = res,
+                                          .mipLevels = 0,
+                                          .usage = usage,
+                                          .debugName = "environment sky capture"});
+        if (!source) return fail(source.error());
+        env.source = *source;
+        auto specular = device.createImage({.dimension = ImageDimension::Cube,
+                                            .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                            .width = res,
+                                            .height = res,
+                                            .mipLevels = specularMipCount(),
+                                            .usage = usage,
+                                            .debugName = "environment specular"});
+        if (!specular) return fail(specular.error());
+        env.specular = *specular;
+        auto lut = device.createImage({.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       .width = kBrdfLutSize,
+                                       .height = kBrdfLutSize,
+                                       .usage = usage,
+                                       .debugName = "environment brdf lut"});
+        if (!lut) return fail(lut.error());
+        env.brdfLut = *lut;
+        auto sh = device.createBuffer({9 * sizeof(glm::vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly,
+                                       "environment sh"});
+        if (!sh) return fail(sh.error());
+        env.sh = *sh;
+        for (auto [image, views] : {std::pair{&env.source, &env.sourceMips}, std::pair{&env.specular, &env.specularMips}}) {
+            for (u32 m = 0; m < image->mipLevels; ++m) {
+                auto v = device.createImageView(*image, {.baseMip = m, .mipCount = 1, .usage = ImageViewUsage::Storage});
+                if (!v) return fail(v.error());
+                views->push_back(*v);
+            }
+        }
+        return true;
     }
 
     void destroyCausticImages() {
@@ -733,12 +852,13 @@ struct GpuScene::Impl {
         return {};
     }
 
-    /// Lazily create shadow map `index` of `maps` at `resolution`.
-    const Image* shadowMap(std::vector<Image>& maps, u32 index, u32 resolution, const char* name) {
+    /// Lazily create shadow map `index` of `maps` at `resolution` (a cube map with `cube`).
+    const Image* shadowMap(std::vector<Image>& maps, u32 index, u32 resolution, const char* name, bool cube = false) {
         if (maps.size() <= index) maps.resize(index + 1);
         Image& img = maps[index];
         if (!img.valid()) {
-            auto made = device.createImage({.format = GpuScene::kDepthFormat,
+            auto made = device.createImage({.dimension = cube ? ImageDimension::Cube : ImageDimension::Tex2D,
+                                            .format = GpuScene::kDepthFormat,
                                             .width = resolution,
                                             .height = resolution,
                                             .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -1058,26 +1178,56 @@ std::optional<Aabb> GpuScene::meshBounds(MeshHandle mesh) const {
 Expected<TextureHandle> GpuScene::createTexture(const ImageData& image, bool srgb, bool generateMips) {
     Impl& s = *impl_;
     if (!image.valid()) return makeError(ErrorCode::InvalidArgument, "createTexture('{}'): empty image", image.name);
-    const VkFormat format = image.format == PixelFormat::Rgba32F ? VK_FORMAT_R32G32B32A32_SFLOAT
-                            : srgb                                ? VK_FORMAT_R8G8B8A8_SRGB
-                                                                  : VK_FORMAT_R8G8B8A8_UNORM;
-    // Mip generation blits with linear filtering, which not every format supports.
+    const bool gpuData = image.format == PixelFormat::Gpu;
+    if (gpuData && image.mips.empty())
+        return makeError(ErrorCode::InvalidArgument, "createTexture('{}'): no mip levels", image.name);
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    if (gpuData) {
+        format = withColorSpace(static_cast<VkFormat>(image.vkFormat), srgb);
+    } else if (image.format == PixelFormat::Rgba32F) {
+        format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    } else if (srgb) {
+        format = VK_FORMAT_R8G8B8A8_SRGB;
+    }
     VkFormatProperties props{};
     vkGetPhysicalDeviceFormatProperties(s.device.physicalDevice(), format, &props);
+    if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+        return makeError(ErrorCode::Unsupported, "createTexture('{}'): the GPU cannot sample VkFormat {}", image.name,
+                         static_cast<i32>(format));
+    // Mip generation blits with linear filtering, which not every format supports (and no
+    // block-compressed one does).
     const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    const bool mips = generateMips && (props.optimalTilingFeatures & needed) == needed;
+    const u32 levels = gpuData ? static_cast<u32>(image.mips.size()) : 1u;
+    const bool mips = generateMips && levels == 1 && (props.optimalTilingFeatures & needed) == needed;
 
     auto img = s.device.createImage({
         .format = format,
         .width = image.width,
         .height = image.height,
-        .mipLevels = mips ? 0u : 1u,
+        .mipLevels = mips ? 0u : levels,
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .debugName = image.name.empty() ? "texture" : image.name.c_str(),
     });
     if (!img) return Unexpected(img.error());
-    if (auto up = s.device.uploadImage(*img, image.pixels.data(), image.pixels.size(), mips); !up) {
+    Expected<void> up{};
+    if (gpuData && !mips) {
+        std::vector<ImageLevelUpload> uploads;
+        uploads.reserve(levels);
+        for (u32 m = 0; m < levels; ++m) {
+            const ImageMip& mip = image.mips[m];
+            if (mip.offset + mip.size > image.pixels.size()) {
+                up = makeError(ErrorCode::InvalidArgument, "createTexture('{}'): mip {} out of range", image.name, m);
+                break;
+            }
+            uploads.push_back({m, image.pixels.data() + mip.offset, mip.size});
+        }
+        if (up) up = s.device.uploadImageLevels(*img, uploads);
+    } else {
+        const u64 size = gpuData ? image.mips[0].size : image.pixels.size();
+        up = s.device.uploadImage(*img, image.pixels.data(), size, mips);
+    }
+    if (!up) {
         Image dead = *img;
         s.device.destroyImage(dead);
         return Unexpected(up.error());
@@ -1085,8 +1235,18 @@ Expected<TextureHandle> GpuScene::createTexture(const ImageData& image, bool srg
     TextureRecord rec;
     rec.image = *img;
     rec.bytes = image.pixels.size() * (mips ? 4 : 3) / 3; // a full mip chain adds about a third
+    rec.compressed = gpuData && isBlockCompressed(format);
     s.textureBytes += rec.bytes;
+    if (rec.compressed) ++s.compressedTextures;
     return s.textures.add(std::move(rec));
+}
+
+TextureCompression GpuScene::textureCompression() const {
+    const GpuInfo& info = impl_->device.info();
+    if (info.textureCompressionBC) return TextureCompression::Bc;
+    if (info.textureCompressionASTC) return TextureCompression::Astc;
+    if (info.textureCompressionETC2) return TextureCompression::Etc2;
+    return TextureCompression::None;
 }
 
 void GpuScene::destroyTexture(TextureHandle texture) {
@@ -1094,6 +1254,7 @@ void GpuScene::destroyTexture(TextureHandle texture) {
     TextureRecord* rec = s.textures.get(texture);
     if (!rec) return;
     s.textureBytes -= rec->bytes;
+    if (rec->compressed) --s.compressedTextures;
     s.device.destroyImage(rec->image);
     s.textures.remove(texture);
     // Drop references so materials never sample a slot that gets reused.
@@ -1337,6 +1498,11 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         for (const bool srgb : {true, false}) {
             if (!(usage[i] & (srgb ? 1 : 2))) continue;
             auto t = createTexture(data.images[i], srgb);
+            if (!t && t.error().code == ErrorCode::Unsupported) {
+                // e.g. a pre-compressed ASTC KTX2 on a desktop GPU: drop the texture, keep the model.
+                log::warn("GpuScene: model '{}': {} (texture skipped)", data.name, t.error().message);
+                continue;
+            }
             if (!t) return fail(t.error());
             (srgb ? srgbImages : linearImages)[i] = *t;
             info.textures.push_back(*t);
@@ -1543,7 +1709,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     views.push_back(makeView(viewProj, view.cullViewProj ? frustumPlanes(*view.cullViewProj) : cameraPlanes,
                              view.frustumCulling ? 0u : gpu::kViewNoCull));
     std::vector<gpu::Shadow> shadows;
-    std::vector<Image> shadowImages;    // one per shadow view, in view order
+    // One depth pass per shadow map, in view order: a cascade or spot map draws one view,
+    // a point light's cube map six (one per face, layered).
+    struct ShadowPass {
+        Image image;
+        u32 firstView = 0;
+        u32 viewCount = 1;
+        const char* name = "";
+    };
+    std::vector<ShadowPass> shadowPasses;
 
     i32 sunShadowLight = -1;
     u32 cascadeCount = 0;
@@ -1592,8 +1766,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (!img) break;
             const glm::mat4 vp = proj * lightRot;
             views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow | gpu::kViewNoNear));
-            shadows.push_back({vp, img->sampledIndex, texel, 0, 0.f});
-            shadowImages.push_back(*img);
+            shadows.push_back({vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f});
+            shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: sun shadow cascade"});
             splits[static_cast<int>(c)] = d1;
             ++cascadeCount;
             d0 = d1;
@@ -1626,9 +1800,50 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (!img) break;
             const glm::mat4 vp = proj * lightView;
             views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow));
-            shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res), 1, 0.f});
-            shadowImages.push_back(*img);
+            shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res),
+                               gpu::kShadowPerspective, 0.f});
+            shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: spot shadow"});
             l.shadow = static_cast<i32>(shadows.size() - 1);
+        }
+    }
+    u32 pointShadowMaps = 0;
+    if (sh.enabled && s.config.maxPointShadows > 0) {
+        // The nearest visible casting point lights get cube shadow maps: six 90-degree
+        // views (each culled on its own), drawn into the cube's faces in one layered pass.
+        std::vector<u32> points;
+        for (u32 i = directionalCount; i < lights.size(); ++i) {
+            if (lights[i].type == gpu::kLightPoint && s.lightPool.get(lightHandles[i])->castShadows) points.push_back(i);
+        }
+        std::sort(points.begin(), points.end(), [&](u32 a, u32 b) {
+            return glm::length(lights[a].position - cameraPos) < glm::length(lights[b].position - cameraPos);
+        });
+        if (points.size() > s.config.maxPointShadows) points.resize(s.config.maxPointShadows);
+        const u32 res = s.config.pointShadowResolution;
+        // Cube face order and orientation as Vulkan samples them (+X, -X, +Y, -Y, +Z, -Z).
+        // The projection keeps +Y up in NDC (no flip): with these up vectors the faces
+        // then land in the texel layout cube sampling expects.
+        static const glm::vec3 kFaceDir[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        static const glm::vec3 kFaceUp[6] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
+        for (u32 k = 0; k < points.size(); ++k) {
+            gpu::Light& l = lights[points[k]];
+            const f32 zNear = std::max(0.02f, l.range * 0.002f);
+            const f32 zFar = std::max(l.range, zNear * 2.f);
+            glm::mat4 proj = perspectiveReverseZ(glm::radians(90.f), 1.f, zNear, zFar);
+            proj[1][1] = -proj[1][1];
+            const Image* img = s.shadowMap(s.pointMaps, k, res, "point shadow", true);
+            if (!img) break;
+            const u32 firstView = static_cast<u32>(views.size());
+            for (u32 f = 0; f < 6; ++f) {
+                const glm::mat4 vp = proj * glm::lookAt(l.position, l.position + kFaceDir[f], kFaceUp[f]);
+                views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow));
+            }
+            // Depth stored for distance m along a face's axis: proj[2][2] * -m + proj[3][2], over m.
+            glm::mat4 params(0.f);
+            params[0] = glm::vec4(-proj[2][2], proj[3][2], zNear, zFar);
+            shadows.push_back({params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f});
+            shadowPasses.push_back({*img, firstView, 6, "scene: point shadow"});
+            l.shadow = static_cast<i32>(shadows.size() - 1);
+            ++pointShadowMaps;
         }
     }
 
@@ -1750,7 +1965,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         log::error("GpuScene: {}", r.error().message);
         return;
     }
-    s.lastShadowMaps = shadowViewCount - 1;
+    s.lastShadowMaps = static_cast<u32>(shadowPasses.size());
+    s.lastPointShadowMaps = pointShadowMaps;
     s.lastVisibleLights = static_cast<u32>(lights.size());
 
     auto upload = [&](Buffer& dst, const void* src, usize bytes) {
@@ -1828,6 +2044,48 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         if (lightHandles[i] == env.sunLight) g.sunLight = i;
     }
     std::copy(s.bucketOffset.begin(), s.bucketOffset.end(), g.bucketOffset);
+
+    // -- Image-based lighting. The maps hold the sky relative to its intensity, so they
+    // are refiltered only when its colors or texture change.
+    const bool environmentOn =
+        env.ambient == AmbientMode::Environment && g.skyMode != gpu::kSkyNone && s.ensureEnvironmentMaps();
+    bool refilterEnvironment = false;
+    f32 panoramaLod = 0.f;
+    if (environmentOn) {
+        const u32 res = s.env.source.extent.width;
+        u64 key = 0;
+        auto mix = [&key](u64 v) { key ^= v + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2); };
+        auto mixFloat = [&mix](f32 f) {
+            u32 bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            mix(bits);
+        };
+        mix(g.skyMode);
+        if (g.skyMode == gpu::kSkyTexture) {
+            // The panorama level whose texels match the capture's (a face spans a
+            // quarter of the panorama's width).
+            panoramaLod = std::max(0.f, std::log2(static_cast<f32>(skyTex->image.extent.width) / (4.f * res)));
+            mix(skyTex->image.id);
+            mixFloat(panoramaLod);
+        } else {
+            for (const glm::vec3& c : {env.zenithColor, env.horizonColor, env.groundColor}) {
+                mixFloat(c.x);
+                mixFloat(c.y);
+                mixFloat(c.z);
+            }
+        }
+        refilterEnvironment = !s.env.valid || s.env.key != key;
+        s.env.key = key;
+        s.env.valid = true;
+    }
+    const u32 specularMips = environmentOn ? s.env.specular.mipLevels : 1u;
+    g.environment = glm::vec4(env.skyIntensity * pre * std::max(env.environmentIntensity, 0.f),
+                              static_cast<f32>(specularMips - 1), 0.f, 0.f);
+    g.environmentSH = environmentOn ? s.env.sh.address : 0;
+    g.environmentCube = environmentOn ? s.env.specular.sampledIndex : gpu::kNoIndex;
+    g.brdfLut = environmentOn ? s.env.brdfLut.sampledIndex : gpu::kNoIndex;
+    g.ambientMode = environmentOn ? gpu::kAmbientEnvironment : gpu::kAmbientHemisphere;
+    s.lastEnvironmentLighting = environmentOn;
 
     // -- Volumetric fog.
     const VolumetricFogSettings& fs = view.fog;
@@ -1913,7 +2171,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const GraphBuffer clusterLights = graph.importBuffer("scene cluster lights", s.clusterLights);
     const GraphBuffer clusterCounts = graph.importBuffer("scene cluster counts", s.clusterCounts);
     std::vector<GraphImage> shadowTargets;
-    for (const Image& img : shadowImages) shadowTargets.push_back(graph.importImage("shadow map", img));
+    for (const ShadowPass& sp : shadowPasses) shadowTargets.push_back(graph.importImage("shadow map", sp.image));
 
     const gpu::ScenePush basePush{fb.globals.address, 0, 0, gpu::kNoIndex, 0};
     const VkBuffer countsBuffer = s.counts.buffer;
@@ -1921,6 +2179,141 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const VkBuffer indexBuffer = s.indexBuffer.buffer;
     const std::array<u32, 10> bucketOffset = s.bucketOffset;
     const u32 countBytes = viewCount * gpu::kCountStride * sizeof(u32);
+
+    if (refilterEnvironment) {
+        // The maps live outside the graph: this pass orders its own work and leaves them
+        // readable by every later fragment and compute shader.
+        ++s.environmentUpdates;
+        struct EnvWork {
+            VkImage source, specular, lut;
+            u32 sourceMips, specularMips, res, samples, shLevel;
+            BindlessIndex sourceSampled, lutStorage;
+            std::vector<BindlessIndex> sourceStorage, specularStorage;
+            bool makeLut;
+            f32 panoramaLod;
+            PipelineHandle capture, downsample, prefilter, sh, brdf;
+            u64 globals, shAddress;
+        };
+        auto w = std::make_shared<EnvWork>();
+        w->source = s.env.source.image;
+        w->specular = s.env.specular.image;
+        w->lut = s.env.brdfLut.image;
+        w->sourceMips = s.env.source.mipLevels;
+        w->specularMips = s.env.specular.mipLevels;
+        w->res = s.env.source.extent.width;
+        w->samples = std::max(s.config.environmentSamples, 1u);
+        w->shLevel = 0;
+        while ((w->res >> w->shLevel) > 32 && w->shLevel + 1 < w->sourceMips) ++w->shLevel; // SH reads <= 32^2 per face
+        w->sourceSampled = s.env.source.sampledIndex;
+        w->lutStorage = s.env.brdfLut.storageIndex;
+        for (const ImageView& v : s.env.sourceMips) w->sourceStorage.push_back(v.index);
+        for (const ImageView& v : s.env.specularMips) w->specularStorage.push_back(v.index);
+        w->makeLut = !s.env.lutReady;
+        s.env.lutReady = true;
+        w->panoramaLod = panoramaLod;
+        w->capture = s.envCapturePso;
+        w->downsample = s.envDownsamplePso;
+        w->prefilter = s.envPrefilterPso;
+        w->sh = s.envShPso;
+        w->brdf = s.envLutPso;
+        w->globals = fb.globals.address;
+        w->shAddress = s.env.sh.address;
+        graph.addComputePass("scene: environment", [](PassBuilder&) {}, [w](PassContext& ctx) {
+            const EnvWork& e = *w;
+            VkCommandBuffer cmd = ctx.cmd();
+            constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            constexpr VkPipelineStageFlags2 kReaders = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | kCompute;
+            constexpr VkAccessFlags2 kWrite = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            constexpr VkAccessFlags2 kSampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            auto barrier = [cmd](VkImage image, u32 baseMip, u32 mips, u32 layers, VkImageLayout from, VkImageLayout to,
+                                 VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
+                                 VkAccessFlags2 dstAccess) {
+                VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                b.srcStageMask = srcStage;
+                b.srcAccessMask = srcAccess;
+                b.dstStageMask = dstStage;
+                b.dstAccessMask = dstAccess;
+                b.oldLayout = from;
+                b.newLayout = to;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = image;
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, mips, 0, layers};
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.imageMemoryBarrierCount = 1;
+                di.pImageMemoryBarriers = &b;
+                vkCmdPipelineBarrier2(cmd, &di);
+            };
+            gpu::EnvironmentPush push{};
+            push.globals = e.globals;
+            push.sh = e.shAddress;
+
+            if (e.makeLut) {
+                barrier(e.lut, 0, 1, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                        kCompute, kWrite);
+                ctx.bindPipeline(e.brdf);
+                push.target = e.lutStorage;
+                push.size = kBrdfLutSize;
+                ctx.pushConstants(push);
+                ctx.dispatchFor(kBrdfLutSize, kBrdfLutSize, 1, 8, 8, 1);
+                barrier(e.lut, 0, 1, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kCompute,
+                        kWrite, kReaders, kSampled);
+            }
+
+            // The sky into mip 0, then the mip chain. Earlier frames may still read the
+            // maps: wait for their shaders before overwriting.
+            barrier(e.source, 0, e.sourceMips, 6, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kReaders, 0,
+                    kCompute, kWrite | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            ctx.bindPipeline(e.capture);
+            push.target = e.sourceStorage[0];
+            push.size = e.res;
+            push.lod = e.panoramaLod;
+            ctx.pushConstants(push);
+            ctx.dispatchFor(e.res, e.res, 6, 8, 8, 1);
+            ctx.bindPipeline(e.downsample);
+            for (u32 m = 1; m < e.sourceMips; ++m) {
+                barrier(e.source, m - 1, 1, 6, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kCompute, kWrite,
+                        kCompute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                push.source = e.sourceStorage[m - 1];
+                push.target = e.sourceStorage[m];
+                push.size = std::max(e.res >> m, 1u);
+                ctx.pushConstants(push);
+                ctx.dispatchFor(push.size, push.size, 6, 8, 8, 1);
+            }
+            barrier(e.source, 0, e.sourceMips, 6, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    kCompute, kWrite, kCompute, kSampled);
+
+            // Reflections, one roughness step per mip, and the SH irradiance.
+            barrier(e.specular, 0, e.specularMips, 6, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kReaders, 0,
+                    kCompute, kWrite);
+            ctx.bindPipeline(e.prefilter);
+            push.source = e.sourceSampled;
+            push.sourceSize = e.res;
+            push.sampleCount = e.samples;
+            for (u32 m = 0; m < e.specularMips; ++m) {
+                push.target = e.specularStorage[m];
+                push.size = std::max(e.res >> m, 1u);
+                push.roughness = e.specularMips > 1 ? static_cast<f32>(m) / static_cast<f32>(e.specularMips - 1) : 0.f;
+                ctx.pushConstants(push);
+                ctx.dispatchFor(push.size, push.size, 6, 8, 8, 1);
+            }
+            ctx.bindPipeline(e.sh);
+            push.size = std::max(e.res >> e.shLevel, 1u);
+            push.lod = static_cast<f32>(e.shLevel);
+            ctx.pushConstants(push);
+            ctx.dispatch(1);
+            barrier(e.specular, 0, e.specularMips, 6, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    kCompute, kWrite, kReaders, kSampled);
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = kCompute;
+            mb.srcAccessMask = kWrite;
+            mb.dstStageMask = kReaders;
+            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &di);
+        });
+    }
 
     graph.addTransferPass(
         "scene: reset counts", [&](PassBuilder& b) { b.buffer(counts, BufferAccess::TransferDst); },
@@ -1957,7 +2350,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // Indirect-count draws of one view's buckets [first, last). `background` is the
     // sampled index of the refraction background, or kNoIndex.
     auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor,
-                           u32 background = gpu::kNoIndex) {
+                           u32 background = gpu::kNoIndex, u32 layer = 0) {
         for (u32 bucket = first; bucket < last; ++bucket) {
             const u32 size = bucketOffset[bucket + 1] - bucketOffset[bucket];
             if (size == 0) continue;
@@ -1966,6 +2359,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             push.bucket = bucket;
             push.view = viewIndex;
             push.background = background;
+            push.layer = layer;
             ctx.pushConstants(push);
             vkCmdDrawIndexedIndirectCount(
                 ctx.cmd(), commandsBuffer, (u64(viewIndex) * drawCount + bucketOffset[bucket]) * sizeof(gpu::DrawCommand),
@@ -1973,12 +2367,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
     };
 
-    const PipelineHandle shadowPso = s.shadowPso;
-    const PipelineHandle shadowMaskedPso = s.shadowMaskedPso;
-    for (u32 v = 1; v < shadowViewCount; ++v) {
-        const GraphImage shadowTarget = shadowTargets[v - 1];
+    for (usize p = 0; p < shadowPasses.size(); ++p) {
+        const GraphImage shadowTarget = shadowTargets[p];
+        const u32 firstView = shadowPasses[p].firstView;
+        const u32 faceCount = shadowPasses[p].viewCount;
+        const bool layered = faceCount > 1;
+        const PipelineHandle pso = layered ? s.shadowLayeredPso : s.shadowPso;
+        const PipelineHandle maskedPso = layered ? s.shadowMaskedLayeredPso : s.shadowMaskedPso;
         graph.addGraphicsPass(
-            v <= cascadeCount ? "scene: sun shadow cascade" : "scene: spot shadow",
+            shadowPasses[p].name,
             [&](PassBuilder& b) {
                 b.depth(shadowTarget, LoadOp::Clear, 0.f, true);
                 b.buffer(commands, BufferAccess::Indirect);
@@ -1988,8 +2385,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 if (drawCount == 0) return;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 // Opaque and masked buckets only; the cull pass skipped blended and
-                // transmissive draws.
-                drawBuckets(ctx, v, 0, 4, [&](u32 bucket) { return bucket < 2 ? shadowPso : shadowMaskedPso; });
+                // transmissive draws. A cube map draws each face's view into its layer.
+                for (u32 f = 0; f < faceCount; ++f) {
+                    drawBuckets(ctx, firstView + f, 0, 4, [&](u32 bucket) { return bucket < 2 ? pso : maskedPso; },
+                                gpu::kNoIndex, f);
+                }
             });
     }
 
@@ -2395,6 +2795,7 @@ GpuSceneStats GpuScene::stats() const {
     st.indicesUsed = s.indexRanges.used();
     st.indexCapacity = s.indexRanges.capacity();
     st.textureBytes = s.textureBytes;
+    st.compressedTextures = s.compressedTextures;
     for (u32 b = 0; b < kBucketCount; ++b) {
         st.visibleDraws[b] = std::min(s.visible[b], st.drawRecords);
         st.totalVisibleDraws += st.visibleDraws[b];
@@ -2402,10 +2803,13 @@ GpuSceneStats GpuScene::stats() const {
     st.lights = s.lightPool.size();
     st.visibleLights = s.lastVisibleLights;
     st.shadowMaps = s.lastShadowMaps;
+    st.pointShadowMaps = s.lastPointShadowMaps;
     st.shadowDraws = s.shadowDraws;
     st.fogVolumes = s.fogPool.size();
     st.visibleFogVolumes = s.lastFogVolumes;
     st.causticExtent = s.lastCausticExtent;
+    st.environmentLighting = s.lastEnvironmentLighting;
+    st.environmentUpdates = s.environmentUpdates;
     return st;
 }
 
