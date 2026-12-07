@@ -44,6 +44,8 @@ struct GpuInfo {
     VkPhysicalDeviceLimits limits{};
     bool debugUtils = false; ///< object names and command labels available
     bool memoryBudget = false;
+    bool swapchainColorSpace = false; ///< VK_EXT_swapchain_colorspace: HDR swapchains possible
+    bool hdrMetadata = false;         ///< VK_EXT_hdr_metadata
     // Block-compressed texture families (optional features, enabled when present).
     bool textureCompressionBC = false;
     bool textureCompressionASTC = false; ///< ASTC LDR

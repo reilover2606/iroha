@@ -1,6 +1,6 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M11 frame:
+// M12 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
@@ -15,9 +15,12 @@
 //     transmission (refracting surfaces) -> OIT accumulate and composite (blended
 //     surfaces, weighted blended order-independent transparency)
 //   PostProcess::addPasses: depth of field -> TAA -> motion blur -> bloom -> histogram ->
-//     exposure -> tonemap -> FXAA -> readback, into an RGBA8 image (sRGB-encoded)
+//     exposure -> tonemap -> FXAA -> readback, into an image encoded for the display:
+//     RGBA8 sRGB (SDR), A2B10G10R10 PQ / BT.2020 (HDR10) or RGBA16F linear (scRGB)
+//   hdr preview (compute, app shader, --hdr-preview or captures in HDR)  HDR10/scRGB ->
+//     RGBA8 sRGB, an SDR view of the HDR signal
 //   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
-//   present (blit)     RGBA8 -> swapchain, then the engine draws the debug UI on top
+//   present (blit)     -> swapchain, then the engine composites the debug UI on top
 //
 // Light is in physical units: the sun is ~110 000 lux, the sky ~12 000 cd/m², and the
 // camera (aperture, shutter, ISO) or auto exposure maps them to the display.
@@ -76,6 +79,12 @@
 //   --no-refraction transmissive surfaces do not refract (no background copy)
 //   --no-caustics   start with caustics off
 //   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
+//   --display MODE  sdr (default), hdr10 or scrgb swapchain (SDR if the display has no HDR)
+//   --paper-white N brightness of scene white and the UI in HDR, in nits (default 203)
+//   --peak N        display peak brightness in nits (default 1000)
+//   --hdr-preview MODE  on an SDR display, encode for hdr10 or scrgb and show (and capture)
+//                   an SDR view of that signal: exercises the HDR output path anywhere
+//   --hdr-preview-stops S  scale the preview by 2^S (e.g. -2 shows 4x paper white as white)
 
 #include "fly_camera.hpp"
 
@@ -115,6 +124,18 @@ struct FalseColorParams {
     u32 pad;
     glm::uvec2 size;
 };
+
+struct HdrPreviewParams {
+    BindlessIndex source;
+    BindlessIndex target;
+    u32 mode;
+    f32 paperWhiteNits;
+    f32 scale;
+    u32 pad;
+    glm::uvec2 size;
+};
+
+constexpr const char* kDisplayModeArgs[] = {"sdr", "hdr10", "scrgb"};
 
 const char* presentModeName(PresentMode m) {
     switch (m) {
@@ -204,6 +225,11 @@ struct SandboxOptions {
     bool caustics = true;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
+    DisplayMode display = DisplayMode::Sdr;
+    std::optional<f32> paperWhite;
+    std::optional<f32> peak;
+    DisplayMode hdrPreview = DisplayMode::Sdr; // Sdr = off
+    f32 hdrPreviewStops = 0.f;
 };
 
 struct LoadedModel {
@@ -292,6 +318,20 @@ protected:
             return false;
         }
         falseColorPso_ = *falseColor;
+        auto hdrPreview = r.pipelines().createCompute({
+            .compute = {"sandbox/hdr_preview", "csHdrPreview"},
+            .debugName = "sandbox hdr preview",
+        });
+        if (!hdrPreview) {
+            log::error("Pipeline creation failed: {}", hdrPreview.error().message);
+            return false;
+        }
+        hdrPreviewPso_ = *hdrPreview;
+        hdrPreview_ = options_.hdrPreview;
+        hdrPreviewStops_ = options_.hdrPreviewStops;
+        if (r.displayMode() != options_.display)
+            log::info("Display: {} requested, presenting {}", displayModeName(options_.display),
+                      displayModeName(r.displayMode()));
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
         scene_->settings.shadows.enabled = options_.shadows;
@@ -448,7 +488,6 @@ protected:
             g.createImage("depth", {.format = GpuScene::kDepthFormat, .width = w, .height = h});
         const GraphImage velocity =
             g.createImage("velocity", {.format = VK_FORMAT_R16G16_SFLOAT, .width = w, .height = h});
-        const GraphImage ldr = g.createImage("ldr", {.format = kLdrFormat, .width = w, .height = h});
 
         scene_->update();
         const Light* sun = scene_->valid(sun_) ? scene_->registry().try_get<Light>(sun_) : nullptr;
@@ -469,11 +508,54 @@ protected:
         view.resetHistory = viewCamera != lastViewCamera_;
         lastViewCamera_ = viewCamera;
 
+        // Display output: the post output is encoded for the swapchain's mode, or, with
+        // --hdr-preview on an SDR display, for an HDR mode that is then viewed in SDR.
+        DisplayOutput out = f.display;
+        const bool preview = f.display.mode == DisplayMode::Sdr && hdrPreview_ != DisplayMode::Sdr;
+        if (preview) out.mode = hdrPreview_;
+        const bool encodedHdr = out.mode != DisplayMode::Sdr;
+        const bool falseColor = falseColor_ && view.debugView == SceneDebugView::Lit;
+        const bool capture = !options_.capturePath.empty() && !captureRecorded_ && f.frameIndex == captureFrame();
+        // ldr: the sRGB-encoded SDR image (post output in SDR, the preview, false color,
+        // captures). Not needed when an HDR display shows the post output directly.
+        const bool needLdr = !encodedHdr || preview || falseColor || capture;
+        const GraphImage ldr =
+            needLdr ? g.createImage("ldr", {.format = kLdrFormat, .width = w, .height = h}) : GraphImage{};
+        const GraphImage display =
+            encodedHdr ? g.createImage("display", {.format = f.renderer.displayTargetFormat(out.mode),
+                                                   .width = w,
+                                                   .height = h})
+                       : ldr;
+
         post_->prepare(f, view, {w, h});
         gpu_->addPasses(f, view, hdr, depth, velocity);
-        post_->addPasses(f, view, hdr, depth, velocity, ldr);
+        post_->addPasses(f, view, hdr, depth, velocity, display, out);
 
-        if (falseColor_ && view.debugView == SceneDebugView::Lit) {
+        if (encodedHdr && (preview || capture) && !falseColor) {
+            const HdrPreviewParams params{0,
+                                          0,
+                                          static_cast<u32>(out.mode),
+                                          out.settings.paperWhiteNits,
+                                          std::exp2(preview ? hdrPreviewStops_ : 0.f),
+                                          0,
+                                          {w, h}};
+            g.addComputePass(
+                "hdr preview",
+                [&](PassBuilder& b) {
+                    b.sampled(display, ShaderStages::Compute);
+                    b.storageWrite(ldr, ShaderStages::Compute);
+                },
+                [pso = hdrPreviewPso_, display, ldr, params, w, h](PassContext& ctx) {
+                    HdrPreviewParams p = params;
+                    p.source = ctx.sampledIndex(display);
+                    p.target = ctx.storageIndex(ldr);
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(p);
+                    ctx.dispatchFor(w, h);
+                });
+        }
+
+        if (falseColor) {
             const PostStats& ps = post_->stats();
             const f32 scale = ps.valid && view.preExposure > 0.f ? ps.exposure / view.preExposure : 1.f;
             g.addComputePass(
@@ -490,10 +572,10 @@ protected:
                 });
         }
 
-        if (!options_.capturePath.empty() && !captureRecorded_ && f.frameIndex == captureFrame()) {
-            addCapturePass(f, ldr);
-        }
-        f.renderer.addBlitPass(g, "present", ldr, f.backbuffer);
+        if (capture) addCapturePass(f, ldr);
+        if (f.display.mode == DisplayMode::Sdr) f.renderer.addBlitPass(g, "present", ldr, f.backbuffer);
+        else if (falseColor) f.renderer.addSdrBlitPass(g, "present", ldr, f.backbuffer);
+        else f.renderer.addBlitPass(g, "present", display, f.backbuffer);
     }
 
     void onShutdown() override {
@@ -504,6 +586,7 @@ protected:
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(falseColorPso_);
+        r.pipelines().destroy(hdrPreviewPso_);
         post_.reset();
         scene_.reset(); // removes its instances and lights from the GpuScene
         gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
@@ -785,6 +868,13 @@ private:
     }
 
     /// Post settings from the command line (also restored at the end of the self-test).
+    [[nodiscard]] DisplaySettings optionDisplaySettings() const {
+        DisplaySettings d;
+        if (options_.paperWhite) d.paperWhiteNits = *options_.paperWhite;
+        if (options_.peak) d.peakNits = *options_.peak;
+        return d;
+    }
+
     void applyOptionSettings(PostSettings& post) const {
         post.tonemapper = options_.tonemapper;
         post.antiAliasing = options_.antiAliasing;
@@ -905,6 +995,41 @@ private:
         }
         case 15:
             if (models_.size() > 1) removeModel(0);
+            break;
+        case 16:
+            // Display output: ask for HDR10 (SDR fallback without an HDR display) and
+            // encode HDR10 regardless through the preview, with FXAA on the PQ signal.
+            renderer()->setDisplayMode(DisplayMode::Hdr10);
+            hdrPreview_ = DisplayMode::Hdr10;
+            post.antiAliasing = AntiAliasing::Fxaa;
+            break;
+        case 17: {
+            Renderer& r = *renderer();
+            check(r.displayMode() == (r.displayModeSupported(DisplayMode::Hdr10) ? DisplayMode::Hdr10 : DisplayMode::Sdr),
+                  "HDR10 swapchain or SDR fallback");
+            r.setDisplayMode(DisplayMode::ScRgb);
+            r.setDisplaySettings({.paperWhiteNits = 300.f, .peakNits = 600.f});
+            hdrPreview_ = DisplayMode::ScRgb;
+            hdrPreviewStops_ = -1.f;
+            post.tonemapper = Tonemapper::KhronosNeutral;
+            break;
+        }
+        case 18: {
+            Renderer& r = *renderer();
+            check(r.displayMode() == (r.displayModeSupported(DisplayMode::ScRgb) ? DisplayMode::ScRgb : DisplayMode::Sdr),
+                  "scRGB swapchain or SDR fallback");
+            post.tonemapper = Tonemapper::Reinhard;
+            r.setDisplaySettings({.paperWhiteNits = 100.f, .peakNits = 50.f}); // peak below white: clamped
+            check(r.displaySettings().peakNits >= r.displaySettings().paperWhiteNits, "peak clamped to paper white");
+            break;
+        }
+        case 19:
+            renderer()->setDisplayMode(options_.display);
+            renderer()->setDisplaySettings(optionDisplaySettings());
+            hdrPreview_ = options_.hdrPreview;
+            hdrPreviewStops_ = options_.hdrPreviewStops;
+            post.antiAliasing = options_.antiAliasing;
+            post.tonemapper = options_.tonemapper;
             break;
         case 20:
             if (!models_.empty()) placeGrid(models_.front(), 2);
@@ -1089,6 +1214,7 @@ private:
             }
             ImGui::EndCombo();
         }
+        guiDisplay();
         if (ImGui::CollapsingHeader("Renderer")) {
             ImGui::Text("%u passes, %u barriers, %u transient images (%.1f MiB)", stats.passes, stats.barriers,
                         stats.transientImages, static_cast<f64>(stats.transientBytes) / (1024.0 * 1024.0));
@@ -1098,6 +1224,38 @@ private:
                         stats.bindlessUsed.samplers, cap.samplers);
             ImGui::Text("pending deletions %zu  |  validation errors %u", stats.pendingDeletions,
                         r.device().validationErrorCount());
+        }
+    }
+
+    void guiDisplay() {
+        Renderer& r = *renderer();
+        static constexpr const char* kModes[] = {"SDR", "HDR10 (PQ, BT.2020)", "scRGB (linear FP16)"};
+        const auto requested = static_cast<u32>(r.requestedDisplayMode());
+        if (ImGui::BeginCombo("display", kModes[requested])) {
+            for (u32 i = 0; i < 3; ++i) {
+                const auto m = static_cast<DisplayMode>(i);
+                std::string label = kModes[i];
+                if (!r.displayModeSupported(m)) label += " (not offered: SDR)";
+                if (ImGui::Selectable(label.c_str(), i == requested)) r.setDisplayMode(m);
+            }
+            ImGui::EndCombo();
+        }
+        if (r.displayMode() != r.requestedDisplayMode())
+            ImGui::TextDisabled("presenting %s: the display offers no HDR", displayModeName(r.displayMode()));
+        DisplaySettings ds = r.displaySettings();
+        bool changed = ImGui::SliderFloat("paper white (nits)", &ds.paperWhiteNits, 80.f, 500.f, "%.0f");
+        changed |= ImGui::SliderFloat("peak (nits)", &ds.peakNits, 100.f, 4000.f, "%.0f",
+                                      ImGuiSliderFlags_Logarithmic);
+        if (changed) r.setDisplaySettings(ds);
+        if (r.displayMode() == DisplayMode::Sdr) {
+            int p = static_cast<int>(hdrPreview_);
+            static constexpr const char* kPreview[] = {"off", "HDR10", "scRGB"};
+            if (ImGui::Combo("HDR preview", &p, kPreview, IM_ARRAYSIZE(kPreview))) hdrPreview_ = static_cast<DisplayMode>(p);
+            if (hdrPreview_ != DisplayMode::Sdr) {
+                const f32 headroom = DisplayOutput{hdrPreview_, ds}.headroom();
+                ImGui::SliderFloat("preview stops", &hdrPreviewStops_, -std::log2(headroom), 0.f, "%.2f");
+                ImGui::TextDisabled("SDR view of the HDR signal; lower to see above paper white");
+            }
         }
     }
 
@@ -1788,6 +1946,10 @@ private:
     std::optional<glm::mat4> frozenViewProj_;
     usize selectedMaterial_ = 0;
 
+    PipelineHandle hdrPreviewPso_;
+    DisplayMode hdrPreview_ = DisplayMode::Sdr;
+    f32 hdrPreviewStops_ = 0.f;
+
     u32 selfTestFrame_ = 0;
     Entity testPoint_ = kNullEntity;
     Entity testSpot_ = kNullEntity;
@@ -1938,6 +2100,24 @@ int main(int argc, char** argv) {
             u32 c = 0;
             if (pick(argv[++i], kCompressionArgs, c)) options.textureCompression = static_cast<TextureCompression>(c);
             else log::warn("Unknown texture compression '{}'", argv[i]);
+        } else if (arg == "--display" && i + 1 < argc) {
+            u32 m = 0;
+            if (pick(argv[++i], kDisplayModeArgs, m)) options.display = static_cast<DisplayMode>(m);
+            else log::warn("Unknown display mode '{}'", argv[i]);
+        } else if (arg == "--hdr-preview" && i + 1 < argc) {
+            u32 m = 0;
+            if (pick(argv[++i], kDisplayModeArgs, m)) options.hdrPreview = static_cast<DisplayMode>(m);
+            else log::warn("Unknown display mode '{}'", argv[i]);
+        } else if (arg == "--hdr-preview-stops" && i + 1 < argc) {
+            parseNumber(argv[++i], options.hdrPreviewStops);
+        } else if (arg == "--paper-white" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.paperWhite = v;
+        } else if (arg == "--peak" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            options.peak = v;
         } else if (arg == "--aa" && i + 1 < argc) {
             u32 a = 0;
             if (pick(argv[++i], kAntiAliasingArgs, a)) options.antiAliasing = static_cast<AntiAliasing>(a);
@@ -1951,6 +2131,10 @@ int main(int argc, char** argv) {
         options.models.emplace_back(std::filesystem::path(SANDBOX_ASSET_DIR) / "test_scene.glb");
     }
 #endif
+
+    config.renderer.displayMode = options.display;
+    if (options.paperWhite) config.renderer.display.paperWhiteNits = *options.paperWhite;
+    if (options.peak) config.renderer.display.peakNits = *options.peak;
 
     Sandbox app(config, options);
     return app.run();

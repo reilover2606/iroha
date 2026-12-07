@@ -74,6 +74,9 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     for (Uint32 i = 0; i < sdlExtCount; ++i) ib.enable_extension(sdlExts[i]);
 
     if (debugUtils) ib.enable_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    // HDR color spaces (HDR10, scRGB) for the swapchain; without it only sRGB is offered.
+    const bool swapchainColorSpace = sysInfo->is_extension_available(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    if (swapchainColorSpace) ib.enable_extension(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     if (validation) {
         ib.request_validation_layers(true)
             .set_debug_callback(&Device::debugCallback)
@@ -153,6 +156,7 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
                          phys.error().message());
     }
     const bool memoryBudget = phys->enable_extension_if_present(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    const bool hdrMetadata = phys->enable_extension_if_present(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     // Compressed texture families: optional, each enabled on its own when the GPU has it.
     VkPhysicalDeviceFeatures bc{}, astc{}, etc2{};
     bc.textureCompressionBC = VK_TRUE;
@@ -188,6 +192,8 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     info_.limits = props.limits;
     info_.debugUtils = debugUtils && vkSetDebugUtilsObjectNameEXT != nullptr;
     info_.memoryBudget = memoryBudget;
+    info_.swapchainColorSpace = swapchainColorSpace;
+    info_.hdrMetadata = hdrMetadata && vkSetHdrMetadataEXT != nullptr;
 
     log::info("GPU: {} ({}, Vulkan {}.{}.{}){}", info_.name, deviceTypeName(info_.type),
               VK_API_VERSION_MAJOR(info_.apiVersion), VK_API_VERSION_MINOR(info_.apiVersion),

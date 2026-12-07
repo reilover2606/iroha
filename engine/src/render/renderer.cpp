@@ -9,6 +9,10 @@
 
 namespace iroha {
 
+namespace {
+constexpr VkFormat kGuiFormat = VK_FORMAT_R8G8B8A8_UNORM;
+} // namespace
+
 Expected<std::unique_ptr<Renderer>> Renderer::create(const RendererConfig& config, Window& window) {
     std::unique_ptr<Renderer> r(new Renderer());
     if (auto res = r->init(config, window); !res) return Unexpected(res.error());
@@ -18,6 +22,8 @@ Expected<std::unique_ptr<Renderer>> Renderer::create(const RendererConfig& confi
 Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
     window_ = &window;
     presentMode_ = config.presentMode;
+    requestedDisplayMode_ = config.displayMode;
+    displaySettings_ = config.display;
 
     auto device = Device::create(config.device, window);
     if (!device) return Unexpected(device.error());
@@ -25,7 +31,14 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
 
     swapchain_ = std::make_unique<Swapchain>(*device_);
     const auto fb = window.framebufferSize();
-    if (auto r = swapchain_->recreate(std::max(fb.x, 1u), std::max(fb.y, 1u), presentMode_); !r) return r;
+    if (auto r = swapchain_->recreate(std::max(fb.x, 1u), std::max(fb.y, 1u), presentMode_, requestedDisplayMode_);
+        !r)
+        return r;
+    swapchain_->setHdrMetadata(displaySettings_);
+
+    VkFormatProperties a2b10{};
+    vkGetPhysicalDeviceFormatProperties(device_->physicalDevice(), VK_FORMAT_A2B10G10R10_UNORM_PACK32, &a2b10);
+    hdr10Storage_ = (a2b10.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 
     pipelines_ = std::make_unique<PipelineManager>(*device_);
     if (config.shaderHotReload) {
@@ -78,7 +91,9 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
     }
 
     if (config.enableGui) {
-        auto gui = GuiLayer::create(*device_, window, swapchain_->format(), swapchain_->imageCount());
+        // The UI is drawn into an RGBA8 layer and composited onto the backbuffer, which
+        // works for every display mode (and mode changes) with one ImGui pipeline.
+        auto gui = GuiLayer::create(*device_, window, kGuiFormat, swapchain_->imageCount());
         if (gui) gui_ = std::move(*gui);
         else log::warn("Debug UI disabled: {}", gui.error().message);
     }
@@ -89,7 +104,7 @@ Renderer::~Renderer() {
     if (!device_) return;
     device_->waitIdle();
     gui_.reset();
-    for (auto& [format, handle] : blitPipelines_) pipelines_->destroy(handle);
+    for (const BlitPipeline& b : blitPipelines_) pipelines_->destroy(b.handle);
     if (graph_) graph_->releaseAll();
     graph_.reset();
     pipelines_.reset();
@@ -112,11 +127,37 @@ void Renderer::setPresentMode(PresentMode mode) {
     swapchainDirty_ = true;
 }
 
+void Renderer::setDisplayMode(DisplayMode mode) {
+    if (mode == requestedDisplayMode_) return;
+    requestedDisplayMode_ = mode;
+    swapchainDirty_ = true;
+}
+
+void Renderer::setDisplaySettings(const DisplaySettings& settings) {
+    displaySettings_ = settings;
+    displaySettings_.paperWhiteNits = std::max(displaySettings_.paperWhiteNits, 1.f);
+    displaySettings_.peakNits = std::max(displaySettings_.peakNits, displaySettings_.paperWhiteNits);
+    displaySettings_.minNits = std::max(displaySettings_.minNits, 0.f);
+    swapchain_->setHdrMetadata(displaySettings_);
+}
+
+VkFormat Renderer::displayTargetFormat(DisplayMode mode) const {
+    switch (mode) {
+    case DisplayMode::Hdr10: return hdr10Storage_ ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+    case DisplayMode::ScRgb: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case DisplayMode::Sdr: break;
+    }
+    return VK_FORMAT_R8G8B8A8_UNORM;
+}
+
 Expected<void> Renderer::recreateSwapchain() {
     const auto fb = window_->framebufferSize();
     if (fb.x == 0 || fb.y == 0) return makeError(ErrorCode::PlatformError, "zero-sized framebuffer");
-    auto r = swapchain_->recreate(fb.x, fb.y, presentMode_);
-    if (r) ++stats_.swapchainRecreations;
+    auto r = swapchain_->recreate(fb.x, fb.y, presentMode_, requestedDisplayMode_);
+    if (r) {
+        ++stats_.swapchainRecreations;
+        swapchain_->setHdrMetadata(displaySettings_);
+    }
     return r;
 }
 
@@ -163,8 +204,8 @@ bool Renderer::beginFrame() {
 FrameContext Renderer::frameContext() {
     IROHA_ASSERT(frameActive_, "frameContext outside beginFrame/endFrame");
     const VkExtent2D ext = swapchain_->extent();
-    return FrameContext{*this, *graph_, backbuffer_, swapchain_->format(), {ext.width, ext.height},
-                        frameIndex_, slotIndex_};
+    return FrameContext{*this, *graph_, backbuffer_, swapchain_->format(), displayOutput(),
+                        {ext.width, ext.height}, frameIndex_, slotIndex_};
 }
 
 void Renderer::endFrame() {
@@ -179,11 +220,16 @@ void Renderer::endFrame() {
             nullptr);
     }
     if (gui_ && gui_->hasDrawData()) {
-        const GraphImage bb = backbuffer_;
+        // ImGui blends sRGB-encoded colors; drawn onto transparent black, the layer holds
+        // premultiplied color and coverage, which composites onto any encoding.
+        const VkExtent2D ext = swapchain_->extent();
+        const GraphImage ui =
+            graph_->createImage("debug ui layer", {.format = kGuiFormat, .width = ext.width, .height = ext.height});
         GuiLayer* gui = gui_.get();
         graph_->addGraphicsPass(
-            "debug ui", [bb](PassBuilder& b) { b.color(bb, LoadOp::Load); },
+            "debug ui", [ui](PassBuilder& b) { b.color(ui, LoadOp::Clear, {0.f, 0.f, 0.f, 0.f}); },
             [gui](PassContext& ctx) { gui->record(ctx.cmd()); });
+        addSdrPass(*graph_, "debug ui composite", ui, backbuffer_, BlitKind::SdrEncodePremultiplied);
     }
 
     graph_->execute(slot.cmd, *pipelines_);
@@ -236,23 +282,64 @@ void Renderer::endFrame() {
     stats_.framesRendered = frameIndex_;
 }
 
-Expected<PipelineHandle> Renderer::blitPipeline(VkFormat format) {
-    for (auto& [f, h] : blitPipelines_) {
-        if (f == format) return h;
+Expected<PipelineHandle> Renderer::blitPipeline(VkFormat format, BlitKind kind) {
+    for (const BlitPipeline& b : blitPipelines_) {
+        if (b.format == format && b.kind == kind) return b.handle;
     }
     GraphicsPipelineDesc d;
     d.vertex = {"passes/fullscreen", "vsMain"};
-    d.fragment = {"passes/blit", "psBlit"};
+    d.fragment = {"passes/blit", kind == BlitKind::Copy ? "psBlit" : "psBlitSdr"};
     d.colorFormats = {format};
-    d.debugName = "blit";
+    if (kind == BlitKind::SdrEncodePremultiplied) d.blend = {BlendState::premultipliedAlpha()};
+    d.debugName = kind == BlitKind::Copy ? "blit" : kind == BlitKind::SdrEncode ? "blit sdr" : "composite sdr";
     auto h = pipelines_->createGraphics(d);
     if (!h) return h;
-    blitPipelines_.emplace_back(format, *h);
+    blitPipelines_.push_back({format, kind, *h});
     return h;
 }
 
+void Renderer::addSdrBlitPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target) {
+    if (displayMode() == DisplayMode::Sdr) {
+        addBlitPass(graph, name, source, target);
+        return;
+    }
+    addSdrPass(graph, name, source, target, BlitKind::SdrEncode);
+}
+
+void Renderer::addSdrPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target,
+                          BlitKind kind) {
+    auto pso = blitPipeline(graph.desc(target).format, kind);
+    if (!pso) {
+        log::error("{}: {}", name, pso.error().message);
+        return;
+    }
+    const PipelineHandle handle = *pso;
+    const BindlessIndex samplerIndex = sampler(DefaultSampler::LinearClamp).index;
+    const u32 mode = static_cast<u32>(displayMode());
+    const f32 nits = displaySettings_.paperWhiteNits;
+    const u32 premultiplied = kind == BlitKind::SdrEncodePremultiplied ? 1u : 0u;
+    graph.addGraphicsPass(
+        name,
+        [=](PassBuilder& b) {
+            b.sampled(source, ShaderStages::Fragment);
+            b.color(target, premultiplied ? LoadOp::Load : LoadOp::DontCare);
+        },
+        [=](PassContext& ctx) {
+            struct {
+                u32 source;
+                u32 sampler;
+                u32 mode;
+                f32 paperWhiteNits;
+                u32 premultiplied;
+            } push{ctx.sampledIndex(source), samplerIndex, mode, nits, premultiplied};
+            ctx.bindPipeline(handle);
+            ctx.pushConstants(push);
+            ctx.drawFullscreen();
+        });
+}
+
 void Renderer::addBlitPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target) {
-    auto pso = blitPipeline(graph.desc(target).format);
+    auto pso = blitPipeline(graph.desc(target).format, BlitKind::Copy);
     if (!pso) {
         log::error("addBlitPass: {}", pso.error().message);
         return;

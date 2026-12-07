@@ -31,4 +31,5 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/fog.slang
     iroha/caustics.slang
     iroha/tonemap.slang
+    iroha/display.slang
     iroha/postfx.slang)

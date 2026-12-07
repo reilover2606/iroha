@@ -4,12 +4,14 @@
 //   csTaa        temporal anti-aliasing resolve (8x8)
 //   csHistogram  log2-luminance histogram of the HDR image (16x16)
 //   csExposure   percentile-filtered average, auto-exposure adaptation (1 group of 256)
-//   csTonemap    bloom blend, exposure, tonemapping curve, sRGB encoding, dithering (8x8)
-//   csFxaa       FXAA 3.11-style edge anti-aliasing on the sRGB image (8x8)
+//   csTonemap    bloom blend, exposure, tonemapping curve, display encoding (sRGB, HDR10
+//                PQ or scRGB), dithering (8x8)
+//   csFxaa       FXAA 3.11-style edge anti-aliasing on the display-encoded image (8x8)
 
 import iroha.common;
 import iroha.bindless;
 import iroha.tonemap;
+import iroha.display;
 import iroha.postfx;
 
 static const uint HISTOGRAM_BINS = 256;
@@ -254,7 +256,7 @@ static const uint TONEMAP_FLAG_BLOOM = 4u;
 struct TonemapPush {
     ExposureState* state;
     uint source;         // sampled: HDR (TAA output or scene color)
-    uint target;         // storage: RGBA8 UNORM, receives sRGB-encoded values
+    uint target;         // storage: receives values encoded for `display` (display.slang)
     float invPreExposure;
     uint tonemapper;
     uint flags;
@@ -264,6 +266,10 @@ struct TonemapPush {
     uint linearClamp;
     float bloomWeight;   // intensity / bloomLevels
     float bloomIntensity;
+    uint display;        // DISPLAY_SDR, DISPLAY_HDR10 or DISPLAY_SCRGB
+    float paperWhiteNits;
+    float headroom;      // peak / paper white (1 in SDR)
+    float ditherScale;   // one step of the target's quantization (0: no dither)
 };
 
 [[vk::push_constant]] ConstantBuffer<TonemapPush> gTonemap;
@@ -283,35 +289,34 @@ void csTonemap(uint3 id: SV_DispatchThreadID) {
             float3 bloom = sampleTexture2DLevel(pc.bloom, pc.linearClamp, uv, 0.0).rgb;
             c = c * (1.0 - pc.bloomIntensity) + bloom * pc.bloomWeight;
         }
-        c = tonemap(c * (pc.state.exposure * pc.invPreExposure), pc.tonemapper);
+        c = tonemapHdr(c * (pc.state.exposure * pc.invPreExposure), pc.tonemapper, pc.headroom);
     }
-    float3 srgb = linearToSrgb(c);
-    if ((pc.flags & TONEMAP_FLAG_DITHER) != 0u) {
-        srgb += (interleavedGradientNoise(float2(id.xy), pc.frame) - 0.5) / 255.0;
+    float3 e = encodeDisplay(c, pc.display, pc.paperWhiteNits);
+    if ((pc.flags & TONEMAP_FLAG_DITHER) != 0u && pc.ditherScale > 0.0) {
+        e += (interleavedGradientNoise(float2(id.xy), pc.frame) - 0.5) * pc.ditherScale;
     }
-    storeImage2D(pc.target, id.xy, float4(saturate(srgb), 1.0));
+    e = pc.display == DISPLAY_SCRGB ? max(e, 0.0) : saturate(e);
+    storeImage2D(pc.target, id.xy, float4(e, 1.0));
 }
 
 // -- FXAA -------------------------------------------------------------------------------
 
 struct FxaaPush {
-    uint source;      // sampled: sRGB-encoded LDR image
+    uint source;      // sampled: display-encoded image (csTonemap output)
     uint target;      // storage
     uint linearClamp; // sampler
-    uint pad;
+    uint display;     // DISPLAY_*: how to get a perceptual luma from the source
     uint2 size;
 };
 
 [[vk::push_constant]] ConstantBuffer<FxaaPush> gFxaa;
 
-float fxaaLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
-
 float lumaAt(FxaaPush pc, float2 uv) {
-    return fxaaLuma(sampleTexture2DLevel(pc.source, pc.linearClamp, uv, 0.0).rgb);
+    return perceptualLuma(sampleTexture2DLevel(pc.source, pc.linearClamp, uv, 0.0).rgb, pc.display);
 }
 
 float lumaAtPixel(FxaaPush pc, int2 p) {
-    return fxaaLuma(loadTexture2D(pc.source, clamp(p, int2(0), int2(pc.size) - 1)).rgb);
+    return perceptualLuma(loadTexture2D(pc.source, clamp(p, int2(0), int2(pc.size) - 1)).rgb, pc.display);
 }
 
 [shader("compute")]
@@ -324,7 +329,7 @@ void csFxaa(uint3 id: SV_DispatchThreadID) {
     float2 uv = (float2(p) + 0.5) * inv;
     float4 center = loadTexture2D(pc.source, p);
 
-    float lumaM = fxaaLuma(center.rgb);
+    float lumaM = perceptualLuma(center.rgb, pc.display);
     float lumaN = lumaAtPixel(pc, p + int2(0, -1));
     float lumaS = lumaAtPixel(pc, p + int2(0, 1));
     float lumaW = lumaAtPixel(pc, p + int2(-1, 0));

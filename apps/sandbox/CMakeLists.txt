@@ -2,6 +2,7 @@ iroha_add_shaders(iroha_sandbox_shaders
     BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     SOURCES
         shaders/sandbox/false_color.slang
+        shaders/sandbox/hdr_preview.slang
 )
 
 add_executable(iroha_sandbox main.cpp fly_camera.hpp)

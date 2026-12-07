@@ -17,6 +17,7 @@
 #include "iroha/platform/key.hpp"
 #include "iroha/platform/window.hpp"
 #include "iroha/render/device.hpp"
+#include "iroha/render/display.hpp"
 #include "iroha/render/gpu_scene.hpp"
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/post_process.hpp"
