@@ -2,19 +2,20 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M8 (caustics). The Vulkan core from M1, the GPU-driven glTF
-renderer from M2, the scene, Forward+ lights and shadows from M3, the physical exposure,
-tonemapping and TAA of M4, the lens effects of M5 (depth of field, motion blur, bloom),
-the froxel volumetric fog of M6 and the order-independent transparency and refraction of
-M7 are now joined by caustics: glass and water focus the sun through a light-space
-caustic map filled by photon splatting, dispersive materials
-(`KHR_materials_dispersion`) split it into rainbow fringes, and under water the same
-photons light the volumetric fog as shafts.
+**Status:** milestone M9 (image-based lighting). The Vulkan core from M1, the
+GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
+physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
+motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
+and refraction of M7 and the caustics of M8 are now lit by the sky itself: the
+procedural sky or an HDR panorama is captured into a cube map and filtered into
+spherical-harmonic irradiance and GGX-prefiltered reflections, refiltered only when the
+sky changes.
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
 
 - Clustered Forward+ lighting with sun, point and spot lights
+- Image-based lighting from the sky (procedural or HDR panorama)
 - Bindless descriptors, GPU-driven indirect drawing, and a deletion queue that never frees in-flight resources
 - FP16 HDR scene target, physical camera exposure, ACES / AgX / Neutral tonemapping
 - Compute bloom (Call of Duty-style mip pyramid), depth of field driven by f-stop, shutter-driven motion blur

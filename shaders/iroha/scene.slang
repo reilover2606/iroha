@@ -49,6 +49,9 @@ public static const uint SKY_NONE = 0;
 public static const uint SKY_PROCEDURAL = 1;
 public static const uint SKY_TEXTURE = 2;
 
+public static const uint AMBIENT_HEMISPHERE = 0;  // ambientSky / ambientGround
+public static const uint AMBIENT_ENVIRONMENT = 1; // image-based: environmentSH and environmentCube
+
 /// Packed texture reference: bindless sampled-image index in bits 0-23, bindless
 /// sampler index in bits 24-31. 0xFFFFFFFF = no texture.
 public static const uint NO_TEXTURE = 0xFFFFFFFF;
@@ -225,6 +228,7 @@ public struct SceneGlobals {
     public float4 ambientGround;
     public float4 shadowParams;    // normal bias (texels), filter radius (texels), cascade fade, unused
     public float4 exposure;        // pre-exposure, emissive scale, unused, unused
+    public float4 environment;     // radiance scale of the environment maps, last specular mip, unused, unused
     public Vertex* vertices;
     public GpuDraw* draws;
     public GpuMaterial* materials;
@@ -237,6 +241,7 @@ public struct SceneGlobals {
     public uint* clusterCounts;    // lights per cluster
     public GpuFog* fog;
     public GpuCaustics* caustics;
+    public float4* environmentSH;  // 9 L2 SH coefficients (rgb): irradiance / pi of the environment, unscaled
     public uint drawCount;
     public uint viewCount;
     public uint lightCount;
@@ -251,8 +256,16 @@ public struct SceneGlobals {
     public uint sunLight;          // light shown as the sky's sun disk, NO_INDEX = none
     public uint bucketOffset[10];  // start of each bucket in a view's command region; [8] = total
     public int causticLight;       // directional light carried by the caustics, -1 = none
-    public uint pad0;
+    public uint environmentCube;   // sampled cube: GGX-prefiltered environment, roughness = mip / last mip
+    public uint brdfLut;           // sampled 2D: split-sum scale (r) and bias (g) by (NoV, roughness)
+    public uint ambientMode;       // AMBIENT_*
 };
+
+/// Mean radiance of the ambient light over the sphere (what isotropic fog scatters).
+public float3 ambientAverage(SceneGlobals* g) {
+    if (g.ambientMode == AMBIENT_ENVIRONMENT) return max(g.environmentSH[0].rgb, float3(0.0)) * (0.2820948 * g.environment.x);
+    return 0.5 * (g.ambientSky.rgb + g.ambientGround.rgb);
+}
 
 public struct ScenePush {
     public SceneGlobals* globals;

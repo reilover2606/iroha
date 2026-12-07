@@ -46,7 +46,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Assets | glTF 2.0 through fastgltf (Blender exports glTF natively); PNG/JPG through stb_image with mips generated at load; KTX2 later |
 | Materials | glTF PBR metallic-roughness, plus normal, emissive and occlusion maps |
 | Lighting | **Clustered** Forward+ (a 3D cluster grid shared with the volumetric fog froxels), target 1024 visible lights |
-| Light types | Directional sun, point ("flood"), spot; ambient + skybox; IBL later |
+| Light types | Directional sun, point ("flood"), spot; image-based lighting from the sky (or a hemispheric ambient) + skybox |
 | Shadows | Cascaded shadow maps for the sun, shadow maps for spots; point shadows later |
 | HDR | `VK_FORMAT_R16G16B16A16_SFLOAT` scene target; selectable ACES / AgX / Khronos Neutral tonemapping; SDR swapchain |
 | Camera | Physical model: focal length, sensor size, f-stop, shutter speed, ISO -> EV100 exposure, depth-of-field circle of confusion, motion-blur length; optional histogram auto-exposure |
@@ -167,7 +167,7 @@ Each layer may depend only on the layers below it.
   index.
 - **Shading.** GGX specular with height-correlated Smith visibility and Schlick
   Fresnel, Lambert diffuse, and a sky/ground hemispheric ambient with an analytic
-  split-sum approximation. Normal maps use the glTF convention (+Y up in the texture,
+  split-sum approximation (image-based lighting replaces it in M9). Normal maps use the glTF convention (+Y up in the texture,
   tangent `w` = bitangent sign). Lights arrive in M3, below.
 - **Projection.** Reverse-Z with an infinite far plane (`perspectiveReverseZ`): depth
   clears to 0 and tests with `GREATER_OR_EQUAL`, which keeps float depth precise far away.
@@ -340,7 +340,8 @@ Each layer may depend only on the layers below it.
 - **Lighting.** Media are described physically, as extinction coefficients (1/m) and a
   scattering albedo, so `density` maps directly to visibility (about 3 / density
   meters). In-scattering uses the Henyey-Greenstein phase function for the lights and an
-  isotropic average of the hemispheric ambient. Shadows in the air use a single
+  isotropic average of the ambient (the image-based environment's SH constant term, or
+  the hemisphere's mean). Shadows in the air use a single
   hardware-filtered comparison per froxel (no bias, no PCF): the integration along the
   ray does the filtering.
 - **Temporal filter.** Each frame samples a different point inside every froxel
@@ -457,6 +458,46 @@ Each layer may depend only on the layers below it.
   On lavapipe (a CPU rasterizer) the sandbox's test scene adds about 0.13 s per frame
   (not yet measured on a GPU). Lower
   `causticResolution` (and `causticVolumeGrid`) to trade sharpness for time.
+
+## Image-based lighting (M9)
+
+```
+ GPU, when the sky changes (first pass of the frame)
+ ------------------------------------------------------------------------------------
+ csCapture     sky without the sun / skyIntensity -> source cube mip 0 (RGBA16F)
+ csDownsample  x (mips - 1)   2 x 2 box -> full mip chain
+ csPrefilter   x mips         GGX filtered importance sampling -> specular cube
+ csSH          1 group        L2 SH irradiance / pi -> 9 x vec4 buffer
+ csBrdfLut     once           split-sum scale and bias, 128^2
+```
+
+- **Source.** The environment is the sky the camera sees, minus the sun disk and glow:
+  the sun is already a directional light with shadows, and keeping it out of the maps
+  also keeps the SH free of ringing. The capture is divided by `skyIntensity`, so
+  intensity, pre-exposure and `environmentIntensity` scale the maps while shading, and
+  changing the time-of-day preset or auto exposure refilters nothing. A CPU-side key of
+  the sky's mode, procedural colors and panorama (image id and level) decides when to
+  refilter.
+- **Diffuse.** L2 spherical harmonics (Ramamoorthi and Hanrahan 2001), projected from a
+  ≤ 32² mip of the capture by one 64-thread workgroup with a shared-memory reduction,
+  stored already convolved with the clamped cosine and divided by pi, so shading is a
+  9-term dot product. The constant term is also the ambient seen by the fog.
+- **Specular.** The split-sum approximation (Karis 2013): one cube mip per roughness
+  step (roughness = mip / last mip, down to 4² texels), prefiltered with N = V = R by
+  filtered importance sampling (Krivanek and Colbert 2008), which reads the source mip
+  whose texels match each sample's share of the lobe, so 64 samples stay smooth. Rough
+  reflections lean toward the normal (dominant direction), and the diffuse lobe gets
+  what the specular lobe does not reflect.
+- **Synchronization.** The maps are persistent and live outside the render graph. The
+  environment pass, when it runs, records its own barriers: it waits for earlier
+  frames' fragment and compute reads before overwriting, keeps every mip in `GENERAL`
+  while writing (one storage view per mip, `Device::createImageView`), and leaves the
+  maps in `SHADER_READ_ONLY_OPTIMAL` for every later fragment and compute shader, so the
+  passes that sample them need no graph declarations.
+- **Units.** With the sky as the ambient source, the sky's luminance sets how much light
+  shadows get. The default sky dropped from 35 000 to 12 000 cd/m² (a clear sky): with
+  the 110 000 lux sun, shadowed areas then receive about a fifth of the light of sunlit
+  ones, as outdoors. The hemispheric ambient keeps its own intensity.
 
 ## Threading
 

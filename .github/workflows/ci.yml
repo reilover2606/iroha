@@ -89,6 +89,9 @@ jobs:
           # Caustics: the debug view (sun light through glass and water), then caustics off.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --debug-view 14
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-caustics
+          # Image-based lighting: the ambient debug view, then the hemispheric ambient.
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --debug-view 15
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --hemisphere-ambient
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

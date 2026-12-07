@@ -56,7 +56,7 @@ void csScatter(uint3 id: SV_DispatchThreadID) {
     // Light scattered toward the camera per meter.
     float3 inscatter = emission;
     if (any(scattering > 0.0)) {
-        float3 light = 0.5 * (g.ambientSky.rgb + g.ambientGround.rgb) * f.ambientScale;
+        float3 light = ambientAverage(g) * f.ambientScale;
         bool shadows = (f.flags & FOG_SHADOWS) != 0;
         for (uint i = 0; i < g.directionalCount; ++i) {
             GpuLight l = g.lights[i];

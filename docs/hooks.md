@@ -531,6 +531,8 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 | `destroyBuffer(Buffer&)` | Deferred until every recorded frame has finished; resets the handle. |
 | `createImage(ImageDesc)` | Creates the image and a view of all mips and layers. With more than one mip and `TRANSFER_DST` usage, `TRANSFER_SRC` is added so `uploadImage` can blit the mip chain. `SAMPLED` usage registers a bindless sampled slot (`sampledIndex`); `STORAGE` registers a storage slot (`storageIndex`, view of mip 0). `mipLevels = 0` means a full chain. `ImageDimension::Tex2D`, `Tex3D`, `Cube` (6 layers). |
 | `destroyImage(Image&)` | Deferred, and releases the bindless slots. |
+| `createImageView(Image, ImageViewDesc)` | An extra view of mips `[baseMip, baseMip + mipCount)` of an image, all layers, with its own bindless slot (`ImageView::index`). `ImageViewUsage::Storage` (default): a 2D-array view for cubes and arrays, 2D or 3D otherwise, layout `GENERAL`; `Sampled`: the image's default view type, layout `SHADER_READ_ONLY_OPTIMAL`. The image needs the matching usage. Use it to write a mip chain from compute, one storage view per mip. |
+| `destroyImageView(ImageView&)` | Deferred, and releases the slot. Destroy views before (or with) their image. |
 | `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). `SamplerDesc` has filters, mipmap mode, `addressModeU/V/W` (default `REPEAT`), anisotropy, compare op and LOD range; `SamplerDesc::withAddressMode(mode)` sets all three axes, and descriptions compare with `==`. |
 | `uploadBuffer(dst, data, size, offset)` | Blocking staging copy, followed by a barrier that makes the data visible to every later command. Load time only. |
 | `uploadImage(dst, data, size, generateMips)` | Blocking. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
@@ -576,7 +578,10 @@ Default samplers, registered first: `DefaultSampler::LinearRepeat` (0), `LinearC
 
 Slang helpers: `sampleTexture2D(tex, sampler, uv)`, `sampleTexture2DLevel(...)`,
 `loadTexture2D(tex, pixel, mip)`, `textureSize2D(tex)`, `storeImage2D(img, pixel, v)`,
-`loadImage2D(img, pixel)`, `imageSize2D(img)`. All wrap the index in
+`loadImage2D(img, pixel)`, `imageSize2D(img)`, `storeImage2DArray(img, texel, v)`,
+`loadImage2DArray(img, texel)` (texel.z = layer or cube face),
+`sampleTextureCubeLevel(tex, sampler, dir, lod)`, `sampleTexture3DLevel(...)`,
+`loadTexture3D(...)`, `storeImage3D(...)`. All wrap the index in
 `NonUniformResourceIndex`. `INVALID_INDEX` is `0xFFFFFFFF`.
 
 ```slang
@@ -803,6 +808,8 @@ class Game : public iroha::Application {
 | `maxFogVolumes` | 256 | Fog volumes drawn per frame; the nearest ones in range are kept. |
 | `causticResolution` | 1024 | Photons per side of the caustic map: one leaves each texel of the sun's view of the transmissive surfaces, and the caustic map and the sun's depth maps have this size. Cost scales with its square. Images (three `D32` depth maps, three `RGBA16F` and one `R32F` view of the transmissive surfaces, the `RGBA16F` map: 48 MiB at the default) and 12 MiB of photon sums are created the first time caustics run. |
 | `causticVolumeGrid` | (128, 128, 32) | Caustic light in the air, for the fog: texels across and down the caustic map and depth layers along the sun. A 3D `RGBA16F` image of this size plus a photon buffer (12 bytes per texel). |
+| `environmentResolution` | 256 | Face size of the image-based lighting cube maps: the sky capture (full mip chain) and the prefiltered reflections (one mip per roughness step down to 4 texels, at most 8). Both `RGBA16F`, about 8.5 MiB at the default with the 128² BRDF table, created the first time image-based lighting runs. |
+| `environmentSamples` | 64 | GGX samples per texel when prefiltering the reflections (filtered importance sampling, so few are needed). |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
@@ -873,7 +880,7 @@ Light is specified in photometric units, and a camera exposure maps it to the di
 |---|---|---|
 | Directional light | lux | direct sun 100 000–120 000, overcast 1 000–10 000, full moon 0.1–0.3 |
 | Point and spot lights | candela | candle 1, 60 W bulb 70, 100 W bulb 140, car headlight 10 000+ |
-| Sky, ambient, emissive | cd/m² | clear sky 5 000–35 000, night sky 0.001–0.05, monitor 100–300 |
+| Sky, ambient, emissive | cd/m² | clear sky 5 000–15 000 (bright haze up to 30 000), night sky 0.001–0.05, monitor 100–300 |
 
 `SceneView::preExposure` multiplies every light, sky and ambient value on the CPU (and
 emissive through `emissiveLuminance`) so the color target holds exposed values that fit
@@ -891,7 +898,7 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
@@ -911,11 +918,13 @@ Per-frame input to `addPasses`:
 |---|---|---|
 | `sky` | `SkyMode::Procedural` | `None` (keep the clear color), `Procedural` (zenith, horizon and ground gradient) or `Texture` (equirectangular panorama). |
 | `zenithColor`, `horizonColor`, `groundColor` | blue, pale blue, brown | Procedural sky colors (linear). |
-| `skyIntensity` | 35000 | Sky luminance in cd/m²: scales the procedural colors or the texture. |
+| `skyIntensity` | 12000 | Sky luminance in cd/m²: scales the procedural colors or the texture. With image-based lighting it also sets the ambient light, so it changes how dark shadows are. |
 | `skyTexture` | none | Panorama for `SkyMode::Texture`. Create it with `createTexture(image, srgb = false)` for `.hdr` files. Sampled at mip 0: +Y is up, the image's center column looks down -Z. |
 | `sunLight` | none | A directional light: it gets the cascaded shadows and is drawn as a disk in the sky. Without one, no directional light casts shadows. |
 | `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. |
-| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 15000 | Hemispherical ambient light in cd/m² (sky from above, ground from below). Image-based lighting replaces it in a later milestone. |
+| `ambient` | `AmbientMode::Environment` | Where ambient light comes from. `Environment`: image-based lighting from the sky without its sun (see [Image-based lighting](#image-based-lighting)); falls back to `Hemisphere` when `sky` is `None`. `Hemisphere`: the colors below. |
+| `environmentIntensity` | 1 | Multiplier of the image-based ambient light (1 = the sky's own radiance). |
+| `ambientSkyColor`, `ambientGroundColor`, `ambientIntensity` | sky blue, brown, 15000 | Hemispherical ambient light in cd/m² (sky from above, ground from below), for `AmbientMode::Hemisphere` or no sky. |
 | `emissiveLuminance` | 10000 | Luminance (cd/m²) of an emissive value of 1 (glTF emissive factor × texture × `KHR_materials_emissive_strength`). |
 
 `ShadowSettings`:
@@ -929,6 +938,38 @@ Per-frame input to `addPasses`:
 | `normalBias` | 1 | Receiver offset along the surface normal, in shadow-map texels. Raise it for acne, lower it for peter-panning. |
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
+
+### Image-based lighting
+
+With `SceneEnvironment::ambient = AmbientMode::Environment` (the default) and a sky,
+surfaces are lit by the sky instead of the hemispheric ambient colors:
+
+1. **Capture.** The sky without its sun disk and glow (the sun is a light) is rendered
+   into a cube map (`environmentResolution`² per face, `RGBA16F`) and box-filtered down
+   to a full mip chain. A panorama is read at the level whose texels match the cube's.
+2. **Diffuse.** The cube's spherical harmonics up to L2 (9 coefficients), convolved
+   with the clamped cosine: the irradiance arriving at any normal.
+3. **Reflections.** A second cube with one mip per roughness step (roughness =
+   mip / last mip), each GGX-prefiltered from the capture by filtered importance
+   sampling (`environmentSamples` per texel), read along the reflection vector at the
+   surface's roughness, and a 128² table of the split-sum BRDF scale and bias (made once).
+4. **Shading.** Diffuse = albedo × irradiance × (1 − specular albedo); specular =
+   prefiltered radiance × (F0 × scale + bias). Material occlusion darkens the diffuse
+   part, and the specular part by the same occlusion adjusted for view angle and roughness
+   (Lagarde and de Rousiers 2014).
+
+The maps hold the sky relative to `skyIntensity`; intensity, `environmentIntensity` and
+pre-exposure scale them while shading. They are refiltered only when the sky changes:
+mode, procedural colors or panorama. Changing intensity or the time-of-day preset is
+free. `stats().environmentLighting` says whether last frame used image-based lighting,
+and `stats().environmentUpdates` counts refilters. The `Ambient` debug view shows the
+result.
+
+Limitations: one environment for the whole scene, seen from infinitely far away. The
+scene does not shadow or reflect itself in it: interiors and the undersides of objects
+get sky light only darkened by material occlusion, and mirrors show the sky's ground
+color, not the floor. Bright panorama suns ring slightly in the L2 irradiance: keep the
+sun as a directional light and out of the panorama (or dim it there).
 
 ### Volumetric fog
 
@@ -958,7 +999,7 @@ over a few frames.
 | `heightFalloff` | 0.2 | Above `baseHeight` the density is `density · exp(-heightFalloff · (y - baseHeight))`: it halves every `0.69 / heightFalloff` meters. 0 = uniform fog everywhere. |
 | `albedo` | 0.9 | Fraction of the extinguished light that is scattered (the rest is absorbed), per channel. |
 | `anisotropy` | 0.6 | Henyey-Greenstein `g`, -1 to 1. Positive values scatter light forward, so the fog glows around lights the camera looks toward; 0 scatters it evenly. |
-| `ambientScale` | 1 | Multiplier of the scene's hemispheric ambient lighting the fog. |
+| `ambientScale` | 1 | Multiplier of the scene's ambient light in the fog: the mean over the sphere of the image-based environment (its SH constant term) or of the hemisphere. |
 | `range` | 100 | View depth covered by the froxels, in meters (at most the camera's far plane). Slices are spaced quadratically: thin near the camera, thick far away. |
 | `maxDistance` | 5000 | The analytic height fog beyond `range` ends here; the sky counts as this far away. |
 | `temporalBlend` | 0.9 | Weight of the reprojected previous frame. Higher is smoother but trails behind moving lights and objects; 0 turns the temporal filter (and the jitter) off. |
@@ -1108,6 +1149,7 @@ caustics.
 
 | Pass | Queue work |
 |---|---|
+| `scene: environment` | Compute, when the sky changed (and on first use): capture the sky into the cube map, downsample its mips, prefilter the reflection mips, project the SH irradiance, and (once) compute the BRDF table. The pass records its own barriers on these persistent maps and leaves them readable by every later fragment and compute shader. |
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
@@ -1130,8 +1172,8 @@ caustics.
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
-lights), `shadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes` and
-`causticExtent`.
+lights), `shadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
+`environmentLighting` and `environmentUpdates`.
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1141,7 +1183,7 @@ frame for moving instances.
 
 Shadow maps are persistent `D32_SFLOAT` images, the fog froxels persistent 3D
 `RGBA16F` images (two for the lit froxels, alternating between frames, and one
-integrated), and the caustic images and photon buffers persistent too; all are created
+integrated), and the caustic images and photon buffers and the environment maps persistent too; all are created
 the first time they are needed and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
@@ -1405,6 +1447,12 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned, by milestone (see [roadmap.md](roadmap.md)):
 
+- **M10:** KTX2 / Basis Universal textures (standalone and glTF `KHR_texture_basisu`),
+  transcoded to block-compressed formats.
+- **M11:** point-light shadows (cube shadow maps, filtered, lighting the fog too).
+- **M12:** HDR output (HDR10 PQ / BT.2020 and scRGB swapchains, paper-white and peak
+  brightness settings, SDR fallback).
 - **Later:** custom render-pass registration between the scene's passes (today, add
-  passes before or after `addPasses`), image-based lighting, point-light shadows,
-  caustics from more than one light.
+  passes before or after `addPasses`), local reflection probes (parallax-corrected
+  cube maps captured in the scene), screen-space reflections, caustics from more than
+  one light.

@@ -79,6 +79,13 @@ public:
     /// @brief Destroy once the GPU is done with it (deferred), and free its bindless slots.
     void destroyImage(Image& image);
 
+    /// @brief An extra view of mips [baseMip, baseMip + mipCount) of `image`, all layers,
+    /// registered in the bindless heap (e.g. one storage view per mip, to write a mip chain
+    /// from compute). The image needs the matching usage. Destroy it before (or with) the image.
+    [[nodiscard]] Expected<ImageView> createImageView(const Image& image, const ImageViewDesc& desc);
+    /// @brief Destroy once the GPU is done with it (deferred), and free its bindless slot.
+    void destroyImageView(ImageView& view);
+
     [[nodiscard]] Expected<Sampler> createSampler(const SamplerDesc& desc);
     void destroySampler(Sampler& sampler);
 

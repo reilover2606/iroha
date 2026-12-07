@@ -1,10 +1,11 @@
 // iroha sandbox: a small app that exercises the engine hooks.
 //
-// M8 frame:
+// M9 frame:
 //   Scene::update() pushes changed transforms, meshes, lights and fog volumes to the
 //   GpuScene, then PostProcess::prepare picks the TAA jitter and pre-exposure of the
 //   view, and GpuScene::addPasses records:
-//     reset counts -> cull (camera, shadow and caustic views) -> light clusters -> sun
+//     environment (when the sky changed: the sky captured into a cube map, prefiltered
+//     reflections and SH irradiance for image-based ambient light) -> reset counts -> cull (camera, shadow and caustic views) -> light clusters -> sun
 //     cascades and spot shadow maps -> caustics (the sun's view of opaque depth and of the
 //     transmissive surfaces, photons refracted and splatted into the caustic map and
 //     volume) -> fog scatter (froxels lit by the lights, shadows, caustics and ambient,
@@ -18,7 +19,7 @@
 //   false color (compute, optional app shader)  HDR -> RGBA8, stops from middle grey
 //   present (blit)     RGBA8 -> swapchain, then the engine draws the debug UI on top
 //
-// Light is in physical units: the sun is ~110 000 lux, the sky ~35 000 cd/m², and the
+// Light is in physical units: the sun is ~110 000 lux, the sky ~12 000 cd/m², and the
 // camera (aperture, shutter, ISO) or auto exposure maps them to the display.
 //
 // Controls:
@@ -45,13 +46,14 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 14)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 15)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
 //                   material edits, light, fog volume and camera add / remove,
-//                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode. Exits with code 4
+//                   re-parenting, every anti-aliasing mode, tonemapper and exposure mode,
+//                   environment refiltering and the ambient fallbacks. Exits with code 4
 //                   if a check fails. Use with --strict and --frames 40.
 //   --preset NAME   lighting and camera preset: day (default), sunset, night
 //   --tonemapper T  none, reinhard, aces, agx (default), neutral
@@ -70,6 +72,7 @@
 //   --no-oit        alpha blend blended surfaces in draw order instead of weighted blended OIT
 //   --no-refraction transmissive surfaces do not refract (no background copy)
 //   --no-caustics   start with caustics off
+//   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 
 #include "fly_camera.hpp"
 
@@ -132,7 +135,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics"};
+                                       "caustics",  "ambient"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -157,7 +160,7 @@ struct LightingPreset {
 
 constexpr LightingPreset kPresetValues[] = {
     // Sunny 16: f/16, 1/125 s, ISO 100 (EV100 15).
-    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 35000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f, 0.004f},
+    {50.f, {1.f, 0.95f, 0.88f}, 110000.f, 12000.f, 15000.f, 10000.f, 16.f, 1.f / 125.f, 100.f, 0.004f},
     // Low sun, warm light: f/5.6, 1/125 s, ISO 100 (EV100 12).
     {4.f, {1.f, 0.55f, 0.3f}, 12000.f, 2500.f, 1200.f, 3000.f, 5.6f, 1.f / 125.f, 100.f, 0.01f},
     // Moonlight: f/1.4, 1/8 s, ISO 3200 (EV100 -1). Lamps and emissives dominate.
@@ -195,6 +198,7 @@ struct SandboxOptions {
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
+    bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
 };
 
@@ -292,6 +296,7 @@ protected:
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
         scene_->settings.caustics.enabled = options_.caustics;
+        if (!options_.environmentLighting) scene_->settings.environment.ambient = AmbientMode::Hemisphere;
         if (options_.paused) togglePause();
 
         sunAzimuth_ = options_.sun.x;
@@ -842,6 +847,8 @@ private:
         case 6:
             // Caustics ran on frame 5: the test scene has glass and water near the camera.
             if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted");
+            check(gpu_->stats().environmentLighting == options_.environmentLighting, "image-based ambient light");
+            testEnvironmentUpdates_ = gpu_->stats().environmentUpdates;
             break;
         case 7:
             debugView_ = SceneDebugView::FogTransmittance;
@@ -862,6 +869,8 @@ private:
             applyPreset(2); // night
             break;
         case 13: {
+            // The night preset changed only the sky's intensity: a shading-time scale.
+            check(gpu_->stats().environmentUpdates == testEnvironmentUpdates_, "sky intensity needs no refilter");
             const PostStats& st = post_->stats();
             check(st.valid && std::isfinite(st.ev100) && st.exposure > 0.f, "auto exposure read back");
             check(std::isfinite(st.focusDistance) && st.focusDistance > 0.f, "auto focus read back");
@@ -936,8 +945,14 @@ private:
             break;
         case 25:
             scene_->settings.caustics.enabled = false;
+            // Image-based lighting: a new sky color refilters the maps.
+            scene_->settings.environment.zenithColor += glm::vec3(0.05f);
+            debugView_ = SceneDebugView::Ambient;
             break;
         case 26: {
+            if (options_.environmentLighting)
+                check(gpu_->stats().environmentUpdates > testEnvironmentUpdates_, "sky color change refilters");
+            scene_->settings.environment.ambient = AmbientMode::Hemisphere;
             scene_->removeLight(testPoint_);
             const glm::vec3 before = scene_->worldPosition(testSpot_);
             check(scene_->setParent(testSpot_, kNullEntity), "unparent spot");
@@ -959,11 +974,20 @@ private:
             break;
         }
         case 27:
+            check(!gpu_->stats().environmentLighting, "hemispheric ambient light");
+            scene_->settings.environment.ambient = options_.environmentLighting ? AmbientMode::Environment
+                                                                                : AmbientMode::Hemisphere;
+            testSky_ = scene_->settings.environment.sky;
+            scene_->settings.environment.sky = SkyMode::None;
             scene_->settings.fog.enabled = true;
             scene_->settings.fog.localLights = false;
             scene_->destroyEntity(testFogBall_);
             break;
         case 28:
+            check(!gpu_->stats().environmentLighting, "no sky: hemispheric fallback");
+            scene_->settings.environment.sky = testSky_;
+            scene_->settings.environment.zenithColor = SceneEnvironment{}.zenithColor;
+            debugView_ = SceneDebugView::Lit;
             scene_->settings.fog = VolumetricFogSettings{};
             scene_->settings.fog.enabled = options_.fog;
             scene_->settings.fog.heightFalloff = 0.15f;
@@ -1276,12 +1300,26 @@ private:
         ImGui::ColorEdit3("horizon", &env.horizonColor.x);
         ImGui::ColorEdit3("ground", &env.groundColor.x);
         ImGui::SliderAngle("sun disk", &env.sunDiskAngle, 0.f, 5.f, "%.2f deg");
-        ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.001f, 100000.f, "%.4g cd/m2",
-                           ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("emissive", &env.emissiveLuminance, 0.1f, 100000.f, "%.4g cd/m2 per unit",
                            ImGuiSliderFlags_Logarithmic);
-        ImGui::ColorEdit3("ambient sky", &env.ambientSkyColor.x);
-        ImGui::ColorEdit3("ambient ground", &env.ambientGroundColor.x);
+        int ambient = static_cast<int>(env.ambient);
+        const char* ambients[] = {"image-based (sky)", "hemisphere"};
+        if (ImGui::Combo("ambient light", &ambient, ambients, 2)) env.ambient = static_cast<AmbientMode>(ambient);
+        if (env.ambient == AmbientMode::Environment) {
+            ImGui::SliderFloat("environment", &env.environmentIntensity, 0.f, 4.f, "x %.2f");
+            const GpuSceneStats gst = gpu_->stats();
+            if (gst.environmentLighting) {
+                ImGui::TextDisabled("Maps refiltered %u times (on sky color or texture changes).", gst.environmentUpdates);
+            } else {
+                ImGui::TextDisabled("No sky: using the hemisphere below.");
+            }
+        }
+        if (env.ambient == AmbientMode::Hemisphere || env.sky == SkyMode::None) {
+            ImGui::SliderFloat("ambient", &env.ambientIntensity, 0.001f, 100000.f, "%.4g cd/m2",
+                               ImGuiSliderFlags_Logarithmic);
+            ImGui::ColorEdit3("ambient sky", &env.ambientSkyColor.x);
+            ImGui::ColorEdit3("ambient ground", &env.ambientGroundColor.x);
+        }
 
         ShadowSettings& sh = scene_->settings.shadows;
         ImGui::SeparatorText("Shadows");
@@ -1705,6 +1743,8 @@ private:
     Entity testSpot_ = kNullEntity;
     Entity testFogBox_ = kNullEntity;
     Entity testFogBall_ = kNullEntity;
+    u32 testEnvironmentUpdates_ = 0;
+    SkyMode testSky_ = SkyMode::Procedural;
     Entity testCamera_ = kNullEntity;
 
     Buffer capture_;
@@ -1831,6 +1871,8 @@ int main(int argc, char** argv) {
             options.oit = false;
         } else if (arg == "--no-caustics") {
             options.caustics = false;
+        } else if (arg == "--hemisphere-ambient") {
+            options.environmentLighting = false;
         } else if (arg == "--no-refraction") {
             options.refraction = false;
         } else if (arg == "--preset" && i + 1 < argc) {

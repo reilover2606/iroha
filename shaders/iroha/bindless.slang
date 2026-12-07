@@ -80,6 +80,19 @@ public uint2 imageSize2D(uint image) {
     return uint2(w, h);
 }
 
+public void storeImage2DArray(uint image, uint3 texel, float4 value) {
+    gStorage2DArray[NonUniformResourceIndex(image)][texel] = value;
+}
+
+public float4 loadImage2DArray(uint image, uint3 texel) {
+    return gStorage2DArray[NonUniformResourceIndex(image)][texel];
+}
+
+public float4 sampleTextureCubeLevel(uint texture, uint samplerIndex, float3 dir, float lod) {
+    return gTexturesCube[NonUniformResourceIndex(texture)].SampleLevel(
+        gSamplers[NonUniformResourceIndex(samplerIndex)], dir, lod);
+}
+
 public float4 sampleTexture3DLevel(uint texture, uint samplerIndex, float3 uvw, float lod) {
     return gTextures3D[NonUniformResourceIndex(texture)].SampleLevel(
         gSamplers[NonUniformResourceIndex(samplerIndex)], uvw, lod);

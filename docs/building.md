@@ -127,11 +127,11 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--sky PATH` | Use an equirectangular image (`.hdr` or LDR) as the sky. |
 | `--sun AZ,EL` | Sun azimuth and elevation in degrees (default `50,50`). |
 | `--view X,Y,Z,TX,TY,TZ` | Start the editor camera at X,Y,Z looking at TX,TY,TZ (close-up captures). |
-| `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters, 13 fog transmittance, 14 caustics. |
+| `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters, 13 fog transmittance, 14 caustics, 15 ambient light alone. |
 | `--no-cull` | Start with GPU frustum culling off. |
 | `--no-shadows` | Start with shadows off. |
 | `--paused` | Start with simulation time paused, so animated objects hold still (deterministic captures). |
-| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights, fog volumes and cameras, an orthographic camera, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off), the fog transmittance view, fog volume edits with the fog's shadows, local lights and the fog itself toggled, a material made transmissive and another blended with transmission (moving draws between buckets), order-independent transparency and refraction toggled off and back on, caustics checked to run (a region fitted around the glass) at the default and a short range, with the fog's caustic volume and then caustics off, and a material given dispersion. Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
+| `--self-test` | Exercise runtime paths: async model load and removal from tiny geometry buffers (so they grow), re-instancing, material edits, adding and removing lights, fog volumes and cameras, an orthographic camera, re-parenting (cycles must be refused, world transforms kept), every anti-aliasing mode, tonemapper and exposure mode, a debug view, a lighting preset change, a fast 85 mm f/1.4 lens with auto focus and a long shutter (depth of field, motion blur and bloom on, then off), the fog transmittance view, fog volume edits with the fog's shadows, local lights and the fog itself toggled, a material made transmissive and another blended with transmission (moving draws between buckets), order-independent transparency and refraction toggled off and back on, caustics checked to run (a region fitted around the glass) at the default and a short range, with the fog's caustic volume and then caustics off, a material given dispersion, image-based lighting checked to run, to skip refiltering on an intensity change and to refilter on a sky color change (in the ambient debug view), and the hemispheric ambient and the no-sky fallback. Exits with code 4 if a check fails. Use with `--strict` and `--frames 40` or more. |
 | `--preset NAME` | Lighting and camera preset: `day` (default: 110 000 lux sun, f/16 1/125 s ISO 100), `sunset`, `night` (moonlight, f/1.4 1/8 s ISO 3200). |
 | `--tonemapper T` | `none`, `reinhard`, `aces`, `agx` (default), `neutral`. |
 | `--aa MODE` | `none`, `fxaa`, `taa` (default). |
@@ -148,6 +148,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-oit` | Alpha blend blended materials in draw order instead of weighted blended order-independent transparency. |
 | `--no-refraction` | Transmissive materials do not refract: no background copy, shaded as opaque. |
 | `--no-caustics` | Start with caustics off. |
+| `--hemisphere-ambient` | Light surfaces with the hemispheric ambient colors instead of image-based lighting from the sky. |
 | `--false-color` | Start with the exposure false-color view (stops from middle grey; an app-side shader). |
 
 Sandbox controls: hold the **right mouse button** and use **W A S D** (and **Q E** for
@@ -164,7 +165,7 @@ settings, tonemapper, exposure mode and auto-exposure parameters, with a live lu
 histogram; lens effects: depth of field with manual or auto focus, motion blur and
 bloom), cameras (switch, add, delete, projection, FOV or focal length, aperture with an
 option to keep the exposure, shutter speed, ISO and focus distance), lighting
-(add point, spot and directional lights, random light sets, the sun, sky, ambient,
+(add point, spot and directional lights, random light sets, the sun, sky, image-based or hemispheric ambient,
 shadow, volumetric fog, transparency and caustics settings, and a button that adds a fog volume), models and materials (with transmission, ior, thickness, attenuation and dispersion), and an **Outliner** window: the entity tree
 (drag an entity onto another to re-parent it) with an inspector for the transform, mesh,
 light, fog volume and camera of the selected entity.
@@ -223,7 +224,7 @@ On Windows it ships with the Vulkan SDK.
 auto-exposure runs, a lens run (85 mm f/1.4, auto focus, 1/20 s shutter), and a
 night fog run with a fog volume and 200 lights, and a run with plain alpha blending and
 no refraction (`--no-oit --no-refraction`), the caustics debug view and a run without
-caustics. Volumetric fog is on in every run but the `--no-fog` one; order-independent
+caustics, the ambient debug view and a run with the hemispheric ambient. Volumetric fog is on in every run but the `--no-fog` one; order-independent
 transparency, refraction and caustics are on in every run but their own. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.

@@ -398,6 +398,45 @@ void Device::destroyImage(Image& image) {
     image = Image{};
 }
 
+Expected<ImageView> Device::createImageView(const Image& image, const ImageViewDesc& d) {
+    if (!image.valid()) return makeError(ErrorCode::InvalidArgument, "createImageView: invalid image");
+    if (d.mipCount == 0 || d.baseMip + d.mipCount > image.mipLevels)
+        return makeError(ErrorCode::InvalidArgument, "createImageView: mip range out of bounds");
+    const bool storage = d.usage == ImageViewUsage::Storage;
+    if (!(image.usage & (storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT)))
+        return makeError(ErrorCode::InvalidArgument, "createImageView: image lacks the view's usage");
+    ImageDesc desc;
+    desc.dimension = image.dimension;
+    desc.format = image.format;
+    desc.arrayLayers = image.arrayLayers;
+    VkImageViewType type = defaultViewType(desc);
+    if (storage && image.dimension == ImageDimension::Cube) type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    const VkImageAspectFlags aspect = isDepthFormat(image.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    auto view = createView(image.image, desc, type, aspect, d.baseMip, d.mipCount);
+    if (!view) return Unexpected(view.error());
+    ImageView out;
+    out.view = *view;
+    out.usage = d.usage;
+    out.index = storage ? bindless_.addStorageImage(out.view) : bindless_.addSampledImage(out.view);
+    if (d.debugName) setDebugName(VK_OBJECT_TYPE_IMAGE_VIEW, reinterpret_cast<u64>(out.view), d.debugName);
+    return out;
+}
+
+void Device::destroyImageView(ImageView& view) {
+    if (!view.valid()) return;
+    defer([this, v = view] {
+        if (v.index != kInvalidBindlessIndex) {
+            if (v.usage == ImageViewUsage::Storage) {
+                bindless_.releaseStorageImage(v.index);
+            } else {
+                bindless_.releaseSampledImage(v.index);
+            }
+        }
+        vkDestroyImageView(device_, v.view, nullptr);
+    });
+    view = ImageView{};
+}
+
 // -- Samplers --------------------------------------------------------------------------------
 
 Expected<Sampler> Device::createSampler(const SamplerDesc& d) {

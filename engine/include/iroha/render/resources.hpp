@@ -84,6 +84,28 @@ struct Image {
     [[nodiscard]] bool valid() const { return image != VK_NULL_HANDLE; }
 };
 
+/// @brief How an extra image view (Device::createImageView) is registered in the bindless heap.
+enum class ImageViewUsage : u8 {
+    Sampled, ///< the image's default view type, layout SHADER_READ_ONLY_OPTIMAL
+    Storage, ///< 2D array for cubes and arrays (2D / 3D otherwise), layout GENERAL
+};
+
+struct ImageViewDesc {
+    u32 baseMip = 0;
+    u32 mipCount = 1;
+    ImageViewUsage usage = ImageViewUsage::Storage;
+    const char* debugName = nullptr;
+};
+
+/// @brief A view of some mips (all layers) of an image, with its own bindless slot.
+struct ImageView {
+    VkImageView view = VK_NULL_HANDLE;
+    BindlessIndex index = kInvalidBindlessIndex; ///< sampled or storage slot, per the usage
+    ImageViewUsage usage = ImageViewUsage::Storage;
+
+    [[nodiscard]] bool valid() const { return view != VK_NULL_HANDLE; }
+};
+
 struct SamplerDesc {
     VkFilter magFilter = VK_FILTER_LINEAR;
     VkFilter minFilter = VK_FILTER_LINEAR;

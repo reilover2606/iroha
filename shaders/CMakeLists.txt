@@ -14,6 +14,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/fog.slang
         passes/oit.slang
         passes/caustics.slang
+        passes/environment.slang
         passes/post.slang
         passes/post_dof.slang
         passes/post_motion_blur.slang

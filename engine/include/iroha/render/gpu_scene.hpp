@@ -8,6 +8,8 @@
 /// demand). Materials and per-instance draw records are tables in GPU memory, indexed by
 /// shaders through buffer device addresses. Every frame:
 ///
+///   0. when the sky has changed, compute passes capture it into a cube map and filter
+///      it for image-based ambient light (SH irradiance, prefiltered reflections);
 ///   1. a compute pass frustum-culls every instance against every view (the camera, the
 ///      sun's shadow cascades and shadowed spot lights) and appends a
 ///      VkDrawIndexedIndirectCommand to one of six buckets (opaque, alpha-masked and
@@ -211,6 +213,16 @@ enum class SkyMode : u8 {
     Texture,    ///< equirectangular (latitude-longitude) texture, e.g. an .hdr panorama
 };
 
+/// @brief Where a surface's ambient light (everything but the lights) comes from.
+enum class AmbientMode : u8 {
+    /// Image-based lighting from the sky without its sun (the sun is a light): diffuse
+    /// light from the sky's spherical-harmonic irradiance, reflections from a
+    /// GGX-prefiltered cube map. Falls back to Hemisphere when the sky is None.
+    Environment,
+    /// ambientSkyColor from above, ambientGroundColor from below.
+    Hemisphere,
+};
+
 /// @brief Sky, ambient and emissive light, in physical units (cd/m²) so they sit
 /// correctly next to the lights. The defaults suit a sunny day (a sun of ~100 000 lux,
 /// EV100 around 15).
@@ -220,12 +232,16 @@ struct SceneEnvironment {
     glm::vec3 horizonColor{0.7f, 0.8f, 0.92f};
     glm::vec3 groundColor{0.28f, 0.25f, 0.22f};
     /// Luminance (cd/m²) of a sky color of 1, or of a texture texel of 1.
-    f32 skyIntensity = 35000.f;
+    f32 skyIntensity = 12000.f;
     TextureHandle skyTexture;      ///< for SkyMode::Texture (upload it with srgb = false for .hdr)
     /// Light drawn as the sun disk: the first directional light when invalid.
     LightHandle sunLight;
     f32 sunDiskAngle = 0.0093f;    ///< angular radius of the sun disk (radians)
-    /// Hemispheric ambient: sky color from above, ground color from below.
+    AmbientMode ambient = AmbientMode::Environment;
+    /// Multiplier of the image-based ambient light (1 = the sky's own radiance).
+    f32 environmentIntensity = 1.f;
+    /// Hemispheric ambient (AmbientMode::Hemisphere, or no sky): sky color from above,
+    /// ground color from below.
     glm::vec3 ambientSkyColor{0.45f, 0.6f, 0.85f};
     glm::vec3 ambientGroundColor{0.25f, 0.22f, 0.2f};
     f32 ambientIntensity = 15000.f; ///< luminance (cd/m²) of an ambient color of 1
@@ -260,6 +276,7 @@ enum class SceneDebugView : u32 {
     Clusters,       ///< one color per light cluster
     FogTransmittance, ///< fraction of the surface's light that reaches the camera through the fog
     Caustics,       ///< sun light reaching the surface through transmissive surfaces, x 0.5 (grey = unaffected)
+    Ambient,        ///< the ambient light alone (image-based or hemispheric)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -370,6 +387,13 @@ struct GpuSceneConfig {
     /// Caustic light in the air for the volumetric fog: texels across, down (in the sun's
     /// view) and depth layers along the light.
     glm::uvec3 causticVolumeGrid{128, 128, 32};
+    /// Face size of the environment cube maps (image-based lighting): the sky capture
+    /// (full mip chain) and the prefiltered reflections (one mip per roughness step,
+    /// down to 4 texels). Both are RGBA16F, created when first needed and refiltered
+    /// when the sky changes.
+    u32 environmentResolution = 256;
+    /// GGX samples per texel when prefiltering the reflections.
+    u32 environmentSamples = 64;
 };
 
 struct GpuSceneStats {
@@ -392,6 +416,8 @@ struct GpuSceneStats {
     u32 fogVolumes = 0;          ///< all fog volumes
     u32 visibleFogVolumes = 0;   ///< fog volumes inside the fog range of the view, last frame
     f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics
+    bool environmentLighting = false; ///< last frame's ambient light was image-based
+    u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
 };
 
 /// @brief What uploadModel created.

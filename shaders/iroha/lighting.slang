@@ -174,22 +174,22 @@ public float3 evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, fl
 
 // -- Sky ------------------------------------------------------------------------------
 
-/// Radiance of the sky in direction `dir` (procedural gradient plus sun disk, or an
-/// equirectangular texture).
-public float3 skyRadiance(SceneGlobals* g, float3 dir) {
-    float3 color;
+/// Radiance of the sky in direction `dir` without the sun (procedural gradient, or an
+/// equirectangular texture read at level `lod`).
+public float3 skyBackground(SceneGlobals* g, float3 dir, float lod = 0.0) {
     if (g.skyMode == SKY_TEXTURE && g.skyTexture != NO_TEXTURE) {
         float2 uv = float2(atan2(dir.x, -dir.z) * (0.5 * INV_PI) + 0.5, acos(clamp(dir.y, -1.0, 1.0)) * INV_PI);
-        color = sampleTexture2DLevel(textureIndex(g.skyTexture), samplerIndex(g.skyTexture), uv, 0.0).rgb *
-                g.skyZenith.w;
-    } else {
-        float h = dir.y;
-        if (h >= 0.0) {
-            color = lerp(g.skyHorizon.rgb, g.skyZenith.rgb, pow(saturate(h), 0.45));
-        } else {
-            color = lerp(g.skyHorizon.rgb, g.skyGround.rgb, saturate(-h * 6.0));
-        }
+        return sampleTexture2DLevel(textureIndex(g.skyTexture), samplerIndex(g.skyTexture), uv, lod).rgb *
+               g.skyZenith.w;
     }
+    float h = dir.y;
+    if (h >= 0.0) return lerp(g.skyHorizon.rgb, g.skyZenith.rgb, pow(saturate(h), 0.45));
+    return lerp(g.skyHorizon.rgb, g.skyGround.rgb, saturate(-h * 6.0));
+}
+
+/// Radiance of the sky in direction `dir`: the background plus the sun disk and glow.
+public float3 skyRadiance(SceneGlobals* g, float3 dir) {
+    float3 color = skyBackground(g, dir);
     if (g.sunLight != NO_INDEX) {
         GpuLight sun = g.lights[g.sunLight];
         float cosAngle = dot(dir, -sun.direction);
@@ -198,4 +198,43 @@ public float3 skyRadiance(SceneGlobals* g, float3 dir) {
         color += sun.color * 0.08 * pow(saturate(cosAngle), 256.0); // glow
     }
     return color;
+}
+
+// -- Ambient light --------------------------------------------------------------------
+
+/// Irradiance / pi of the environment arriving at a surface facing `n` (pre-exposed):
+/// the diffuse light of a white Lambertian surface.
+public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
+    float4* c = g.environmentSH;
+    float3 e = c[0].rgb * 0.2820948;
+    e += c[1].rgb * (0.4886025 * n.y) + c[2].rgb * (0.4886025 * n.z) + c[3].rgb * (0.4886025 * n.x);
+    e += c[4].rgb * (1.0925484 * n.x * n.y) + c[5].rgb * (1.0925484 * n.y * n.z);
+    e += c[6].rgb * (0.3153916 * (3.0 * n.z * n.z - 1.0)) + c[7].rgb * (1.0925484 * n.x * n.z);
+    e += c[8].rgb * (0.5462742 * (n.x * n.x - n.y * n.y));
+    return max(e, float3(0.0)) * g.environment.x;
+}
+
+/// Light reflected toward V from the ambient light: image-based (the sky's SH irradiance
+/// and GGX-prefiltered cube with the split-sum BRDF) or hemispheric.
+public float3 evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V) {
+    if (g.ambientMode != AMBIENT_ENVIRONMENT) return evaluateAmbient(s, V, g.ambientSky.rgb, g.ambientGround.rgb);
+    float3 N = s.normal;
+    float NoV = max(dot(N, V), 1e-4);
+    float a = s.roughness * s.roughness;
+    // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014).
+    float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
+    float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
+    float3 specularAlbedo = f0 * ab.x + ab.y;
+    float3 prefiltered = gTexturesCube[g.environmentCube]
+                             .SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, s.roughness * g.environment.y)
+                             .rgb * g.environment.x;
+    float3 specular = prefiltered * specularAlbedo;
+    // The diffuse lobe gets what the specular lobe does not reflect.
+    float3 diffuse = environmentIrradiance(g, N) * s.albedo * (1.0 - s.metallic) * (1.0 - s.transmission) *
+                     (1.0 - specularAlbedo);
+    // Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).
+    float ao = s.occlusion;
+    float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao);
+    return diffuse * ao + specular * specularAO;
 }
