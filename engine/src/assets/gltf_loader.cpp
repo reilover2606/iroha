@@ -5,6 +5,7 @@
 #include <fastgltf/glm_element_traits.hpp>
 #include <fastgltf/tools.hpp>
 #include <fastgltf/types.hpp>
+#include <simdjson.h>
 
 #include <glm/geometric.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -318,15 +319,27 @@ void loadTextures(const fg::Asset& asset, ModelData& model) {
     }
 }
 
-void flatNormals(std::vector<Vertex>& vertices, std::vector<u32>& indices, std::vector<SkinVertex>& skin) {
+/// Per-vertex data unshared along a triangle list (one entry per index).
+template <class T>
+void unshare(std::vector<T>& data, const std::vector<u32>& indices) {
+    if (data.empty()) return;
+    std::vector<T> out;
+    out.reserve(indices.size() / 3 * 3);
+    for (usize i = 0; i + 2 < indices.size(); i += 3) {
+        for (usize k = 0; k < 3; ++k) out.push_back(data[indices[i + k]]);
+    }
+    data = std::move(out);
+}
+
+void flatNormals(MeshData& mesh) {
     // Unshare vertices so every triangle gets its own face normal.
-    if (!skin.empty()) {
-        std::vector<SkinVertex> unshared;
-        unshared.reserve(indices.size() / 3 * 3);
-        for (usize i = 0; i + 2 < indices.size(); i += 3) {
-            for (usize k = 0; k < 3; ++k) unshared.push_back(skin[indices[i + k]]);
-        }
-        skin = std::move(unshared);
+    std::vector<Vertex>& vertices = mesh.vertices;
+    std::vector<u32>& indices = mesh.indices;
+    unshare(mesh.skin, indices);
+    for (MorphTarget& t : mesh.morphTargets) {
+        unshare(t.positions, indices);
+        unshare(t.normals, indices);
+        unshare(t.tangents, indices);
     }
     std::vector<Vertex> out;
     out.reserve(indices.size());
@@ -408,7 +421,55 @@ void loadSkinStream(const fg::Asset& asset, const fg::Primitive& prim, MeshData&
     }
 }
 
-Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& prim, std::string name,
+/// The primitive's morph targets: offsets of POSITION, NORMAL and TANGENT, with the mesh's
+/// default weights and target names.
+void loadMorphTargets(const fg::Asset& asset, const fg::Primitive& prim, const fg::Mesh& srcMesh,
+                      const std::vector<std::string>& targetNames, MeshData& mesh, ModelData& model) {
+    const usize count = mesh.vertices.size();
+    for (usize t = 0; t < prim.targets.size(); ++t) {
+        MorphTarget target;
+        target.name = t < targetNames.size() ? targetNames[t] : std::string();
+        target.defaultWeight = t < srcMesh.weights.size() ? static_cast<f32>(srcMesh.weights[t]) : 0.f;
+        auto read = [&](std::string_view attribute, std::vector<glm::vec3>& out) {
+            const auto a = prim.findTargetAttribute(t, attribute);
+            if (a == prim.targets[t].end()) return;
+            const auto& acc = asset.accessors[a->accessorIndex];
+            if (acc.count != count) {
+                model.warnings.push_back("'" + mesh.name + "': a morph target's " + std::string(attribute) +
+                                         " count differs from the vertex count (ignored)");
+                return;
+            }
+            out.assign(count, glm::vec3(0.f));
+            if (!acc.bufferViewIndex && !acc.sparse) return; // all zero
+            fg::iterateAccessorWithIndex<glm::vec3>(asset, acc, [&](glm::vec3 d, usize i) { out[i] = d; });
+        };
+        read("POSITION", target.positions);
+        read("NORMAL", target.normals);
+        read("TANGENT", target.tangents);
+        mesh.morphTargets.push_back(std::move(target));
+    }
+    if (!srcMesh.weights.empty() && srcMesh.weights.size() != prim.targets.size()) {
+        model.warnings.push_back("'" + mesh.name + "': " + std::to_string(srcMesh.weights.size()) + " weights for " +
+                                 std::to_string(prim.targets.size()) + " morph targets");
+    }
+}
+
+/// fastgltf extras callback: a mesh's `extras.targetNames` (written by Blender and other
+/// exporters) into a per-mesh list.
+void readExtras(simdjson::dom::object* extras, std::size_t index, fg::Category category, void* user) {
+    if (category != fg::Category::Meshes || !extras || !user) return;
+    auto& names = *static_cast<std::vector<std::vector<std::string>>*>(user);
+    simdjson::dom::array array;
+    if ((*extras)["targetNames"].get_array().get(array) != simdjson::SUCCESS) return;
+    if (names.size() <= index) names.resize(index + 1);
+    for (simdjson::dom::element e : array) {
+        std::string_view name;
+        names[index].emplace_back(e.get_string().get(name) == simdjson::SUCCESS ? std::string(name) : std::string());
+    }
+}
+
+Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Mesh& srcMesh, const fg::Primitive& prim,
+                                 const std::vector<std::string>& targetNames, std::string name,
                                  const GltfLoadOptions& options, ModelData& model) {
     MeshData mesh;
     mesh.name = std::move(name);
@@ -447,7 +508,7 @@ Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& pr
         model.warnings.push_back("'" + mesh.name + "' has vertex colors (ignored)");
     }
     loadSkinStream(asset, prim, mesh, model);
-    if (!prim.targets.empty()) model.warnings.push_back("'" + mesh.name + "' has morph targets (ignored)");
+    loadMorphTargets(asset, prim, srcMesh, targetNames, mesh, model);
 
     if (prim.indicesAccessor) {
         const auto& acc = asset.accessors[*prim.indicesAccessor];
@@ -465,7 +526,7 @@ Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& pr
     mesh.indices.resize(mesh.indices.size() / 3 * 3);
 
     if (!hasNormals && options.generateNormals) {
-        flatNormals(mesh.vertices, mesh.indices, mesh.skin);
+        flatNormals(mesh);
         hasNormals = true;
     }
     if (!hasTangents && hasUVs && hasNormals && options.generateTangents) generateTangents(mesh.vertices, mesh.indices);
@@ -529,6 +590,9 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
     }
 
     fg::Parser parser(kExtensions);
+    std::vector<std::vector<std::string>> targetNames; // per glTF mesh
+    parser.setExtrasParseCallback(&readExtras);
+    parser.setUserPointer(&targetNames);
     constexpr auto kOptions = fg::Options::LoadExternalBuffers | fg::Options::DecomposeNodeMatrices;
     auto asset = parser.loadGltf(data.get(), path.parent_path(), kOptions);
     if (asset.error() != fg::Error::None) {
@@ -566,7 +630,9 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
                 model.warnings.push_back("'" + name + "' is not a triangle list (skipped)");
                 continue;
             }
-            auto loaded = loadPrimitive(gltf, prim, name, options, model);
+            static const std::vector<std::string> kNoNames;
+            auto loaded = loadPrimitive(gltf, mesh, prim, m < targetNames.size() ? targetNames[m] : kNoNames, name,
+                                        options, model);
             if (!loaded) {
                 model.warnings.push_back(loaded.error().message + " (skipped)");
                 continue;
@@ -647,6 +713,7 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         if (src.lightIndex) node.light = static_cast<i32>(*src.lightIndex);
         if (src.cameraIndex) node.camera = static_cast<i32>(*src.cameraIndex);
         if (src.skinIndex && *src.skinIndex < model.skins.size()) node.skin = static_cast<i32>(*src.skinIndex);
+        for (auto w : src.weights) node.morphWeights.push_back(static_cast<f32>(w));
         for (usize child : src.children) {
             node.children.push_back(static_cast<u32>(child));
             if (child < model.nodes.size()) model.nodes[child].parent = static_cast<i32>(i);

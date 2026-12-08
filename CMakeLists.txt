@@ -40,6 +40,7 @@ find_package(EnTT REQUIRED)
 find_package(imgui REQUIRED)
 find_package(tl-expected REQUIRED)
 find_package(fastgltf REQUIRED)
+find_package(simdjson REQUIRED)
 find_package(stb REQUIRED)
 find_package(Ktx REQUIRED)
 

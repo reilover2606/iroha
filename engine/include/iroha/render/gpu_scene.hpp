@@ -512,9 +512,16 @@ struct GpuSceneStats {
     u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
     bool sunShafts = false;      ///< sun shafts were drawn last frame (on, sun in front of the camera)
     u32 lightSources = 0;        ///< point and spot lights in view drawn as emitters (sourceRadius > 0)
-    u32 skinnedInstances = 0;    ///< instances of skinned meshes
-    u32 skinnedLastFrame = 0;    ///< of which the last frame's skinning pass posed (pose changed recently)
+    u32 skinnedInstances = 0;    ///< instances of skinned or morphed meshes
+    u32 skinnedLastFrame = 0;    ///< of which the last frame's skinning pass posed (pose or weights changed recently)
     u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
+};
+
+/// @brief A morph target of a mesh, as GpuScene keeps it.
+struct MorphTargetInfo {
+    std::string name;
+    f32 defaultWeight = 0.f; ///< the weight new instances start with
+    f32 maxOffset = 0.f;     ///< largest position offset (object units), for bounds
 };
 
 /// @brief What uploadModel created.
@@ -550,10 +557,13 @@ public:
     // -- Meshes ---------------------------------------------------------------------
     /// @brief Upload a triangle list (blocking). Indices are relative to `vertices`.
     /// `skin`, when given, holds the joint influences of each vertex (one per vertex): the
-    /// mesh is skinned, and each of its instances is posed by setSkinPose.
+    /// mesh is skinned, and each of its instances is posed by setSkinPose. `morphTargets`
+    /// (each array empty or one per vertex) make each instance blend them by its weights
+    /// (setMorphWeights), before skinning.
     [[nodiscard]] Expected<MeshHandle> createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
                                                   std::string_view name = {},
-                                                  std::span<const SkinVertex> skin = {});
+                                                  std::span<const SkinVertex> skin = {},
+                                                  std::span<const MorphTarget> morphTargets = {});
     /// @brief A flat grid in the XZ plane facing +Y: vertices.x by vertices.y vertices
     /// (at least 2 each) spanning `size` meters, centered on the origin, with UVs from
     /// uvMin to uvMax (u along +X, v along +Z) and tangents along +X. For displacement-
@@ -568,6 +578,8 @@ public:
     /// @brief Joint matrices a skinned mesh's instances take: 1 + its largest weighted
     /// joint index (0 = not skinned, or a stale handle).
     [[nodiscard]] u32 meshJointCount(MeshHandle mesh) const;
+    /// @brief The mesh's morph targets (names, default weights), empty if it has none.
+    [[nodiscard]] std::span<const MorphTargetInfo> meshMorphTargets(MeshHandle mesh) const;
 
     // -- Textures -------------------------------------------------------------------
     /// @brief Upload an image (blocking). `srgb` selects an _SRGB format for color data
@@ -626,6 +638,14 @@ public:
     bool setSkinPose(InstanceHandle instance, std::span<const glm::mat4> joints);
     /// @brief The instance's joint matrices (empty if it is not skinned).
     [[nodiscard]] std::span<const glm::mat4> skinPose(InstanceHandle instance) const;
+    /// @brief Set the morph target weights of an instance of a mesh with morph targets
+    /// (usually 0 to 1; any value extrapolates). Extra weights are ignored; missing ones
+    /// keep their value (a new instance starts with the targets' default weights). Blended
+    /// on the GPU the next frame, before skinning; an unchanged set costs nothing. Returns
+    /// false for an instance of a mesh without morph targets.
+    bool setMorphWeights(InstanceHandle instance, std::span<const f32> weights);
+    /// @brief The instance's morph weights (empty if its mesh has no morph targets).
+    [[nodiscard]] std::span<const f32> morphWeights(InstanceHandle instance) const;
     /// @brief Object-space bounding sphere the instance is culled with (skinned: its current pose).
     [[nodiscard]] std::optional<Sphere> instanceBounds(InstanceHandle instance) const;
 

@@ -422,6 +422,13 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
             const Entity target = k == 0 ? e : createEntity(nodeName + "#" + std::to_string(k), e);
             setMesh(target, info->meshes[m], info->meshMaterials[m]);
             if (node.skin >= 0 && gpu_.meshJointCount(info->meshes[m]) > 0) skinned.emplace_back(target, node.skin);
+            if (const auto targets = gpu_.meshMorphTargets(info->meshes[m]); !targets.empty()) {
+                MorphWeights mw;
+                for (usize t = 0; t < targets.size(); ++t) {
+                    mw.weights.push_back(t < node.morphWeights.size() ? node.morphWeights[t] : targets[t].defaultWeight);
+                }
+                registry_.emplace_or_replace<MorphWeights>(target, std::move(mw));
+            }
         }
         if (node.light >= 0 && static_cast<usize>(node.light) < info->lights.size()) {
             const LightData& ld = info->lights[static_cast<usize>(node.light)];
@@ -472,7 +479,18 @@ void Scene::removeSkin(Entity entity) {
     }
 }
 
+void Scene::setMorphWeights(Entity entity, std::vector<f32> weights) {
+    if (!valid(entity)) return;
+    registry_.emplace_or_replace<MorphWeights>(entity, MorphWeights{std::move(weights)});
+}
+
 // -- Frame -----------------------------------------------------------------------------------
+
+void Scene::applyMorphWeights() {
+    for (auto [e, mw, mr] : registry_.view<MorphWeights, MeshRenderer>().each()) {
+        if (mr.instance.valid()) gpu_.setMorphWeights(mr.instance, mw.weights); // unchanged: no work
+    }
+}
 
 void Scene::poseSkins() {
     std::vector<glm::mat4> pose;
@@ -601,8 +619,9 @@ void Scene::update() {
     for (Entity e : pending) syncFogVolume(e);
     registry_.clear<FogDirty>();
 
-    // 3. Skinned meshes follow their joints.
+    // 3. Skinned meshes follow their joints; morphed meshes take their weights.
     poseSkins();
+    applyMorphWeights();
 }
 
 SceneView Scene::view(f32 aspect) const { return view(activeCamera_, aspect); }

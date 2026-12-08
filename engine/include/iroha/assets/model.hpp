@@ -53,6 +53,17 @@ struct SkinVertex {
 };
 static_assert(sizeof(SkinVertex) == 24, "SkinVertex must match shaders/passes/skinning.slang");
 
+/// @brief A morph target (blend shape) of a mesh: per-vertex offsets added in proportion
+/// to the target's weight (glTF `targets`). Each array holds one entry per vertex, or is
+/// empty when the target leaves that attribute alone.
+struct MorphTarget {
+    std::string name;            ///< from the mesh's `extras.targetNames` (Blender's shape key names), else empty
+    f32 defaultWeight = 0.f;     ///< glTF mesh.weights
+    std::vector<glm::vec3> positions;
+    std::vector<glm::vec3> normals;
+    std::vector<glm::vec3> tangents; ///< xyz offset (the handedness does not morph)
+};
+
 enum class AlphaMode : u8 { Opaque, Mask, Blend };
 
 /// @brief One drawable piece of geometry with one material (a glTF primitive).
@@ -65,6 +76,8 @@ struct MeshData {
     /// Joint influences, one per vertex (empty when the mesh is not skinned). Joint
     /// indices refer to the joints of the skin of the node that places the mesh.
     std::vector<SkinVertex> skin;
+    /// Morph targets, blended (with their weights) before skinning. Empty = none.
+    std::vector<MorphTarget> morphTargets;
 };
 
 /// @brief A glTF skin: the joints (nodes) that deform the meshes of nodes that use it.
@@ -151,6 +164,7 @@ struct NodeData {
     i32 light = -1;            ///< index into ModelData::lights
     i32 camera = -1;           ///< index into ModelData::cameras
     i32 skin = -1;             ///< index into ModelData::skins (for its skinned meshes)
+    std::vector<f32> morphWeights; ///< glTF node.weights: the morph weights of its meshes (empty = their defaults)
     bool inScene = false;      ///< reachable from the default scene's roots
 };
 
@@ -190,13 +204,14 @@ struct GltfLoadOptions {
 /// Supported: triangle primitives (indexed or not), POSITION / NORMAL / TANGENT /
 /// TEXCOORD_0 / JOINTS_0 / WEIGHTS_0 in any accessor type (normalized, quantized), skins
 /// (joints and inverse bind matrices; JOINTS_1 / WEIGHTS_1 are folded in by keeping the
-/// four largest weights), sparse accessors, PNG and
+/// four largest weights), morph targets (POSITION / NORMAL / TANGENT offsets, default
+/// mesh weights, node weights, `extras.targetNames`), sparse accessors, PNG and
 /// JPEG images (embedded, data URI or external), KTX2 images through KHR_texture_basisu
 /// (preferred over the PNG / JPEG fallback, which is then not decoded; Basis Universal is
 /// transcoded to `options.textureCompression`), samplers, the metallic-roughness model,
 /// node hierarchies with TRS or matrices, KHR_lights_punctual, KHR_materials_emissive_strength,
 /// _unlit, _ior, _transmission, _volume, KHR_mesh_quantization.
-/// Skipped with a warning: non-triangle primitives, morph targets, animations,
+/// Skipped with a warning: non-triangle primitives, animations,
 /// KHR_texture_transform, texture coordinate sets other than 0, vertex colors,
 /// WebP and DDS images, Draco and meshopt compression.
 [[nodiscard]] Expected<ModelData> loadGltf(const std::filesystem::path& path, const GltfLoadOptions& options = {});

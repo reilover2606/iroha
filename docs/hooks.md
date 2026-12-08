@@ -30,7 +30,7 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [23. Post-processing: lens effects, exposure, tonemapping, anti-aliasing](#23-post-processing-lens-effects-exposure-tonemapping-anti-aliasing)
 - [24. Shallow water](#24-shallow-water)
 - [25. Ocean and wind](#25-ocean-and-wind)
-- [26. Skinning](#26-skinning)
+- [26. Skinning and morph targets](#26-skinning-and-morph-targets)
 - [27. Build hooks (CMake)](#27-build-hooks-cmake)
 - [28. Planned hooks](#28-planned-hooks)
 
@@ -791,7 +791,10 @@ buffers) and `.glb`. Blender's glTF exporter output loads as-is.
 
 Supported: triangle primitives (indexed or not), `POSITION`, `NORMAL`, `TANGENT`,
 `TEXCOORD_0`, `JOINTS_0` and `WEIGHTS_0` in any accessor type (normalized or quantized),
-skins (joints, inverse bind matrices, skeleton; see [Skinning](#26-skinning)), sparse accessors, PNG and
+skins (joints, inverse bind matrices, skeleton) and morph targets (`POSITION`, `NORMAL` and
+`TANGENT` offsets, the mesh's default `weights`, node `weights`, and target names from the
+mesh's `extras.targetNames`, as Blender writes them; see [Skinning and morph
+targets](#26-skinning-and-morph-targets)), sparse accessors, PNG and
 JPEG images, KTX2 images through `KHR_texture_basisu` (preferred over the texture's PNG /
 JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` is used
 instead), samplers, the metallic-roughness model, node hierarchies with TRS or
@@ -805,7 +808,7 @@ Warnings also flag a skinned mesh whose node has no skin (drawn in the bind pose
 joint indices the node's skin does not have (those influences are ignored).
 
 Skipped with a warning (logged once and listed in `ModelData::warnings`): non-triangle
-primitives, morph targets, animations, `KHR_texture_transform`, texture coordinate
+primitives, animations, `KHR_texture_transform`, texture coordinate
 sets other than 0, vertex colors, WebP and DDS images, Draco and meshopt compression.
 An image that fails to decode is replaced by a magenta placeholder. Images no texture
 uses are not decoded (they stay empty in `ModelData::images`).
@@ -817,8 +820,8 @@ uses are not decoded (they stay empty in `ModelData::images`).
 | `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
 | `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number). |
-| `meshes` | `MeshData{name, vertices, indices, material, bounds, skin}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. |
-| `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, skin, inScene}`. `world` is computed for the default scene; `skin` indexes `skins` (-1 = none) and deforms the node's skinned meshes. |
+| `meshes` | `MeshData{name, vertices, indices, material, bounds, skin, morphTargets}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. `morphTargets` holds `MorphTarget{name, defaultWeight, positions, normals, tangents}`, each array one offset per vertex or empty when the target leaves that attribute alone. |
+| `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, skin, morphWeights, inScene}`. `world` is computed for the default scene; `skin` indexes `skins` (-1 = none) and deforms the node's skinned meshes; `morphWeights` (glTF node `weights`, empty = none) override its meshes' default weights. |
 | `skins` | `SkinData{name, joints (node indices), inverseBindMatrices (one per joint, identity when the file has none), skeleton (-1 = none)}`. |
 | `roots` | Root nodes of the default scene. |
 | `lights` | `LightData{name, type, color, intensity, range, innerConeAngle, outerConeAngle}` (used from M3). |
@@ -945,11 +948,12 @@ returns false.
 
 | Method | Notes |
 |---|---|
-| `createMesh(vertices, indices, name, skin = {})` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned: see [Skinning](#26-skinning). |
+| `createMesh(vertices, indices, name, skin = {}, morphTargets = {})` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). |
 | `createGridMesh(vertices, size, uvMin = 0, uvMax = 1, name)` | A flat grid in the XZ plane facing +Y: `vertices.x` × `vertices.y` vertices (at least 2 each) spanning `size` meters, centered on the origin, UVs from `uvMin` to `uvMax` (u along +X, v along +Z), tangents along +X. For [displacement-mapped](#displacement-maps) surfaces put `uvMin` and `uvMax` at the centers of the map's first and last texels, so every vertex samples exactly one texel. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
+| `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset}` per morph target (empty if none). |
 | `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
 | `textureCompression()` | The best block-compressed family the GPU samples: `Bc`, then `Astc`, then `Etc2`, else `None`. Pass it to `ImageLoadOptions` / `GltfLoadOptions` when loading KTX2 files. |
 | `importTexture(image)` | Use an `Image` you own as a material texture, e.g. one a compute pass rewrites every frame. It must have sampled usage and, whenever the scene passes draw, be in `SHADER_READ_ONLY_OPTIMAL` with its writes visible to the vertex and fragment shaders: end the passes that write it with a graph pass that declares it `sampled(image, ShaderStages::All)`. |
@@ -960,12 +964,13 @@ returns false.
 | `materials()` | Every live material, for editors. |
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
-| `setSkinPose(instance, joints)`, `skinPose(instance)` | Pose an instance of a skinned mesh with joint matrices (mesh space to the instance's object space). See [Skinning](#26-skinning). |
-| `instanceBounds(instance)` | The object-space bounding sphere the instance is culled with: the mesh's, or for a skinned instance its current pose's. |
+| `setSkinPose(instance, joints)`, `skinPose(instance)` | Pose an instance of a skinned mesh with joint matrices (mesh space to the instance's object space). See [Skinning and morph targets](#26-skinning-and-morph-targets). |
+| `setMorphWeights(instance, weights)`, `morphWeights(instance)` | Set the morph target weights of an instance of a mesh with targets. |
+| `instanceBounds(instance)` | The object-space bounding sphere the instance is culled with: the mesh's, or for a skinned or morphed instance its current pose's and weights'. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
 | `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
 | `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). A texture whose format the GPU cannot sample (e.g. a pre-compressed ASTC KTX2 on a desktop GPU) is skipped with a warning. Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
-| `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Skinned meshes are posed once by their joints' default-scene transforms. Returns the instances; call it as often as you like. Lights and cameras are not created, and poses do not follow anything afterwards: use `Scene::instantiate` for those. |
+| `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Skinned meshes are posed once by their joints' default-scene transforms, and morphed meshes take their node's weights (else the mesh's defaults). Returns the instances; call it as often as you like. Lights and cameras are not created, and poses do not follow anything afterwards: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
 | `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and motion blur. |
@@ -1326,7 +1331,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 |---|---|
 | `scene: environment` | Compute, when the sky changed (and on first use): capture the sky into the cube map, downsample its mips, prefilter the reflection mips, project the SH irradiance, and (once) compute the BRDF table. The pass records its own barriers on these persistent maps and leaves them readable by every later fragment and compute shader. |
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
-| `scene: skinning` | Compute, when skinned instances changed pose this frame or last frame: one dispatch per instance (64 threads per group, one thread per vertex) writes its posed vertices and last frame's positions into its own ranges of the vertex buffer. The pass orders its writes against earlier frames' readers and makes them visible to every later stage itself (the ranges live outside the graph). |
+| `scene: skinning` | Compute, when skinned or morphed instances changed pose or weights this frame or last frame: one dispatch per instance (64 threads per group, one thread per vertex) blends its morph targets, applies its joints, and writes the posed vertices and last frame's positions into its own ranges of the vertex buffer. The pass orders its writes against earlier frames' readers and makes them visible to every later stage itself (the ranges live outside the graph). |
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
@@ -1355,15 +1360,16 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
 lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
 `environmentLighting`, `environmentUpdates`, `sunShafts`, `lightSources` (point and spot
-lights in view drawn as emitters), `skinnedInstances`, `skinnedLastFrame` (instances the
-last frame's skinning pass posed) and `skinnedVertices` (the vertices it posed).
+lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
+meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
+`skinnedVertices` (the vertices it posed).
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
 (cleared to 0), and so do transmissive draws; blended draws do not. The previous transforms come from the last frame's
 camera and from each instance's last `setTransform`, so call `setTransform` once per
-frame for moving instances. Skinned instances also carry last frame's posed positions, so
-joint motion shows in the velocity too.
+frame for moving instances. Skinned and morphed instances also carry last frame's posed
+positions, so joint and morph motion show in the velocity too.
 
 Shadow maps are persistent `D32_SFLOAT` images, the fog froxels persistent 3D
 `RGBA16F` images (two for the lit froxels, alternating between frames, and one
@@ -1445,7 +1451,8 @@ the first four components below to every entity.
 | `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
-| `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows`, `sourceRadius` (0 = no visible bulb) | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
 | `FogVolume` | `shape` (`Box`, `Ellipsoid`), `density` (0.5 /m), `albedo` (1), `emission` (0 cd/m² per m), `edgeFade` (0.25), `visible` | A `FogVolumeDesc` of size 1 m at the entity's world transform, so the entity's scale is its size in meters. `handle` is managed: the `GpuScene` fog volume, valid after `update()` while `visible`. |
 | `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); lens: `sensorHeight` (0.024 m), `focusDistance` (10 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. `lens()` gives the `CameraLens` for depth of field (aperture, focal length, focus distance) and motion blur (shutter speed); an orthographic camera's lens has no depth of field. |
@@ -1469,12 +1476,13 @@ components can live in the same registry (`scene.registry()`).
 | `patch<T>(e, fn)` | Edit a component in place and mark it changed. |
 | `setMesh(e, mesh, material)`, `removeMesh(e)` | Add or change the `MeshRenderer`. |
 | `setSkin(e, Skin)`, `removeSkin(e)` | Add or change the entity's `Skin`; removing it returns the mesh to its bind pose. |
+| `setMorphWeights(e, weights)` | Add or replace the entity's `MorphWeights`. Removing the component leaves the instance at its last weights. |
 | `setLight(e, Light)`, `removeLight(e)`, `createLight(name, Light, transform, parent)` | Add, change or remove a light. |
 | `setFogVolume(e, FogVolume)`, `removeFogVolume(e)`, `createFogVolume(name, FogVolume, transform, parent)` | Add, change or remove a fog volume. |
 | `createCamera(name, Camera, transform, parent)` | The first camera created becomes the active one. |
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
-| `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes. Returns the root. |
-| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights and fog volumes to the `GpuScene`, and poses every skinned mesh from its joints (an unchanged pose costs no GPU work). |
+| `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). Returns the root. |
+| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights and fog volumes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics, sunShafts, wind}`, copied into every view. |
 
@@ -1898,10 +1906,12 @@ Shaders read the waves through `SceneGlobals.ocean` (`GpuOcean`) with the helper
 `iroha/scene.slang`: `isOcean`, `oceanDisplacement`, `displacedWorldPosition`,
 `oceanSurface` (see [shaders.md](shaders.md)).
 
-## 26. Skinning
+## 26. Skinning and morph targets
 
-Skinned glTF meshes are deformed on the GPU with linear blend skinning: each vertex is
-moved by the weighted sum of up to four joint matrices.
+Skinned and morphed glTF meshes are deformed on the GPU. Morph targets (blend shapes)
+add weighted per-vertex offsets to the bind pose; skinning then moves each vertex by the
+weighted sum of up to four joint matrices (linear blend skinning). A mesh can have
+either or both.
 
 **Data.** `assets::loadGltf` reads `JOINTS_0` / `WEIGHTS_0` into `MeshData::skin` (see
 [glTF 2.0](#gltf-20)) and the file's skins into `ModelData::skins`. `GpuScene::uploadModel`
@@ -1909,10 +1919,16 @@ passes each mesh's stream to `createMesh(vertices, indices, name, skin)`, which 
 in the vertex buffer next to the bind-pose vertices (two 24-byte `SkinVertex` per 48-byte
 vertex slot) and computes, per joint, a bounding sphere of the vertices it influences.
 
-**Instances.** `addInstance` on a skinned mesh gives the instance two vertex ranges of
-its own: the posed vertices, which its draw reads instead of the mesh's, and last frame's
-posed positions, for velocity. Every pass that pulls vertices (the camera, shadow maps,
-caustics) therefore sees the posed geometry. A new instance starts in the bind pose.
+Morph targets go to `createMesh(..., morphTargets)` the same way: their offsets are stored
+densely in the vertex buffer (a 36-byte `MorphDelta` of position, normal and tangent
+offsets per target and vertex, target after target), and each target's largest position
+offset is kept for bounds.
+
+**Instances.** `addInstance` on a skinned or morphed mesh gives the instance two vertex
+ranges of its own: the posed vertices, which its draw reads instead of the mesh's, and
+last frame's posed positions, for velocity. Every pass that pulls vertices (the camera,
+shadow maps, caustics) therefore sees the posed geometry. A new instance starts in the
+bind pose with the targets' default weights.
 
 **Posing.**
 
@@ -1921,22 +1937,28 @@ caustics) therefore sees the posed geometry. A new instance starts in the bind p
 | `GpuScene::setSkinPose(instance, joints)` | `joints[j]` takes the mesh's bind-pose vertices to the instance's object space. For glTF: `inverse(meshNodeWorld) * jointWorld[j] * inverseBindMatrices[j]`, so the instance keeps the mesh node's transform and moving the whole rig needs no re-skinning. Extra matrices are ignored; missing ones keep their value. An unchanged pose is ignored. Returns false for an instance of an unskinned mesh. |
 | `GpuScene::skinPose(instance)` | The current joint matrices (empty if the instance is not skinned). |
 | `GpuScene::meshJointCount(mesh)` | Matrices a pose needs (0 = not skinned). |
-| `GpuScene::instanceBounds(instance)` | The culling sphere: each joint's bind-space sphere moved by its matrix (center transformed, radius times the matrix's largest scale), and the sphere around those. A blended vertex lies in the convex hull of its joints' moved spheres, so the bounds hold for any pose. |
+| `GpuScene::instanceBounds(instance)` | The culling sphere. Morphing moves a vertex by at most Σ \|weight\| × the target's largest offset, which widens every bind-space sphere; each joint's widened sphere is moved by its matrix (center transformed, radius times the matrix's largest scale), and the result is the sphere around those. A blended vertex lies in the convex hull of its joints' moved spheres, so the bounds hold for any pose and weights. |
 | `Skin` component, `Scene::setSkin` / `removeSkin` | `Scene::update` recomputes every skinned entity's pose from its joint entities' world transforms and calls `setSkinPose`. `Scene::instantiate` adds the `Skin`s of a glTF model; animate it by setting the joints' `Transform`s (the sandbox sways the test scene's tentacle this way). |
+| `GpuScene::setMorphWeights(instance, weights)` / `morphWeights(instance)` | One weight per target, usually 0 to 1 (other values extrapolate). Extra weights are ignored, missing ones keep their value; an unchanged set is ignored. Returns false for an instance of a mesh without targets. |
+| `GpuScene::meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset}` per target. |
+| `MorphWeights` component, `Scene::setMorphWeights` | `Scene::update` hands each entity's weights to its instance. `Scene::instantiate` adds them for a glTF model's morphed meshes (the node's weights, else the mesh's defaults); the sandbox animates the test scene's blob and the tentacle's swell this way. |
 
-**GPU work.** A pose change re-skins the instance on the next two frames: the frame of
-the change (current pose, and last frame's pose into the previous positions), and the
-one after (the previous positions catch up, so a still pose ends with zero velocity).
-After that a still instance costs nothing. The pass, `scene: skinning`, runs before
-culling: one compute dispatch per instance, reading the bind-pose vertices, the joint
-influences and this slot's palette buffer (both poses as 3 × 4 rows). Normals and
-tangents are transformed by the blended 3 × 3 and renormalized (exact for rotations and
-uniform scale). `shaders/passes/skinning.slang` holds the kernel.
+**GPU work.** A pose or weight change re-skins the instance on the next two frames: the
+frame of the change (current state, and last frame's into the previous positions), and
+the one after (the previous positions catch up, so a still pose ends with zero
+velocity). After that a still instance costs nothing. The pass, `scene: skinning`, runs
+before culling: one compute dispatch per instance, reading the bind-pose vertices, the
+morph offsets, the joint influences and this slot's palette buffer (both poses as 3 × 4
+rows and both weight sets, four per row). Targets whose current and previous weights are
+both 0 are skipped. Normal offsets are added before skinning; normals and tangents are
+then transformed by the blended 3 × 3 and renormalized (exact for rotations and uniform
+scale). `shaders/passes/skinning.slang` holds the kernel.
 
 **Limits.** Four influences per vertex (more are folded in by the loader), joint indices
-up to 65535, linear blending (no dual quaternions: strong twists lose volume). Animation
-clips (glTF `animations`) are not played yet: drive the joints yourself. Morph targets
-come in M21.
+up to 65535, linear blending (no dual quaternions: strong twists lose volume). Morph
+offsets are stored densely (36 bytes per target and vertex, even where a target leaves a
+vertex alone) and every target is visited per vertex. Animation clips (glTF
+`animations`) are not played yet: drive the joints and weights yourself.
 
 ## 27. Build hooks (CMake)
 
@@ -1966,9 +1988,8 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** morph targets (M21): glTF `targets` (position, normal and tangent offsets)
-  and per-instance weights, applied in the skinning kernel before the joints. Then
-  glTF animation playback (joint, node and morph-weight clips), vegetation that bends
+- **Next:** glTF animation playback (joint, node and morph-weight clips, with blending
+  between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
 - **Later:** hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
   for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their

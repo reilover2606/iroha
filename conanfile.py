@@ -25,6 +25,9 @@ class IrohaConan(ConanFile):
         self.requires("imgui/1.93.1")
         self.requires("tl-expected/1.2.0")
         self.requires("fastgltf/1.0.1")
+        # fastgltf's JSON parser, also used directly for glTF extras (morph target names);
+        # the version fastgltf requires.
+        self.requires("simdjson/5.1.1")
         self.requires("stb/cci.20240531")
         # KTX2 textures and the Basis Universal transcoder.
         self.requires("ktx/4.4.2")

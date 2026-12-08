@@ -69,6 +69,7 @@ target_link_libraries(iroha
         vk-bootstrap::vk-bootstrap
         SDL3::SDL3
         fastgltf::fastgltf
+        simdjson::simdjson
         stb::stb
         KTX::ktx)
 

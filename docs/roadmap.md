@@ -25,7 +25,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M18** | 2D shallow water on the GPU: wetting and drying over a bed, exact volume, sources, drains and splashes, open or walled edges; rendered as displaced transmissive water over displaced ground | done |
 | **M19** | FFT ocean for large bodies of water, driven by a global wind (speed and direction, later also for vegetation): a wind-driven spectrum in cascades, choppy crests and whitecaps, a deep water body that absorbs and scatters | done |
 | **M20** | glTF joints and weights on vertices, skins, GPU skinning (compute pre-pass into per-instance vertex ranges, joint-driven bounds, skinned motion vectors), joints as ECS entities | done |
-| **M21** | glTF morph targets: position, normal and tangent targets with per-instance weights, blended on the GPU before skinning | next |
+| **M21** | glTF morph targets: position, normal and tangent targets with per-instance weights (node and mesh defaults, target names), blended on the GPU before skinning, with weight-driven bounds and motion vectors | done |
 
 ## Later
 
