@@ -142,8 +142,9 @@ Each layer may depend only on the layers below it.
   the GPU, and the old buffer goes to the deletion queue. Freed ranges are reused only
   after the frames that might still read them have finished. Shaders pull vertices
   through the buffer's device address (no vertex input state).
-- **Tables.** Draw records (176 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
-  bounding sphere, mesh range, material, last frame's model matrix) and materials (128
+- **Tables.** Draw records (192 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
+  bounding sphere, mesh range, material, last frame's model matrix, last frame's vertex
+  range) and materials (128
   bytes) live in host-visible
   buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
   changed since that slot last uploaded it. Draw records are dense: removing an instance
@@ -910,6 +911,39 @@ and several cascades of different tile sizes.
   body is looked up without early returns, since lavapipe ran the loads after one that
   left no lane active through a null pointer (blocks of distant sea, beyond the
   cascades).
+
+## Skinning (M20)
+
+Skinned meshes are posed by a compute pre-pass, so nothing downstream knows about joints.
+
+- **Storage.** A skinned mesh's joint influences (`SkinVertex`: four 16-bit joints and
+  four float weights, 24 bytes) live in the shared vertex buffer, two per 48-byte vertex
+  slot, allocated with the same range allocator. Each instance of the mesh gets two more
+  ranges: its posed vertices and last frame's posed positions. Its draw record points
+  `baseVertex` at the posed range and `prevBaseVertex` at the other; for every other draw
+  the two are equal. The vertex shader of the main pass reads the previous position from
+  `prevBaseVertex` when they differ, so skinned motion reaches the velocity buffer (TAA,
+  motion blur), on top of the instance's own transform.
+- **Poses.** A pose is one matrix per joint, from mesh space to the instance's object
+  space. The ECS computes it in `Scene::update` from joint entities (glTF:
+  `inverse(meshNodeWorld) * jointWorld * inverseBindMatrix`), so a rig moved as a whole
+  changes only the instance transform, and `GpuScene::setSkinPose` ignores a pose equal
+  to the current one.
+- **Scheduling.** A changed pose marks the instance for two skinning runs: the frame of
+  the change writes the new pose and the previous one; the next frame writes the new pose
+  into both, so velocity returns to zero and the instance then costs nothing until it
+  moves again. The frame's poses go to a per-slot host-visible palette buffer (3x4 rows,
+  grown on demand). `scene: skinning` issues one 64-thread-group dispatch per instance
+  with a push constant naming its ranges, palette rows and joint count.
+- **Synchronization.** The posed ranges are written in place every frame they change, so
+  the pass waits for all earlier work (the previous frame's draws may still read them)
+  and ends with a barrier that makes its writes visible to every later stage. With two
+  frames in flight this serializes the skinning dispatch behind the previous frame's
+  draws; it is short.
+- **Culling.** `createMesh` computes a bind-space sphere per joint (the vertices it
+  influences) and one for unweighted vertices. A pose moves each sphere by its joint
+  matrix; the draw's bounding sphere encloses the moved spheres. A blended vertex lies in
+  the convex hull of its joints' moved spheres, so the bound holds for any pose.
 
 ## Threading
 

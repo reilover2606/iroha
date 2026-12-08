@@ -510,8 +510,11 @@ struct GpuSceneStats {
     f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics
     bool environmentLighting = false; ///< last frame's ambient light was image-based
     u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
-    bool sunShafts = false;
-    u32 lightSources = 0;        ///< point and spot lights in view drawn as emitters (sourceRadius > 0)      ///< sun shafts were drawn last frame (on, sun in front of the camera)
+    bool sunShafts = false;      ///< sun shafts were drawn last frame (on, sun in front of the camera)
+    u32 lightSources = 0;        ///< point and spot lights in view drawn as emitters (sourceRadius > 0)
+    u32 skinnedInstances = 0;    ///< instances of skinned meshes
+    u32 skinnedLastFrame = 0;    ///< of which the last frame's skinning pass posed (pose changed recently)
+    u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
 };
 
 /// @brief What uploadModel created.
@@ -530,6 +533,7 @@ struct ModelInfo {
     std::vector<u32> roots;
     std::vector<LightData> lights;
     std::vector<CameraData> cameras;
+    std::vector<SkinData> skins;
 };
 
 class GpuScene {
@@ -545,8 +549,11 @@ public:
 
     // -- Meshes ---------------------------------------------------------------------
     /// @brief Upload a triangle list (blocking). Indices are relative to `vertices`.
+    /// `skin`, when given, holds the joint influences of each vertex (one per vertex): the
+    /// mesh is skinned, and each of its instances is posed by setSkinPose.
     [[nodiscard]] Expected<MeshHandle> createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
-                                                  std::string_view name = {});
+                                                  std::string_view name = {},
+                                                  std::span<const SkinVertex> skin = {});
     /// @brief A flat grid in the XZ plane facing +Y: vertices.x by vertices.y vertices
     /// (at least 2 each) spanning `size` meters, centered on the origin, with UVs from
     /// uvMin to uvMax (u along +X, v along +Z) and tangents along +X. For displacement-
@@ -558,6 +565,9 @@ public:
     /// @brief Free the mesh (deferred until in-flight frames finish). Instances that use it are removed.
     void destroyMesh(MeshHandle mesh);
     [[nodiscard]] std::optional<Aabb> meshBounds(MeshHandle mesh) const;
+    /// @brief Joint matrices a skinned mesh's instances take: 1 + its largest weighted
+    /// joint index (0 = not skinned, or a stale handle).
+    [[nodiscard]] u32 meshJointCount(MeshHandle mesh) const;
 
     // -- Textures -------------------------------------------------------------------
     /// @brief Upload an image (blocking). `srgb` selects an _SRGB format for color data
@@ -607,6 +617,17 @@ public:
     /// @brief Whether the instance is drawn into shadow maps (default true).
     void setCastShadows(InstanceHandle instance, bool castShadows);
     void removeInstance(InstanceHandle instance);
+    /// @brief Pose a skinned instance: joint j's matrix takes the mesh's bind-pose vertices
+    /// to the instance's object space (for glTF: inverse(meshNodeWorld) * jointWorld *
+    /// inverseBindMatrix[j]). Matrices past meshJointCount are ignored; missing ones keep
+    /// their value (a new instance starts in the bind pose: identity). The vertices are
+    /// re-posed on the GPU the next frame and the instance's bounds follow; an unchanged
+    /// pose costs nothing. Returns false for an instance of an unskinned mesh.
+    bool setSkinPose(InstanceHandle instance, std::span<const glm::mat4> joints);
+    /// @brief The instance's joint matrices (empty if it is not skinned).
+    [[nodiscard]] std::span<const glm::mat4> skinPose(InstanceHandle instance) const;
+    /// @brief Object-space bounding sphere the instance is culled with (skinned: its current pose).
+    [[nodiscard]] std::optional<Sphere> instanceBounds(InstanceHandle instance) const;
 
     // -- Lights ---------------------------------------------------------------------
     [[nodiscard]] Expected<LightHandle> addLight(const LightDesc& light);
@@ -629,7 +650,8 @@ public:
     /// Images used as base color or emissive are uploaded as sRGB, others as linear.
     [[nodiscard]] Expected<ModelHandle> uploadModel(const ModelData& model);
     /// @brief Create one instance per mesh of each node in the model's default scene,
-    /// at `transform * node.world`.
+    /// at `transform * node.world`. Skinned meshes are posed by their joints' default-scene
+    /// transforms (once: Scene::instantiate keeps them following the joint entities).
     std::vector<InstanceHandle> instantiate(ModelHandle model, const glm::mat4& transform = glm::mat4(1.f));
     [[nodiscard]] const ModelInfo* model(ModelHandle handle) const;
     /// @brief Remove the model's instances and free its meshes, materials and textures.

@@ -110,6 +110,10 @@ public struct GpuDraw {
     public uint indexCount;
     public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW
     public float4 prevModel[3];   // rows of the previous frame's object-to-world matrix
+    public uint prevBaseVertex;   // the previous frame's vertices (skinned draws), else baseVertex
+    public uint pad0;
+    public uint pad1;
+    public uint pad2;
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand

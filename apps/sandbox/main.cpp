@@ -138,6 +138,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -319,6 +320,13 @@ struct Spinner {
 struct Drifter {
     Entity entity;
     glm::vec3 base;
+};
+
+/// A joint of the test scene's tentacle, swayed about its default-scene rotation.
+struct Swayer {
+    Entity entity;
+    glm::quat base;
+    u32 index; ///< position along the chain (1 = nearest the root)
 };
 
 bool nearlyEqual(const glm::mat4& a, const glm::mat4& b, f32 eps = 1e-4f) {
@@ -778,6 +786,10 @@ private:
         }
         if (name == "spinner") spinners_.push_back({e, scene_->transform(e).rotation});
         if (name == "water") drifters_.push_back({e, scene_->transform(e).position});
+        if (constexpr std::string_view kBone = "tentacle bone "; name.starts_with(kBone)) {
+            const u32 index = static_cast<u32>(std::atoi(name.c_str() + kBone.size()));
+            if (index > 0) swayers_.push_back({e, scene_->transform(e).rotation, index});
+        }
         if (name == "underwater fog") {
             // Light scattered by the water: the caustic light draws shafts through it.
             scene_->setFogVolume(e, FogVolume{.density = 0.9f, .albedo = {0.55f, 0.85f, 0.95f}, .edgeFade = 0.04f});
@@ -791,6 +803,7 @@ private:
         models_.erase(models_.begin() + static_cast<std::ptrdiff_t>(index));
         std::erase_if(spinners_, [&](const Spinner& s) { return !scene_->valid(s.entity); });
         std::erase_if(drifters_, [&](const Drifter& d) { return !scene_->valid(d.entity); });
+        std::erase_if(swayers_, [&](const Swayer& w) { return !scene_->valid(w.entity); });
         selectedMaterial_ = 0;
     }
 
@@ -916,6 +929,16 @@ private:
         const glm::vec3 drift(0.045f * std::sin(t * 0.37f), 0.f, 0.02f * std::sin(t * 0.53f + 1.f));
         for (const Drifter& d : drifters_) {
             if (scene_->valid(d.entity)) scene_->setPosition(d.entity, d.base + drift);
+        }
+        // The tentacle's joints: a wave running up the chain (GPU skinning re-poses it).
+        if (sway_) {
+            for (const Swayer& w : swayers_) {
+                if (!scene_->valid(w.entity)) continue;
+                const f32 phase = t * 1.4f - 0.7f * static_cast<f32>(w.index);
+                const glm::quat bend = glm::angleAxis(0.3f * std::sin(phase), glm::vec3(0.f, 0.f, 1.f)) *
+                                       glm::angleAxis(0.25f * std::sin(0.8f * phase + 1.f), glm::vec3(1.f, 0.f, 0.f));
+                scene_->setRotation(w.entity, w.base * bend);
+            }
         }
     }
 
@@ -1657,6 +1680,11 @@ private:
             }
             break;
         case 35:
+            // Skinning (frame 36): the tentacle back in its default-scene pose.
+            sway_ = false;
+            for (const Swayer& w : swayers_) {
+                if (scene_->valid(w.entity)) scene_->setRotation(w.entity, w.base);
+            }
             if (ocean_) {
                 const OceanStats& os = ocean_->stats();
                 check(os.spectrumUpdates > testSpectrumUpdates_, "wind change regenerates the spectrum");
@@ -1690,6 +1718,50 @@ private:
                 for (f32& b : bed) b += 0.01f;
                 check(water_->setBed(bed).has_value(), "shallow water bed replaced");
                 check(!water_->setBed(std::span<const f32>(bed.data(), 3)).has_value(), "wrong bed size refused");
+            }
+            break;
+        case 36: {
+            // Skinning: the test scene's tentacle, bent by its joints in the default scene.
+            testSkinned_ = kNullEntity;
+            for (auto [e, skin, mr] : scene_->registry().view<Skin, MeshRenderer>().each()) {
+                if (mr.instance.valid() && skin.joints.size() == 4) testSkinned_ = e;
+            }
+            if (!check(testSkinned_ != kNullEntity, "skinned mesh instantiated with its skin")) break;
+            const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
+            const Skin& skin = scene_->registry().get<Skin>(testSkinned_);
+            check(gpu_->meshJointCount(mr.mesh) == 4, "skinned mesh has 4 joints");
+            const auto pose = gpu_->skinPose(mr.instance);
+            check(pose.size() == 4 && pose[0] == glm::mat4(1.f) && pose[3] != glm::mat4(1.f),
+                  "skin posed by its joints");
+            const GpuSceneStats st = gpu_->stats();
+            check(st.skinnedInstances >= 1, "skinned instance counted");
+            // Bent about +Z, the tube leans toward -X of its root.
+            const auto bounds = gpu_->instanceBounds(mr.instance);
+            const auto bind = gpu_->meshBounds(mr.mesh);
+            check(bounds && bind && bounds->x < bind->center().x - 0.05f, "skinned bounds follow the pose");
+            testSkinBounds_ = bounds.value_or(Sphere(0.f));
+            // Fold the second joint forward.
+            scene_->setRotation(skin.joints[1], glm::angleAxis(1.2f, glm::vec3(1.f, 0.f, 0.f)));
+            break;
+        }
+        case 38:
+            if (testSkinned_ != kNullEntity && scene_->valid(testSkinned_)) {
+                const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
+                const auto bounds = gpu_->instanceBounds(mr.instance);
+                check(bounds && bounds->z > testSkinBounds_.z + 0.2f, "turning a joint re-poses the mesh");
+                check(gpu_->stats().skinnedLastFrame >= 1, "re-posed instance skinned");
+            }
+            break;
+        case 39:
+            if (testSkinned_ != kNullEntity && scene_->valid(testSkinned_)) {
+                // Two frames after the change, with nothing moving: no skinning work.
+                check(gpu_->stats().skinnedLastFrame == 0, "a still pose is not re-skinned");
+                const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
+                scene_->removeSkin(testSkinned_);
+                const auto pose = gpu_->skinPose(mr.instance);
+                check(!pose.empty() && pose[3] == glm::mat4(1.f), "removing the skin restores the bind pose");
+                log::info("Skinning self-test: {} skinned instances, bounds radius {:.2f} m", gpu_->stats().skinnedInstances,
+                          testSkinBounds_.w);
             }
             break;
         case 37:
@@ -2286,6 +2358,9 @@ private:
                     static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
                     textureCompressionName(textureCompression()));
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
+        ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
+                    st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
+        ImGui::Checkbox("sway the tentacle's joints", &sway_);
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2610,6 +2685,8 @@ private:
     std::vector<std::future<Expected<ModelData>>> pending_;
     std::vector<Spinner> spinners_;
     std::vector<Drifter> drifters_;
+    std::vector<Swayer> swayers_;
+    bool sway_ = true;
     f64 lastAnimated_ = -1.0;
 
     FlyCamera fly_;
@@ -2641,6 +2718,8 @@ private:
     std::vector<glm::vec3> palette_; // loaded palette (--palette or the test palette)
     Image testDirt_;
     f64 testWaterVolume_ = 0.0;
+    Entity testSkinned_ = kNullEntity;
+    Sphere testSkinBounds_{0.f};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
     glm::mat4 testCameraMatrix_{1.f};

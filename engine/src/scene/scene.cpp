@@ -406,11 +406,14 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
     const Entity root = createEntity(info->name, parentEntity, transform);
 
     std::unordered_set<u32> visited;
+    std::vector<Entity> nodeEntities(info->nodes.size(), kNullEntity);
+    std::vector<std::pair<Entity, i32>> skinned; // (mesh entity, skin index)
     auto build = [&](auto&& self, u32 index, Entity parentNode) -> void {
         if (index >= info->nodes.size() || !visited.insert(index).second) return; // cycle guard
         const NodeData& node = info->nodes[index];
         const std::string nodeName = node.name.empty() ? "node " + std::to_string(index) : node.name;
         const Entity e = createEntity(nodeName, parentNode, Transform::fromMatrix(node.local));
+        nodeEntities[index] = e;
 
         for (usize k = 0; k < node.meshes.size(); ++k) {
             const u32 m = node.meshes[k];
@@ -418,6 +421,7 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
             // An entity holds one mesh: extra glTF primitives become child entities.
             const Entity target = k == 0 ? e : createEntity(nodeName + "#" + std::to_string(k), e);
             setMesh(target, info->meshes[m], info->meshMaterials[m]);
+            if (node.skin >= 0 && gpu_.meshJointCount(info->meshes[m]) > 0) skinned.emplace_back(target, node.skin);
         }
         if (node.light >= 0 && static_cast<usize>(node.light) < info->lights.size()) {
             const LightData& ld = info->lights[static_cast<usize>(node.light)];
@@ -441,10 +445,50 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
         for (u32 child : node.children) self(self, child, e);
     };
     for (u32 r : info->roots) build(build, r, root);
+
+    // Skins, once every joint has its entity.
+    for (const auto& [target, skinIndex] : skinned) {
+        if (static_cast<usize>(skinIndex) >= info->skins.size()) continue;
+        const SkinData& sd = info->skins[static_cast<usize>(skinIndex)];
+        Skin skin;
+        skin.inverseBindMatrices = sd.inverseBindMatrices;
+        for (u32 j : sd.joints) skin.joints.push_back(j < nodeEntities.size() ? nodeEntities[j] : kNullEntity);
+        setSkin(target, std::move(skin));
+    }
     return root;
 }
 
+void Scene::setSkin(Entity entity, Skin skin) {
+    if (!valid(entity)) return;
+    registry_.emplace_or_replace<Skin>(entity, std::move(skin));
+}
+
+void Scene::removeSkin(Entity entity) {
+    if (!valid(entity) || !registry_.all_of<Skin>(entity)) return;
+    registry_.remove<Skin>(entity);
+    if (const MeshRenderer* mr = registry_.try_get<MeshRenderer>(entity); mr && mr->instance.valid()) {
+        const std::vector<glm::mat4> bind(gpu_.skinPose(mr->instance).size(), glm::mat4(1.f));
+        gpu_.setSkinPose(mr->instance, bind);
+    }
+}
+
 // -- Frame -----------------------------------------------------------------------------------
+
+void Scene::poseSkins() {
+    std::vector<glm::mat4> pose;
+    for (auto [e, skin, mr] : registry_.view<Skin, MeshRenderer>().each()) {
+        if (!mr.instance.valid()) continue;
+        const glm::mat4 toMesh = glm::inverse(registry_.get<WorldTransform>(e).matrix);
+        pose.assign(skin.joints.size(), glm::mat4(1.f));
+        for (usize j = 0; j < skin.joints.size(); ++j) {
+            const Entity joint = skin.joints[j];
+            if (!registry_.valid(joint) || !registry_.all_of<WorldTransform>(joint)) continue;
+            const glm::mat4 ibm = j < skin.inverseBindMatrices.size() ? skin.inverseBindMatrices[j] : glm::mat4(1.f);
+            pose[j] = toMesh * registry_.get<WorldTransform>(joint).matrix * ibm;
+        }
+        gpu_.setSkinPose(mr.instance, pose); // an unchanged pose costs nothing
+    }
+}
 
 void Scene::refreshWorld(Entity e, const glm::mat4& parentWorld) {
     const glm::mat4 world = parentWorld * registry_.get<Transform>(e).matrix();
@@ -556,6 +600,9 @@ void Scene::update() {
     pending.assign(registry_.view<FogDirty>().begin(), registry_.view<FogDirty>().end());
     for (Entity e : pending) syncFogVolume(e);
     registry_.clear<FogDirty>();
+
+    // 3. Skinned meshes follow their joints.
+    poseSkins();
 }
 
 SceneView Scene::view(f32 aspect) const { return view(activeCamera_, aspect); }

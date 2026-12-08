@@ -66,7 +66,10 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
     // The ocean's mesh follows the camera, but the water it shows stays in place.
-    float3 prev = isOcean(g, draw) ? o.worldPos : transformPointPrev(draw, displacedPosition(g, draw, v));
+    // Skinned draws keep last frame's posed positions in a range of their own.
+    Vertex pv = v;
+    if (draw.prevBaseVertex != draw.baseVertex) pv.position = g.vertices[draw.prevBaseVertex + vertexId].position;
+    float3 prev = isOcean(g, draw) ? o.worldPos : transformPointPrev(draw, displacedPosition(g, draw, pv));
     o.prevClip = mul(g.prevViewProj, float4(prev, 1.0));
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
