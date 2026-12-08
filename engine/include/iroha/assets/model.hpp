@@ -26,6 +26,7 @@
 #include <glm/mat4x4.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
+#include <glm/gtc/type_precision.hpp>
 #include <glm/vec4.hpp>
 
 #include <filesystem>
@@ -44,6 +45,14 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 48, "Vertex must match shaders/iroha/scene.slang");
 
+/// @brief Up to four joint influences of a vertex (glTF JOINTS_0 / WEIGHTS_0), in a
+/// stream parallel to the vertices. Matches `SkinVertex` in shaders/passes/skinning.slang.
+struct SkinVertex {
+    glm::u16vec4 joints{0};   ///< indices into the skin's joint list
+    glm::vec4 weights{0.f};   ///< sum to 1; all 0 = the vertex keeps its bind pose
+};
+static_assert(sizeof(SkinVertex) == 24, "SkinVertex must match shaders/passes/skinning.slang");
+
 enum class AlphaMode : u8 { Opaque, Mask, Blend };
 
 /// @brief One drawable piece of geometry with one material (a glTF primitive).
@@ -53,6 +62,17 @@ struct MeshData {
     std::vector<u32> indices; ///< triangle list, indices into `vertices`
     i32 material = -1;        ///< index into ModelData::materials, -1 = default material
     Aabb bounds;              ///< object-space bounds
+    /// Joint influences, one per vertex (empty when the mesh is not skinned). Joint
+    /// indices refer to the joints of the skin of the node that places the mesh.
+    std::vector<SkinVertex> skin;
+};
+
+/// @brief A glTF skin: the joints (nodes) that deform the meshes of nodes that use it.
+struct SkinData {
+    std::string name;
+    std::vector<u32> joints;                    ///< node indices
+    std::vector<glm::mat4> inverseBindMatrices; ///< one per joint: mesh space to the joint's bind space
+    i32 skeleton = -1;                          ///< optional common root node, -1 = none
 };
 
 /// @brief A texture: an image plus how it is sampled.
@@ -130,6 +150,7 @@ struct NodeData {
     std::vector<u32> meshes;   ///< indices into ModelData::meshes (one per glTF primitive)
     i32 light = -1;            ///< index into ModelData::lights
     i32 camera = -1;           ///< index into ModelData::cameras
+    i32 skin = -1;             ///< index into ModelData::skins (for its skinned meshes)
     bool inScene = false;      ///< reachable from the default scene's roots
 };
 
@@ -144,7 +165,8 @@ struct ModelData {
     std::vector<u32> roots;     ///< root nodes of the default scene
     std::vector<LightData> lights;
     std::vector<CameraData> cameras;
-    Aabb bounds;                ///< world-space bounds of every mesh in the default scene
+    std::vector<SkinData> skins;
+    Aabb bounds;                ///< world-space bounds of every mesh in the default scene (bind pose)
     std::vector<std::string> warnings; ///< unsupported features that were skipped
 
     [[nodiscard]] usize triangleCount() const;
@@ -166,13 +188,15 @@ struct GltfLoadOptions {
 /// @brief Load a glTF 2.0 file (.gltf with external or embedded buffers, or .glb).
 ///
 /// Supported: triangle primitives (indexed or not), POSITION / NORMAL / TANGENT /
-/// TEXCOORD_0 in any accessor type (normalized, quantized), sparse accessors, PNG and
+/// TEXCOORD_0 / JOINTS_0 / WEIGHTS_0 in any accessor type (normalized, quantized), skins
+/// (joints and inverse bind matrices; JOINTS_1 / WEIGHTS_1 are folded in by keeping the
+/// four largest weights), sparse accessors, PNG and
 /// JPEG images (embedded, data URI or external), KTX2 images through KHR_texture_basisu
 /// (preferred over the PNG / JPEG fallback, which is then not decoded; Basis Universal is
 /// transcoded to `options.textureCompression`), samplers, the metallic-roughness model,
 /// node hierarchies with TRS or matrices, KHR_lights_punctual, KHR_materials_emissive_strength,
 /// _unlit, _ior, _transmission, _volume, KHR_mesh_quantization.
-/// Skipped with a warning: non-triangle primitives, skins, morph targets, animations,
+/// Skipped with a warning: non-triangle primitives, morph targets, animations,
 /// KHR_texture_transform, texture coordinate sets other than 0, vertex colors,
 /// WebP and DDS images, Draco and meshopt compression.
 [[nodiscard]] Expected<ModelData> loadGltf(const std::filesystem::path& path, const GltfLoadOptions& options = {});

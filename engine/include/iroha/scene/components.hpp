@@ -2,8 +2,8 @@
 
 /// @file components.hpp
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
-/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Light and
-/// FogVolume in sync with the GpuScene.
+/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin, Light
+/// and FogVolume in sync with the GpuScene.
 ///
 /// Edit Transform, MeshRenderer, Light, FogVolume and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
@@ -69,6 +69,17 @@ struct MeshRenderer {
     // Managed by Scene.
     InstanceHandle instance;
     MeshHandle syncedMesh;
+};
+
+/// @brief Deforms the entity's skinned mesh (its MeshRenderer) by joint entities.
+/// Scene::update poses the mesh's instance from the joints' world transforms every frame:
+/// joint j's matrix is inverse(entity world) * world(joints[j]) * inverseBindMatrices[j],
+/// so moving the whole rig moves the instance without re-skinning, and turning a joint
+/// re-poses the vertices on the GPU. Scene::instantiate adds one to each skinned mesh of a
+/// glTF model; animate by editing the joints' Transforms.
+struct Skin {
+    std::vector<Entity> joints;                 ///< kNullEntity = the joint keeps its bind pose
+    std::vector<glm::mat4> inverseBindMatrices; ///< one per joint (missing = identity)
 };
 
 /// @brief A light at the entity's position. Spot and directional lights shine along

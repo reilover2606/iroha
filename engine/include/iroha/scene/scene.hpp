@@ -106,6 +106,10 @@ public:
     /// @brief Add or replace the entity's MeshRenderer.
     void setMesh(Entity entity, MeshHandle mesh, MaterialHandle material = {});
     void removeMesh(Entity entity);
+    /// @brief Add or replace the entity's Skin (it deforms the entity's skinned mesh).
+    void setSkin(Entity entity, Skin skin);
+    /// @brief Remove the entity's Skin; its mesh returns to the bind pose.
+    void removeSkin(Entity entity);
     /// @brief Add or replace the entity's Light.
     void setLight(Entity entity, const Light& light);
     void removeLight(Entity entity);
@@ -131,13 +135,15 @@ public:
     // -- Models ---------------------------------------------------------------------
     /// @brief Create entities for a model uploaded with GpuScene::uploadModel: a root
     /// entity (named after the model, with `transform`) and one child per glTF node, with
-    /// MeshRenderer, Light and Camera components. Returns the root. Destroy the root
+    /// MeshRenderer, Skin, Light and Camera components (joints are the entities of the
+    /// skin's joint nodes). Returns the root. Destroy the root
     /// before calling GpuScene::destroyModel.
     Entity instantiate(ModelHandle model, const Transform& transform = {}, Entity parent = kNullEntity);
 
     // -- Frame ------------------------------------------------------------------------
-    /// @brief Propagate changed transforms and push changed meshes, lights and fog
-    /// volumes to the GpuScene. Call once per frame before rendering.
+    /// @brief Propagate changed transforms, push changed meshes, lights and fog volumes to
+    /// the GpuScene, and pose skinned meshes from their joints. Call once per frame
+    /// before rendering.
     void update();
     /// @brief A SceneView from the active camera (identity when there is none), with the
     /// scene's settings. Adjust it (debug view, culling) before GpuScene::addPasses.
@@ -161,6 +167,7 @@ private:
     void syncMesh(Entity e);
     void syncLight(Entity e);
     void syncFogVolume(Entity e);
+    void poseSkins();
 
     GpuScene& gpu_;
     entt::registry registry_;

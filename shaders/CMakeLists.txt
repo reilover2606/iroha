@@ -27,6 +27,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/shallow_water.slang
         passes/sun_shafts.slang
         passes/depth_copy.slang
+        passes/skinning.slang
         passes/light_sources.slang
 )
 

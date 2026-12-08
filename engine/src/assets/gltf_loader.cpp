@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <string>
 #include <thread>
 #include <variant>
 
@@ -317,8 +318,16 @@ void loadTextures(const fg::Asset& asset, ModelData& model) {
     }
 }
 
-void flatNormals(std::vector<Vertex>& vertices, std::vector<u32>& indices) {
+void flatNormals(std::vector<Vertex>& vertices, std::vector<u32>& indices, std::vector<SkinVertex>& skin) {
     // Unshare vertices so every triangle gets its own face normal.
+    if (!skin.empty()) {
+        std::vector<SkinVertex> unshared;
+        unshared.reserve(indices.size() / 3 * 3);
+        for (usize i = 0; i + 2 < indices.size(); i += 3) {
+            for (usize k = 0; k < 3; ++k) unshared.push_back(skin[indices[i + k]]);
+        }
+        skin = std::move(unshared);
+    }
     std::vector<Vertex> out;
     out.reserve(indices.size());
     for (usize i = 0; i + 2 < indices.size(); i += 3) {
@@ -334,6 +343,69 @@ void flatNormals(std::vector<Vertex>& vertices, std::vector<u32>& indices) {
     vertices = std::move(out);
     indices.resize(vertices.size());
     for (u32 i = 0; i < indices.size(); ++i) indices[i] = i;
+}
+
+/// JOINTS_n / WEIGHTS_n of a primitive into mesh.skin: the four largest influences of
+/// every vertex, renormalized. Sets past the first pair are folded in.
+void loadSkinStream(const fg::Asset& asset, const fg::Primitive& prim, MeshData& mesh, ModelData& model) {
+    struct Set {
+        const fg::Accessor* joints;
+        const fg::Accessor* weights;
+    };
+    std::vector<Set> sets;
+    for (u32 n = 0;; ++n) {
+        const auto j = prim.findAttribute("JOINTS_" + std::to_string(n));
+        const auto w = prim.findAttribute("WEIGHTS_" + std::to_string(n));
+        if (j == prim.attributes.end() || w == prim.attributes.end()) break;
+        sets.push_back({&asset.accessors[j->accessorIndex], &asset.accessors[w->accessorIndex]});
+    }
+    if (sets.empty()) {
+        if (prim.findAttribute("JOINTS_0") != prim.attributes.end() ||
+            prim.findAttribute("WEIGHTS_0") != prim.attributes.end()) {
+            model.warnings.push_back("'" + mesh.name + "' has JOINTS_0 or WEIGHTS_0 without the other (not skinned)");
+        }
+        return;
+    }
+    const usize count = mesh.vertices.size();
+    for (const Set& set : sets) {
+        if (set.joints->count != count || set.weights->count != count) {
+            model.warnings.push_back("'" + mesh.name + "': joint or weight count differs from the vertex count (not skinned)");
+            return;
+        }
+    }
+
+    // Every influence of every vertex: (weight, joint).
+    std::vector<std::pair<f32, u16>> influences(count * 4 * sets.size(), {0.f, u16(0)});
+    for (usize s = 0; s < sets.size(); ++s) {
+        fg::iterateAccessorWithIndex<glm::u16vec4>(asset, *sets[s].joints, [&](glm::u16vec4 j, usize i) {
+            for (int k = 0; k < 4; ++k) influences[(i * sets.size() + s) * 4 + k].second = j[k];
+        });
+        fg::iterateAccessorWithIndex<glm::vec4>(asset, *sets[s].weights, [&](glm::vec4 w, usize i) {
+            for (int k = 0; k < 4; ++k) influences[(i * sets.size() + s) * 4 + k].first = std::max(w[k], 0.f);
+        });
+    }
+
+    mesh.skin.resize(count);
+    const usize perVertex = sets.size() * 4;
+    bool dropped = false;
+    for (usize i = 0; i < count; ++i) {
+        auto* first = influences.data() + i * perVertex;
+        if (perVertex > 4) {
+            std::partial_sort(first, first + 4, first + perVertex,
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (usize k = 4; k < perVertex; ++k) dropped |= first[k].first > 0.f;
+        }
+        f32 sum = 0.f;
+        for (int k = 0; k < 4; ++k) sum += first[k].first;
+        SkinVertex& sv = mesh.skin[i];
+        for (int k = 0; k < 4; ++k) {
+            sv.joints[k] = first[k].second;
+            sv.weights[k] = sum > 0.f ? first[k].first / sum : 0.f;
+        }
+    }
+    if (dropped) {
+        model.warnings.push_back("'" + mesh.name + "' has more than 4 joint influences per vertex (kept the 4 largest)");
+    }
 }
 
 Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& prim, std::string name,
@@ -374,9 +446,7 @@ Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& pr
     if (prim.findAttribute("COLOR_0") != prim.attributes.end()) {
         model.warnings.push_back("'" + mesh.name + "' has vertex colors (ignored)");
     }
-    if (prim.findAttribute("JOINTS_0") != prim.attributes.end()) {
-        model.warnings.push_back("'" + mesh.name + "' is skinned (drawn in bind pose)");
-    }
+    loadSkinStream(asset, prim, mesh, model);
     if (!prim.targets.empty()) model.warnings.push_back("'" + mesh.name + "' has morph targets (ignored)");
 
     if (prim.indicesAccessor) {
@@ -395,7 +465,7 @@ Expected<MeshData> loadPrimitive(const fg::Asset& asset, const fg::Primitive& pr
     mesh.indices.resize(mesh.indices.size() / 3 * 3);
 
     if (!hasNormals && options.generateNormals) {
-        flatNormals(mesh.vertices, mesh.indices);
+        flatNormals(mesh.vertices, mesh.indices, mesh.skin);
         hasNormals = true;
     }
     if (!hasTangents && hasUVs && hasNormals && options.generateTangents) generateTangents(mesh.vertices, mesh.indices);
@@ -478,7 +548,6 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
             model.warnings.push_back("extension " + ext + " is not supported");
         }
     }
-    if (!gltf.skins.empty()) model.warnings.push_back("skins are not supported yet");
     if (!gltf.animations.empty()) model.warnings.push_back("animations are not supported yet");
 
     loadTextures(gltf, model);
@@ -539,6 +608,34 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         model.cameras.push_back(std::move(cam));
     }
 
+    // Skins.
+    for (usize k = 0; k < gltf.skins.size(); ++k) {
+        const auto& src = gltf.skins[k];
+        SkinData skin;
+        skin.name = src.name.empty() ? "skin " + std::to_string(k) : std::string(src.name);
+        bool valid = !src.joints.empty();
+        for (usize j : src.joints) {
+            valid &= j < gltf.nodes.size();
+            skin.joints.push_back(static_cast<u32>(j));
+        }
+        if (!valid) {
+            model.warnings.push_back("skin '" + skin.name + "' has no joints or an invalid joint (meshes stay in bind pose)");
+            skin.joints.clear();
+        }
+        skin.inverseBindMatrices.assign(skin.joints.size(), glm::mat4(1.f));
+        if (src.inverseBindMatrices && !skin.joints.empty()) {
+            const auto& acc = gltf.accessors[*src.inverseBindMatrices];
+            if (acc.count < skin.joints.size()) {
+                model.warnings.push_back("skin '" + skin.name + "' has fewer inverse bind matrices than joints");
+            }
+            fg::iterateAccessorWithIndex<glm::mat4>(gltf, acc, [&](glm::mat4 m, usize i) {
+                if (i < skin.inverseBindMatrices.size()) skin.inverseBindMatrices[i] = m;
+            });
+        }
+        if (src.skeleton && *src.skeleton < gltf.nodes.size()) skin.skeleton = static_cast<i32>(*src.skeleton);
+        model.skins.push_back(std::move(skin));
+    }
+
     // Nodes.
     model.nodes.resize(gltf.nodes.size());
     for (usize i = 0; i < gltf.nodes.size(); ++i) {
@@ -549,6 +646,7 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         if (src.meshIndex) node.meshes = meshPrimitives[*src.meshIndex];
         if (src.lightIndex) node.light = static_cast<i32>(*src.lightIndex);
         if (src.cameraIndex) node.camera = static_cast<i32>(*src.cameraIndex);
+        if (src.skinIndex && *src.skinIndex < model.skins.size()) node.skin = static_cast<i32>(*src.skinIndex);
         for (usize child : src.children) {
             node.children.push_back(static_cast<u32>(child));
             if (child < model.nodes.size()) model.nodes[child].parent = static_cast<i32>(i);
@@ -575,6 +673,28 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         node.world = parentWorld * node.local;
         for (u32 m : node.meshes) model.bounds.expand(model.meshes[m].bounds.transformed(node.world));
         for (u32 child : node.children) stack.emplace_back(child, node.world);
+    }
+
+    // Skinned meshes: a skin to deform them, and joint indices that skin has.
+    for (const NodeData& node : model.nodes) {
+        for (u32 m : node.meshes) {
+            const MeshData& mesh = model.meshes[m];
+            if (mesh.skin.empty()) continue;
+            if (node.skin < 0 || model.skins[static_cast<usize>(node.skin)].joints.empty()) {
+                if (node.skin < 0) {
+                    model.warnings.push_back("'" + mesh.name + "' is skinned but its node has no skin (bind pose)");
+                }
+                continue;
+            }
+            const usize joints = model.skins[static_cast<usize>(node.skin)].joints.size();
+            bool inRange = true;
+            for (const SkinVertex& sv : mesh.skin) {
+                for (int k = 0; k < 4; ++k) inRange &= sv.weights[k] == 0.f || sv.joints[k] < joints;
+            }
+            if (!inRange) {
+                model.warnings.push_back("'" + mesh.name + "' uses joints its skin does not have (ignored)");
+            }
+        }
     }
 
     std::sort(model.warnings.begin(), model.warnings.end());

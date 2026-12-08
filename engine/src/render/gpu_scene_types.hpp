@@ -107,8 +107,10 @@ struct Draw {
     u32 indexCount;
     u32 material; ///< material index | kDrawNoShadow
     glm::vec4 prevModel[3]; ///< model matrix rows of the previous frame (velocity)
+    u32 prevBaseVertex;     ///< vertices of the previous frame (skinned draws), else baseVertex
+    u32 pad[3];
 };
-static_assert(sizeof(Draw) == 176);
+static_assert(sizeof(Draw) == 192);
 
 struct DrawCommand {
     u32 indexCount;
@@ -337,6 +339,21 @@ struct DepthCopyPush {
     glm::uvec2 size;
 };
 static_assert(sizeof(DepthCopyPush) == 16);
+
+struct SkinPush {
+    u64 vertices;   ///< the scene vertex buffer
+    u64 skin;       ///< the mesh's SkinVertex stream
+    u64 palette;    ///< this frame's joint matrices (three vec4 rows each)
+    u32 source;     ///< first bind-pose vertex
+    u32 target;     ///< first posed vertex
+    u32 prevTarget; ///< first previous-frame vertex (positions only)
+    u32 count;
+    u32 pose;       ///< first row of this frame's joint matrices
+    u32 prevPose;   ///< first row of last frame's
+    u32 jointCount;
+    u32 pad;
+};
+static_assert(sizeof(SkinPush) == 56);
 
 struct SunShaftPush {
     u64 globals;
