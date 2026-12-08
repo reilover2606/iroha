@@ -1,9 +1,11 @@
-// GPU skinning (GpuScene's "scene: skinning"): poses a skinned instance's vertices with
-// its joint matrices and writes them into the instance's own range of the scene vertex
+// GPU skinning and morph targets (GpuScene's "scene: skinning"): blends a deformed
+// instance's morph targets by its weights, then poses the result with its joint
+// matrices, and writes the vertices into the instance's own range of the scene vertex
 // buffer, which its draw reads instead of the mesh's bind pose. Every scene pass (camera,
 // shadow maps, caustics) then sees the posed geometry. A second range receives the
 // positions under last frame's joint matrices, for velocity.
 //
+// Morph targets add weighted offsets to the bind-pose position, normal and tangent.
 // Each joint matrix takes a vertex from mesh space to the posed mesh space (the
 // instance's object space): inverse(meshWorld) * jointWorld * inverseBindMatrix. A
 // vertex blends up to four of them by its weights (linear blend skinning).
@@ -16,18 +18,29 @@ struct SkinVertex {     // assets::SkinVertex
     float4 weights;
 };
 
+struct MorphDelta {     // GpuScene's MorphDelta: one vertex's offsets in one target
+    float3 position;
+    float3 normal;
+    float3 tangent;
+};
+
 struct SkinPush {
     Vertex* vertices;   // the scene vertex buffer
     SkinVertex* skin;   // the mesh's joint influences, one per bind-pose vertex
-    float4* palette;    // joint matrices, three rows each (3x4, row-major)
+    MorphDelta* morph;  // the mesh's morph offsets: target t of vertex i at t * count + i
+    float4* palette;    // joint matrices, three rows each (3x4, row-major), and morph weights
     uint source;        // first bind-pose vertex
     uint target;        // first posed vertex
     uint prevTarget;    // first previous-frame vertex (positions only)
     uint count;
     uint pose;          // first row of this frame's joint matrices in `palette`
     uint prevPose;      // first row of last frame's
-    uint jointCount;
-    uint pad;
+    uint jointCount;    // 0 = not skinned
+    uint targetCount;   // 0 = no morph targets
+    uint weights;       // first row of this frame's morph weights (four per row)
+    uint prevWeights;   // first row of last frame's
+    uint pad0;
+    uint pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<SkinPush> gPush;
@@ -81,19 +94,35 @@ void csSkin(uint3 id: SV_DispatchThreadID) {
     SkinPush pc = gPush;
     if (id.x >= pc.count) return;
     Vertex v = pc.vertices[pc.source + id.x];
-    SkinVertex s = pc.skin[id.x];
 
-    float4 r0, r1, r2;
-    blendJoints(pc, s, pc.pose, r0, r1, r2);
+    // Morph targets: this frame's and last frame's weighted offsets. The weights are the
+    // same for every thread, so whole targets are skipped uniformly.
+    float3 position = v.position, normal = v.normal, tangent = v.tangent.xyz;
+    float3 prevPosition = v.position;
+    for (uint t = 0; t < pc.targetCount; ++t) {
+        float w = pc.palette[pc.weights + t / 4][t % 4];
+        float pw = pc.palette[pc.prevWeights + t / 4][t % 4];
+        if (w == 0.0 && pw == 0.0) continue;
+        MorphDelta d = pc.morph[t * pc.count + id.x];
+        position += w * d.position;
+        normal += w * d.normal;
+        tangent += w * d.tangent;
+        prevPosition += pw * d.position;
+    }
+
+    // Skinning (identity without joints). The blended 3x3 rather than its inverse
+    // transpose: exact for rotations and uniform scale, which is what joints carry.
+    float4 r0 = float4(1.0, 0.0, 0.0, 0.0), r1 = float4(0.0, 1.0, 0.0, 0.0), r2 = float4(0.0, 0.0, 1.0, 0.0);
+    float4 p0 = r0, p1 = r1, p2 = r2;
+    if (pc.jointCount > 0) {
+        SkinVertex s = pc.skin[id.x];
+        blendJoints(pc, s, pc.pose, r0, r1, r2);
+        blendJoints(pc, s, pc.prevPose, p0, p1, p2);
+    }
     Vertex o = v;
-    o.position = applyPoint(r0, r1, r2, v.position);
-    // The blended 3x3 rather than its inverse transpose: exact for rotations and uniform
-    // scale, which is what joints carry in practice.
-    o.normal = safeNormalize(applyDirection(r0, r1, r2, v.normal), v.normal);
-    o.tangent = float4(safeNormalize(applyDirection(r0, r1, r2, v.tangent.xyz), v.tangent.xyz), v.tangent.w);
+    o.position = applyPoint(r0, r1, r2, position);
+    o.normal = safeNormalize(applyDirection(r0, r1, r2, normal), v.normal);
+    o.tangent = float4(safeNormalize(applyDirection(r0, r1, r2, tangent), v.tangent.xyz), v.tangent.w);
     pc.vertices[pc.target + id.x] = o;
-
-    float4 p0, p1, p2;
-    blendJoints(pc, s, pc.prevPose, p0, p1, p2);
-    pc.vertices[pc.prevTarget + id.x].position = applyPoint(p0, p1, p2, v.position);
+    pc.vertices[pc.prevTarget + id.x].position = applyPoint(p0, p1, p2, prevPosition);
 }

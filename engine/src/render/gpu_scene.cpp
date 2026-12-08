@@ -159,7 +159,20 @@ struct MeshRecord {
     u32 jointCount = 0;               ///< 1 + the largest weighted joint index; 0 = not skinned
     std::vector<Sphere> jointSpheres; ///< bind-space bounds of each joint's vertices (w < 0: none)
     Sphere unweightedSphere{-1.f};    ///< vertices without weights (they keep their bind pose)
+    // Morph targets: dense MorphDelta arrays (target-major) in the vertex buffer.
+    u64 firstMorphSlot = 0, morphSlots = 0;
+    std::vector<MorphTargetInfo> morphTargets;
+
+    [[nodiscard]] bool deformable() const { return jointCount > 0 || !morphTargets.empty(); }
 };
+
+/// One vertex's offsets in one morph target. Matches MorphDelta in passes/skinning.slang.
+struct MorphDelta {
+    glm::vec3 position{0.f};
+    glm::vec3 normal{0.f};
+    glm::vec3 tangent{0.f};
+};
+static_assert(sizeof(MorphDelta) == 36);
 
 struct TextureRecord {
     Image image;
@@ -178,16 +191,17 @@ struct InstanceRecord {
     bool castShadows = true;
     u32 drawSlot = 0xFFFFFFFFu; ///< index into Impl::draws, when visible
     ModelHandle owner;
-    // Skinned instances: posed vertices, then last frame's positions (2 x vertexCount).
+    // Skinned or morphed instances: posed vertices, then last frame's positions (2 x vertexCount).
     u64 skinnedVertex = kNoSkin;
     std::vector<glm::mat4> pose, prevPose; ///< joint matrices, mesh space to posed object space
+    std::vector<f32> weights, prevWeights; ///< morph target weights
     Sphere skinnedSphere{0.f};             ///< object-space bounds of the current pose
     u32 skinFrames = 0; ///< frames left to skin: 2 after a change (the change, then prev = current)
-    bool posed = false; ///< pose changed since the last rendered frame
+    bool posed = false; ///< pose or weights changed since the last rendered frame
     bool drawnPose = false; ///< a skinning pass has run (until then there is no previous pose)
 
     static constexpr u64 kNoSkin = ~u64{0};
-    [[nodiscard]] bool skinned() const { return skinnedVertex != kNoSkin; }
+    [[nodiscard]] bool deformed() const { return skinnedVertex != kNoSkin; }
 };
 
 struct ModelRecord {
@@ -1109,9 +1123,9 @@ struct GpuScene::Impl {
         for (int r = 0; r < 3; ++r) d.prevModel[r] = glm::vec4(pm[0][r], pm[1][r], pm[2][r], pm[3][r]);
         const glm::mat3 n = glm::transpose(glm::inverse(glm::mat3(m)));
         for (int r = 0; r < 3; ++r) d.normalMatrix[r] = glm::vec4(n[0][r], n[1][r], n[2][r], 0.f);
-        d.boundsSphere = inst.skinned() ? inst.skinnedSphere : mesh.sphere;
-        d.baseVertex = static_cast<u32>(inst.skinned() ? inst.skinnedVertex : mesh.firstVertex);
-        d.prevBaseVertex = static_cast<u32>(inst.skinned() ? inst.skinnedVertex + mesh.vertexCount : mesh.firstVertex);
+        d.boundsSphere = inst.deformed() ? inst.skinnedSphere : mesh.sphere;
+        d.baseVertex = static_cast<u32>(inst.deformed() ? inst.skinnedVertex : mesh.firstVertex);
+        d.prevBaseVertex = static_cast<u32>(inst.deformed() ? inst.skinnedVertex + mesh.vertexCount : mesh.firstVertex);
         d.firstIndex = static_cast<u32>(mesh.firstIndex);
         d.indexCount = static_cast<u32>(mesh.indexCount);
         const Material* mat = materials.get(inst.material);
@@ -1153,20 +1167,27 @@ struct GpuScene::Impl {
 
     // -- Skinning ---------------------------------------------------------------------
 
-    /// Object-space bounds of a skinned instance: each joint's bind-space sphere moved by
-    /// its joint matrix. A blended vertex lies in the convex hull of its joints' moved
-    /// spheres, so the union bounds it.
-    static Sphere skinnedBounds(const MeshRecord& mesh, const std::vector<glm::mat4>& pose) {
+    /// Object-space bounds of a skinned or morphed instance. Morphing moves a vertex by at
+    /// most the sum of |weight| x the target's largest offset, which widens every bind-space
+    /// sphere; each joint's widened sphere is then moved by its joint matrix. A blended
+    /// vertex lies in the convex hull of its joints' moved spheres, so their union bounds it.
+    static Sphere skinnedBounds(const MeshRecord& mesh, const std::vector<glm::mat4>& pose,
+                                const std::vector<f32>& weights) {
+        f32 grow = 0.f;
+        for (usize t = 0; t < mesh.morphTargets.size() && t < weights.size(); ++t) {
+            grow += std::abs(weights[t]) * mesh.morphTargets[t].maxOffset;
+        }
+        if (mesh.jointCount == 0) return Sphere(glm::vec3(mesh.sphere), mesh.sphere.w + grow);
         std::vector<Sphere> moved;
         moved.reserve(mesh.jointSpheres.size() + 1);
         for (usize j = 0; j < mesh.jointSpheres.size() && j < pose.size(); ++j) {
             const Sphere& b = mesh.jointSpheres[j];
             if (b.w < 0.f) continue;
             const glm::vec3 c(pose[j] * glm::vec4(glm::vec3(b), 1.f));
-            moved.emplace_back(c, b.w * maxScale(pose[j]));
+            moved.emplace_back(c, (b.w + grow) * maxScale(pose[j]));
         }
-        if (mesh.unweightedSphere.w >= 0.f) moved.push_back(mesh.unweightedSphere);
-        if (moved.empty()) return mesh.sphere;
+        if (mesh.unweightedSphere.w >= 0.f) moved.emplace_back(glm::vec3(mesh.unweightedSphere), mesh.unweightedSphere.w + grow);
+        if (moved.empty()) return Sphere(glm::vec3(mesh.sphere), mesh.sphere.w + grow);
         Aabb box;
         for (const Sphere& m : moved) {
             box.expand(glm::vec3(m) - glm::vec3(m.w));
@@ -1176,6 +1197,27 @@ struct GpuScene::Impl {
         f32 radius = 0.f;
         for (const Sphere& m : moved) radius = std::max(radius, glm::distance(center, glm::vec3(m)) + m.w);
         return Sphere(center, radius);
+    }
+
+    /// Before a pose or weight change: what was drawn last frame becomes the previous
+    /// state (velocity), once per frame.
+    void beginDeform(InstanceRecord& inst) {
+        if (inst.posed) return;
+        inst.prevPose = inst.pose;
+        inst.prevWeights = inst.weights;
+        inst.posed = true;
+    }
+
+    /// After it: skin on the next two frames and update the bounds.
+    void endDeform(InstanceRecord& inst) {
+        if (!inst.drawnPose) {
+            // No motion from a state never shown.
+            inst.prevPose = inst.pose;
+            inst.prevWeights = inst.weights;
+        }
+        inst.skinFrames = 2;
+        if (const MeshRecord* mesh = meshes.get(inst.mesh)) inst.skinnedSphere = skinnedBounds(*mesh, inst.pose, inst.weights);
+        refreshDraw(inst);
     }
 
     // -- Materials ------------------------------------------------------------------
@@ -1282,7 +1324,8 @@ Expected<MeshHandle> GpuScene::createGridMesh(glm::uvec2 vertices, glm::vec2 siz
 }
 
 Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
-                                          std::string_view name, std::span<const SkinVertex> skin) {
+                                          std::string_view name, std::span<const SkinVertex> skin,
+                                          std::span<const MorphTarget> morphTargets) {
     Impl& s = *impl_;
     if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) {
         return makeError(ErrorCode::InvalidArgument, "createMesh('{}'): need vertices and a triangle list", name);
@@ -1293,6 +1336,14 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
     }
     if (vertices.size() > 0x7FFFFFFFu) {
         return makeError(ErrorCode::InvalidArgument, "createMesh('{}'): too many vertices", name);
+    }
+    for (const MorphTarget& t : morphTargets) {
+        for (usize n : {t.positions.size(), t.normals.size(), t.tangents.size()}) {
+            if (n != 0 && n != vertices.size()) {
+                return makeError(ErrorCode::InvalidArgument, "createMesh('{}'): morph target '{}' has {} offsets for {} vertices",
+                                 name, t.name, n, vertices.size());
+            }
+        }
     }
     auto firstVertex = s.allocateRange(true, vertices.size());
     if (!firstVertex) return Unexpected(firstVertex.error());
@@ -1355,6 +1406,38 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
             return Unexpected(slot ? up.error() : slot.error());
         }
     }
+
+    // Morph targets: every target's offsets for every vertex, target after target.
+    if (!morphTargets.empty()) {
+        const usize n = vertices.size();
+        std::vector<MorphDelta> deltas(morphTargets.size() * n);
+        for (usize t = 0; t < morphTargets.size(); ++t) {
+            const MorphTarget& src = morphTargets[t];
+            MorphTargetInfo info{src.name, src.defaultWeight, 0.f};
+            for (usize i = 0; i < n; ++i) {
+                MorphDelta& d = deltas[t * n + i];
+                if (!src.positions.empty()) d.position = src.positions[i];
+                if (!src.normals.empty()) d.normal = src.normals[i];
+                if (!src.tangents.empty()) d.tangent = src.tangents[i];
+                info.maxOffset = std::max(info.maxOffset, glm::length(d.position));
+            }
+            rec.morphTargets.push_back(std::move(info));
+        }
+        rec.morphSlots = (deltas.size() * sizeof(MorphDelta) + sizeof(Vertex) - 1) / sizeof(Vertex);
+        auto slot = s.allocateRange(true, rec.morphSlots);
+        if (slot) {
+            rec.firstMorphSlot = *slot;
+            up = s.device.uploadBuffer(s.vertexBuffer, deltas.data(), deltas.size() * sizeof(MorphDelta),
+                                       *slot * sizeof(Vertex));
+            if (!up) s.vertexRanges.release(*slot, rec.morphSlots);
+        }
+        if (!slot || !up) {
+            s.vertexRanges.release(rec.firstVertex, rec.vertexCount);
+            s.indexRanges.release(rec.firstIndex, rec.indexCount);
+            if (rec.skinSlots) s.vertexRanges.release(rec.firstSkinSlot, rec.skinSlots);
+            return Unexpected(slot ? up.error() : slot.error());
+        }
+    }
     return s.meshes.add(std::move(rec));
 }
 
@@ -1371,12 +1454,18 @@ void GpuScene::destroyMesh(MeshHandle mesh) {
     s.pendingFrees.push_back({value, true, rec->firstVertex, rec->vertexCount});
     s.pendingFrees.push_back({value, false, rec->firstIndex, rec->indexCount});
     if (rec->skinSlots) s.pendingFrees.push_back({value, true, rec->firstSkinSlot, rec->skinSlots});
+    if (rec->morphSlots) s.pendingFrees.push_back({value, true, rec->firstMorphSlot, rec->morphSlots});
     s.meshes.remove(mesh);
 }
 
 u32 GpuScene::meshJointCount(MeshHandle mesh) const {
     const MeshRecord* rec = impl_->meshes.get(mesh);
     return rec ? rec->jointCount : 0;
+}
+
+std::span<const MorphTargetInfo> GpuScene::meshMorphTargets(MeshHandle mesh) const {
+    const MeshRecord* rec = impl_->meshes.get(mesh);
+    return rec ? std::span<const MorphTargetInfo>(rec->morphTargets) : std::span<const MorphTargetInfo>();
 }
 
 std::optional<Aabb> GpuScene::meshBounds(MeshHandle mesh) const {
@@ -1565,18 +1654,21 @@ Expected<InstanceHandle> GpuScene::addInstance(MeshHandle mesh, MaterialHandle m
     rec.transform = transform;
     rec.prevTransform = transform;
     const MeshRecord& m = *s.meshes.get(mesh);
-    if (m.jointCount > 0) {
-        // Its own posed vertices, starting in the bind pose (identity joint matrices).
+    if (m.deformable()) {
+        // Its own posed vertices, starting in the bind pose (identity joint matrices) with
+        // the mesh's default morph weights.
         auto range = s.allocateRange(true, m.vertexCount * 2);
         if (!range) return Unexpected(range.error());
         rec.skinnedVertex = *range;
         rec.pose.assign(m.jointCount, glm::mat4(1.f));
         rec.prevPose = rec.pose;
-        rec.skinnedSphere = Impl::skinnedBounds(m, rec.pose);
+        for (const MorphTargetInfo& t : m.morphTargets) rec.weights.push_back(t.defaultWeight);
+        rec.prevWeights = rec.weights;
+        rec.skinnedSphere = Impl::skinnedBounds(m, rec.pose, rec.weights);
         rec.skinFrames = 2;
     }
     InstanceHandle h = s.instances.add(rec);
-    if (rec.skinned()) s.skinnedInstances.push_back(h);
+    if (rec.deformed()) s.skinnedInstances.push_back(h);
     s.addDraw(h, *s.instances.get(h));
     return h;
 }
@@ -1584,20 +1676,30 @@ Expected<InstanceHandle> GpuScene::addInstance(MeshHandle mesh, MaterialHandle m
 bool GpuScene::setSkinPose(InstanceHandle instance, std::span<const glm::mat4> joints) {
     Impl& s = *impl_;
     InstanceRecord* inst = s.instances.get(instance);
-    if (!inst || !inst->skinned()) return false;
+    if (!inst || !inst->deformed() || inst->pose.empty()) return false;
     const usize n = std::min(joints.size(), inst->pose.size());
     if (std::equal(joints.begin(), joints.begin() + static_cast<std::ptrdiff_t>(n), inst->pose.begin())) return true;
-    if (!inst->posed) {
-        // The pose rendered last frame becomes the previous one (velocity).
-        inst->prevPose = inst->pose;
-        inst->posed = true;
-    }
+    s.beginDeform(*inst);
     std::copy_n(joints.begin(), n, inst->pose.begin());
-    if (!inst->drawnPose) inst->prevPose = inst->pose; // no motion from a pose never shown
-    inst->skinFrames = 2;
-    if (const MeshRecord* mesh = s.meshes.get(inst->mesh)) inst->skinnedSphere = Impl::skinnedBounds(*mesh, inst->pose);
-    s.refreshDraw(*inst);
+    s.endDeform(*inst);
     return true;
+}
+
+bool GpuScene::setMorphWeights(InstanceHandle instance, std::span<const f32> weights) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    if (!inst || !inst->deformed() || inst->weights.empty()) return false;
+    const usize n = std::min(weights.size(), inst->weights.size());
+    if (std::equal(weights.begin(), weights.begin() + static_cast<std::ptrdiff_t>(n), inst->weights.begin())) return true;
+    s.beginDeform(*inst);
+    std::copy_n(weights.begin(), n, inst->weights.begin());
+    s.endDeform(*inst);
+    return true;
+}
+
+std::span<const f32> GpuScene::morphWeights(InstanceHandle instance) const {
+    const InstanceRecord* inst = impl_->instances.get(instance);
+    return inst ? std::span<const f32>(inst->weights) : std::span<const f32>();
 }
 
 std::span<const glm::mat4> GpuScene::skinPose(InstanceHandle instance) const {
@@ -1608,7 +1710,7 @@ std::span<const glm::mat4> GpuScene::skinPose(InstanceHandle instance) const {
 std::optional<Sphere> GpuScene::instanceBounds(InstanceHandle instance) const {
     const InstanceRecord* inst = impl_->instances.get(instance);
     if (!inst) return std::nullopt;
-    if (inst->skinned()) return inst->skinnedSphere;
+    if (inst->deformed()) return inst->skinnedSphere;
     const MeshRecord* mesh = impl_->meshes.get(inst->mesh);
     return mesh ? std::optional<Sphere>(mesh->sphere) : std::nullopt;
 }
@@ -1671,7 +1773,7 @@ void GpuScene::removeInstance(InstanceHandle instance) {
     if (!inst) return;
     s.removeDraw(*inst);
     if (ModelRecord* model = s.models.get(inst->owner)) std::erase(model->info.instances, instance);
-    if (inst->skinned()) {
+    if (inst->deformed()) {
         if (const MeshRecord* mesh = s.meshes.get(inst->mesh)) {
             s.pendingFrees.push_back({s.device.currentFrameValue(), true, inst->skinnedVertex, mesh->vertexCount * 2});
         }
@@ -1822,7 +1924,7 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
     }
 
     for (const auto& mesh : data.meshes) {
-        auto h = createMesh(mesh.vertices, mesh.indices, mesh.name, mesh.skin);
+        auto h = createMesh(mesh.vertices, mesh.indices, mesh.name, mesh.skin, mesh.morphTargets);
         if (!h) return fail(h.error());
         info.meshes.push_back(*h);
         const bool hasMaterial = mesh.material >= 0 && mesh.material < static_cast<i32>(info.materials.size());
@@ -1868,6 +1970,8 @@ std::vector<InstanceHandle> GpuScene::instantiate(ModelHandle handle, const glm:
             }
             setSkinPose(*inst, pose);
         }
+        // Node weights override the mesh's default morph weights.
+        if (const auto& w = rec->info.nodes[node].morphWeights; !w.empty()) setMorphWeights(*inst, w);
     }
     rec->info.instances.insert(rec->info.instances.end(), created.begin(), created.end());
     return created;
@@ -1954,7 +2058,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         u64 rows = 0;
         for (InstanceHandle h : s.skinnedInstances) {
             const InstanceRecord* inst = s.instances.get(h);
-            if (inst && inst->skinFrames > 0) rows += inst->pose.size() * 6;
+            if (inst && inst->skinFrames > 0) rows += inst->pose.size() * 6 + (inst->weights.size() + 3) / 4 * 2;
         }
         if (rows > fb.skinPaletteRows) {
             const u64 capacity = std::max<u64>(rows * 2, 6 * 256);
@@ -1979,6 +2083,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 }
                 return first;
             };
+            auto putWeights = [&](const std::vector<f32>& weights) {
+                const u32 first = row;
+                for (usize i = 0; i < weights.size(); i += 4) {
+                    glm::vec4 v(0.f);
+                    for (usize k = 0; k < 4 && i + k < weights.size(); ++k) v[static_cast<int>(k)] = weights[i + k];
+                    out[row++] = v;
+                }
+                return first;
+            };
             for (InstanceHandle h : s.skinnedInstances) {
                 InstanceRecord* inst = s.instances.get(h);
                 const MeshRecord* mesh = inst ? s.meshes.get(inst->mesh) : nullptr;
@@ -1994,10 +2107,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 job.pose = put(inst->pose);
                 job.prevPose = put(inst->prevPose);
                 job.jointCount = static_cast<u32>(inst->pose.size());
+                job.morph = s.vertexBuffer.address + mesh->firstMorphSlot * sizeof(Vertex);
+                job.targetCount = static_cast<u32>(inst->weights.size());
+                job.weights = putWeights(inst->weights);
+                job.prevWeights = putWeights(inst->prevWeights);
                 skinJobs.push_back(job);
                 s.skinnedVerticesLastFrame += mesh->vertexCount;
                 // From the next frame on, this pose is the previous one.
                 inst->prevPose = inst->pose;
+                inst->prevWeights = inst->weights;
                 inst->posed = false;
                 inst->drawnPose = true;
                 --inst->skinFrames;

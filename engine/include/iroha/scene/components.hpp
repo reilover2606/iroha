@@ -2,8 +2,8 @@
 
 /// @file components.hpp
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
-/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin, Light
-/// and FogVolume in sync with the GpuScene.
+/// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin,
+/// MorphWeights, Light and FogVolume in sync with the GpuScene.
 ///
 /// Edit Transform, MeshRenderer, Light, FogVolume and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
@@ -80,6 +80,15 @@ struct MeshRenderer {
 struct Skin {
     std::vector<Entity> joints;                 ///< kNullEntity = the joint keeps its bind pose
     std::vector<glm::mat4> inverseBindMatrices; ///< one per joint (missing = identity)
+};
+
+/// @brief Weights of the morph targets (blend shapes) of the entity's mesh, one per target
+/// (GpuScene::meshMorphTargets lists them). Scene::update hands them to the mesh's
+/// instance every frame (unchanged weights cost nothing), so edit them freely, through
+/// `patch` or the registry. Scene::instantiate adds one to each glTF mesh with targets,
+/// holding the node's weights or the mesh's defaults.
+struct MorphWeights {
+    std::vector<f32> weights;
 };
 
 /// @brief A light at the entity's position. Spot and directional lights shine along

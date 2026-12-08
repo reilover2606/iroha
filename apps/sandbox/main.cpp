@@ -322,6 +322,12 @@ struct Drifter {
     glm::vec3 base;
 };
 
+/// A mesh of the test scene whose morph weights the sandbox animates around its defaults.
+struct Morpher {
+    Entity entity;
+    std::vector<f32> base;
+};
+
 /// A joint of the test scene's tentacle, swayed about its default-scene rotation.
 struct Swayer {
     Entity entity;
@@ -790,6 +796,9 @@ private:
             const u32 index = static_cast<u32>(std::atoi(name.c_str() + kBone.size()));
             if (index > 0) swayers_.push_back({e, scene_->transform(e).rotation, index});
         }
+        if (const auto* mw = scene_->registry().try_get<MorphWeights>(e); mw && (name == "blob" || name == "tentacle skin")) {
+            morphers_.push_back({e, mw->weights});
+        }
         if (name == "underwater fog") {
             // Light scattered by the water: the caustic light draws shafts through it.
             scene_->setFogVolume(e, FogVolume{.density = 0.9f, .albedo = {0.55f, 0.85f, 0.95f}, .edgeFade = 0.04f});
@@ -804,6 +813,7 @@ private:
         std::erase_if(spinners_, [&](const Spinner& s) { return !scene_->valid(s.entity); });
         std::erase_if(drifters_, [&](const Drifter& d) { return !scene_->valid(d.entity); });
         std::erase_if(swayers_, [&](const Swayer& w) { return !scene_->valid(w.entity); });
+        std::erase_if(morphers_, [&](const Morpher& m) { return !scene_->valid(m.entity); });
         selectedMaterial_ = 0;
     }
 
@@ -938,6 +948,15 @@ private:
                 const glm::quat bend = glm::angleAxis(0.3f * std::sin(phase), glm::vec3(0.f, 0.f, 1.f)) *
                                        glm::angleAxis(0.25f * std::sin(0.8f * phase + 1.f), glm::vec3(1.f, 0.f, 0.f));
                 scene_->setRotation(w.entity, w.base * bend);
+            }
+            // Morph weights: the blob squashes and grows spikes, the tentacle's tip swells.
+            for (const Morpher& m : morphers_) {
+                if (!scene_->valid(m.entity)) continue;
+                scene_->patch<MorphWeights>(m.entity, [&](MorphWeights& mw) {
+                    for (usize i = 0; i < mw.weights.size() && i < 2; ++i) {
+                        mw.weights[i] = 0.5f + 0.5f * std::sin(t * (1.1f + 0.6f * static_cast<f32>(i)) + 1.3f * static_cast<f32>(i));
+                    }
+                });
             }
         }
     }
@@ -1685,6 +1704,9 @@ private:
             for (const Swayer& w : swayers_) {
                 if (scene_->valid(w.entity)) scene_->setRotation(w.entity, w.base);
             }
+            for (const Morpher& m : morphers_) {
+                if (scene_->valid(m.entity)) scene_->setMorphWeights(m.entity, m.base);
+            }
             if (ocean_) {
                 const OceanStats& os = ocean_->stats();
                 check(os.spectrumUpdates > testSpectrumUpdates_, "wind change regenerates the spectrum");
@@ -1742,6 +1764,24 @@ private:
             testSkinBounds_ = bounds.value_or(Sphere(0.f));
             // Fold the second joint forward.
             scene_->setRotation(skin.joints[1], glm::angleAxis(1.2f, glm::vec3(1.f, 0.f, 0.f)));
+            check(gpu_->meshMorphTargets(mr.mesh).size() == 1 && gpu_->meshMorphTargets(mr.mesh)[0].name == "swell",
+                  "skinned mesh has its morph target");
+
+            // Morph targets: the blob, with its node's weights (not the mesh's zeros).
+            testMorphed_ = kNullEntity;
+            for (auto [e, mw, mrb] : scene_->registry().view<MorphWeights, MeshRenderer>().each()) {
+                if (mrb.instance.valid() && mw.weights.size() == 3) testMorphed_ = e;
+            }
+            if (!check(testMorphed_ != kNullEntity, "morphed mesh instantiated with its weights")) break;
+            const auto& mrb = scene_->registry().get<MeshRenderer>(testMorphed_);
+            const auto targets = gpu_->meshMorphTargets(mrb.mesh);
+            check(targets.size() == 3 && targets[0].name == "squash" && targets[1].name == "spikes" &&
+                      targets[2].name == "rest" && targets[2].maxOffset == 0.f && targets[1].maxOffset > 0.1f,
+                  "morph targets loaded with their names");
+            const auto weights = gpu_->morphWeights(mrb.instance);
+            check(weights.size() == 3 && weights[0] == 0.3f && weights[1] == 0.6f, "node morph weights applied");
+            testMorphBounds_ = gpu_->instanceBounds(mrb.instance).value_or(Sphere(0.f));
+            scene_->setMorphWeights(testMorphed_, {0.f, 1.f, 0.f}); // full spikes, no squash
             break;
         }
         case 38:
@@ -1750,6 +1790,15 @@ private:
                 const auto bounds = gpu_->instanceBounds(mr.instance);
                 check(bounds && bounds->z > testSkinBounds_.z + 0.2f, "turning a joint re-poses the mesh");
                 check(gpu_->stats().skinnedLastFrame >= 1, "re-posed instance skinned");
+            }
+            if (testMorphed_ != kNullEntity && scene_->valid(testMorphed_)) {
+                const auto& mr = scene_->registry().get<MeshRenderer>(testMorphed_);
+                const auto weights = gpu_->morphWeights(mr.instance);
+                check(weights.size() == 3 && weights[1] == 1.f, "morph weights reach the instance");
+                // Less squash, more spikes: the bounds follow (0.3 x the squash's offset fewer,
+                // 0.4 x the spikes' more).
+                const auto bounds = gpu_->instanceBounds(mr.instance);
+                check(bounds && std::abs(bounds->w - testMorphBounds_.w) > 0.01f, "morph bounds follow the weights");
             }
             break;
         case 39:
@@ -1760,8 +1809,19 @@ private:
                 scene_->removeSkin(testSkinned_);
                 const auto pose = gpu_->skinPose(mr.instance);
                 check(!pose.empty() && pose[3] == glm::mat4(1.f), "removing the skin restores the bind pose");
-                log::info("Skinning self-test: {} skinned instances, bounds radius {:.2f} m", gpu_->stats().skinnedInstances,
-                          testSkinBounds_.w);
+                if (testMorphed_ != kNullEntity && scene_->valid(testMorphed_)) {
+                    const auto& mrb = scene_->registry().get<MeshRenderer>(testMorphed_);
+                    check(!gpu_->setSkinPose(mrb.instance, pose), "a morph-only instance refuses a skin pose");
+                    if (const Entity crate = scene_->find("crate"); crate != kNullEntity) {
+                        const auto* plain = scene_->registry().try_get<MeshRenderer>(crate);
+                        check(plain && !gpu_->setMorphWeights(plain->instance, std::vector<f32>{1.f}) &&
+                                  gpu_->morphWeights(plain->instance).empty(),
+                              "a mesh without targets refuses morph weights");
+                    }
+                }
+                log::info("Skinning self-test: {} skinned or morphed instances, bounds radius {:.2f} m (tentacle), "
+                          "{:.2f} m (blob)",
+                          gpu_->stats().skinnedInstances, testSkinBounds_.w, testMorphBounds_.w);
             }
             break;
         case 37:
@@ -2360,7 +2420,7 @@ private:
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
-        ImGui::Checkbox("sway the tentacle's joints", &sway_);
+        ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2686,6 +2746,7 @@ private:
     std::vector<Spinner> spinners_;
     std::vector<Drifter> drifters_;
     std::vector<Swayer> swayers_;
+    std::vector<Morpher> morphers_;
     bool sway_ = true;
     f64 lastAnimated_ = -1.0;
 
@@ -2719,6 +2780,8 @@ private:
     Image testDirt_;
     f64 testWaterVolume_ = 0.0;
     Entity testSkinned_ = kNullEntity;
+    Entity testMorphed_ = kNullEntity;
+    Sphere testMorphBounds_{0.f};
     Sphere testSkinBounds_{0.f};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)

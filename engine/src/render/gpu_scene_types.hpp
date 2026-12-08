@@ -342,18 +342,22 @@ static_assert(sizeof(DepthCopyPush) == 16);
 
 struct SkinPush {
     u64 vertices;   ///< the scene vertex buffer
-    u64 skin;       ///< the mesh's SkinVertex stream
-    u64 palette;    ///< this frame's joint matrices (three vec4 rows each)
+    u64 skin;       ///< the mesh's SkinVertex stream (unused without joints)
+    u64 morph;      ///< the mesh's MorphDelta arrays, target after target (unused without targets)
+    u64 palette;    ///< this frame's joint matrices (three vec4 rows each) and morph weights (vec4 rows)
     u32 source;     ///< first bind-pose vertex
     u32 target;     ///< first posed vertex
     u32 prevTarget; ///< first previous-frame vertex (positions only)
     u32 count;
     u32 pose;       ///< first row of this frame's joint matrices
     u32 prevPose;   ///< first row of last frame's
-    u32 jointCount;
-    u32 pad;
+    u32 jointCount; ///< 0 = not skinned
+    u32 targetCount;///< 0 = no morph targets
+    u32 weights;    ///< first row of this frame's morph weights (four per row)
+    u32 prevWeights;///< first row of last frame's
+    u32 pad0, pad1;
 };
-static_assert(sizeof(SkinPush) == 56);
+static_assert(sizeof(SkinPush) == 80);
 
 struct SunShaftPush {
     u64 globals;

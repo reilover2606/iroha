@@ -144,7 +144,7 @@ Each layer may depend only on the layers below it.
   through the buffer's device address (no vertex input state).
 - **Tables.** Draw records (192 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
   bounding sphere, mesh range, material, last frame's model matrix, last frame's vertex
-  range) and materials (128
+  range for skinned and morphed draws) and materials (128
   bytes) live in host-visible
   buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
   changed since that slot last uploaded it. Draw records are dense: removing an instance
@@ -912,9 +912,10 @@ and several cascades of different tile sizes.
   left no lane active through a null pointer (blocks of distant sea, beyond the
   cascades).
 
-## Skinning (M20)
+## Skinning (M20) and morph targets (M21)
 
-Skinned meshes are posed by a compute pre-pass, so nothing downstream knows about joints.
+Skinned and morphed meshes are posed by a compute pre-pass, so nothing downstream knows
+about joints or blend shapes.
 
 - **Storage.** A skinned mesh's joint influences (`SkinVertex`: four 16-bit joints and
   four float weights, 24 bytes) live in the shared vertex buffer, two per 48-byte vertex
@@ -943,7 +944,17 @@ Skinned meshes are posed by a compute pre-pass, so nothing downstream knows abou
 - **Culling.** `createMesh` computes a bind-space sphere per joint (the vertices it
   influences) and one for unweighted vertices. A pose moves each sphere by its joint
   matrix; the draw's bounding sphere encloses the moved spheres. A blended vertex lies in
-  the convex hull of its joints' moved spheres, so the bound holds for any pose.
+  the convex hull of its joints' moved spheres, so the bound holds for any pose. Morph
+  weights widen every bind-space sphere first, by Σ |w| × each target's largest offset.
+- **Morph targets.** Offsets (position, normal, tangent: a 36-byte `MorphDelta`) are
+  stored densely, target-major, in the vertex buffer. Weights live with the pose: an
+  instance's current and previous weights go to the palette buffer (four per row) and
+  change tracking, velocity and the two-frame schedule treat a weight change like a pose
+  change. The kernel adds the weighted offsets to the bind-pose vertex, then skins it;
+  a target whose current and previous weights are both 0 is skipped (a uniform branch:
+  the weights are the same for every thread). glTF target names come from the mesh's
+  `extras.targetNames`, read with a fastgltf extras callback (simdjson, now a direct
+  dependency at the version fastgltf requires).
 
 ## Threading
 

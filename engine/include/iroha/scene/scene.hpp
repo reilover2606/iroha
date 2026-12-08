@@ -110,6 +110,8 @@ public:
     void setSkin(Entity entity, Skin skin);
     /// @brief Remove the entity's Skin; its mesh returns to the bind pose.
     void removeSkin(Entity entity);
+    /// @brief Add or replace the entity's MorphWeights.
+    void setMorphWeights(Entity entity, std::vector<f32> weights);
     /// @brief Add or replace the entity's Light.
     void setLight(Entity entity, const Light& light);
     void removeLight(Entity entity);
@@ -135,14 +137,14 @@ public:
     // -- Models ---------------------------------------------------------------------
     /// @brief Create entities for a model uploaded with GpuScene::uploadModel: a root
     /// entity (named after the model, with `transform`) and one child per glTF node, with
-    /// MeshRenderer, Skin, Light and Camera components (joints are the entities of the
-    /// skin's joint nodes). Returns the root. Destroy the root
+    /// MeshRenderer, Skin, MorphWeights, Light and Camera components (joints are the
+    /// entities of the skin's joint nodes). Returns the root. Destroy the root
     /// before calling GpuScene::destroyModel.
     Entity instantiate(ModelHandle model, const Transform& transform = {}, Entity parent = kNullEntity);
 
     // -- Frame ------------------------------------------------------------------------
     /// @brief Propagate changed transforms, push changed meshes, lights and fog volumes to
-    /// the GpuScene, and pose skinned meshes from their joints. Call once per frame
+    /// the GpuScene, and pose skinned and morphed meshes from their joints and weights. Call once per frame
     /// before rendering.
     void update();
     /// @brief A SceneView from the active camera (identity when there is none), with the
@@ -168,6 +170,7 @@ private:
     void syncLight(Entity e);
     void syncFogVolume(Entity e);
     void poseSkins();
+    void applyMorphWeights();
 
     GpuScene& gpu_;
     entt::registry registry_;
