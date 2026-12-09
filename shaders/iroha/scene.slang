@@ -16,6 +16,8 @@ public static const uint MATERIAL_DOUBLE_SIDED = 1u << 0;
 public static const uint MATERIAL_UNLIT = 1u << 1;
 public static const uint MATERIAL_TRANSMISSIVE = 1u << 2; // transmission > 0 and not blended
 public static const uint MATERIAL_OCEAN = 1u << 3;        // Material::oceanSurface: GpuOcean waves, world-space UVs
+public static const uint MATERIAL_SUBSURFACE = 1u << 4;   // subsurface > 0, opaque or masked: scattered on screen
+public static const uint MATERIAL_HAIR = 1u << 5;         // Material::hair: shaded by the hair BSDF
 
 public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
 
@@ -99,6 +101,24 @@ public struct GpuMaterial {
     public uint displacementTexture;  // packed, RGB: object-space offset (NO_TEXTURE = none)
     public float displacementScale;
     public float displacementBound;   // largest offset length (object units), widens culling
+    public float subsurface;          // share of the diffuse lobe that scatters under the surface
+    public float3 subsurfaceRadius;   // Burley scatter distance per channel (mesh units)
+    public float diffuseTransmission; // KHR_materials_diffuse_transmission factor
+    public float3 diffuseTransmissionColor;
+    public uint diffuseTransmissionTexture;      // packed, A channel
+    public uint diffuseTransmissionColorTexture; // packed, sRGB RGB
+    public uint sheenColorTexture;     // packed, sRGB RGB
+    public uint sheenRoughnessTexture; // packed, A channel
+    public float3 sheenColor;          // KHR_materials_sheen color (0 = no sheen)
+    public float sheenRoughness;       // perceptual
+    public float anisotropyStrength;   // KHR_materials_anisotropy
+    public float anisotropyRotation;   // radians, counterclockwise from the tangent
+    public uint anisotropyTexture;     // packed, RG: direction in tangent space (-1..1), B: strength
+    public float hairShift;            // cuticle tilt (radians)
+    public float hairScatter;          // multiple scattering (diffuse) amount
+    public float hairSpecular;         // primary highlight scale
+    public uint pad0;
+    public uint pad1;
 };
 
 public struct GpuDraw {
@@ -111,9 +131,9 @@ public struct GpuDraw {
     public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW
     public float4 prevModel[3];   // rows of the previous frame's object-to-world matrix
     public uint prevBaseVertex;   // the previous frame's vertices (skinned draws), else baseVertex
+    public float strandRootWidth; // strand meshes: ribbon width at the root (mesh units), 0 = not strands
+    public float strandTipWidth;  // at the tip
     public uint pad0;
-    public uint pad1;
-    public uint pad2;
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand
@@ -128,10 +148,11 @@ public struct DrawCommand {       // VkDrawIndexedIndirectCommand
 public struct GpuView {
     public float4x4 viewProj;
     public float4 frustum[6];
+    public float4 eye;            // w = 1: the viewer's position; w = 0: unit direction toward it (orthographic)
     public uint commandBase;      // first command of this view in SceneGlobals.commands
     public uint countBase;        // first of its COUNT_STRIDE counters in SceneGlobals.counts
     public uint flags;            // VIEW_*
-    public uint pad;
+    public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
 };
 
 public struct GpuLight {
@@ -295,6 +316,8 @@ public struct SceneGlobals {
     public uint environmentCube;   // sampled cube: GGX-prefiltered environment, roughness = mip / last mip
     public uint brdfLut;           // sampled 2D: split-sum scale (r) and bias (g) by (NoV, roughness)
     public uint ambientMode;       // AMBIENT_*
+    public uint sheenLut;          // sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
+    public uint pad0;
 };
 
 /// Mean radiance of the ambient light over the sphere (what isotropic fog scatters).
@@ -389,6 +412,32 @@ public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v, ou
 public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {
     float2 rest;
     return displacedWorldPosition(g, draw, v, rest);
+}
+
+/// The draw is a strand mesh (GpuScene::createStrandMesh).
+public bool isStrand(GpuDraw d) { return d.strandRootWidth > 0.0; }
+
+/// Strand meshes: the offset from the strand's centerline (world `center`) to this ribbon
+/// edge, the ribbon turned toward `eye` (GpuView::eye: w = 1 a position, w = 0 the
+/// direction toward the viewer), tapering from root to tip (uv.y) and at least
+/// `minWidth.x` x the distance to the eye + `minWidth.y` wide. `normal`: the ribbon's,
+/// facing the eye.
+public float3 strandOffset(GpuDraw draw, Vertex v, float3 center, float4 eye, float2 minWidth, out float3 normal) {
+    float3 T = normalize(transformDirection(draw, v.tangent.xyz));
+    float3 toEye = eye.w > 0.5 ? eye.xyz - center : eye.xyz;
+    float distance = length(toEye);
+    float3 side = cross(T, toEye);
+    float sideLength = length(side);
+    if (sideLength > 1e-6 * max(distance, 1e-6)) {
+        side /= sideLength;
+    } else {
+        // Seen along the strand: any side will do.
+        side = normalize(cross(T, abs(T.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    }
+    normal = normalize(cross(side, T));
+    float width = lerp(draw.strandRootWidth, draw.strandTipWidth, v.uv.y) * maxScale(draw);
+    width = max(width, minWidth.x * (eye.w > 0.5 ? distance : 1.0) + minWidth.y);
+    return side * (0.5 * width * (v.tangent.w < 0.0 ? -1.0 : 1.0));
 }
 
 public struct OceanSurface {

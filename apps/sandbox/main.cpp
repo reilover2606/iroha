@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 15)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 19)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -116,6 +116,8 @@
 //   --no-refraction transmissive surfaces do not refract (no background copy)
 //   --no-caustics   start with caustics off
 //   --no-sun-shafts start with sun shafts off
+//   --no-subsurface start with subsurface scattering off (subsurface materials shade with plain diffuse)
+//   --no-reflections  start with screen-space reflections off (the environment alone)
 //   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
 //   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 //   --display MODE  sdr (default), hdr10 or scrgb swapchain (SDR if the display has no HDR)
@@ -200,7 +202,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics",  "ambient"};
+                                       "caustics",  "ambient",    "subsurface", "sheen", "direction", "reflections"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -291,6 +293,8 @@ struct SandboxOptions {
     bool refraction = true;
     bool caustics = true;
     bool sunShafts = true;
+    bool subsurface = true;
+    bool reflections = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
@@ -434,6 +438,8 @@ protected:
         scene_->settings.fog.heightFalloff = 0.15f;
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
+        scene_->settings.subsurface.enabled = options_.subsurface;
+        scene_->settings.reflections.enabled = options_.reflections;
         scene_->settings.caustics.enabled = options_.caustics;
         scene_->settings.sunShafts.enabled = options_.sunShafts;
         if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
@@ -757,9 +763,54 @@ private:
         m.cameraCount = data.cameras.size();
         models_.push_back(std::move(m));
         placeGrid(models_.back(), grid);
+        if (data.name == "test_scene" && hairBall_ == kNullEntity) addHairBall();
         log::info("Loaded '{}': {} meshes, {} materials, {} textures, {} triangles, {} lights, {} cameras", data.name,
                   data.meshes.size(), data.materials.size(), data.textures.size(), data.triangleCount(),
                   data.lights.size(), data.cameras.size());
+    }
+
+    /// A pom-pom of hair strands (GpuScene::createStrandMesh) beside the test scene's hair
+    /// cards: strands from a small core outward, drooping under their weight.
+    void addHairBall() {
+        constexpr u32 kStrands = 1200, kPoints = 7;
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<f32> uni(0.f, 1.f);
+        std::vector<glm::vec3> points;
+        std::vector<u32> counts(kStrands, kPoints);
+        points.reserve(kStrands * kPoints);
+        for (u32 k = 0; k < kStrands; ++k) {
+            // Directions over the sphere but its underside.
+            const f32 z = -0.6f + 1.6f * uni(rng);
+            const f32 phi = 6.2831853f * uni(rng);
+            const f32 r = std::sqrt(std::max(1.f - std::min(z, 1.f) * std::min(z, 1.f), 0.f));
+            const glm::vec3 dir(r * std::cos(phi), std::min(z, 1.f), r * std::sin(phi));
+            const f32 length = 0.18f + 0.08f * uni(rng);
+            const glm::vec3 curl = glm::normalize(glm::cross(dir, glm::vec3(0.3f, 1.f, 0.2f)) + glm::vec3(1e-4f));
+            const f32 phase = 6.2831853f * uni(rng);
+            for (u32 j = 0; j < kPoints; ++j) {
+                const f32 t = static_cast<f32>(j) / static_cast<f32>(kPoints - 1);
+                glm::vec3 p = dir * (0.03f + length * t);
+                p.y -= 0.07f * t * t;                                  // droop
+                p += curl * (0.012f * std::sin(phase + 5.f * t) * t);  // a little wave
+                points.push_back(p);
+            }
+        }
+        auto mesh = gpu_->createStrandMesh(
+            {.points = points, .pointCounts = counts, .rootWidth = 0.0015f, .tipWidth = 0.0004f, .name = "hair ball"});
+        if (!mesh) {
+            log::error("Hair ball: {}", mesh.error().message);
+            return;
+        }
+        Material hair;
+        hair.name = "hair ball";
+        hair.baseColorFactor = glm::vec4(0.75f, 0.52f, 0.28f, 1.f);
+        hair.roughnessFactor = 0.35f;
+        hair.doubleSided = true;
+        hair.hair = true;
+        auto material = gpu_->createMaterial(hair);
+        if (!material) return;
+        hairBall_ = scene_->createEntity("hair ball", kNullEntity, Transform{.position = glm::vec3(-6.4f, 0.3f, 2.2f)});
+        scene_->setMesh(hairBall_, *mesh, *material);
     }
 
     /// Instantiate `grid` x `grid` copies of a model side by side.
@@ -1320,6 +1371,22 @@ private:
             post.tonemapper = Tonemapper::KhronosNeutral;
             post.exposure.mode = ExposureMode::Auto;
             break;
+        case 9:
+            // Screen-space reflections (frame 8: lit, TAA): traced at half resolution.
+            if (options_.reflections) {
+                const GpuSceneStats st = gpu_->stats();
+                const VkExtent2D e = renderer()->swapchain().extent();
+                check(st.reflectionsLastFrame, "reflections traced");
+                check(st.reflectionSize == glm::uvec2((e.width + 1) / 2, (e.height + 1) / 2),
+                      "reflections traced at half resolution");
+                check(st.reflectionLevels >= 2, "depth pyramid built");
+                testReflectionSize_ = st.reflectionSize;
+                testReflectionLevels_ = st.reflectionLevels;
+            }
+            testReflections_ = scene_->settings.reflections;
+            scene_->settings.reflections.halfResolution = false;
+            scene_->settings.reflections.temporal = false;
+            break;
         case 10:
             post.tonemapper = Tonemapper::None;
             debugView_ = SceneDebugView::Normals; // passthrough: no TAA, no exposure
@@ -1328,6 +1395,18 @@ private:
             debugView_ = SceneDebugView::Lit;
             post.tonemapper = Tonemapper::AgX;
             applyPreset(2); // night
+            break;
+        case 12:
+            // Frame 11 (lit again): reflections at full resolution without the history.
+            if (options_.reflections) {
+                const GpuSceneStats st = gpu_->stats();
+                const VkExtent2D e = renderer()->swapchain().extent();
+                check(st.reflectionsLastFrame && st.reflectionSize == glm::uvec2(e.width, e.height),
+                      "reflections traced at full resolution");
+            }
+            break;
+        case 14:
+            debugView_ = SceneDebugView::Reflections;
             break;
         case 13: {
             // The night preset changed only the sky's intensity: a shading-time scale.
@@ -1343,6 +1422,9 @@ private:
             break;
         }
         case 15:
+            check(gpu_->stats().reflectionsLastFrame == options_.reflections, "reflections in their debug view");
+            debugView_ = SceneDebugView::Lit;
+            scene_->settings.reflections.enabled = false;
             if (models_.size() > 1) removeModel(0);
             break;
         case 16:
@@ -1389,6 +1471,10 @@ private:
                                               .tint = {0.01f, 0.02f}};
             break;
         case 17: {
+            check(!gpu_->stats().reflectionsLastFrame, "reflections skipped when off");
+            scene_->settings.reflections = testReflections_;
+            log::info("Reflections self-test: traced at {} x {}, {} depth pyramid levels",
+                      testReflectionSize_.x, testReflectionSize_.y, testReflectionLevels_);
             Renderer& r = *renderer();
             check(r.displayMode() == (r.displayModeSupported(DisplayMode::Hdr10) ? DisplayMode::Hdr10 : DisplayMode::Sdr),
                   "HDR10 swapchain or SDR fallback");
@@ -1611,6 +1697,8 @@ private:
             scene_->settings.fog.density = options_.fogDensity.value_or(kPresetValues[preset_].fogDensity);
             scene_->settings.transparency.orderIndependent = options_.oit;
             scene_->settings.transparency.refraction = options_.refraction;
+            scene_->settings.subsurface.enabled = options_.subsurface;
+            scene_->settings.reflections.enabled = options_.reflections;
             scene_->settings.caustics = CausticSettings{};
             scene_->settings.caustics.enabled = options_.caustics;
 #ifdef SANDBOX_ASSET_DIR
@@ -1782,9 +1870,88 @@ private:
             check(weights.size() == 3 && weights[0] == 0.3f && weights[1] == 0.6f, "node morph weights applied");
             testMorphBounds_ = gpu_->instanceBounds(mrb.instance).value_or(Sphere(0.f));
             scene_->setMorphWeights(testMorphed_, {0.f, 1.f, 0.f}); // full spikes, no squash
+
+            // Subsurface scattering: the loader turns diffuse transmission inside a volume
+            // into a scatter profile (wax, jade, tentacle); the leaves transmit, thin-walled.
+            auto materialOf = [&](const char* name) -> const Material* {
+                const Entity e = scene_->find(name);
+                const auto* r = e != kNullEntity ? scene_->registry().try_get<MeshRenderer>(e) : nullptr;
+                return r ? gpu_->material(r->material) : nullptr;
+            };
+            const Material* wax = materialOf("wax");
+            check(wax && wax->subsurface == 1.f && wax->diffuseTransmission == 0.3f &&
+                      std::abs(wax->subsurfaceRadius.r - 0.02f / -std::log(0.8f)) < 1e-4f &&
+                      wax->subsurfaceRadius.r > wax->subsurfaceRadius.g &&
+                      wax->subsurfaceRadius.g > wax->subsurfaceRadius.b,
+                  "thick translucent material scatters with its volume's profile");
+            const Material* leafMat = materialOf("leaf 0");
+            check(leafMat && leafMat->subsurface == 0.f && leafMat->diffuseTransmission == 0.45f &&
+                      leafMat->thicknessFactor == 0.f && leafMat->diffuseTransmissionColor.g == 1.f,
+                  "thin leaves transmit without scattering");
+            const GpuSceneStats sst = gpu_->stats();
+            check(sst.subsurfaceDraws >= 3, "subsurface draws counted");
+            check(sst.subsurfaceLastFrame == (scene_->settings.subsurface.enabled && debugView_ == SceneDebugView::Lit),
+                  "subsurface pass runs with subsurface materials");
+            log::info("Subsurface self-test: {} draws, wax scatter distance {:.3f} / {:.3f} / {:.3f} m",
+                      sst.subsurfaceDraws, wax ? wax->subsurfaceRadius.r : 0.f, wax ? wax->subsurfaceRadius.g : 0.f,
+                      wax ? wax->subsurfaceRadius.b : 0.f);
+            testSubsurface_ = scene_->settings.subsurface.enabled;
+            scene_->settings.subsurface.enabled = false;
+
+            // Cloth: KHR_materials_sheen factors, and one texture read as the sheen color
+            // (sRGB) and the sheen roughness (linear alpha), uploaded once per color space.
+            const Material* velvet = materialOf("velvet");
+            check(velvet && velvet->sheenColor == glm::vec3(1.f, 0.35f, 0.45f) && velvet->sheenRoughness == 0.8f &&
+                      !velvet->sheenColorTexture.texture.valid(),
+                  "velvet loaded with its sheen");
+            const Material* satin = materialOf("cushion");
+            check(satin && satin->sheenColor == glm::vec3(1.f) && satin->sheenRoughness == 1.f &&
+                      satin->sheenColorTexture.texture.valid() && satin->sheenRoughnessTexture.texture.valid() &&
+                      satin->sheenColorTexture.texture != satin->sheenRoughnessTexture.texture,
+                  "satin sheen color and roughness textures bound");
+            check(gpu_->material(scene_->registry().get<MeshRenderer>(scene_->find("wax")).material)->sheenColor ==
+                      glm::vec3(0.f),
+                  "materials without the extension have no sheen");
+            log::info("Sheen self-test: velvet {:.2f} / {:.2f} / {:.2f} at roughness {:.2f}",
+                      velvet ? velvet->sheenColor.r : 0.f, velvet ? velvet->sheenColor.g : 0.f,
+                      velvet ? velvet->sheenColor.b : 0.f, velvet ? velvet->sheenRoughness : 0.f);
+
+            // Anisotropy (KHR_materials_anisotropy) and hair: cards from the material's extras,
+            // and the sandbox's strand mesh.
+            const Material* steel = materialOf("brushed plate");
+            check(steel && steel->anisotropyStrength == 0.9f && steel->anisotropyTexture.texture.valid() &&
+                      steel->metallicFactor == 1.f && !steel->hair,
+                  "brushed steel loaded with its anisotropy texture");
+            const Material* goldMat = materialOf("brushed sphere");
+            check(goldMat && goldMat->anisotropyStrength == 0.7f && !goldMat->anisotropyTexture.texture.valid(),
+                  "brushed gold loaded with its anisotropy");
+            const Material* card = materialOf("hair card 0");
+            check(card && card->hair && card->hairShift == 0.04f && card->hairScatter == 0.6f &&
+                      card->hairSpecular == 1.f && std::abs(card->anisotropyRotation - 1.5707964f) < 1e-5f &&
+                      card->alphaMode == AlphaMode::Mask,
+                  "hair cards loaded with the hair extras");
+            if (check(hairBall_ != kNullEntity && scene_->valid(hairBall_), "hair ball created")) {
+                const auto& hb = scene_->registry().get<MeshRenderer>(hairBall_);
+                const auto width = gpu_->meshStrandWidth(hb.mesh);
+                check(width && width->x == 0.0015f && width->y == 0.0004f, "hair ball is a strand mesh");
+                check(gpu_->material(hb.material) && gpu_->material(hb.material)->hair, "hair ball has a hair material");
+                const auto& plateRenderer = scene_->registry().get<MeshRenderer>(scene_->find("brushed plate"));
+                check(!gpu_->meshStrandWidth(plateRenderer.mesh), "a triangle mesh is not a strand mesh");
+            }
+            const GpuSceneStats hst = gpu_->stats();
+            check(hst.strandDraws >= 1 && hst.hairDraws >= 4, "hair and strand draws counted");
+            const glm::vec3 strandPoints[3] = {glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f), glm::vec3(0.f, 2.f, 0.f)};
+            const u32 tooShort[2] = {1, 2};
+            const u32 tooMany[1] = {4};
+            check(!gpu_->createStrandMesh({.points = strandPoints, .pointCounts = tooShort}) &&
+                      !gpu_->createStrandMesh({.points = strandPoints, .pointCounts = tooMany}),
+                  "strands of one point, or of more points than given, refused");
+            log::info("Hair self-test: {} hair draws, {} strand draws", hst.hairDraws, hst.strandDraws);
             break;
         }
         case 38:
+            check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
+            scene_->settings.subsurface.enabled = testSubsurface_;
             if (testSkinned_ != kNullEntity && scene_->valid(testSkinned_)) {
                 const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
                 const auto bounds = gpu_->instanceBounds(mr.instance);
@@ -2299,6 +2466,26 @@ private:
         ImGui::SameLine();
         ImGui::Checkbox("refraction", &tr.refraction);
 
+        SubsurfaceSettings& ss = scene_->settings.subsurface;
+        ImGui::SeparatorText("Subsurface scattering");
+        ImGui::Checkbox("subsurface", &ss.enabled);
+        ImGui::SameLine();
+        int sssSamples = static_cast<int>(ss.samples);
+        if (ImGui::SliderInt("samples", &sssSamples, 4, 128)) ss.samples = static_cast<u32>(sssSamples);
+
+        ReflectionSettings& rfs = scene_->settings.reflections;
+        ImGui::SeparatorText("Screen-space reflections");
+        ImGui::Checkbox("reflections", &rfs.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("half resolution", &rfs.halfResolution);
+        ImGui::SameLine();
+        ImGui::Checkbox("temporal##reflections", &rfs.temporal);
+        int reflectionSteps = static_cast<int>(rfs.steps);
+        if (ImGui::SliderInt("steps##reflections", &reflectionSteps, 8, 256)) rfs.steps = static_cast<u32>(reflectionSteps);
+        ImGui::SliderFloat("max roughness", &rfs.maxRoughness, 0.05f, 1.f, "%.2f");
+        ImGui::SliderFloat("thickness (m)", &rfs.thickness, 0.f, 2.f, "%.2f");
+        ImGui::SliderFloat("feedback##reflections", &rfs.feedback, 0.f, 0.98f, "%.2f");
+
         CausticSettings& cs = scene_->settings.caustics;
         ImGui::SeparatorText("Caustics");
         ImGui::Checkbox("caustics", &cs.enabled);
@@ -2421,6 +2608,14 @@ private:
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
+        ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
+        ImGui::Text("hair: %u draws, %u of strands", st.hairDraws, st.strandDraws);
+        if (st.reflectionsLastFrame) {
+            ImGui::Text("reflections: traced at %ux%u, %u pyramid levels", st.reflectionSize.x, st.reflectionSize.y,
+                        st.reflectionLevels);
+        } else {
+            ImGui::TextUnformatted("reflections: off");
+        }
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2630,13 +2825,31 @@ private:
         changed |= ImGui::ColorEdit3("attenuation color", &m.attenuationColor.x);
         changed |= ImGui::SliderFloat("attenuation distance", &m.attenuationDistance, 0.f, 10.f, "%.2f m (0 = none)");
         changed |= ImGui::SliderFloat("dispersion", &m.dispersion, 0.f, 5.f, "%.2f (20 / Abbe)");
-        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
+        ImGui::SeparatorText("subsurface");
+        changed |= ImGui::SliderFloat("subsurface", &m.subsurface, 0.f, 1.f);
+        changed |= ImGui::DragFloat3("scatter distance", &m.subsurfaceRadius.x, 0.0005f, 0.f, 0.5f, "%.4f");
+        changed |= ImGui::SliderFloat("diffuse transmission", &m.diffuseTransmission, 0.f, 1.f);
+        changed |= ImGui::ColorEdit3("transmission color", &m.diffuseTransmissionColor.x);
+        ImGui::SeparatorText("sheen");
+        changed |= ImGui::ColorEdit3("sheen color", &m.sheenColor.x);
+        changed |= ImGui::SliderFloat("sheen roughness", &m.sheenRoughness, 0.f, 1.f);
+        ImGui::SeparatorText("anisotropy and hair");
+        changed |= ImGui::SliderFloat("anisotropy", &m.anisotropyStrength, 0.f, 1.f);
+        changed |= ImGui::SliderAngle("direction", &m.anisotropyRotation, -180.f, 180.f);
+        changed |= ImGui::Checkbox("hair", &m.hair);
+        changed |= ImGui::SliderFloat("cuticle shift", &m.hairShift, -0.2f, 0.2f, "%.3f rad");
+        changed |= ImGui::SliderFloat("scatter", &m.hairScatter, 0.f, 1.f);
+        changed |= ImGui::SliderFloat("hair specular", &m.hairSpecular, 0.f, 2.f);
+        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
                             m.emissiveTexture.texture.valid() ? "emissive " : "",
                             m.transmissionTexture.texture.valid() ? "transmission " : "",
-                            m.thicknessTexture.texture.valid() ? "thickness" : "");
+                            m.thicknessTexture.texture.valid() ? "thickness " : "",
+                            m.sheenColorTexture.texture.valid() || m.sheenRoughnessTexture.texture.valid() ? "sheen "
+                                                                                                             : "",
+                            m.anisotropyTexture.texture.valid() ? "anisotropy" : "");
         if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 
@@ -2782,6 +2995,11 @@ private:
     Entity testSkinned_ = kNullEntity;
     Entity testMorphed_ = kNullEntity;
     Sphere testMorphBounds_{0.f};
+    bool testSubsurface_ = true;
+    ReflectionSettings testReflections_;
+    glm::uvec2 testReflectionSize_{0};
+    u32 testReflectionLevels_ = 0;
+    Entity hairBall_ = kNullEntity; ///< strand mesh added with the test scene
     Sphere testSkinBounds_{0.f};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
@@ -3027,6 +3245,10 @@ int main(int argc, char** argv) {
             options.caustics = false;
         } else if (arg == "--no-sun-shafts") {
             options.sunShafts = false;
+        } else if (arg == "--no-subsurface") {
+            options.subsurface = false;
+        } else if (arg == "--no-reflections") {
+            options.reflections = false;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {
             f32 v = 0.f;
             parseNumber(argv[++i], v);

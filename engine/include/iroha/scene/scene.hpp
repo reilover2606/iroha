@@ -43,6 +43,8 @@ struct SceneSettings {
     ShadowSettings shadows;
     VolumetricFogSettings fog;
     TransparencySettings transparency;
+    SubsurfaceSettings subsurface;
+    ReflectionSettings reflections;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;

@@ -28,7 +28,9 @@ iroha_add_shaders(iroha_engine_shaders
         passes/sun_shafts.slang
         passes/depth_copy.slang
         passes/skinning.slang
+        passes/subsurface.slang
         passes/light_sources.slang
+        passes/reflections.slang
 )
 
 # Make the library modules visible in IDEs.

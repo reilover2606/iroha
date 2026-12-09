@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -286,6 +287,41 @@ void loadMaterials(const fg::Asset& asset, ModelData& model) {
                                     m.volume->attenuationColor.z()};
             mat.attenuationDistance = std::isinf(m.volume->attenuationDistance) ? 0.f : m.volume->attenuationDistance;
         }
+        if (m.anisotropy) {
+            mat.anisotropyStrength = m.anisotropy->anisotropyStrength;
+            mat.anisotropyRotation = m.anisotropy->anisotropyRotation;
+            mat.anisotropyTexture = optionalRef(m.anisotropy->anisotropyTexture, model, "anisotropyTexture");
+        }
+        if (m.sheen) {
+            const auto& sh = *m.sheen;
+            mat.sheenColorFactor = {sh.sheenColorFactor.x(), sh.sheenColorFactor.y(), sh.sheenColorFactor.z()};
+            mat.sheenColorTexture = optionalRef(sh.sheenColorTexture, model, "sheenColorTexture");
+            mat.sheenRoughnessFactor = sh.sheenRoughnessFactor;
+            mat.sheenRoughnessTexture = optionalRef(sh.sheenRoughnessTexture, model, "sheenRoughnessTexture");
+        }
+        if (m.diffuseTransmission) {
+            const auto& dt = *m.diffuseTransmission;
+            mat.diffuseTransmissionFactor = dt.diffuseTransmissionFactor;
+            mat.diffuseTransmissionTexture =
+                optionalRef(dt.diffuseTransmissionTexture, model, "diffuseTransmissionTexture");
+            mat.diffuseTransmissionColorFactor = {dt.diffuseTransmissionColorFactor.x(),
+                                                  dt.diffuseTransmissionColorFactor.y(),
+                                                  dt.diffuseTransmissionColorFactor.z()};
+            mat.diffuseTransmissionColorTexture =
+                optionalRef(dt.diffuseTransmissionColorTexture, model, "diffuseTransmissionColorTexture");
+            // A translucent volume (the extension's thick case): light scatters under the
+            // surface. Its mean free path per channel is the distance over which the
+            // volume's attenuation leaves 1/e of the light.
+            if (mat.diffuseTransmissionFactor > 0.f && mat.thicknessFactor > 0.f) {
+                mat.subsurface = 1.f;
+                if (mat.attenuationDistance > 0.f) {
+                    for (int c = 0; c < 3; ++c) {
+                        const f32 decay = -std::log(std::clamp(mat.attenuationColor[c], 1e-4f, 1.f));
+                        mat.subsurfaceRadius[c] = mat.attenuationDistance / std::max(decay, 0.1f);
+                    }
+                }
+            }
+        }
         if (m.specularGlossiness) model.warnings.push_back("material '" + m.name + "' uses specular-glossiness (ignored)");
         model.materials.push_back(std::move(mat));
     }
@@ -454,11 +490,38 @@ void loadMorphTargets(const fg::Asset& asset, const fg::Primitive& prim, const f
     }
 }
 
+/// What the loader reads from `extras` (fastgltf hands them to a callback while parsing).
+struct Extras {
+    std::vector<std::vector<std::string>> targetNames; ///< per glTF mesh
+    struct Hair {
+        bool present = false;
+        f32 shift = 0.035f, scatter = 0.5f, specular = 1.f;
+    };
+    std::vector<Hair> hair; ///< per glTF material
+};
+
 /// fastgltf extras callback: a mesh's `extras.targetNames` (written by Blender and other
-/// exporters) into a per-mesh list.
+/// exporters) into a per-mesh list; a material's `extras.iroha_hair`.
 void readExtras(simdjson::dom::object* extras, std::size_t index, fg::Category category, void* user) {
-    if (category != fg::Category::Meshes || !extras || !user) return;
-    auto& names = *static_cast<std::vector<std::vector<std::string>>*>(user);
+    if (!extras || !user) return;
+    auto& out = *static_cast<Extras*>(user);
+    if (category == fg::Category::Materials) {
+        simdjson::dom::object hair;
+        if ((*extras)["iroha_hair"].get_object().get(hair) != simdjson::SUCCESS) return;
+        if (out.hair.size() <= index) out.hair.resize(index + 1);
+        Extras::Hair& h = out.hair[index];
+        h.present = true;
+        auto number = [&](const char* key, f32& value) {
+            double d = 0.0;
+            if (hair[key].get_double().get(d) == simdjson::SUCCESS) value = static_cast<f32>(d);
+        };
+        number("shift", h.shift);
+        number("scatter", h.scatter);
+        number("specular", h.specular);
+        return;
+    }
+    if (category != fg::Category::Meshes) return;
+    auto& names = out.targetNames;
     simdjson::dom::array array;
     if ((*extras)["targetNames"].get_array().get(array) != simdjson::SUCCESS) return;
     if (names.size() <= index) names.resize(index + 1);
@@ -581,6 +644,7 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         fg::Extensions::KHR_materials_specular | fg::Extensions::KHR_materials_clearcoat |
         fg::Extensions::KHR_materials_sheen | fg::Extensions::KHR_materials_iridescence |
         fg::Extensions::KHR_materials_anisotropy | fg::Extensions::KHR_materials_dispersion |
+        fg::Extensions::KHR_materials_diffuse_transmission |
         fg::Extensions::KHR_materials_pbrSpecularGlossiness | fg::Extensions::KHR_texture_basisu |
         fg::Extensions::EXT_texture_webp | fg::Extensions::MSFT_texture_dds;
 
@@ -590,9 +654,10 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
     }
 
     fg::Parser parser(kExtensions);
-    std::vector<std::vector<std::string>> targetNames; // per glTF mesh
+    Extras extras;
     parser.setExtrasParseCallback(&readExtras);
-    parser.setUserPointer(&targetNames);
+    parser.setUserPointer(&extras);
+    const auto& targetNames = extras.targetNames;
     constexpr auto kOptions = fg::Options::LoadExternalBuffers | fg::Options::DecomposeNodeMatrices;
     auto asset = parser.loadGltf(data.get(), path.parent_path(), kOptions);
     if (asset.error() != fg::Error::None) {
@@ -617,6 +682,15 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
     loadTextures(gltf, model);
     loadImages(gltf, path.parent_path(), options, model);
     loadMaterials(gltf, model);
+    for (usize i = 0; i < extras.hair.size() && i < model.materials.size(); ++i) {
+        const Extras::Hair& h = extras.hair[i];
+        if (!h.present) continue;
+        MaterialData& mat = model.materials[i];
+        mat.hair = true;
+        mat.hairShift = h.shift;
+        mat.hairScatter = h.scatter;
+        mat.hairSpecular = h.specular;
+    }
 
     // Meshes: one MeshData per triangle primitive.
     std::vector<std::vector<u32>> meshPrimitives(gltf.meshes.size());

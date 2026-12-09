@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M21 (morph targets). On top of the Vulkan core from M1,
+**Status:** milestone M25 (screen-space reflections). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -12,8 +12,14 @@ lens flare and diffraction spikes of M13 to M15, the color quantization of M16 (
 or palettes, banding kept or Bayer or void-and-cluster dithering), the Oklab grading of
 M17, the shallow water of M18 and the FFT ocean and global wind of M19, and the skinning of
 M20 (joints as ECS entities, posed on the GPU in every pass with correct motion vectors),
-meshes can now carry morph targets (blend shapes): glTF targets with per-instance
-weights, blended on the GPU before skinning.
+and the morph targets of M21, materials can now scatter light under their surface (skin,
+wax, jade) and let it through (leaves, paper): screen-space subsurface scattering by a
+Burley profile and glTF diffuse transmission, with thickness taken from the shadow maps
+(M22), and fabrics can show a sheen (velvet, satin): a Charlie lobe over the base,
+energy-compensated, from glTF `KHR_materials_sheen` (M23), hair can be drawn as strands
+or cards with Marschner's highlights, and metals brushed with anisotropic GGX (M24),
+and surfaces reflect what is on screen: hierarchical depth tracing, blended with the
+environment where rays miss (M25).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -29,6 +35,10 @@ See [docs/roadmap.md](docs/roadmap.md).
 - 2D shallow water simulation (wetting and drying, sources and splashes) rendered with displacement-mapped meshes
 - FFT ocean (Tessendorf) driven by a global wind: JONSWAP spectrum in cascades, whitecaps, a camera-following grid to the horizon
 - GPU skinning of glTF skins and morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds
+- Subsurface scattering (Burley diffusion profiles, screen space) and diffuse transmission (`KHR_materials_diffuse_transmission`), thin or thick
+- Cloth sheen (`KHR_materials_sheen`): Charlie distribution with energy compensation, lit by lights and the environment
+- Screen-space reflections: Hi-Z ray marching at half resolution, roughness-aware cone filtering, temporal accumulation, falling back to the image-based environment
+- Hair: strand meshes drawn as camera-facing ribbons, Marschner-style R, TT and TRT lobes with multiple scattering; anisotropic GGX (`KHR_materials_anisotropy`)
 - Froxel volumetric fog
 - Weighted blended order-independent transparency with refraction
 - Caustics from glass and water with chromatic dispersion and underwater light shafts

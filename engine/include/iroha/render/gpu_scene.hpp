@@ -154,6 +154,72 @@ struct Material {
     /// scattering, at that point. For transmissive materials with an ior of about 1.33.
     /// Without ocean waves set, it draws as a plain material.
     bool oceanSurface = false;
+
+    /// Subsurface scattering (not a glTF feature; see docs/hooks.md): the share of the
+    /// diffuse light that enters the surface and leaves it nearby, spread over the screen
+    /// by a Burley diffusion profile (skin, wax, marble, leaves, milk). 0 = off, 1 = all
+    /// of the diffuse lobe. Opaque and masked materials only (transmissive and blended
+    /// ones shade without it); needs SubsurfaceSettings::enabled.
+    f32 subsurface = 0.f;
+    /// How far light travels under the surface, per color channel: the profile's scatter
+    /// distance d, in mesh units scaled by the instance (the light spreads over a few d).
+    /// Red travels furthest in skin. Also sets how much light gets through thick
+    /// translucent objects (see diffuseTransmission).
+    glm::vec3 subsurfaceRadius{0.008f, 0.003f, 0.0015f};
+    /// Diffuse transmission (KHR_materials_diffuse_transmission): the share of the diffuse
+    /// lobe that leaves the other side of the surface instead (leaves, paper, lamp shades,
+    /// ears). Thin-walled materials (thicknessFactor 0) pass it straight through; thick
+    /// ones (thicknessFactor > 0) dim it by the distance light travels inside them,
+    /// measured in the light's shadow map (else thicknessFactor) against
+    /// subsurfaceRadius. Transmissive materials ignore it (transmission overrides it).
+    f32 diffuseTransmission = 0.f;
+    TextureBinding diffuseTransmissionTexture;      ///< A channel, multiplies diffuseTransmission
+    glm::vec3 diffuseTransmissionColor{1.f};        ///< color of the light that gets through
+    TextureBinding diffuseTransmissionColorTexture; ///< sRGB, RGB multiplies diffuseTransmissionColor
+    /// Sheen (KHR_materials_sheen): a soft, view-dependent glow of fibers at grazing
+    /// angles over the base material (velvet, satin, felt, peach fuzz). A Charlie lobe
+    /// (Estevez and Kulla 2017) of this color; black = no sheen. The base material
+    /// below loses what the sheen reflects, so it never gains energy.
+    glm::vec3 sheenColor{0.f};
+    TextureBinding sheenColorTexture;     ///< sRGB, RGB multiplies sheenColor
+    /// Perceptual roughness of the sheen: low = a thin rim at grazing angles (satin),
+    /// high = a broad glow (velvet, felt). Clamped to 0.07.
+    f32 sheenRoughness = 0.f;
+    TextureBinding sheenRoughnessTexture; ///< A channel, multiplies sheenRoughness
+    /// Anisotropy (KHR_materials_anisotropy): highlights stretched along a direction on the
+    /// surface (brushed metal, satin weaves, vinyl records). The GGX roughness along that
+    /// direction rises to 1 with strength^2; across it stays roughnessFactor.
+    f32 anisotropyStrength = 0.f;
+    /// The direction, counterclockwise from the tangent (radians), then turned by the
+    /// texture's direction. Also the strand direction of hair materials.
+    f32 anisotropyRotation = 0.f;
+    TextureBinding anisotropyTexture; ///< linear: RG = direction in tangent space (-1..1), B multiplies the strength
+    /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
+    /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
+    /// secondary highlight tinted by the base color shifted toward the tip, light through
+    /// the hair when it is lit from behind, and a diffuse term for light scattered between
+    /// strands. The base color is the fiber's color, roughnessFactor its longitudinal
+    /// roughness, and the strand runs along the anisotropy direction (the tangent by
+    /// default). For strand meshes (GpuScene::createStrandMesh) and hair cards. Metallic,
+    /// transmission, sheen, subsurface and anisotropyStrength are ignored.
+    bool hair = false;
+    f32 hairShift = 0.035f;   ///< tilt of the fiber's cuticle scales (radians): how far the highlights shift
+    f32 hairScatter = 0.5f;   ///< light scattered between strands (the diffuse term), 0..1
+    f32 hairSpecular = 1.f;   ///< scale of the primary highlight
+};
+
+/// @brief Strands for GpuScene::createStrandMesh: polylines from root to tip.
+///
+/// Each point becomes two vertices (the ribbon's edges), each segment two triangles.
+/// The vertices hold the strand's centerline (position), its direction (tangent.xyz, root
+/// to tip), the side of the ribbon (tangent.w, -1 or +1), and uv = (side 0 or 1, distance
+/// along the strand 0..1); the vertex shaders spread the edges apart.
+struct StrandMeshDesc {
+    std::span<const glm::vec3> points; ///< every strand's points, root first, strand after strand
+    std::span<const u32> pointCounts;  ///< points per strand (at least 2 each), summing to points.size()
+    f32 rootWidth = 0.002f;            ///< ribbon width at the root (mesh units; scaled with the instance)
+    f32 tipWidth = 0.0005f;            ///< ribbon width at the tip
+    std::string_view name;
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -304,6 +370,10 @@ enum class SceneDebugView : u32 {
     FogTransmittance, ///< fraction of the surface's light that reaches the camera through the fog
     Caustics,       ///< sun light reaching the surface through transmissive surfaces, x 0.5 (grey = unaffected)
     Ambient,        ///< the ambient light alone (image-based or hemispheric)
+    Subsurface,     ///< the light scattered under surfaces (after diffusion) and diffuse transmission alone
+    Sheen,          ///< the sheen lobe alone (direct and ambient light)
+    Direction,      ///< the anisotropy (and hair strand) direction, as a color: xyz * 0.5 + 0.5
+    Reflections,    ///< screen-space reflections alone (what they see, times their confidence)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -395,6 +465,38 @@ struct TransparencySettings {
     bool refraction = true;
 };
 
+/// @brief Subsurface scattering (Material::subsurface), per frame.
+///
+/// Opaque and masked materials with subsurface > 0 write the scattering share of their
+/// diffuse light to a separate target; a fullscreen pass then spreads it over the screen
+/// by each material's Burley diffusion profile (disk samples, importance sampled by the
+/// profile, rotated per pixel and per frame so TAA averages them) and adds it back.
+/// The pass and its two targets only exist on frames that draw such materials.
+struct SubsurfaceSettings {
+    bool enabled = true;  ///< false = subsurface materials shade with plain (local) diffuse
+    u32 samples = 32;     ///< disk samples per pixel (4..128); fewer are noisier without TAA
+};
+
+/// @brief Screen-space reflections, per frame.
+///
+/// The ambient specular term of opaque and masked surfaces reflects what is on screen
+/// instead of the environment wherever a ray marched through the depth buffer finds it;
+/// elsewhere (off screen, behind objects, the sky) the environment stays. Rough surfaces
+/// read a blurrier copy of the scene. Anisotropic, hair, transmissive and blended
+/// surfaces keep the environment alone. Lit and Reflections debug views only.
+struct ReflectionSettings {
+    bool enabled = true;
+    bool halfResolution = true; ///< trace a quarter of the pixels (a different one of each 2 x 2 per frame under TAA)
+    u32 steps = 48;             ///< march iterations per ray (8..256): more find hits further away
+    /// Rougher surfaces keep the environment (reflections fade out over the last quarter).
+    f32 maxRoughness = 0.6f;
+    /// How far behind its depth a surface is taken to extend (meters, plus 2 % of its
+    /// distance): rays that pass further behind it miss it.
+    f32 thickness = 0.15f;
+    bool temporal = true;       ///< blend with earlier frames (steadier, slower to react)
+    f32 feedback = 0.85f;       ///< weight of the earlier frames (0..0.98)
+};
+
 /// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
 /// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
 struct CameraLens {
@@ -421,6 +523,8 @@ struct SceneView {
     ShadowSettings shadows;
     VolumetricFogSettings fog;
     TransparencySettings transparency;
+    SubsurfaceSettings subsurface;
+    ReflectionSettings reflections;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
@@ -515,6 +619,13 @@ struct GpuSceneStats {
     u32 skinnedInstances = 0;    ///< instances of skinned or morphed meshes
     u32 skinnedLastFrame = 0;    ///< of which the last frame's skinning pass posed (pose or weights changed recently)
     u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
+    u32 subsurfaceDraws = 0;     ///< draw records whose material scatters under the surface
+    bool subsurfaceLastFrame = false; ///< the last frame ran the subsurface pass
+    u32 hairDraws = 0;           ///< draw records with hair materials
+    u32 strandDraws = 0;         ///< draw records of strand meshes (createStrandMesh)
+    bool reflectionsLastFrame = false; ///< the last frame traced screen-space reflections
+    glm::uvec2 reflectionSize{0};      ///< their trace resolution
+    u32 reflectionLevels = 0;          ///< depth pyramid levels they marched (the depth buffer included)
 };
 
 /// @brief A morph target of a mesh, as GpuScene keeps it.
@@ -572,6 +683,14 @@ public:
     [[nodiscard]] Expected<MeshHandle> createGridMesh(glm::uvec2 vertices, glm::vec2 size,
                                                       glm::vec2 uvMin = glm::vec2(0.f),
                                                       glm::vec2 uvMax = glm::vec2(1.f), std::string_view name = {});
+    /// @brief Hair, fur or grass strands: each strand a polyline, drawn as a ribbon that
+    /// turns toward the camera (and toward the light in shadow maps), tapering from
+    /// `rootWidth` to `tipWidth`, at least about a pixel wide on screen. Give it a hair
+    /// material (Material::hair) for strand shading; the strand direction is the hair's.
+    /// Instances, materials, skinning and morph targets work as for any mesh.
+    [[nodiscard]] Expected<MeshHandle> createStrandMesh(const StrandMeshDesc& desc);
+    /// @brief A strand mesh's root and tip widths, or nullopt (not a strand mesh, stale handle).
+    [[nodiscard]] std::optional<glm::vec2> meshStrandWidth(MeshHandle mesh) const;
     /// @brief Free the mesh (deferred until in-flight frames finish). Instances that use it are removed.
     void destroyMesh(MeshHandle mesh);
     [[nodiscard]] std::optional<Aabb> meshBounds(MeshHandle mesh) const;

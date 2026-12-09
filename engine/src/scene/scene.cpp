@@ -632,6 +632,8 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     v.shadows = settings.shadows;
     v.fog = settings.fog;
     v.transparency = settings.transparency;
+    v.subsurface = settings.subsurface;
+    v.reflections = settings.reflections;
     v.caustics = settings.caustics;
     v.sunShafts = settings.sunShafts;
     v.wind = settings.wind;

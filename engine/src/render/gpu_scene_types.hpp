@@ -18,6 +18,8 @@ inline constexpr u32 kMaterialDoubleSided = 1u << 0;
 inline constexpr u32 kMaterialUnlit = 1u << 1;
 inline constexpr u32 kMaterialTransmissive = 1u << 2; ///< transmission > 0 and not blended: own bucket
 inline constexpr u32 kMaterialOcean = 1u << 3;        ///< Material::oceanSurface
+inline constexpr u32 kMaterialSubsurface = 1u << 4;   ///< subsurface > 0 (opaque or masked)
+inline constexpr u32 kMaterialHair = 1u << 5;         ///< Material::hair: the hair BSDF
 inline constexpr u32 kOceanMaxCascades = 4;
 
 // SceneGlobals::flags
@@ -95,8 +97,25 @@ struct Material {
     u32 displacementTexture; ///< RGB: object-space offset
     f32 displacementScale;
     f32 displacementBound;   ///< largest offset length (object units)
+    f32 subsurface;          ///< share of the diffuse lobe that scatters (0 = off)
+    glm::vec3 subsurfaceRadius; ///< Burley scatter distance per channel (mesh units)
+    f32 diffuseTransmission;
+    glm::vec3 diffuseTransmissionColor;
+    u32 diffuseTransmissionTexture;      ///< A channel
+    u32 diffuseTransmissionColorTexture; ///< sRGB RGB
+    u32 sheenColorTexture;     ///< sRGB RGB
+    u32 sheenRoughnessTexture; ///< A channel
+    glm::vec3 sheenColor;      ///< KHR_materials_sheen color, 0 = no sheen
+    f32 sheenRoughness;        ///< perceptual
+    f32 anisotropyStrength;    ///< KHR_materials_anisotropy
+    f32 anisotropyRotation;    ///< radians, counterclockwise from the tangent
+    u32 anisotropyTexture;     ///< RG: direction in tangent space (-1..1), B: strength
+    f32 hairShift;             ///< cuticle tilt (radians)
+    f32 hairScatter;           ///< multiple scattering (diffuse) amount
+    f32 hairSpecular;          ///< primary highlight (R lobe) scale
+    u32 pad0, pad1;
 };
-static_assert(sizeof(Material) == 128);
+static_assert(sizeof(Material) == 224);
 
 struct Draw {
     glm::vec4 model[3];
@@ -108,7 +127,9 @@ struct Draw {
     u32 material; ///< material index | kDrawNoShadow
     glm::vec4 prevModel[3]; ///< model matrix rows of the previous frame (velocity)
     u32 prevBaseVertex;     ///< vertices of the previous frame (skinned draws), else baseVertex
-    u32 pad[3];
+    f32 strandRootWidth;    ///< strand meshes: ribbon width at the root (mesh units), 0 = not strands
+    f32 strandTipWidth;     ///< at the tip
+    u32 pad;
 };
 static_assert(sizeof(Draw) == 192);
 
@@ -124,12 +145,13 @@ static_assert(sizeof(DrawCommand) == 20);
 struct View {
     glm::mat4 viewProj;
     glm::vec4 frustum[6];
+    glm::vec4 eye; ///< w = 1: the viewer's position; w = 0: the unit direction toward it (orthographic)
     u32 commandBase;
     u32 countBase;
     u32 flags;
-    u32 pad;
+    f32 texelSize; ///< shadow and caustic views: a texel's world size (w = 1 eyes: at unit distance)
 };
-static_assert(sizeof(View) == 176);
+static_assert(sizeof(View) == 192);
 
 struct Light {
     glm::vec3 position;
@@ -294,8 +316,10 @@ struct SceneGlobals {
     u32 environmentCube;///< sampled cube: GGX-prefiltered environment
     u32 brdfLut;        ///< sampled 2D: split-sum scale and bias
     u32 ambientMode;    ///< kAmbient*
+    u32 sheenLut;       ///< sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
+    u32 pad0;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 16);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 24);
 
 /// Push constants of the environment passes (passes/environment.slang).
 struct EnvironmentPush {
@@ -339,6 +363,50 @@ struct DepthCopyPush {
     glm::uvec2 size;
 };
 static_assert(sizeof(DepthCopyPush) == 16);
+
+struct SubsurfacePush {
+    u64 globals;
+    u32 scatter; ///< sampled: rgb scattering light
+    u32 draws;   ///< sampled R32F: draw index + 1 of subsurface materials, 0 = none
+    u32 depth;   ///< sampled: scene depth
+    u32 samples; ///< disk samples per pixel
+    u32 frame;   ///< rotates the sample pattern (0 = fixed)
+    u32 pad[3];
+};
+static_assert(sizeof(SubsurfacePush) == 40);
+
+// passes/reflections.slang
+struct DepthPyramidPush {
+    u32 source; ///< sampled: the depth buffer or the level above
+    u32 target; ///< storage R32F
+    glm::uvec2 sourceSize;
+    glm::uvec2 targetSize;
+    u32 pad[2];
+};
+static_assert(sizeof(DepthPyramidPush) == 32);
+
+struct ReflectionPush {
+    u32 pyramid[12];   ///< sampled: level 0 = the depth buffer, level n = 1 / 2^n of it
+    u64 globals;
+    u32 levels;        ///< pyramid levels, the depth buffer included
+    u32 color;         ///< sampled: the scene color, mipmapped
+    u32 colorLevels;
+    u32 depth;         ///< sampled: scene depth
+    u32 normal;        ///< sampled: shading normal x 0.5 + 0.5
+    u32 weight;        ///< sampled: reflectance (rgb), roughness (a)
+    u32 velocity;      ///< sampled: screen-space velocity
+    u32 source;        ///< sampled: the trace (temporal) or the accumulated result (composite)
+    u32 history;       ///< sampled: last frame's accumulated result
+    u32 target;        ///< storage: output
+    glm::uvec2 size;   ///< trace resolution
+    u32 frame;         ///< traced pixel of each 2 x 2 at half resolution (0 = fixed)
+    u32 steps;         ///< iterations per ray
+    f32 thickness;     ///< meters
+    f32 maxRoughness;
+    f32 feedback;      ///< history weight (0 = none)
+    f32 historyScale;  ///< pre-exposure change since last frame
+};
+static_assert(sizeof(ReflectionPush) == 128);
 
 struct SkinPush {
     u64 vertices;   ///< the scene vertex buffer

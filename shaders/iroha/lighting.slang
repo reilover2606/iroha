@@ -197,21 +197,105 @@ public float sunShadowVolume(SceneGlobals* g, float3 worldPos, float viewDepth) 
     return shadow;
 }
 
+// -- Thickness from shadow maps --------------------------------------------------------
+// How far light travels from the first surface a shadow map saw to a point: the
+// thickness of the object it crosses to reach the point's far side (plus any gap and
+// other casters on the way). -1 = the map does not cover the point. Raw depth, nearest
+// texel: the shadow passes' depth bias shortens it slightly.
+
+/// A sun cascade (orthographic: depth is linear along the light).
+public float orthoShadowThickness(GpuShadow s, float3 worldPos, float3 L) {
+    float4 c = mul(s.viewProj, float4(worldPos, 1.0));
+    float2 uv = c.xy * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0) || c.z < 0.0) return -1.0;
+    float occluder = gDepthTextures2D[NonUniformResourceIndex(s.texture)].SampleLevel(gSamplers[SAMPLER_NEAREST_CLAMP], uv, 0.0);
+    float perMeter = mul(s.viewProj, float4(worldPos + L, 1.0)).z - c.z; // reverse-Z: grows toward the light
+    return max(occluder - c.z, 0.0) / max(perMeter, 1e-8);
+}
+
+/// A spot light's map (perspective: reverse-Z depth = A + B / w along a ray from the light).
+public float perspectiveShadowThickness(GpuShadow s, float3 worldPos, float3 lightPos) {
+    float4 c = mul(s.viewProj, float4(worldPos, 1.0));
+    if (c.w <= 1e-6) return -1.0;
+    float3 p = c.xyz / c.w;
+    float2 uv = p.xy * 0.5 + 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0) || p.z < 0.0) return -1.0;
+    float occluder = gDepthTextures2D[NonUniformResourceIndex(s.texture)].SampleLevel(gSamplers[SAMPLER_NEAREST_CLAMP], uv, 0.0);
+    if (occluder <= 0.0) return 0.0; // nothing drawn there
+    // A and B from a second point on the same ray, halfway to the light.
+    float4 h = mul(s.viewProj, float4(lerp(lightPos, worldPos, 0.5), 1.0));
+    float b = (p.z - h.z / h.w) / (1.0 / c.w - 1.0 / h.w);
+    float a = p.z - b / c.w;
+    float wOccluder = b / max(occluder - a, 1e-8);
+    return distance(worldPos, lightPos) * saturate(1.0 - wOccluder / c.w);
+}
+
+/// A point light's cube map (depth a + b / m, m along the face's axis).
+public float cubeShadowThickness(GpuShadow s, float3 worldPos, float3 lightPos) {
+    float3 d = worldPos - lightPos;
+    float3 ad = abs(d);
+    float m = max(ad.x, max(ad.y, ad.z));
+    float occluder = gDepthTexturesCube[NonUniformResourceIndex(s.texture)].SampleLevel(gSamplers[SAMPLER_NEAREST_CLAMP], d, 0.0);
+    if (occluder <= 0.0) return 0.0;
+    float mOccluder = s.viewProj[1][0] / max(occluder - s.viewProj[0][0], 1e-8);
+    return length(d) * saturate(1.0 - mOccluder / max(m, 1e-6));
+}
+
 // -- Direct lighting ------------------------------------------------------------------
 
-/// Sum of every light reaching the surface: directional lights, then the point and spot
-/// lights of the fragment's cluster.
-public float3 evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, float3 geometricNormal, float3 V,
-                             float2 pixel, float viewDepth) {
-    float3 color = float3(0.0);
+/// Light from behind a diffusely transmitting surface (radiance `lightColor` before
+/// what it crosses), arriving from L. Thin-walled surfaces let it through where the
+/// shadow map sees past them: `farShadow` is the light's shadow looked up with the
+/// normal offset toward the light. Thick ones dim it by the distance the light travels
+/// inside, measured in the shadow map (`thickness`, -1 = unknown).
+float3 transmittedLight(SurfaceData s, float3 L, float3 lightColor, float farShadow, float thickness, bool thin) {
+    float3 through;
+    if (thin) {
+        through = float3(farShadow) * s.backTransmittance;
+    } else {
+        through = thickness >= 0.0 ? burleyTransmittance(s.scatterRadius, thickness) : s.backTransmittance;
+    }
+    return evaluateTransmittedLight(s, L, lightColor * through);
+}
+
+/// Every light reaching the surface: directional lights, then the point and spot lights
+/// of the fragment's cluster. `thin`: thin-walled diffuse transmission (else thick).
+/// The light from behind a transmitting surface is added on top of the usual (front)
+/// lighting, which is zero for it; no branch skips the front lighting, since llvmpipe
+/// mishandles the loads in the shadow and caustic lookups when lanes diverge there.
+public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, float3 geometricNormal, float3 V,
+                               float2 pixel, float viewDepth, bool thin = true) {
+    Lighting result = lighting(float3(0.0), float3(0.0));
+    bool transmits = s.diffuseTransmission > 0.0;
     for (uint i = 0; i < g.directionalCount; ++i) {
         GpuLight light = g.lights[i];
         float3 L = -light.direction;
-        float shadow = int(i) == g.sunShadowLight ? sunShadow(g, worldPos, geometricNormal, L, viewDepth) : 1.0;
+        bool shadowed = int(i) == g.sunShadowLight;
+        float shadow = shadowed ? sunShadow(g, worldPos, geometricNormal, L, viewDepth) : 1.0;
         // Behind water and glass, the caustics carry this light (focused, tinted).
         float3 visibility = int(i) == g.causticLight ? causticSurfaceLight(g, worldPos, geometricNormal, shadow)
                                                      : float3(shadow);
-        if (any(visibility > 0.0)) color += evaluateLight(s, V, L, light.color) * visibility;
+        if (any(visibility > 0.0)) {
+            Lighting l = evaluateLight(s, V, L, light.color);
+            result.diffuse += l.diffuse * visibility;
+            result.specular += l.specular * visibility;
+            result.sheen += l.sheen * visibility;
+        }
+        if (transmits) {
+            // Lit from behind (zero otherwise).
+            float far = 1.0;
+            float thickness = -1.0;
+            if (shadowed && dot(geometricNormal, L) < 0.0) {
+                if (thin) {
+                    far = sunShadow(g, worldPos, -geometricNormal, L, viewDepth);
+                } else if (g.cascadeCount > 0) {
+                    // Clamped; the last cascade reports -1 for points it does not cover.
+                    uint c = min(cascadeIndex(g, viewDepth), g.cascadeCount - 1);
+                    thickness = orthoShadowThickness(g.shadows[c], worldPos, L);
+                }
+            }
+            result.transmitted += transmittedLight(s, L, light.color, far, thickness, thin);
+        }
     }
 
     uint cluster = clusterIndex(g, pixel, viewDepth);
@@ -224,10 +308,28 @@ public float3 evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, fl
         float attenuation = distanceAttenuation(d2, light.range);
         if (light.type == LIGHT_SPOT) attenuation *= spotAttenuation(light, L);
         if (attenuation <= 0.0) continue;
-        if (light.shadow >= 0) attenuation *= localLightShadow(g, light, worldPos, geometricNormal, L);
-        color += evaluateLight(s, V, L, light.color * attenuation);
+        float3 radiance = light.color * attenuation;
+        float shadow = light.shadow >= 0 ? localLightShadow(g, light, worldPos, geometricNormal, L) : 1.0;
+        Lighting l = evaluateLight(s, V, L, radiance * shadow);
+        result.diffuse += l.diffuse;
+        result.specular += l.specular;
+        result.sheen += l.sheen;
+        if (transmits) {
+            float far = 1.0;
+            float thickness = -1.0;
+            if (light.shadow >= 0 && dot(geometricNormal, L) < 0.0) {
+                if (thin) {
+                    far = localLightShadow(g, light, worldPos, -geometricNormal, L);
+                } else {
+                    GpuShadow sm = g.shadows[light.shadow];
+                    thickness = sm.kind == SHADOW_CUBE ? cubeShadowThickness(sm, worldPos, light.position)
+                                                       : perspectiveShadowThickness(sm, worldPos, light.position);
+                }
+            }
+            result.transmitted += transmittedLight(s, L, radiance, far, thickness, thin);
+        }
     }
-    return color;
+    return result;
 }
 
 // -- Sky ------------------------------------------------------------------------------
@@ -279,14 +381,16 @@ public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
 /// and GGX-prefiltered cube with the split-sum BRDF) or hemispheric.
 /// `skyOnly`: reflections that point below the horizon are mirrored up (a water surface,
 /// whose downward reflections meet more water, which reflects the sky).
-public float3 evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, bool skyOnly = false) {
+public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, bool skyOnly = false) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT)
         return evaluateAmbient(s, V, g.ambientSky.rgb, skyOnly ? g.ambientSky.rgb : g.ambientGround.rgb);
+    if (s.hair) return evaluateHairAmbient(s, V, environmentIrradiance(g, hairNormal(s, V)));
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
     float a = s.roughness * s.roughness;
-    // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014).
-    float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014); anisotropic ones
+    // reflect about a normal bent across their direction.
+    float3 R = normalize(lerp(reflectionVector(s, V), N, a * a));
     if (skyOnly) R.y = abs(R.y);
     float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
@@ -296,10 +400,50 @@ public float3 evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, boo
                              .rgb * g.environment.x;
     float3 specular = prefiltered * specularAlbedo;
     // The diffuse lobe gets what the specular lobe does not reflect.
-    float3 diffuse = environmentIrradiance(g, N) * s.albedo * (1.0 - s.metallic) * (1.0 - s.transmission) *
+    float3 diffuse = environmentIrradiance(g, N) * s.albedo * diffuseWeight(s) * (1.0 - s.diffuseTransmission) *
                      (1.0 - specularAlbedo);
+    float3 transmitted = float3(0.0);
+    if (s.diffuseTransmission > 0.0) {
+        // Diffuse transmission: the environment behind the surface, through it.
+        transmitted = environmentIrradiance(g, -N) * s.diffuseTransmissionColor * s.backTransmittance * diffuseWeight(s) *
+                   s.diffuseTransmission * (1.0 - specularAlbedo);
+    }
     // Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).
     float ao = s.occlusion;
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao);
-    return diffuse * ao + specular * specularAO;
+    Lighting l = lighting(diffuse * ao, specular * specularAO, transmitted * ao);
+    l.reflectance = specularAlbedo * specularAO;
+    if (hasSheen(s)) {
+        // The sheen lobe from the prefiltered environment at the sheen's roughness (as
+        // Filament does) times its directional albedo; the base keeps the rest.
+        float sa = s.sheenRoughness * s.sheenRoughness;
+        float3 Rs = normalize(lerp(reflect(-V, N), N, sa * sa));
+        if (skyOnly) Rs.y = abs(Rs.y);
+        float3 sheenLight = gTexturesCube[g.environmentCube]
+                                .SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], Rs, s.sheenRoughness * g.environment.y)
+                                .rgb * g.environment.x;
+        float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.transmitted *= keep;
+        l.reflectance *= keep;
+        l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * ao;
+    }
+    return l;
+}
+
+/// The environment's radiance that the ambient light's specular term reflects toward V
+/// off an isotropic surface (normal N, perceptual roughness): `Lighting.reflectance`
+/// times this is that term. Must match evaluateAmbientLight and evaluateAmbient, which
+/// screen-space reflections rely on to swap it for what they see.
+public float3 ambientReflection(SceneGlobals* g, float3 N, float3 V, float roughness) {
+    if (g.ambientMode != AMBIENT_ENVIRONMENT) {
+        float3 R = reflect(-V, N);
+        float3 irradiance = lerp(g.ambientGround.rgb, g.ambientSky.rgb, N.y * 0.5 + 0.5);
+        return lerp(lerp(g.ambientGround.rgb, g.ambientSky.rgb, R.y * 0.5 + 0.5), irradiance, roughness * roughness);
+    }
+    float a = roughness * roughness;
+    float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    return gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, roughness * g.environment.y)
+               .rgb * g.environment.x;
 }

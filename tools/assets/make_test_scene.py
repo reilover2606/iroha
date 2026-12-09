@@ -9,7 +9,8 @@ Contents:
     BasisLZ, sRGB), normal and metallic-roughness (UASTC + Zstandard, linear) maps are
     KTX2 files with mips through KHR_texture_basisu, each with a PNG fallback
   - node hierarchy: a rotated parent with two children sharing one mesh (instancing)
-  - alpha-masked, double-sided leaf cards
+  - alpha-masked, double-sided leaf cards with thin-walled diffuse transmission
+    (KHR_materials_diffuse_transmission: sunlight through the leaves)
   - alpha-blended, double-sided glass panes (order-independent transparency)
   - refractive glass: a solid sphere (KHR_materials_transmission, _ior, _volume with
     tinted attenuation, slight KHR_materials_dispersion) and a rough, frosted block with
@@ -21,10 +22,20 @@ Contents:
   - skinned tentacle: a tapered tube on a chain of four joints (skin with inverse bind
     matrices; JOINTS_0 as unsigned bytes, WEIGHTS_0 as normalized unsigned shorts, plus an
     all-zero JOINTS_1 / WEIGHTS_1 set), bent by its joints' rotations in the default scene,
-    with a "swell" morph target (the tip thickens) blended before skinning
+    with a "swell" morph target (the tip thickens) blended before skinning; fleshy, with
+    diffuse transmission in a KHR_materials_volume (the loader's subsurface scattering)
   - morph targets: a blob (sphere) with "squash" (POSITION and NORMAL offsets), "spikes"
     (POSITION only) and "rest" (a POSITION accessor without a buffer view: all zero)
     targets, named in extras.targetNames, default mesh weights overridden by node weights
+  - subsurface scattering: a wax sphere and a jade cube (diffuse transmission with a volume
+    thickness and attenuation, which the loader turns into a scatter profile)
+  - cloth (KHR_materials_sheen): a velvet sphere (broad, pink sheen over dark red) and a
+    satin cushion whose sheen color (RGB) and roughness (A) come from one striped texture
+  - anisotropy (KHR_materials_anisotropy): a brushed steel plate with circular brushing (a
+    direction texture: RG tangential, B strength) and a gold sphere brushed along its
+    tangents
+  - hair cards: crossed, alpha-masked quads with a strand texture and a hair material
+    (material extras "iroha_hair"; the strands run along v: anisotropyRotation = pi / 2)
   - KHR_lights_punctual point light and a perspective camera (parsed, used from M3)
 
 Also writes test_sky.ktx2 next to the .glb: a 512x256 LDR equirectangular sky panorama
@@ -79,7 +90,8 @@ class GltfBuilder:
             "asset": {"version": "2.0", "generator": "iroha make_test_scene.py"},
             "extensionsUsed": ["KHR_lights_punctual", "KHR_materials_emissive_strength",
                                "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
-                               "KHR_materials_dispersion"],
+                               "KHR_materials_dispersion", "KHR_materials_diffuse_transmission",
+                               "KHR_materials_sheen", "KHR_materials_anisotropy"],
             "buffers": [], "bufferViews": [], "accessors": [], "images": [], "samplers": [],
             "textures": [], "materials": [], "meshes": [], "nodes": [], "scenes": [], "cameras": [],
             "extensions": {"KHR_lights_punctual": {"lights": []}},
@@ -402,6 +414,47 @@ def leaf_image(n=256):
     return Image.fromarray((img * 255).astype(np.uint8), "RGBA")
 
 
+def satin_sheen_image(n=128):
+    """Satin stripes: sheen color (sRGB) alternating gold and white, roughness (A) 0.3 / 0.6."""
+    y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
+    stripe = (np.floor(x * 8) % 2).astype(np.float32)[..., None]
+    rgb = stripe * np.array([1.0, 0.85, 0.45]) + (1 - stripe) * np.array([1.0, 1.0, 1.0])
+    rough = 0.3 + 0.3 * stripe[..., 0]
+    img = np.dstack([rgb ** (1 / 2.2), rough])
+    return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGBA")
+
+
+def brushed_direction_image(n=128):
+    """Circular brushing: RG = the tangential direction around the center (tangent
+    space, -1..1 as 0..1), B = strength, fading toward the center."""
+    y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
+    dx, dy = x - 0.5, y - 0.5
+    r = np.sqrt(dx * dx + dy * dy) + 1e-6
+    # uv's v grows downward in the image: the tangent-space bitangent is -y in pixels.
+    tx, ty = -(-dy) / r, dx / r
+    strength = np.clip(r / 0.08, 0.0, 1.0)
+    img = np.dstack([tx * 0.5 + 0.5, ty * 0.5 + 0.5, strength])
+    return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGB")
+
+
+def hair_card_image(w=64, h=256):
+    """Hair strands along v: dark roots to lighter tips (sRGB), alpha in thin wavy lines
+    that thin out toward the tips."""
+    rng = np.random.default_rng(7)
+    y, x = (np.mgrid[0:h, 0:w].astype(np.float32) + 0.5) / np.array([h, w], np.float32)[:, None, None]
+    alpha = np.zeros((h, w), np.float32)
+    for _ in range(40):
+        x0 = rng.uniform(0.08, 0.92)
+        length = rng.uniform(0.6, 1.0)
+        curve = x0 + 0.03 * np.sin(y * rng.uniform(4, 9) + rng.uniform(0, 6))
+        line = np.clip(1.0 - np.abs(x - curve) * w / 1.2, 0.0, 1.0) * (y > 1.0 - length)
+        alpha = np.maximum(alpha, line)
+    alpha *= np.clip((y - 0.02) / 0.15, 0.0, 1.0)  # thin out at the tips (v = 0 is the top)
+    rgb = np.dstack([0.25 + 0.2 * (1 - y), 0.14 + 0.12 * (1 - y), 0.07 + 0.05 * (1 - y)])
+    img = np.dstack([rgb ** (1 / 2.2), alpha])
+    return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGBA")
+
+
 def wave_normal_image(n=256):
     """Tileable water ripples: a sum of sine waves with integer frequencies."""
     y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
@@ -465,7 +518,9 @@ def main():
         extensions={"KHR_materials_emissive_strength": {"emissiveStrength": 4.0}})
     leaf_mat = g.material(name="leaf", pbrMetallicRoughness={"baseColorTexture": {"index": leaf},
                           "metallicFactor": 0.0, "roughnessFactor": 0.7},
-                          alphaMode="MASK", alphaCutoff=0.5, doubleSided=True)
+                          alphaMode="MASK", alphaCutoff=0.5, doubleSided=True,
+                          extensions={"KHR_materials_diffuse_transmission": {
+                              "diffuseTransmissionFactor": 0.45, "diffuseTransmissionColorFactor": [0.75, 1.0, 0.3]}})
     glass_mats = [g.material(name=f"glass {i}", pbrMetallicRoughness={"baseColorFactor": c, "metallicFactor": 0.0,
                              "roughnessFactor": 0.05}, alphaMode="BLEND", doubleSided=True)
                   for i, c in enumerate([[0.2, 0.6, 1.0, 0.35], [1.0, 0.3, 0.3, 0.35], [0.3, 1.0, 0.4, 0.35]])]
@@ -612,7 +667,11 @@ def main():
     # Skinned tentacle: the mesh node and the joint chain are siblings under one root, so
     # each inverse bind matrix is the inverse of its joint's bind transform under the root.
     tentacle_mat = g.material(name="tentacle", pbrMetallicRoughness={"baseColorFactor": [0.95, 0.42, 0.38, 1.0],
-                              "metallicFactor": 0.0, "roughnessFactor": 0.45})
+                              "metallicFactor": 0.0, "roughnessFactor": 0.45},
+                              extensions={"KHR_materials_diffuse_transmission": {
+                                  "diffuseTransmissionFactor": 0.2, "diffuseTransmissionColorFactor": [1.0, 0.45, 0.35]},
+                                  "KHR_materials_volume": {"thicknessFactor": 0.2, "attenuationDistance": 0.01,
+                                                           "attenuationColor": [0.85, 0.4, 0.3]}})
     tg = tentacle()
     tprim = g.primitive(tg, tentacle_mat)
     tprim["attributes"]["JOINTS_0"] = g.accessor(tg["joints"], "VEC4")
@@ -667,6 +726,73 @@ def main():
     g.doc["meshes"][blob]["weights"] = [0.0, 0.0, 0.0]
     g.doc["meshes"][blob]["extras"] = {"targetNames": ["squash", "spikes", "rest"]}
     nodes.append(g.node(name="blob", mesh=blob, translation=[4.6, 0.45, 2.0], weights=[0.3, 0.6, 0.0]))
+
+    # Subsurface scattering: thick translucent materials (diffuse transmission inside a
+    # volume). The loader derives each channel's scatter distance from the attenuation.
+    wax_mat = g.material(name="wax", pbrMetallicRoughness={"baseColorFactor": [0.95, 0.85, 0.7, 1.0],
+                         "metallicFactor": 0.0, "roughnessFactor": 0.35},
+                         extensions={"KHR_materials_diffuse_transmission": {
+                             "diffuseTransmissionFactor": 0.3, "diffuseTransmissionColorFactor": [1.0, 0.75, 0.45]},
+                             "KHR_materials_volume": {"thicknessFactor": 0.7, "attenuationDistance": 0.02,
+                                                      "attenuationColor": [0.8, 0.45, 0.25]}})
+    jade_mat = g.material(name="jade", pbrMetallicRoughness={"baseColorFactor": [0.35, 0.75, 0.45, 1.0],
+                          "metallicFactor": 0.0, "roughnessFactor": 0.15},
+                          extensions={"KHR_materials_diffuse_transmission": {
+                              "diffuseTransmissionFactor": 0.2, "diffuseTransmissionColorFactor": [0.4, 1.0, 0.55]},
+                              "KHR_materials_volume": {"thicknessFactor": 0.5, "attenuationDistance": 0.03,
+                                                       "attenuationColor": [0.3, 0.75, 0.45]}})
+    wax = g.mesh("wax", [g.primitive(sphere(0.35), wax_mat)])
+    nodes.append(g.node(name="wax", mesh=wax, translation=[-4.0, 0.35, 3.0]))
+    jade = g.mesh("jade", [g.primitive(cube(0.5), jade_mat)])
+    nodes.append(g.node(name="jade", mesh=jade, translation=[-4.6, 0.25, 3.9],
+                        rotation=[0.0, math.sin(0.3), 0.0, math.cos(0.3)]))
+
+    # Cloth: sheen over a rough base. The cushion's texture carries the sheen color and
+    # (in alpha) its roughness.
+    velvet_mat = g.material(name="velvet", pbrMetallicRoughness={"baseColorFactor": [0.25, 0.02, 0.05, 1.0],
+                            "metallicFactor": 0.0, "roughnessFactor": 1.0},
+                            extensions={"KHR_materials_sheen": {"sheenColorFactor": [1.0, 0.35, 0.45],
+                                                                "sheenRoughnessFactor": 0.8}})
+    satin = g.texture(g.image(satin_sheen_image(), "satin sheen"), repeat)
+    satin_mat = g.material(name="satin", pbrMetallicRoughness={"baseColorFactor": [0.05, 0.08, 0.3, 1.0],
+                           "metallicFactor": 0.0, "roughnessFactor": 0.7},
+                           extensions={"KHR_materials_sheen": {
+                               "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": {"index": satin},
+                               "sheenRoughnessFactor": 1.0, "sheenRoughnessTexture": {"index": satin}}})
+    velvet = g.mesh("velvet", [g.primitive(sphere(0.35), velvet_mat)])
+    nodes.append(g.node(name="velvet", mesh=velvet, translation=[-5.0, 0.35, 2.9]))
+    cushion = g.mesh("cushion", [g.primitive(cube(1.0), satin_mat)])
+    nodes.append(g.node(name="cushion", mesh=cushion, translation=[-5.4, 0.1, 4.0], scale=[0.7, 0.2, 0.7],
+                        rotation=[0.0, math.sin(-0.2), 0.0, math.cos(-0.2)]))
+
+    # Anisotropy: a brushed steel plate (circular brushing from a direction texture) and a
+    # gold sphere brushed along its tangents.
+    brushed = g.texture(g.image(brushed_direction_image(), "brushed direction"), repeat)
+    plate_mat = g.material(name="brushed steel", pbrMetallicRoughness={"baseColorFactor": [0.8, 0.8, 0.82, 1.0],
+                           "metallicFactor": 1.0, "roughnessFactor": 0.25},
+                           extensions={"KHR_materials_anisotropy": {"anisotropyStrength": 0.9,
+                                                                    "anisotropyTexture": {"index": brushed}}})
+    gold_mat = g.material(name="brushed gold", pbrMetallicRoughness={"baseColorFactor": [1.0, 0.78, 0.34, 1.0],
+                          "metallicFactor": 1.0, "roughnessFactor": 0.3},
+                          extensions={"KHR_materials_anisotropy": {"anisotropyStrength": 0.7,
+                                                                   "anisotropyRotation": 0.0}})
+    plate = g.mesh("brushed plate", [g.primitive(plane(0.9, 1), plate_mat)])
+    nodes.append(g.node(name="brushed plate", mesh=plate, translation=[3.0, 0.02, 5.0]))
+    gold = g.mesh("brushed sphere", [g.primitive(sphere(0.35), gold_mat)])
+    nodes.append(g.node(name="brushed sphere", mesh=gold, translation=[4.2, 0.35, 5.0]))
+
+    # Hair cards: three crossed quads with a hair material from the material's extras.
+    hair_tex = g.texture(g.image(hair_card_image(), "hair card"), clamp)
+    hair_mat = g.material(name="hair card", pbrMetallicRoughness={"baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                          "baseColorTexture": {"index": hair_tex}, "metallicFactor": 0.0, "roughnessFactor": 0.35},
+                          alphaMode="MASK", alphaCutoff=0.4, doubleSided=True,
+                          extensions={"KHR_materials_anisotropy": {"anisotropyRotation": math.pi / 2}},
+                          extras={"iroha_hair": {"shift": 0.04, "scatter": 0.6}})
+    card = g.mesh("hair cards", [g.primitive(quad(0.3, 0.6), hair_mat)])
+    for k in range(3):
+        a = k * math.pi / 3
+        nodes.append(g.node(name=f"hair card {k}", mesh=card, translation=[-6.3, 0.0, 3.4],
+                            rotation=[0.0, math.sin(a / 2), 0.0, math.cos(a / 2)]))
 
     g.doc["extensions"]["KHR_lights_punctual"]["lights"].append(
         {"name": "lamp", "type": "point", "color": [1.0, 0.8, 0.6], "intensity": 40.0, "range": 12.0})

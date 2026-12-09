@@ -144,7 +144,7 @@ Each layer may depend only on the layers below it.
   through the buffer's device address (no vertex input state).
 - **Tables.** Draw records (192 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
   bounding sphere, mesh range, material, last frame's model matrix, last frame's vertex
-  range for skinned and morphed draws) and materials (128
+  range for skinned and morphed draws, strand widths) and materials (224
   bytes) live in host-visible
   buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
   changed since that slot last uploaded it. Draw records are dense: removing an instance
@@ -955,6 +955,176 @@ about joints or blend shapes.
   the weights are the same for every thread). glTF target names come from the mesh's
   `extras.targetNames`, read with a fastgltf extras callback (simdjson, now a direct
   dependency at the version fastgltf requires).
+
+## Subsurface scattering (M22)
+
+```
+ scene: draw (frames with subsurface materials)
+   color, velocity, + scatter (RGBA16F: the scattering share of the diffuse light, fogged)
+                     + draws   (R32F: draw index + 1 of subsurface materials, 0 = none)
+ scene: subsurface   full-screen, additive over color: disk gather by the Burley profile
+```
+
+- **Split lighting.** `evaluateLights` and `evaluateAmbientLight` return a `Lighting`
+  (diffuse, specular, transmitted) instead of one color. Subsurface materials keep
+  `subsurface` × (diffuse + transmitted) out of the color and write it to the scatter
+  target; everything else (specular, emissive, the non-scattering share, fog in-scatter)
+  stays in the color. The draw target identifies the material and the instance scale
+  per pixel; R32F holds draw indices exactly to 2^24. Opaque and masked buckets and the
+  sky have pipeline variants with the two extra targets, chosen per frame, so frames
+  without subsurface materials pay nothing (not even the clears).
+- **Diffusion.** Burley's normalized diffusion, R(r) = (e^(-r/d) + e^(-r/3d)) / (8 pi d r),
+  sampled on a camera-facing disk as in Golubev (2018): radii from the exact inverse of
+  the profile's CDF for the largest of the three scatter distances (stratified, 99.5 % of
+  the energy), golden-angle angles with a per-pixel interleaved-gradient-noise rotation
+  (advancing per frame only under TAA). Each channel's weight is its own profile at the
+  3D distance (the depth difference added) over the sampling density; the sums are
+  normalized per channel, so samples off subsurface pixels or off screen drop out
+  without darkening. A single pass, not separable: the profile is not a Gaussian and the
+  per-channel radii differ by up to 10×.
+- **Pre-scatter albedo.** The base color is applied before the diffusion, so one extra
+  target suffices (post-scatter would need the albedo too); texture detail softens
+  within the scatter distance, which is part of how skin looks anyway.
+- **Diffuse transmission.** A Lambert BTDF on the far side (`KHR_materials_diffuse_
+  transmission`), in the same lighting loop. Thin-walled: the back light's visibility is
+  the light's own shadow lookup with the normal offset flipped toward the light, which
+  steps past the surface itself. Thick: the distance the light travels inside, from the
+  light's shadow map (raw depth, nearest texel): linear depth for sun cascades, A + B / w
+  solved from two points on the ray for spot maps, a + b / m for point cube maps; then
+  the profile's own falloff per channel. Lights without a shadow map and the ambient
+  light use the material's thickness.
+- **glTF.** `KHR_materials_volume_scatter` was planned but is not a published Khronos
+  extension, so subsurface comes from diffuse transmission inside a volume: the loader
+  maps the volume's attenuation to a scatter distance per channel (its mean free path).
+- **llvmpipe.** The back-light term is added after the front lighting rather than in an
+  `else`: with the front lighting (shadow and caustic lookups with early returns) under
+  a divergent branch, llvmpipe's compiled shader crashes, the same family of bug as the
+  ocean's null-pointer loads.
+
+## Sheen (M23)
+
+- **Lobe.** Charlie (Estevez and Kulla 2017), `D = (2 + 1/α) sin(θh)^(1/α) / 2π` with
+  `α = sheenRoughness²`, and their shadowing term `1 / ((1 + Λ(N·V) + Λ(N·L)) 4 N·V N·L)` in
+  the Khronos sample viewer's curve fit, clamped to 1. No Fresnel: the sheen color is the
+  reflectance. Roughness is clamped to 0.07, where `1/α` reaches about 200 and the lobe is
+  already a thin rim; below that it can no longer be shaded or tabulated reliably.
+- **Albedo scaling.** `KHR_materials_sheen`'s
+  `min(1 − max(C) E(N·V), 1 − max(C) E(N·L))` scales everything under the sheen (diffuse,
+  specular, diffuse transmission, and so the subsurface share). `E(N·V)` is looked up once
+  per fragment (`prepareSheen`, before the lights), `E(N·L)` per light. The environment
+  uses `E(N·V)` alone, which is also the sheen's split-sum term, so a single table serves
+  both.
+- **The table.** 32 × 32 `R16F` by (N·V, roughness), texel centers at `(i + 0.5) / 32`,
+  integrated offline (midpoint quadrature over the hemisphere, 2048 × 256 directions per
+  texel) by `tools/assets/make_sheen_lut.py` and compiled in (`sheen_lut.inc`, 2 KiB). It
+  is uploaded when the scene is created, not computed on the GPU with the split-sum
+  table, because the split-sum table only exists with the image-based environment, and
+  the sheen also needs it under the hemispheric ambient light. Values are clamped to 1
+  (low-roughness grazing texels come out slightly above).
+- **Environment.** The GGX-prefiltered cube at the sheen roughness's mip stands in for a
+  Charlie-prefiltered one (Filament does the same), along the reflection vector bent
+  toward the normal like the specular lookup.
+- **llvmpipe.** The table index in `SurfaceData` is always valid (the scene's table), so
+  the lookups inside the sheen branches never read a missing descriptor in inactive
+  lanes.
+
+## Hair and anisotropy (M24)
+
+- **Anisotropic GGX.** Burley's anisotropic distribution and Heitz's height-correlated
+  anisotropic visibility, with `αt = mix(α, 1, strength²)` along the direction and
+  `αb = α` across it, as `KHR_materials_anisotropy` defines. The direction is computed in
+  the fragment shader from the (normal-mapped) tangent frame and handed to the lighting as
+  `SurfaceData::anisotropicT/B`; with strength 0 the isotropic path runs unchanged.
+- **Environment.** No anisotropic prefiltering: the reflection vector is taken about a
+  normal bent toward the plane across the direction, as the sample viewer does
+  (`reflectionVector`): `bent = mix(cross(cross(B, V), B), N, (1 − strength (1 − roughness))⁴)`,
+  which stretches reflections along the direction, in the image-based and the hemispheric
+  ambient alike.
+- **Hair BSDF.** Karis's approximation of Marschner (2016): longitudinal Gaussians for R,
+  TT and TRT around the half angle shifted by the cuticle tilt (R by −2 shift, TT by +shift,
+  TRT by +4 shift; widths roughness², half and twice that), Fresnel for a fiber of index
+  1.55, Karis's closed-form azimuthal terms, absorption as the base color raised to a
+  power of the path length through the fiber, and a multiple-scattering term blending wrapped
+  Lambert with Kajiya-Kay over the square root of the base color. R is returned as the
+  `specular` part of `Lighting` and the rest as `diffuse`, so the white highlight stays
+  out of the subsurface split and the debug views read sensibly. Lights skip N·L (fibers
+  are lit from all sides); their shadows still apply.
+- **Hair ambient.** The same BSDF with the light along a normal faked from the strand
+  (the view direction made perpendicular to it), widened lobes (an area term of 0.2) and
+  no TT, times irradiance from that normal, times π: cheap, and close enough with the sky
+  as the only environment.
+- **Strands.** A strand mesh is an ordinary mesh with two vertices per point: both on the
+  centerline, apart only by `tangent.w`. The vertex shaders (`strandOffset` in
+  `iroha.scene`) move each vertex half the width along `normalize(T × toEye)`, with a
+  fallback axis when the view runs along the strand; the vertex normal becomes
+  `side × T` (facing the eye). `GpuView::eye` is the eye's position (`w = 1`) or, for
+  orthographic and directional views, the direction toward it (`w = 0`), so the same code
+  serves the camera, the cascades, spot, point and caustic views. The width has a floor of
+  a pixel in the camera's view (`2 / (height · |P[1][1]|)` per unit depth) and of a texel
+  in shadow maps (`GpuView::texelSize`): thinner strands fall between samples and break up
+  into dots, more visibly in shadows than in the image, where TAA averages them. The
+  previous frame's position takes the same offset, so motion vectors are exact for
+  still strands. The draw record holds the root and tip widths, which also marks a draw as
+  a strand draw (`isStrand`).
+- **glTF hair.** `iroha_hair` in a material's `extras` is read in the loader's extras
+  callback (which already reads mesh `targetNames`), since no glTF extension covers hair.
+
+## Screen-space reflections (M25)
+
+```
+ scene: draw (Lit and Reflections views)
+   color, velocity, [subsurface targets], + normal      (A2B10G10R10: shading normal)
+                                          + reflectance (RGBA16F: ambient specular weight, fogged; a = roughness)
+ scene: subsurface
+ scene: refraction background   color -> mipmapped copy (shared with refraction)
+ scene: depth pyramid x levels  closest depth of each 2 x 2, R32F, level 0 = depth itself
+ scene: reflection trace        trace resolution (half): premultiplied radiance, confidence
+ scene: reflection temporal     reprojected, clamped history (persistent, ping-pong)
+ scene: reflections             full resolution, additive over color
+```
+
+- **What is replaced.** Only the ambient specular term: `Lighting.reflectance` is its
+  weight (split-sum albedo × specular occlusion × the sheen's share, or the hemispheric
+  approximation × occlusion), so the term is `reflectance × ambientReflection(N, V,
+  roughness)`. The composite adds `reflectance × (reflected − confidence × environment)`:
+  where rays hit, what they see replaces the environment; where they miss, nothing
+  changes, which is the blend with the image-based environment the roadmap asks for, with
+  no seam. `ambientReflection` recomputes the environment from the stored normal and
+  roughness exactly as the forward pass looked it up, so two targets suffice (storing
+  the term itself would need a third, and the variant with the subsurface targets would
+  then need 7 attachments). Anisotropic surfaces, whose lookup uses a bent normal, hair
+  and the ocean keep the environment (their reflectance is written as 0).
+- **Variants.** As for subsurface, the opaque and masked pipelines and the sky have
+  variants with the extra targets, now four sets (none, subsurface, reflections, both);
+  frames that use neither pay nothing. The sky's pipelines leave the extra targets as
+  cleared (write mask 0).
+- **Tracing.** Screen space, with depth interpolated linearly (reverse-Z NDC depth is
+  linear in screen space for both projections). The pyramid holds the closest depth of
+  each cell, so a ray in front of a cell's value over the whole cell cannot hit anything
+  in it: it climbs a level; where it reaches that depth inside the cell it moves there and
+  descends; at level 0 (the depth buffer itself, so hits are exact to the pixel) a ray
+  behind the pixel's surface by less than `thickness` + 2 % of the distance hits, else it
+  steps on. The origin is lifted off the surface along the normal (0.4 % of its distance
+  + 2 mm) and the march starts 1.5 pixels out: within a pixel the surface's depth varies,
+  and grazing rays would otherwise meet their own surface. The direction is the mirror
+  direction leaned toward the normal by `a²` like the environment lookup, a single ray
+  (no stochastic lobe sampling), with the roughness handled by the cone: the color copy's
+  mip is `log2(distance in pixels × α)` (Uludag's cone tracing, simplified). Confidence
+  fades at the screen's edges, near `maxRoughness` and on back-facing hits.
+- **Filtering.** At half resolution the traced pixel of each 2 × 2 rotates per frame
+  under TAA; the temporal pass (velocity reprojection of the surface, 3 × 3 min/max clamp,
+  history rescaled by the pre-exposure change) averages them. The composite gathers 3 × 3
+  taps spaced 1 to 3 trace texels apart by roughness, weighted by a Gaussian, depth
+  (relative), normal (cos¹⁶) and whether the tap reflects at all, falling back to the
+  nearest texel. Temporal accumulation runs once per frame: a second view in the same
+  frame uses its raw trace.
+- **The color.** The trace reads the mipmapped copy of `color` that refraction uses
+  (made once when either needs it), taken after the opaque scene, the sky and subsurface
+  scattering, so reflections are single-bounce (the environment's reflection inside
+  reflections) and miss transparent surfaces.
+- **llvmpipe.** Every bindless index in the reflection shaders is valid in every lane,
+  and pixel coordinates are clamped before loads, including after the composite's
+  discard.
 
 ## Threading
 

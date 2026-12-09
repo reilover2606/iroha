@@ -799,7 +799,8 @@ JPEG images, KTX2 images through `KHR_texture_basisu` (preferred over the textur
 JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` is used
 instead), samplers, the metallic-roughness model, node hierarchies with TRS or
 matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
-`_transmission`, `_volume`, `_dispersion`, `KHR_mesh_quantization`.
+`_transmission`, `_volume`, `_dispersion`, `_diffuse_transmission`, `_sheen`,
+`_anisotropy`, `KHR_mesh_quantization`.
 
 Further joint sets (`JOINTS_1` / `WEIGHTS_1`, ...) are folded in: each vertex keeps its
 four largest weights, renormalized (with a warning if a nonzero weight was dropped).
@@ -819,7 +820,7 @@ uses are not decoded (they stay empty in `ModelData::images`).
 |---|---|
 | `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
-| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number). |
+| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number), `diffuseTransmissionFactor` + `diffuseTransmissionTexture` (A), `diffuseTransmissionColorFactor` + `diffuseTransmissionColorTexture` (sRGB) (`KHR_materials_diffuse_transmission`), and `subsurface` + `subsurfaceRadius`: glTF has no published subsurface extension, so the loader sets `subsurface = 1` for thick translucent materials (diffuse transmission with a `KHR_materials_volume` thickness), each channel's scatter distance being the volume's mean free path, `attenuationDistance / -ln(attenuationColor)` (at most 10 × `attenuationDistance`; without an attenuation distance the default radius stays). See [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). `sheenColorFactor` + `sheenColorTexture` (sRGB RGB), `sheenRoughnessFactor` + `sheenRoughnessTexture` (A) (`KHR_materials_sheen`; one texture may serve both, uploaded once per color space). See [Sheen](#sheen-cloth). `anisotropyStrength`, `anisotropyRotation`, `anisotropyTexture` (linear: RG direction, B strength) (`KHR_materials_anisotropy`). `hair`, `hairShift`, `hairScatter`, `hairSpecular`: glTF has no hair extension, so the loader reads them from the material's `extras`, `"iroha_hair": {"shift": 0.035, "scatter": 0.5, "specular": 1}` (any key may be left out; the object's presence turns hair on), which Blender writes from a material's custom properties. See [Anisotropy and hair](#anisotropy-and-hair). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds, skin, morphTargets}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. `morphTargets` holds `MorphTarget{name, defaultWeight, positions, normals, tangents}`, each array one offset per vertex or empty when the target leaves that attribute alone. |
 | `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, skin, morphWeights, inScene}`. `world` is computed for the default scene; `skin` indexes `skins` (-1 = none) and deforms the node's skinned meshes; `morphWeights` (glTF node `weights`, empty = none) override its meshes' default weights. |
 | `skins` | `SkinData{name, joints (node indices), inverseBindMatrices (one per joint, identity when the file has none), skeleton (-1 = none)}`. |
@@ -954,6 +955,8 @@ returns false.
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
 | `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset}` per morph target (empty if none). |
+| `createStrandMesh(StrandMeshDesc)` | Hair, fur or grass strands as camera-facing ribbons; see [Anisotropy and hair](#anisotropy-and-hair). Fails on a strand of fewer than 2 points, point counts that do not add up to the points given, or a root width that is not positive. |
+| `meshStrandWidth(mesh)` | A strand mesh's (root, tip) widths; nullopt for other meshes. |
 | `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
 | `textureCompression()` | The best block-compressed family the GPU samples: `Bc`, then `Astc`, then `Etc2`, else `None`. Pass it to `ImageLoadOptions` / `GltfLoadOptions` when loading KTX2 files. |
 | `importTexture(image)` | Use an `Image` you own as a material texture, e.g. one a compute pass rewrites every frame. It must have sampled usage and, whenever the scene passes draw, be in `SHADER_READ_ONLY_OPTIMAL` with its writes visible to the vertex and fragment shaders: end the passes that write it with a graph pass that declares it `sampled(image, ShaderStages::All)`. |
@@ -1048,11 +1051,13 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
+| `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
+| `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
 | `wind` | `Wind{speed (m/s, 5), direction (degrees, 0)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
@@ -1224,6 +1229,199 @@ the sun's light behind them only through [caustics](#caustics). The background c
 targets are transient images (an extra full-screen color image with mips, and an
 `RGBA16F` plus an `R16F` image) created only in frames that draw such materials.
 
+### Subsurface scattering and diffuse transmission
+
+Light that enters a material, scatters inside and leaves elsewhere: skin, wax, marble,
+jade, milk, leaves, paper. Two `Material` features cover it, apart or together.
+
+- **Subsurface scattering** (`subsurface > 0`): the share of the diffuse light that
+  enters the surface comes out spread around the point it entered, by the material's
+  Burley normalized diffusion profile (Christensen and Burley 2015): softer shadow edges
+  and lighting, red glow where skin turns away from the light. Opaque and masked
+  materials write that share (already fogged) to an extra target instead of the color,
+  with their draw index in another; the `scene: subsurface` pass then gathers, for each
+  of their pixels, `SubsurfaceSettings::samples` points on a disk facing the camera
+  (radii importance sampled from the profile of the largest scatter distance through its
+  exact inverse CDF, golden-angle angles rotated per pixel and, with TAA, per frame),
+  weighs them per channel by the profile at their 3D distance (the depth difference
+  added) and adds the normalized sum to the color. Points that are not on subsurface
+  surfaces drop out, so silhouettes do not darken; neighboring subsurface materials do
+  bleed into each other. A profile that fits within a pixel at that distance is not
+  spread. The base color is applied before the diffusion (pre-scatter): texture detail
+  softens within the scatter distance.
+- **Diffuse transmission** (`diffuseTransmission > 0`, `KHR_materials_diffuse_transmission`):
+  a share of the diffuse lobe leaves the other side, as `diffuseTransmissionColor / π`
+  (the base color does not tint it) for light arriving from behind, the diffuse
+  reflection keeping the rest; the specular lobe is unchanged. Thin-walled materials
+  (`thicknessFactor` 0: leaves, paper, lamp shades) let light through where their light's
+  shadow map sees past them (the shadow is looked up with the normal offset toward the
+  light). Thick ones (`thicknessFactor > 0`: ears, wax, jade) dim it by the distance the
+  light travels inside, measured in the light's shadow map (sun cascades, spot maps and
+  point cube maps alike: the depth of the first surface the light met, against the
+  point's own) through the profile's falloff `0.25 e^(-s/d) + 0.75 e^(-s/3d)` per
+  channel; lights without a shadow map, and the ambient light from behind, use the
+  material's thickness instead. Transmissive materials ignore it (transmission
+  overrides diffuse transmission, as in glTF).
+
+`Material` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `subsurface` | 0 | Share of the diffuse lobe (diffuse transmission included) that scatters under the surface. 0 = off, 1 = all. Opaque and masked materials only; transmissive, blended, unlit and ocean materials shade without it. |
+| `subsurfaceRadius` | (0.008, 0.003, 0.0015) | Scatter distance `d` per channel, in mesh units times the instance's largest scale: the light spreads over a few `d`. Skin-like by default (red furthest). Also how far light gets through thick translucent objects. |
+| `diffuseTransmission`, `diffuseTransmissionTexture` (A) | 0 | Share of the diffuse lobe that leaves the far side. |
+| `diffuseTransmissionColor`, `diffuseTransmissionColorTexture` (sRGB RGB) | 1 | Color of the light that gets through. |
+
+`SubsurfaceSettings` (`SceneView::subsurface`, `Scene::settings.subsurface`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | The subsurface pass. False = subsurface materials shade with plain, local diffuse light (diffuse transmission still works). |
+| `samples` | 32 | Disk samples per pixel (4 to 128). Fewer are cheaper and noisier; TAA averages the rotating pattern, without it the pattern stays fixed. |
+
+Cost and limits: on frames that draw subsurface materials (and in the `Lit` and
+`Subsurface` debug views), the opaque and masked buckets and the sky draw into two more
+targets (`RGBA16F` and `R32F`), and the subsurface pass reads `samples` points per
+subsurface pixel; other frames are unchanged. Diffusion is screen-space: light from
+surfaces hidden behind others or off screen does not scatter in, and only what is in
+front is spread. Transmitting surfaces still cast full shadows on what is behind them.
+
+### Screen-space reflections
+
+Reflections of what is on screen, for opaque and masked surfaces. The ambient light's
+specular term (image-based or hemispheric) normally reflects the environment; where a
+ray from the surface finds something on screen, that replaces the environment, weighted
+by how sure the ray is (its confidence); elsewhere (rays leaving the screen, passing
+behind objects or reaching the sky) the environment stays, so the two blend without a
+seam. Direct light's highlights are unchanged.
+
+Per frame, at the `Lit` and `Reflections` debug views: the opaque and masked buckets
+write each pixel's shading normal and the reflectance of its ambient specular term (with
+its roughness) to two more targets; a closest-depth pyramid is built from `depth`; one
+ray per pixel of the trace resolution (half by default) marches it hierarchically,
+along the mirror direction leaned toward the normal for rough surfaces (as the
+environment lookup is); a hit reads the scene color (the mipmapped copy that refraction
+uses, made once for both) at the level that matches the width of a lobe of that
+roughness over the distance travelled, so rougher surfaces reflect a blurrier image; the
+result is blended with earlier frames (reprojected by velocity, clamped to its
+neighborhood); and a full-resolution pass gathers it around each pixel (wider for rougher
+surfaces, weighted by depth and normal) and adds `reflectance × (reflected − confidence ×
+environment)` to `color`.
+
+`ReflectionSettings` (`SceneView::reflections`, `Scene::settings.reflections`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | Screen-space reflections on. |
+| `halfResolution` | true | Trace one pixel of each 2 × 2 (a different one each frame under TAA, which the history averages). False traces every pixel: sharper, four times the rays. |
+| `steps` | 48 | March iterations per ray (8 to 256). Hierarchical steps cover long distances quickly; more find hits behind detailed geometry. |
+| `maxRoughness` | 0.6 | Rougher surfaces keep the environment; reflections fade out over the last quarter below it. |
+| `thickness` | 0.15 | How far (meters, plus 2 % of the distance) a surface is taken to extend behind its depth: a ray passing further behind it misses it. Larger values close gaps behind thin objects but can smear reflections. |
+| `temporal` | true | Blend with earlier frames: steadier, a little slower to follow motion. |
+| `feedback` | 0.85 | Weight of the earlier frames (0 to 0.98). |
+
+Limits: only what is on screen and in front can be reflected (no backs of objects, nothing
+behind the camera); reflections of reflections and of transparent surfaces drawn later
+are missing (the color copy is taken before them). Anisotropic, hair, transmissive,
+blended and ocean surfaces keep the environment. The reflected color carries the fog
+between the camera and what is hit, not between the surface and what is hit. Needs a GPU
+with 6 color attachments (desktop GPUs have 8); with fewer, reflections stay off (logged
+once).
+
+### Sheen (cloth)
+
+Fabric fibers catch light at grazing angles: velvet glows at its silhouette and darkens
+facing the eye, satin shows a soft sheen along its folds. `Material::sheenColor > 0`
+(`KHR_materials_sheen`) puts a sheen layer over the base material:
+
+- **The lobe** is Charlie's (Estevez and Kulla 2017): distribution
+  `(2 + 1/α) sin(θh)^(1/α) / 2π`, `α = sheenRoughness²`, with their shadowing term in the
+  curve fit of the Khronos glTF sample viewer, times `sheenColor`, without Fresnel. Low
+  roughness gives a thin rim at grazing angles, high roughness a broad glow.
+- **Energy:** the base material (diffuse, specular and diffuse transmission) keeps
+  `min(1 − max(sheenColor) E(N·V), 1 − max(sheenColor) E(N·L))` of its light, `E` being the
+  sheen's directional albedo (the extension's albedo scaling), so a white sheen over a white
+  base reflects no more than comes in. `E` is a 32 × 32 `R16F` table by (N·V, sheen
+  roughness), precomputed by `tools/assets/make_sheen_lut.py` into
+  `engine/src/render/sheen_lut.inc` and uploaded when the `GpuScene` is created.
+- **Lights and environment:** every light adds the lobe. The image-based environment adds
+  its prefiltered reflections at the sheen's roughness (as Filament does) times
+  `sheenColor · E(N·V)`; the hemispheric ambient light does the same with its sky and
+  ground colors. Ambient occlusion dims it like the diffuse light.
+
+`Material` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `sheenColor`, `sheenColorTexture` (sRGB RGB) | 0 | Color of the sheen. Black = no sheen (the base shades as before, at no cost). |
+| `sheenRoughness`, `sheenRoughnessTexture` (A) | 0 | Perceptual roughness of the sheen, clamped to 0.07..1 (the lobe gets too narrow to shade below that). |
+
+Sheen works on every material but unlit and ocean ones, blended and transmissive
+included, and on subsurface materials (the base's scattered light is dimmed first).
+Velvet: a dark base color with a bright `sheenColor` and `sheenRoughness` around 0.8.
+Satin: `sheenRoughness` around 0.3 over a smoother base.
+
+### Anisotropy and hair
+
+**Anisotropy** (`KHR_materials_anisotropy`): brushed metal, satin weaves and vinyl stretch
+their highlights along a direction on the surface. The direction is the tangent turned
+counterclockwise by `anisotropyRotation` (radians), then by the texture's direction (RG,
+-1..1 in tangent space; B multiplies `anisotropyStrength`). Along it the GGX roughness rises
+from `roughness²` to 1 with strength² (anisotropic GGX with its height-correlated
+visibility); across it, it stays. Environment reflections use a normal bent across the
+direction (as the glTF sample viewer does), which stretches them the same way. Meshes need
+tangents (the loader generates them when a file has none).
+
+**Hair** (`Material::hair`): a fiber model replaces the metallic-roughness BRDF:
+Marschner's three lobes in Karis's approximation (2016), along the strand (the anisotropy
+direction: the tangent unless rotated):
+
+- **R**, reflection off the cuticle: a white highlight, shifted toward the root by
+  `2 × hairShift`, scaled by `hairSpecular`.
+- **TRT**, in, reflected inside and out: a broader highlight tinted by the base color
+  (twice, through the fiber), shifted toward the tip by `4 × hairShift`.
+- **TT**, through the fiber: light from behind glowing through the strands.
+- **Multiple scattering** between strands: a Kajiya-Kay-like diffuse term, `hairScatter`
+  × the square root of the base color.
+
+The base color is the fiber's (what it lets through), `roughnessFactor` the lobes'
+longitudinal width. Lights apply from every side (no N·L); ambient light is the model lit
+from the strand's view-facing normal with widened lobes. Metallic, transmission, diffuse
+transmission, sheen, subsurface and `anisotropyStrength` are ignored.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `anisotropyStrength` | 0 | 0 = isotropic. |
+| `anisotropyRotation` | 0 | Radians from the tangent. For hair cards whose strands run along v: π/2. |
+| `anisotropyTexture` | none | Linear. RG: direction (0.5 = 0), B: strength. |
+| `hair` | false | The hair model. |
+| `hairShift` | 0.035 | Cuticle tilt (radians): how far the highlights shift along the strand. |
+| `hairScatter` | 0.5 | Light scattered between strands (0..1): more for light hair. |
+| `hairSpecular` | 1 | Scale of the primary highlight. |
+
+**Strands.** `GpuScene::createStrandMesh(StrandMeshDesc)` makes a mesh of strands, each a
+polyline from root to tip, drawn as ribbons that turn toward the viewer:
+
+| `StrandMeshDesc` field | Default | Meaning |
+|---|---|---|
+| `points` | | Every strand's points, root first, strand after strand. |
+| `pointCounts` | | Points per strand (at least 2), summing to `points.size()`. |
+| `rootWidth`, `tipWidth` | 0.002, 0.0005 | Ribbon width at the root and the tip (mesh units, scaled with the instance), tapering by distance along the strand. |
+| `name` | | Debug name. |
+
+Each point becomes two vertices: the strand's centerline (`position`), its direction
+(`tangent.xyz`), the ribbon's side (`tangent.w`, ±1) and `uv` = (side 0 or 1, distance along
+the strand 0..1). The vertex shaders spread the two edges along tangent × (direction to the
+viewer): toward the camera in the camera's passes (at least a pixel wide, so distant hair
+does not break up), toward the light in shadow maps (at least a texel wide). Strands are
+ordinary meshes otherwise: instance them, give them any material (hair for strand
+shading), skin or morph them. Their bounds are widened by half the larger width. Use TAA:
+strands a pixel wide alias without it. Strand meshes are not refractive or blended
+correctly (no sorting), and do not cast caustics.
+
+Hair cards (alpha-masked quads with a strand texture, the usual game hair) need no strand
+mesh: give them a hair material whose anisotropy direction follows the strands.
+
 ### Caustics
 
 Transmissive surfaces focus the sun's light (caustic light-space mapping with photon
@@ -1344,8 +1542,13 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: caustic resolve` | Compute: sums to the caustic map (`RGBA16F`), and to the caustic volume (3D `RGBA16F`) when it is used. |
 | `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps, the caustic volume and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). |
-| `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
+| `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
+| `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
+| `scene: depth pyramid` | Compute, with screen-space reflections, one pass per level: the largest (closest, reverse-Z) depth of each 2 × 2 of the level above (`depth` for the first), into transient `R32F` images, down to 1 × 1 or 11 levels. |
+| `scene: reflection trace` | Compute, at the trace resolution: one ray per pixel through the pyramid; premultiplied reflected radiance and confidence into a transient `RGBA16F` image. |
+| `scene: reflection temporal` | Compute, with `temporal`: blends the trace with last frame's result (reprojected by `velocity`, clamped to the 3 × 3 neighborhood) into a persistent `RGBA16F` image (two, alternating between frames). |
+| `scene: reflections` | Graphics, full-screen triangle over `color`, additive (opaque in the `Reflections` debug view): gathers the result around each reflecting pixel and swaps it for the environment's share of the ambient specular term. |
 | `scene: refraction depth` | Compute, when transmissive draws exist and ocean waves are set: copy `depth` (the opaque scene) into a transient `R32F` image, for the ocean's water depth under each pixel. |
 | `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy (and the refraction depth). |
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
@@ -1362,7 +1565,12 @@ lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMap
 `environmentLighting`, `environmentUpdates`, `sunShafts`, `lightSources` (point and spot
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
-`skinnedVertices` (the vertices it posed).
+`skinnedVertices` (the vertices it posed), `subsurfaceDraws` (draw records with subsurface
+materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `hairDraws`
+(draw records with hair materials), `strandDraws` (draw records of strand meshes),
+`reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
+(their trace resolution) and `reflectionLevels` (the depth pyramid's levels, the depth
+buffer included).
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1373,7 +1581,8 @@ positions, so joint and morph motion show in the velocity too.
 
 Shadow maps are persistent `D32_SFLOAT` images, the fog froxels persistent 3D
 `RGBA16F` images (two for the lit froxels, alternating between frames, and one
-integrated), and the caustic images and photon buffers and the environment maps persistent too; all are created
+integrated), and the caustic images and photon buffers, the environment maps and the
+reflection history (two `RGBA16F` images at the trace resolution) persistent too; all are created
 the first time they are needed and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
@@ -1484,7 +1693,7 @@ components can live in the same registry (`scene.registry()`).
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). Returns the root. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights and fog volumes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency, caustics, sunShafts, wind}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, caustics, sunShafts, wind}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -1988,16 +2197,28 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** glTF animation playback (joint, node and morph-weight clips, with blending
+- **Next (M26 and M27):** local reflection probes (parallax-corrected cube maps captured
+  in the scene, which screen-space reflections will fall back to before the sky), and
+  clear coat (`KHR_materials_clearcoat`).
+- **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
-- **Later:** hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
+- **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
+  for rough surfaces and anisotropy), reflections of transparent surfaces and of the
+  previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
+  for hair, deep opacity maps (soft self-shadowing through the volume of
+  hair), strand simulation (gravity, wind, collisions), level of detail for strands, and
+  order-independent transparency for thin strands; an anisotropic prefiltered environment
+  (today a bent normal stretches reflections); a Charlie-prefiltered environment for sheen (today the GGX-prefiltered one
+  stands in), multiple-scattering sheen (Zeltner et al. 2022); for subsurface scattering, keeping neighboring subsurface materials from
+  bleeding into each other, post-scatter texturing (sharp albedo detail), colored shadows
+  behind diffusely transmitting surfaces, and `KHR_materials_volume_scatter` should
+  Khronos publish it; hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
   for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
   specs or OS settings), custom render-pass registration between the scene's passes (today, add
-  passes before or after `addPasses`), local reflection probes (parallax-corrected
-  cube maps captured in the scene), screen-space reflections, caustics from more than
+  passes before or after `addPasses`), caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
   files), shallow water that objects push (two-way coupling), foam and spray on
   shallow water, and a level of detail for large shallow water domains; for the ocean,
