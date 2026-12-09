@@ -31,6 +31,11 @@ Contents:
     thickness and attenuation, which the loader turns into a scatter profile)
   - cloth (KHR_materials_sheen): a velvet sphere (broad, pink sheen over dark red) and a
     satin cushion whose sheen color (RGB) and roughness (A) come from one striped texture
+  - anisotropy (KHR_materials_anisotropy): a brushed steel plate with circular brushing (a
+    direction texture: RG tangential, B strength) and a gold sphere brushed along its
+    tangents
+  - hair cards: crossed, alpha-masked quads with a strand texture and a hair material
+    (material extras "iroha_hair"; the strands run along v: anisotropyRotation = pi / 2)
   - KHR_lights_punctual point light and a perspective camera (parsed, used from M3)
 
 Also writes test_sky.ktx2 next to the .glb: a 512x256 LDR equirectangular sky panorama
@@ -86,7 +91,7 @@ class GltfBuilder:
             "extensionsUsed": ["KHR_lights_punctual", "KHR_materials_emissive_strength",
                                "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
                                "KHR_materials_dispersion", "KHR_materials_diffuse_transmission",
-                               "KHR_materials_sheen"],
+                               "KHR_materials_sheen", "KHR_materials_anisotropy"],
             "buffers": [], "bufferViews": [], "accessors": [], "images": [], "samplers": [],
             "textures": [], "materials": [], "meshes": [], "nodes": [], "scenes": [], "cameras": [],
             "extensions": {"KHR_lights_punctual": {"lights": []}},
@@ -419,6 +424,37 @@ def satin_sheen_image(n=128):
     return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGBA")
 
 
+def brushed_direction_image(n=128):
+    """Circular brushing: RG = the tangential direction around the center (tangent
+    space, -1..1 as 0..1), B = strength, fading toward the center."""
+    y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
+    dx, dy = x - 0.5, y - 0.5
+    r = np.sqrt(dx * dx + dy * dy) + 1e-6
+    # uv's v grows downward in the image: the tangent-space bitangent is -y in pixels.
+    tx, ty = -(-dy) / r, dx / r
+    strength = np.clip(r / 0.08, 0.0, 1.0)
+    img = np.dstack([tx * 0.5 + 0.5, ty * 0.5 + 0.5, strength])
+    return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGB")
+
+
+def hair_card_image(w=64, h=256):
+    """Hair strands along v: dark roots to lighter tips (sRGB), alpha in thin wavy lines
+    that thin out toward the tips."""
+    rng = np.random.default_rng(7)
+    y, x = (np.mgrid[0:h, 0:w].astype(np.float32) + 0.5) / np.array([h, w], np.float32)[:, None, None]
+    alpha = np.zeros((h, w), np.float32)
+    for _ in range(40):
+        x0 = rng.uniform(0.08, 0.92)
+        length = rng.uniform(0.6, 1.0)
+        curve = x0 + 0.03 * np.sin(y * rng.uniform(4, 9) + rng.uniform(0, 6))
+        line = np.clip(1.0 - np.abs(x - curve) * w / 1.2, 0.0, 1.0) * (y > 1.0 - length)
+        alpha = np.maximum(alpha, line)
+    alpha *= np.clip((y - 0.02) / 0.15, 0.0, 1.0)  # thin out at the tips (v = 0 is the top)
+    rgb = np.dstack([0.25 + 0.2 * (1 - y), 0.14 + 0.12 * (1 - y), 0.07 + 0.05 * (1 - y)])
+    img = np.dstack([rgb ** (1 / 2.2), alpha])
+    return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGBA")
+
+
 def wave_normal_image(n=256):
     """Tileable water ripples: a sum of sine waves with integer frequencies."""
     y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
@@ -728,6 +764,35 @@ def main():
     cushion = g.mesh("cushion", [g.primitive(cube(1.0), satin_mat)])
     nodes.append(g.node(name="cushion", mesh=cushion, translation=[-5.4, 0.1, 4.0], scale=[0.7, 0.2, 0.7],
                         rotation=[0.0, math.sin(-0.2), 0.0, math.cos(-0.2)]))
+
+    # Anisotropy: a brushed steel plate (circular brushing from a direction texture) and a
+    # gold sphere brushed along its tangents.
+    brushed = g.texture(g.image(brushed_direction_image(), "brushed direction"), repeat)
+    plate_mat = g.material(name="brushed steel", pbrMetallicRoughness={"baseColorFactor": [0.8, 0.8, 0.82, 1.0],
+                           "metallicFactor": 1.0, "roughnessFactor": 0.25},
+                           extensions={"KHR_materials_anisotropy": {"anisotropyStrength": 0.9,
+                                                                    "anisotropyTexture": {"index": brushed}}})
+    gold_mat = g.material(name="brushed gold", pbrMetallicRoughness={"baseColorFactor": [1.0, 0.78, 0.34, 1.0],
+                          "metallicFactor": 1.0, "roughnessFactor": 0.3},
+                          extensions={"KHR_materials_anisotropy": {"anisotropyStrength": 0.7,
+                                                                   "anisotropyRotation": 0.0}})
+    plate = g.mesh("brushed plate", [g.primitive(plane(0.9, 1), plate_mat)])
+    nodes.append(g.node(name="brushed plate", mesh=plate, translation=[3.0, 0.02, 5.0]))
+    gold = g.mesh("brushed sphere", [g.primitive(sphere(0.35), gold_mat)])
+    nodes.append(g.node(name="brushed sphere", mesh=gold, translation=[4.2, 0.35, 5.0]))
+
+    # Hair cards: three crossed quads with a hair material from the material's extras.
+    hair_tex = g.texture(g.image(hair_card_image(), "hair card"), clamp)
+    hair_mat = g.material(name="hair card", pbrMetallicRoughness={"baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                          "baseColorTexture": {"index": hair_tex}, "metallicFactor": 0.0, "roughnessFactor": 0.35},
+                          alphaMode="MASK", alphaCutoff=0.4, doubleSided=True,
+                          extensions={"KHR_materials_anisotropy": {"anisotropyRotation": math.pi / 2}},
+                          extras={"iroha_hair": {"shift": 0.04, "scatter": 0.6}})
+    card = g.mesh("hair cards", [g.primitive(quad(0.3, 0.6), hair_mat)])
+    for k in range(3):
+        a = k * math.pi / 3
+        nodes.append(g.node(name=f"hair card {k}", mesh=card, translation=[-6.3, 0.0, 3.4],
+                            rotation=[0.0, math.sin(a / 2), 0.0, math.cos(a / 2)]))
 
     g.doc["extensions"]["KHR_lights_punctual"]["lights"].append(
         {"name": "lamp", "type": "point", "color": [1.0, 0.8, 0.6], "intensity": 40.0, "range": 12.0})

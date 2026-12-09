@@ -142,6 +142,16 @@ struct MaterialData {
     TextureRef sheenColorTexture;             ///< sRGB, RGB
     f32 sheenRoughnessFactor = 0.f;
     TextureRef sheenRoughnessTexture;         ///< linear, A channel
+    f32 anisotropyStrength = 0.f;             ///< KHR_materials_anisotropy
+    f32 anisotropyRotation = 0.f;             ///< radians
+    TextureRef anisotropyTexture;             ///< linear: RG direction, B strength
+    /// Hair (GpuScene's Material::hair): glTF has no hair extension; the loader reads it
+    /// from the material's extras, `"iroha_hair": {"shift": .., "scatter": .., "specular": ..}`
+    /// (each optional), as Blender writes custom properties.
+    bool hair = false;
+    f32 hairShift = 0.035f;
+    f32 hairScatter = 0.5f;
+    f32 hairSpecular = 1.f;
 };
 
 enum class LightType : u8 { Directional, Point, Spot };

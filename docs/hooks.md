@@ -800,7 +800,7 @@ JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` 
 instead), samplers, the metallic-roughness model, node hierarchies with TRS or
 matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
 `_transmission`, `_volume`, `_dispersion`, `_diffuse_transmission`, `_sheen`,
-`KHR_mesh_quantization`.
+`_anisotropy`, `KHR_mesh_quantization`.
 
 Further joint sets (`JOINTS_1` / `WEIGHTS_1`, ...) are folded in: each vertex keeps its
 four largest weights, renormalized (with a warning if a nonzero weight was dropped).
@@ -820,7 +820,7 @@ uses are not decoded (they stay empty in `ModelData::images`).
 |---|---|
 | `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
-| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number), `diffuseTransmissionFactor` + `diffuseTransmissionTexture` (A), `diffuseTransmissionColorFactor` + `diffuseTransmissionColorTexture` (sRGB) (`KHR_materials_diffuse_transmission`), and `subsurface` + `subsurfaceRadius`: glTF has no published subsurface extension, so the loader sets `subsurface = 1` for thick translucent materials (diffuse transmission with a `KHR_materials_volume` thickness), each channel's scatter distance being the volume's mean free path, `attenuationDistance / -ln(attenuationColor)` (at most 10 × `attenuationDistance`; without an attenuation distance the default radius stays). See [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). `sheenColorFactor` + `sheenColorTexture` (sRGB RGB), `sheenRoughnessFactor` + `sheenRoughnessTexture` (A) (`KHR_materials_sheen`; one texture may serve both, uploaded once per color space). See [Sheen](#sheen-cloth). |
+| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number), `diffuseTransmissionFactor` + `diffuseTransmissionTexture` (A), `diffuseTransmissionColorFactor` + `diffuseTransmissionColorTexture` (sRGB) (`KHR_materials_diffuse_transmission`), and `subsurface` + `subsurfaceRadius`: glTF has no published subsurface extension, so the loader sets `subsurface = 1` for thick translucent materials (diffuse transmission with a `KHR_materials_volume` thickness), each channel's scatter distance being the volume's mean free path, `attenuationDistance / -ln(attenuationColor)` (at most 10 × `attenuationDistance`; without an attenuation distance the default radius stays). See [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). `sheenColorFactor` + `sheenColorTexture` (sRGB RGB), `sheenRoughnessFactor` + `sheenRoughnessTexture` (A) (`KHR_materials_sheen`; one texture may serve both, uploaded once per color space). See [Sheen](#sheen-cloth). `anisotropyStrength`, `anisotropyRotation`, `anisotropyTexture` (linear: RG direction, B strength) (`KHR_materials_anisotropy`). `hair`, `hairShift`, `hairScatter`, `hairSpecular`: glTF has no hair extension, so the loader reads them from the material's `extras`, `"iroha_hair": {"shift": 0.035, "scatter": 0.5, "specular": 1}` (any key may be left out; the object's presence turns hair on), which Blender writes from a material's custom properties. See [Anisotropy and hair](#anisotropy-and-hair). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds, skin, morphTargets}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. `morphTargets` holds `MorphTarget{name, defaultWeight, positions, normals, tangents}`, each array one offset per vertex or empty when the target leaves that attribute alone. |
 | `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, skin, morphWeights, inScene}`. `world` is computed for the default scene; `skin` indexes `skins` (-1 = none) and deforms the node's skinned meshes; `morphWeights` (glTF node `weights`, empty = none) override its meshes' default weights. |
 | `skins` | `SkinData{name, joints (node indices), inverseBindMatrices (one per joint, identity when the file has none), skeleton (-1 = none)}`. |
@@ -955,6 +955,8 @@ returns false.
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
 | `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset}` per morph target (empty if none). |
+| `createStrandMesh(StrandMeshDesc)` | Hair, fur or grass strands as camera-facing ribbons; see [Anisotropy and hair](#anisotropy-and-hair). Fails on a strand of fewer than 2 points, point counts that do not add up to the points given, or a root width that is not positive. |
+| `meshStrandWidth(mesh)` | A strand mesh's (root, tip) widths; nullopt for other meshes. |
 | `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
 | `textureCompression()` | The best block-compressed family the GPU samples: `Bc`, then `Astc`, then `Etc2`, else `None`. Pass it to `ImageLoadOptions` / `GltfLoadOptions` when loading KTX2 files. |
 | `importTexture(image)` | Use an `Image` you own as a material texture, e.g. one a compute pass rewrites every frame. It must have sampled usage and, whenever the scene passes draw, be in `SHADER_READ_ONLY_OPTIMAL` with its writes visible to the vertex and fragment shaders: end the passes that write it with a graph pass that declares it `sampled(image, ShaderStages::All)`. |
@@ -1049,7 +1051,7 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
@@ -1316,6 +1318,67 @@ included, and on subsurface materials (the base's scattered light is dimmed firs
 Velvet: a dark base color with a bright `sheenColor` and `sheenRoughness` around 0.8.
 Satin: `sheenRoughness` around 0.3 over a smoother base.
 
+### Anisotropy and hair
+
+**Anisotropy** (`KHR_materials_anisotropy`): brushed metal, satin weaves and vinyl stretch
+their highlights along a direction on the surface. The direction is the tangent turned
+counterclockwise by `anisotropyRotation` (radians), then by the texture's direction (RG,
+-1..1 in tangent space; B multiplies `anisotropyStrength`). Along it the GGX roughness rises
+from `roughness²` to 1 with strength² (anisotropic GGX with its height-correlated
+visibility); across it, it stays. Environment reflections use a normal bent across the
+direction (as the glTF sample viewer does), which stretches them the same way. Meshes need
+tangents (the loader generates them when a file has none).
+
+**Hair** (`Material::hair`): a fiber model replaces the metallic-roughness BRDF:
+Marschner's three lobes in Karis's approximation (2016), along the strand (the anisotropy
+direction: the tangent unless rotated):
+
+- **R**, reflection off the cuticle: a white highlight, shifted toward the root by
+  `2 × hairShift`, scaled by `hairSpecular`.
+- **TRT**, in, reflected inside and out: a broader highlight tinted by the base color
+  (twice, through the fiber), shifted toward the tip by `4 × hairShift`.
+- **TT**, through the fiber: light from behind glowing through the strands.
+- **Multiple scattering** between strands: a Kajiya-Kay-like diffuse term, `hairScatter`
+  × the square root of the base color.
+
+The base color is the fiber's (what it lets through), `roughnessFactor` the lobes'
+longitudinal width. Lights apply from every side (no N·L); ambient light is the model lit
+from the strand's view-facing normal with widened lobes. Metallic, transmission, diffuse
+transmission, sheen, subsurface and `anisotropyStrength` are ignored.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `anisotropyStrength` | 0 | 0 = isotropic. |
+| `anisotropyRotation` | 0 | Radians from the tangent. For hair cards whose strands run along v: π/2. |
+| `anisotropyTexture` | none | Linear. RG: direction (0.5 = 0), B: strength. |
+| `hair` | false | The hair model. |
+| `hairShift` | 0.035 | Cuticle tilt (radians): how far the highlights shift along the strand. |
+| `hairScatter` | 0.5 | Light scattered between strands (0..1): more for light hair. |
+| `hairSpecular` | 1 | Scale of the primary highlight. |
+
+**Strands.** `GpuScene::createStrandMesh(StrandMeshDesc)` makes a mesh of strands, each a
+polyline from root to tip, drawn as ribbons that turn toward the viewer:
+
+| `StrandMeshDesc` field | Default | Meaning |
+|---|---|---|
+| `points` | | Every strand's points, root first, strand after strand. |
+| `pointCounts` | | Points per strand (at least 2), summing to `points.size()`. |
+| `rootWidth`, `tipWidth` | 0.002, 0.0005 | Ribbon width at the root and the tip (mesh units, scaled with the instance), tapering by distance along the strand. |
+| `name` | | Debug name. |
+
+Each point becomes two vertices: the strand's centerline (`position`), its direction
+(`tangent.xyz`), the ribbon's side (`tangent.w`, ±1) and `uv` = (side 0 or 1, distance along
+the strand 0..1). The vertex shaders spread the two edges along tangent × (direction to the
+viewer): toward the camera in the camera's passes (at least a pixel wide, so distant hair
+does not break up), toward the light in shadow maps (at least a texel wide). Strands are
+ordinary meshes otherwise: instance them, give them any material (hair for strand
+shading), skin or morph them. Their bounds are widened by half the larger width. Use TAA:
+strands a pixel wide alias without it. Strand meshes are not refractive or blended
+correctly (no sorting), and do not cast caustics.
+
+Hair cards (alpha-masked quads with a strand texture, the usual game hair) need no strand
+mesh: give them a hair material whose anisotropy direction follows the strands.
+
 ### Caustics
 
 Transmissive surfaces focus the sun's light (caustic light-space mapping with photon
@@ -1456,7 +1519,8 @@ lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMap
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `subsurfaceDraws` (draw records with subsurface
-materials) and `subsurfaceLastFrame` (the last frame ran the subsurface pass).
+materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `hairDraws`
+(draw records with hair materials) and `strandDraws` (draw records of strand meshes).
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -2082,14 +2146,16 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M24 to M27):** hair shading (anisotropic sheen along the strand,
-  `KHR_materials_anisotropy`), screen-space reflections, local reflection probes
+- **Next (M25 to M27):** screen-space reflections, local reflection probes
   (parallax-corrected cube maps captured in the scene), and clear coat
-  (`KHR_materials_clearcoat`). Each adds material fields and loader support as it lands.
+  (`KHR_materials_clearcoat`).
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
-- **Later:** a Charlie-prefiltered environment for sheen (today the GGX-prefiltered one
+- **Later:** for hair, deep opacity maps (soft self-shadowing through the volume of
+  hair), strand simulation (gravity, wind, collisions), level of detail for strands, and
+  order-independent transparency for thin strands; an anisotropic prefiltered environment
+  (today a bent normal stretches reflections); a Charlie-prefiltered environment for sheen (today the GGX-prefiltered one
   stands in), multiple-scattering sheen (Zeltner et al. 2022); for subsurface scattering, keeping neighboring subsurface materials from
   bleeding into each other, post-scatter texturing (sharp albedo detail), colored shadows
   behind diffusely transmitting surfaces, and `KHR_materials_volume_scatter` should

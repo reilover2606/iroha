@@ -19,6 +19,7 @@ inline constexpr u32 kMaterialUnlit = 1u << 1;
 inline constexpr u32 kMaterialTransmissive = 1u << 2; ///< transmission > 0 and not blended: own bucket
 inline constexpr u32 kMaterialOcean = 1u << 3;        ///< Material::oceanSurface
 inline constexpr u32 kMaterialSubsurface = 1u << 4;   ///< subsurface > 0 (opaque or masked)
+inline constexpr u32 kMaterialHair = 1u << 5;         ///< Material::hair: the hair BSDF
 inline constexpr u32 kOceanMaxCascades = 4;
 
 // SceneGlobals::flags
@@ -106,8 +107,15 @@ struct Material {
     u32 sheenRoughnessTexture; ///< A channel
     glm::vec3 sheenColor;      ///< KHR_materials_sheen color, 0 = no sheen
     f32 sheenRoughness;        ///< perceptual
+    f32 anisotropyStrength;    ///< KHR_materials_anisotropy
+    f32 anisotropyRotation;    ///< radians, counterclockwise from the tangent
+    u32 anisotropyTexture;     ///< RG: direction in tangent space (-1..1), B: strength
+    f32 hairShift;             ///< cuticle tilt (radians)
+    f32 hairScatter;           ///< multiple scattering (diffuse) amount
+    f32 hairSpecular;          ///< primary highlight (R lobe) scale
+    u32 pad0, pad1;
 };
-static_assert(sizeof(Material) == 192);
+static_assert(sizeof(Material) == 224);
 
 struct Draw {
     glm::vec4 model[3];
@@ -119,7 +127,9 @@ struct Draw {
     u32 material; ///< material index | kDrawNoShadow
     glm::vec4 prevModel[3]; ///< model matrix rows of the previous frame (velocity)
     u32 prevBaseVertex;     ///< vertices of the previous frame (skinned draws), else baseVertex
-    u32 pad[3];
+    f32 strandRootWidth;    ///< strand meshes: ribbon width at the root (mesh units), 0 = not strands
+    f32 strandTipWidth;     ///< at the tip
+    u32 pad;
 };
 static_assert(sizeof(Draw) == 192);
 
@@ -135,12 +145,13 @@ static_assert(sizeof(DrawCommand) == 20);
 struct View {
     glm::mat4 viewProj;
     glm::vec4 frustum[6];
+    glm::vec4 eye; ///< w = 1: the viewer's position; w = 0: the unit direction toward it (orthographic)
     u32 commandBase;
     u32 countBase;
     u32 flags;
-    u32 pad;
+    f32 texelSize; ///< shadow and caustic views: a texel's world size (w = 1 eyes: at unit distance)
 };
-static_assert(sizeof(View) == 176);
+static_assert(sizeof(View) == 192);
 
 struct Light {
     glm::vec3 position;

@@ -384,11 +384,13 @@ public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
 public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, bool skyOnly = false) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT)
         return evaluateAmbient(s, V, g.ambientSky.rgb, skyOnly ? g.ambientSky.rgb : g.ambientGround.rgb);
+    if (s.hair) return evaluateHairAmbient(s, V, environmentIrradiance(g, hairNormal(s, V)));
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
     float a = s.roughness * s.roughness;
-    // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014).
-    float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    // Rough lobes lean toward the normal (Lagarde and de Rousiers 2014); anisotropic ones
+    // reflect about a normal bent across their direction.
+    float3 R = normalize(lerp(reflectionVector(s, V), N, a * a));
     if (skyOnly) R.y = abs(R.y);
     float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;

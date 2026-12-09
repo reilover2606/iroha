@@ -67,16 +67,25 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     // Displacement maps move the vertex now; velocity follows the object's motion only.
     MeshVaryings o;
     o.worldPos = displacedWorldPosition(g, draw, v, o.uv);
+    o.normal = transformNormal(draw, v.normal);
+    // Strand meshes: ribbons turned toward the camera, at least about a pixel wide.
+    float3 strand = float3(0.0);
+    if (isStrand(draw)) {
+        float pixel = 2.0 / max(g.viewport.y * abs(g.projParams.y), 1e-6);
+        float2 minWidth = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? float2(0.0, pixel) : float2(pixel, 0.0);
+        strand = strandOffset(draw, v, o.worldPos, g.views[0].eye, minWidth, o.normal);
+        o.worldPos += strand;
+    }
     o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
     // The ocean's mesh follows the camera, but the water it shows stays in place.
     // Skinned draws keep last frame's posed positions in a range of their own.
     Vertex pv = v;
     if (draw.prevBaseVertex != draw.baseVertex) pv.position = g.vertices[draw.prevBaseVertex + vertexId].position;
-    float3 prev = isOcean(g, draw) ? o.worldPos : transformPointPrev(draw, displacedPosition(g, draw, pv));
+    float3 prev = isOcean(g, draw) ? o.worldPos : transformPointPrev(draw, displacedPosition(g, draw, pv)) + strand;
     o.prevClip = mul(g.prevViewProj, float4(prev, 1.0));
-    o.normal = transformNormal(draw, v.normal);
-    o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
+    // Strands keep a positive tangent sign (w is the ribbon's side).
+    o.tangent = float4(transformDirection(draw, v.tangent.xyz), isStrand(draw) ? 1.0 : v.tangent.w);
     o.drawIndex = drawIndex;
     return o;
 }
@@ -309,6 +318,39 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     }
     s.normal = N;
 
+    // The tangent frame around the shading normal, and in it the anisotropy direction
+    // (KHR_materials_anisotropy), which is also the strand direction of hair.
+    float3 frameT = T - N * dot(N, T);
+    frameT = dot(frameT, frameT) > 1e-12 ? normalize(frameT)
+                                         : normalize(cross(N, abs(N.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 frameB = cross(N, frameT) * (i.tangent.w < 0.0 ? -1.0 : 1.0);
+    float2 direction = float2(1.0, 0.0);
+    s.anisotropy = m.anisotropyStrength;
+    if (m.anisotropyTexture != NO_TEXTURE) {
+        float3 at = sampleOr(m.anisotropyTexture, i.uv, float4(1.0, 0.5, 1.0, 1.0)).rgb;
+        float2 d = at.rg * 2.0 - 1.0;
+        direction = dot(d, d) > 1e-8 ? normalize(d) : float2(1.0, 0.0);
+        s.anisotropy *= at.b;
+    }
+    float cr = cos(m.anisotropyRotation);
+    float sr = sin(m.anisotropyRotation);
+    direction = float2(cr * direction.x - sr * direction.y, sr * direction.x + cr * direction.y);
+    s.anisotropicT = normalize(frameT * direction.x + frameB * direction.y);
+    s.anisotropicB = normalize(cross(N, s.anisotropicT));
+    s.anisotropy = (m.flags & MATERIAL_UNLIT) == 0 && !ocean ? saturate(s.anisotropy) : 0.0;
+    // Hair: its own BSDF along the strand; the metallic-roughness extras do not apply.
+    s.hair = (m.flags & MATERIAL_HAIR) != 0;
+    s.hairShift = m.hairShift;
+    s.hairScatter = m.hairScatter;
+    s.hairSpecular = m.hairSpecular;
+    if (s.hair) {
+        s.anisotropy = 0.0;
+        s.metallic = 0.0;
+        s.transmission = 0.0;
+        s.diffuseTransmission = 0.0;
+        s.sheenColor = float3(0.0);
+    }
+
     switch (g.debugView) {
     case 1: return shaded(float4(s.albedo, 1.0));
     case 2: return shaded(float4(N * 0.5 + 0.5, 1.0));
@@ -319,6 +361,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     case 7: return shaded(float4(frac(i.uv), 0.0, 1.0));
     case 8: return shaded(float4(hashColor(i.drawIndex), 1.0));
     case 9: return shaded(float4(hashColor(materialIndex(draw)), 1.0));
+    case 18: return shaded(float4(s.anisotropicT * 0.5 + 0.5, 1.0));
     default: break;
     }
 

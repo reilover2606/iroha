@@ -144,7 +144,7 @@ Each layer may depend only on the layers below it.
   through the buffer's device address (no vertex input state).
 - **Tables.** Draw records (192 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
   bounding sphere, mesh range, material, last frame's model matrix, last frame's vertex
-  range for skinned and morphed draws) and materials (128
+  range for skinned and morphed draws, strand widths) and materials (224
   bytes) live in host-visible
   buffers, one copy per frame slot. A slot is rewritten only when the CPU-side table
   changed since that slot last uploaded it. Draw records are dense: removing an instance
@@ -1027,6 +1027,47 @@ about joints or blend shapes.
 - **llvmpipe.** The table index in `SurfaceData` is always valid (the scene's table), so
   the lookups inside the sheen branches never read a missing descriptor in inactive
   lanes.
+
+## Hair and anisotropy (M24)
+
+- **Anisotropic GGX.** Burley's anisotropic distribution and Heitz's height-correlated
+  anisotropic visibility, with `αt = mix(α, 1, strength²)` along the direction and
+  `αb = α` across it, as `KHR_materials_anisotropy` defines. The direction is computed in
+  the fragment shader from the (normal-mapped) tangent frame and handed to the lighting as
+  `SurfaceData::anisotropicT/B`; with strength 0 the isotropic path runs unchanged.
+- **Environment.** No anisotropic prefiltering: the reflection vector is taken about a
+  normal bent toward the plane across the direction, as the sample viewer does
+  (`reflectionVector`): `bent = mix(cross(cross(B, V), B), N, (1 − strength (1 − roughness))⁴)`,
+  which stretches reflections along the direction, in the image-based and the hemispheric
+  ambient alike.
+- **Hair BSDF.** Karis's approximation of Marschner (2016): longitudinal Gaussians for R,
+  TT and TRT around the half angle shifted by the cuticle tilt (R by −2 shift, TT by +shift,
+  TRT by +4 shift; widths roughness², half and twice that), Fresnel for a fiber of index
+  1.55, Karis's closed-form azimuthal terms, absorption as the base color raised to a
+  power of the path length through the fiber, and a multiple-scattering term blending wrapped
+  Lambert with Kajiya-Kay over the square root of the base color. R is returned as the
+  `specular` part of `Lighting` and the rest as `diffuse`, so the white highlight stays
+  out of the subsurface split and the debug views read sensibly. Lights skip N·L (fibers
+  are lit from all sides); their shadows still apply.
+- **Hair ambient.** The same BSDF with the light along a normal faked from the strand
+  (the view direction made perpendicular to it), widened lobes (an area term of 0.2) and
+  no TT, times irradiance from that normal, times π: cheap, and close enough with the sky
+  as the only environment.
+- **Strands.** A strand mesh is an ordinary mesh with two vertices per point: both on the
+  centerline, apart only by `tangent.w`. The vertex shaders (`strandOffset` in
+  `iroha.scene`) move each vertex half the width along `normalize(T × toEye)`, with a
+  fallback axis when the view runs along the strand; the vertex normal becomes
+  `side × T` (facing the eye). `GpuView::eye` is the eye's position (`w = 1`) or, for
+  orthographic and directional views, the direction toward it (`w = 0`), so the same code
+  serves the camera, the cascades, spot, point and caustic views. The width has a floor of
+  a pixel in the camera's view (`2 / (height · |P[1][1]|)` per unit depth) and of a texel
+  in shadow maps (`GpuView::texelSize`): thinner strands fall between samples and break up
+  into dots, more visibly in shadows than in the image, where TAA averages them. The
+  previous frame's position takes the same offset, so motion vectors are exact for
+  still strands. The draw record holds the root and tip widths, which also marks a draw as
+  a strand draw (`isStrand`).
+- **glTF hair.** `iroha_hair` in a material's `extras` is read in the loader's extras
+  callback (which already reads mesh `targetNames`), since no glTF extension covers hair.
 
 ## Threading
 

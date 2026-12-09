@@ -186,6 +186,40 @@ struct Material {
     /// high = a broad glow (velvet, felt). Clamped to 0.07.
     f32 sheenRoughness = 0.f;
     TextureBinding sheenRoughnessTexture; ///< A channel, multiplies sheenRoughness
+    /// Anisotropy (KHR_materials_anisotropy): highlights stretched along a direction on the
+    /// surface (brushed metal, satin weaves, vinyl records). The GGX roughness along that
+    /// direction rises to 1 with strength^2; across it stays roughnessFactor.
+    f32 anisotropyStrength = 0.f;
+    /// The direction, counterclockwise from the tangent (radians), then turned by the
+    /// texture's direction. Also the strand direction of hair materials.
+    f32 anisotropyRotation = 0.f;
+    TextureBinding anisotropyTexture; ///< linear: RG = direction in tangent space (-1..1), B multiplies the strength
+    /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
+    /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
+    /// secondary highlight tinted by the base color shifted toward the tip, light through
+    /// the hair when it is lit from behind, and a diffuse term for light scattered between
+    /// strands. The base color is the fiber's color, roughnessFactor its longitudinal
+    /// roughness, and the strand runs along the anisotropy direction (the tangent by
+    /// default). For strand meshes (GpuScene::createStrandMesh) and hair cards. Metallic,
+    /// transmission, sheen, subsurface and anisotropyStrength are ignored.
+    bool hair = false;
+    f32 hairShift = 0.035f;   ///< tilt of the fiber's cuticle scales (radians): how far the highlights shift
+    f32 hairScatter = 0.5f;   ///< light scattered between strands (the diffuse term), 0..1
+    f32 hairSpecular = 1.f;   ///< scale of the primary highlight
+};
+
+/// @brief Strands for GpuScene::createStrandMesh: polylines from root to tip.
+///
+/// Each point becomes two vertices (the ribbon's edges), each segment two triangles.
+/// The vertices hold the strand's centerline (position), its direction (tangent.xyz, root
+/// to tip), the side of the ribbon (tangent.w, -1 or +1), and uv = (side 0 or 1, distance
+/// along the strand 0..1); the vertex shaders spread the edges apart.
+struct StrandMeshDesc {
+    std::span<const glm::vec3> points; ///< every strand's points, root first, strand after strand
+    std::span<const u32> pointCounts;  ///< points per strand (at least 2 each), summing to points.size()
+    f32 rootWidth = 0.002f;            ///< ribbon width at the root (mesh units; scaled with the instance)
+    f32 tipWidth = 0.0005f;            ///< ribbon width at the tip
+    std::string_view name;
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -338,6 +372,7 @@ enum class SceneDebugView : u32 {
     Ambient,        ///< the ambient light alone (image-based or hemispheric)
     Subsurface,     ///< the light scattered under surfaces (after diffusion) and diffuse transmission alone
     Sheen,          ///< the sheen lobe alone (direct and ambient light)
+    Direction,      ///< the anisotropy (and hair strand) direction, as a color: xyz * 0.5 + 0.5
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -564,6 +599,8 @@ struct GpuSceneStats {
     u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
     u32 subsurfaceDraws = 0;     ///< draw records whose material scatters under the surface
     bool subsurfaceLastFrame = false; ///< the last frame ran the subsurface pass
+    u32 hairDraws = 0;           ///< draw records with hair materials
+    u32 strandDraws = 0;         ///< draw records of strand meshes (createStrandMesh)
 };
 
 /// @brief A morph target of a mesh, as GpuScene keeps it.
@@ -621,6 +658,14 @@ public:
     [[nodiscard]] Expected<MeshHandle> createGridMesh(glm::uvec2 vertices, glm::vec2 size,
                                                       glm::vec2 uvMin = glm::vec2(0.f),
                                                       glm::vec2 uvMax = glm::vec2(1.f), std::string_view name = {});
+    /// @brief Hair, fur or grass strands: each strand a polyline, drawn as a ribbon that
+    /// turns toward the camera (and toward the light in shadow maps), tapering from
+    /// `rootWidth` to `tipWidth`, at least about a pixel wide on screen. Give it a hair
+    /// material (Material::hair) for strand shading; the strand direction is the hair's.
+    /// Instances, materials, skinning and morph targets work as for any mesh.
+    [[nodiscard]] Expected<MeshHandle> createStrandMesh(const StrandMeshDesc& desc);
+    /// @brief A strand mesh's root and tip widths, or nullopt (not a strand mesh, stale handle).
+    [[nodiscard]] std::optional<glm::vec2> meshStrandWidth(MeshHandle mesh) const;
     /// @brief Free the mesh (deferred until in-flight frames finish). Instances that use it are removed.
     void destroyMesh(MeshHandle mesh);
     [[nodiscard]] std::optional<Aabb> meshBounds(MeshHandle mesh) const;

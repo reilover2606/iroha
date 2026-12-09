@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 17)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 18)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -201,7 +201,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics",  "ambient",    "subsurface", "sheen"};
+                                       "caustics",  "ambient",    "subsurface", "sheen", "direction"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -760,9 +760,54 @@ private:
         m.cameraCount = data.cameras.size();
         models_.push_back(std::move(m));
         placeGrid(models_.back(), grid);
+        if (data.name == "test_scene" && hairBall_ == kNullEntity) addHairBall();
         log::info("Loaded '{}': {} meshes, {} materials, {} textures, {} triangles, {} lights, {} cameras", data.name,
                   data.meshes.size(), data.materials.size(), data.textures.size(), data.triangleCount(),
                   data.lights.size(), data.cameras.size());
+    }
+
+    /// A pom-pom of hair strands (GpuScene::createStrandMesh) beside the test scene's hair
+    /// cards: strands from a small core outward, drooping under their weight.
+    void addHairBall() {
+        constexpr u32 kStrands = 1200, kPoints = 7;
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<f32> uni(0.f, 1.f);
+        std::vector<glm::vec3> points;
+        std::vector<u32> counts(kStrands, kPoints);
+        points.reserve(kStrands * kPoints);
+        for (u32 k = 0; k < kStrands; ++k) {
+            // Directions over the sphere but its underside.
+            const f32 z = -0.6f + 1.6f * uni(rng);
+            const f32 phi = 6.2831853f * uni(rng);
+            const f32 r = std::sqrt(std::max(1.f - std::min(z, 1.f) * std::min(z, 1.f), 0.f));
+            const glm::vec3 dir(r * std::cos(phi), std::min(z, 1.f), r * std::sin(phi));
+            const f32 length = 0.18f + 0.08f * uni(rng);
+            const glm::vec3 curl = glm::normalize(glm::cross(dir, glm::vec3(0.3f, 1.f, 0.2f)) + glm::vec3(1e-4f));
+            const f32 phase = 6.2831853f * uni(rng);
+            for (u32 j = 0; j < kPoints; ++j) {
+                const f32 t = static_cast<f32>(j) / static_cast<f32>(kPoints - 1);
+                glm::vec3 p = dir * (0.03f + length * t);
+                p.y -= 0.07f * t * t;                                  // droop
+                p += curl * (0.012f * std::sin(phase + 5.f * t) * t);  // a little wave
+                points.push_back(p);
+            }
+        }
+        auto mesh = gpu_->createStrandMesh(
+            {.points = points, .pointCounts = counts, .rootWidth = 0.0015f, .tipWidth = 0.0004f, .name = "hair ball"});
+        if (!mesh) {
+            log::error("Hair ball: {}", mesh.error().message);
+            return;
+        }
+        Material hair;
+        hair.name = "hair ball";
+        hair.baseColorFactor = glm::vec4(0.75f, 0.52f, 0.28f, 1.f);
+        hair.roughnessFactor = 0.35f;
+        hair.doubleSided = true;
+        hair.hair = true;
+        auto material = gpu_->createMaterial(hair);
+        if (!material) return;
+        hairBall_ = scene_->createEntity("hair ball", kNullEntity, Transform{.position = glm::vec3(-6.4f, 0.3f, 2.2f)});
+        scene_->setMesh(hairBall_, *mesh, *material);
     }
 
     /// Instantiate `grid` x `grid` copies of a model side by side.
@@ -1831,6 +1876,38 @@ private:
             log::info("Sheen self-test: velvet {:.2f} / {:.2f} / {:.2f} at roughness {:.2f}",
                       velvet ? velvet->sheenColor.r : 0.f, velvet ? velvet->sheenColor.g : 0.f,
                       velvet ? velvet->sheenColor.b : 0.f, velvet ? velvet->sheenRoughness : 0.f);
+
+            // Anisotropy (KHR_materials_anisotropy) and hair: cards from the material's extras,
+            // and the sandbox's strand mesh.
+            const Material* steel = materialOf("brushed plate");
+            check(steel && steel->anisotropyStrength == 0.9f && steel->anisotropyTexture.texture.valid() &&
+                      steel->metallicFactor == 1.f && !steel->hair,
+                  "brushed steel loaded with its anisotropy texture");
+            const Material* goldMat = materialOf("brushed sphere");
+            check(goldMat && goldMat->anisotropyStrength == 0.7f && !goldMat->anisotropyTexture.texture.valid(),
+                  "brushed gold loaded with its anisotropy");
+            const Material* card = materialOf("hair card 0");
+            check(card && card->hair && card->hairShift == 0.04f && card->hairScatter == 0.6f &&
+                      card->hairSpecular == 1.f && std::abs(card->anisotropyRotation - 1.5707964f) < 1e-5f &&
+                      card->alphaMode == AlphaMode::Mask,
+                  "hair cards loaded with the hair extras");
+            if (check(hairBall_ != kNullEntity && scene_->valid(hairBall_), "hair ball created")) {
+                const auto& hb = scene_->registry().get<MeshRenderer>(hairBall_);
+                const auto width = gpu_->meshStrandWidth(hb.mesh);
+                check(width && width->x == 0.0015f && width->y == 0.0004f, "hair ball is a strand mesh");
+                check(gpu_->material(hb.material) && gpu_->material(hb.material)->hair, "hair ball has a hair material");
+                const auto& plateRenderer = scene_->registry().get<MeshRenderer>(scene_->find("brushed plate"));
+                check(!gpu_->meshStrandWidth(plateRenderer.mesh), "a triangle mesh is not a strand mesh");
+            }
+            const GpuSceneStats hst = gpu_->stats();
+            check(hst.strandDraws >= 1 && hst.hairDraws >= 4, "hair and strand draws counted");
+            const glm::vec3 strandPoints[3] = {glm::vec3(0.f), glm::vec3(0.f, 1.f, 0.f), glm::vec3(0.f, 2.f, 0.f)};
+            const u32 tooShort[2] = {1, 2};
+            const u32 tooMany[1] = {4};
+            check(!gpu_->createStrandMesh({.points = strandPoints, .pointCounts = tooShort}) &&
+                      !gpu_->createStrandMesh({.points = strandPoints, .pointCounts = tooMany}),
+                  "strands of one point, or of more points than given, refused");
+            log::info("Hair self-test: {} hair draws, {} strand draws", hst.hairDraws, hst.strandDraws);
             break;
         }
         case 38:
@@ -2480,6 +2557,7 @@ private:
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
         ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
+        ImGui::Text("hair: %u draws, %u of strands", st.hairDraws, st.strandDraws);
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2697,15 +2775,23 @@ private:
         ImGui::SeparatorText("sheen");
         changed |= ImGui::ColorEdit3("sheen color", &m.sheenColor.x);
         changed |= ImGui::SliderFloat("sheen roughness", &m.sheenRoughness, 0.f, 1.f);
-        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
+        ImGui::SeparatorText("anisotropy and hair");
+        changed |= ImGui::SliderFloat("anisotropy", &m.anisotropyStrength, 0.f, 1.f);
+        changed |= ImGui::SliderAngle("direction", &m.anisotropyRotation, -180.f, 180.f);
+        changed |= ImGui::Checkbox("hair", &m.hair);
+        changed |= ImGui::SliderFloat("cuticle shift", &m.hairShift, -0.2f, 0.2f, "%.3f rad");
+        changed |= ImGui::SliderFloat("scatter", &m.hairScatter, 0.f, 1.f);
+        changed |= ImGui::SliderFloat("hair specular", &m.hairSpecular, 0.f, 2.f);
+        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
                             m.emissiveTexture.texture.valid() ? "emissive " : "",
                             m.transmissionTexture.texture.valid() ? "transmission " : "",
                             m.thicknessTexture.texture.valid() ? "thickness " : "",
-                            m.sheenColorTexture.texture.valid() || m.sheenRoughnessTexture.texture.valid() ? "sheen"
-                                                                                                             : "");
+                            m.sheenColorTexture.texture.valid() || m.sheenRoughnessTexture.texture.valid() ? "sheen "
+                                                                                                             : "",
+                            m.anisotropyTexture.texture.valid() ? "anisotropy" : "");
         if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 
@@ -2852,6 +2938,7 @@ private:
     Entity testMorphed_ = kNullEntity;
     Sphere testMorphBounds_{0.f};
     bool testSubsurface_ = true;
+    Entity hairBall_ = kNullEntity; ///< strand mesh added with the test scene
     Sphere testSkinBounds_{0.f};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
