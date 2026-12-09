@@ -29,6 +29,8 @@ Contents:
     targets, named in extras.targetNames, default mesh weights overridden by node weights
   - subsurface scattering: a wax sphere and a jade cube (diffuse transmission with a volume
     thickness and attenuation, which the loader turns into a scatter profile)
+  - cloth (KHR_materials_sheen): a velvet sphere (broad, pink sheen over dark red) and a
+    satin cushion whose sheen color (RGB) and roughness (A) come from one striped texture
   - KHR_lights_punctual point light and a perspective camera (parsed, used from M3)
 
 Also writes test_sky.ktx2 next to the .glb: a 512x256 LDR equirectangular sky panorama
@@ -83,7 +85,8 @@ class GltfBuilder:
             "asset": {"version": "2.0", "generator": "iroha make_test_scene.py"},
             "extensionsUsed": ["KHR_lights_punctual", "KHR_materials_emissive_strength",
                                "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
-                               "KHR_materials_dispersion", "KHR_materials_diffuse_transmission"],
+                               "KHR_materials_dispersion", "KHR_materials_diffuse_transmission",
+                               "KHR_materials_sheen"],
             "buffers": [], "bufferViews": [], "accessors": [], "images": [], "samplers": [],
             "textures": [], "materials": [], "meshes": [], "nodes": [], "scenes": [], "cameras": [],
             "extensions": {"KHR_lights_punctual": {"lights": []}},
@@ -406,6 +409,16 @@ def leaf_image(n=256):
     return Image.fromarray((img * 255).astype(np.uint8), "RGBA")
 
 
+def satin_sheen_image(n=128):
+    """Satin stripes: sheen color (sRGB) alternating gold and white, roughness (A) 0.3 / 0.6."""
+    y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
+    stripe = (np.floor(x * 8) % 2).astype(np.float32)[..., None]
+    rgb = stripe * np.array([1.0, 0.85, 0.45]) + (1 - stripe) * np.array([1.0, 1.0, 1.0])
+    rough = 0.3 + 0.3 * stripe[..., 0]
+    img = np.dstack([rgb ** (1 / 2.2), rough])
+    return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGBA")
+
+
 def wave_normal_image(n=256):
     """Tileable water ripples: a sum of sine waves with integer frequencies."""
     y, x = (np.mgrid[0:n, 0:n].astype(np.float32) + 0.5) / n
@@ -697,6 +710,24 @@ def main():
     jade = g.mesh("jade", [g.primitive(cube(0.5), jade_mat)])
     nodes.append(g.node(name="jade", mesh=jade, translation=[-4.6, 0.25, 3.9],
                         rotation=[0.0, math.sin(0.3), 0.0, math.cos(0.3)]))
+
+    # Cloth: sheen over a rough base. The cushion's texture carries the sheen color and
+    # (in alpha) its roughness.
+    velvet_mat = g.material(name="velvet", pbrMetallicRoughness={"baseColorFactor": [0.25, 0.02, 0.05, 1.0],
+                            "metallicFactor": 0.0, "roughnessFactor": 1.0},
+                            extensions={"KHR_materials_sheen": {"sheenColorFactor": [1.0, 0.35, 0.45],
+                                                                "sheenRoughnessFactor": 0.8}})
+    satin = g.texture(g.image(satin_sheen_image(), "satin sheen"), repeat)
+    satin_mat = g.material(name="satin", pbrMetallicRoughness={"baseColorFactor": [0.05, 0.08, 0.3, 1.0],
+                           "metallicFactor": 0.0, "roughnessFactor": 0.7},
+                           extensions={"KHR_materials_sheen": {
+                               "sheenColorFactor": [1.0, 1.0, 1.0], "sheenColorTexture": {"index": satin},
+                               "sheenRoughnessFactor": 1.0, "sheenRoughnessTexture": {"index": satin}}})
+    velvet = g.mesh("velvet", [g.primitive(sphere(0.35), velvet_mat)])
+    nodes.append(g.node(name="velvet", mesh=velvet, translation=[-5.0, 0.35, 2.9]))
+    cushion = g.mesh("cushion", [g.primitive(cube(1.0), satin_mat)])
+    nodes.append(g.node(name="cushion", mesh=cushion, translation=[-5.4, 0.1, 4.0], scale=[0.7, 0.2, 0.7],
+                        rotation=[0.0, math.sin(-0.2), 0.0, math.cos(-0.2)]))
 
     g.doc["extensions"]["KHR_lights_punctual"]["lights"].append(
         {"name": "lamp", "type": "point", "color": [1.0, 0.8, 0.6], "intensity": 40.0, "range": 12.0})

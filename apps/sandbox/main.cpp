@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 16)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 17)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -201,7 +201,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics",  "ambient",    "subsurface"};
+                                       "caustics",  "ambient",    "subsurface", "sheen"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -1813,6 +1813,24 @@ private:
                       wax ? wax->subsurfaceRadius.b : 0.f);
             testSubsurface_ = scene_->settings.subsurface.enabled;
             scene_->settings.subsurface.enabled = false;
+
+            // Cloth: KHR_materials_sheen factors, and one texture read as the sheen color
+            // (sRGB) and the sheen roughness (linear alpha), uploaded once per color space.
+            const Material* velvet = materialOf("velvet");
+            check(velvet && velvet->sheenColor == glm::vec3(1.f, 0.35f, 0.45f) && velvet->sheenRoughness == 0.8f &&
+                      !velvet->sheenColorTexture.texture.valid(),
+                  "velvet loaded with its sheen");
+            const Material* satin = materialOf("cushion");
+            check(satin && satin->sheenColor == glm::vec3(1.f) && satin->sheenRoughness == 1.f &&
+                      satin->sheenColorTexture.texture.valid() && satin->sheenRoughnessTexture.texture.valid() &&
+                      satin->sheenColorTexture.texture != satin->sheenRoughnessTexture.texture,
+                  "satin sheen color and roughness textures bound");
+            check(gpu_->material(scene_->registry().get<MeshRenderer>(scene_->find("wax")).material)->sheenColor ==
+                      glm::vec3(0.f),
+                  "materials without the extension have no sheen");
+            log::info("Sheen self-test: velvet {:.2f} / {:.2f} / {:.2f} at roughness {:.2f}",
+                      velvet ? velvet->sheenColor.r : 0.f, velvet ? velvet->sheenColor.g : 0.f,
+                      velvet ? velvet->sheenColor.b : 0.f, velvet ? velvet->sheenRoughness : 0.f);
             break;
         }
         case 38:
@@ -2671,13 +2689,23 @@ private:
         changed |= ImGui::ColorEdit3("attenuation color", &m.attenuationColor.x);
         changed |= ImGui::SliderFloat("attenuation distance", &m.attenuationDistance, 0.f, 10.f, "%.2f m (0 = none)");
         changed |= ImGui::SliderFloat("dispersion", &m.dispersion, 0.f, 5.f, "%.2f (20 / Abbe)");
-        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
+        ImGui::SeparatorText("subsurface");
+        changed |= ImGui::SliderFloat("subsurface", &m.subsurface, 0.f, 1.f);
+        changed |= ImGui::DragFloat3("scatter distance", &m.subsurfaceRadius.x, 0.0005f, 0.f, 0.5f, "%.4f");
+        changed |= ImGui::SliderFloat("diffuse transmission", &m.diffuseTransmission, 0.f, 1.f);
+        changed |= ImGui::ColorEdit3("transmission color", &m.diffuseTransmissionColor.x);
+        ImGui::SeparatorText("sheen");
+        changed |= ImGui::ColorEdit3("sheen color", &m.sheenColor.x);
+        changed |= ImGui::SliderFloat("sheen roughness", &m.sheenRoughness, 0.f, 1.f);
+        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
                             m.emissiveTexture.texture.valid() ? "emissive " : "",
                             m.transmissionTexture.texture.valid() ? "transmission " : "",
-                            m.thicknessTexture.texture.valid() ? "thickness" : "");
+                            m.thicknessTexture.texture.valid() ? "thickness " : "",
+                            m.sheenColorTexture.texture.valid() || m.sheenRoughnessTexture.texture.valid() ? "sheen"
+                                                                                                             : "");
         if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 

@@ -106,8 +106,10 @@ public struct GpuMaterial {
     public float3 diffuseTransmissionColor;
     public uint diffuseTransmissionTexture;      // packed, A channel
     public uint diffuseTransmissionColorTexture; // packed, sRGB RGB
-    public uint pad0;
-    public uint pad1;
+    public uint sheenColorTexture;     // packed, sRGB RGB
+    public uint sheenRoughnessTexture; // packed, A channel
+    public float3 sheenColor;          // KHR_materials_sheen color (0 = no sheen)
+    public float sheenRoughness;       // perceptual
 };
 
 public struct GpuDraw {
@@ -304,6 +306,8 @@ public struct SceneGlobals {
     public uint environmentCube;   // sampled cube: GGX-prefiltered environment, roughness = mip / last mip
     public uint brdfLut;           // sampled 2D: split-sum scale (r) and bias (g) by (NoV, roughness)
     public uint ambientMode;       // AMBIENT_*
+    public uint sheenLut;          // sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
+    public uint pad0;
 };
 
 /// Mean radiance of the ambient light over the sphere (what isotropic fog scatters).

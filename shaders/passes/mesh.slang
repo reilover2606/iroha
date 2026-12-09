@@ -265,6 +265,16 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         thin = thickness <= 0.0;
         if (!thin) s.backTransmittance = burleyTransmittance(s.scatterRadius, thickness);
     }
+    // Sheen (KHR_materials_sheen): fibers glowing at grazing angles over the base.
+    s.sheenColor = float3(0.0);
+    s.sheenRoughness = kMinSheenRoughness;
+    s.sheenLut = g.sheenLut;
+    s.sheenAlbedoV = 0.0;
+    if (any(m.sheenColor > 0.0) && (m.flags & MATERIAL_UNLIT) == 0) {
+        s.sheenColor = m.sheenColor * sampleOr(m.sheenColorTexture, i.uv, float4(1.0)).rgb;
+        s.sheenRoughness = clamp(m.sheenRoughness * sampleOr(m.sheenRoughnessTexture, i.uv, float4(1.0)).a,
+                                 kMinSheenRoughness, 1.0);
+    }
     // The ocean: waves and foam from its cascades at the fragment's world xz (its UV). Its
     // water body is shaded below even without the refraction background; foam is a rough
     // white layer that covers it.
@@ -276,6 +286,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         s.transmission = (m.flags & MATERIAL_UNLIT) == 0 ? saturate(m.transmission) * (1.0 - waves.foam) : 0.0;
         s.roughness = lerp(s.roughness, 0.7, waves.foam);
         s.diffuseTransmission = 0.0;
+        s.sheenColor = float3(0.0);
     }
 
     // Normal: geometric, flipped for back faces of double-sided materials, then the normal map.
@@ -343,19 +354,22 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
+        prepareSheen(s, V);
         Lighting ambient = evaluateAmbientLight(g, s, V, ocean);
-        if (g.debugView == 15) return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted, 1.0));
+        if (g.debugView == 15)
+            return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted + ambient.sheen, 1.0));
         Lighting direct = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth, thin);
         // Subsurface: the scattering share of the diffuse light goes to the subsurface
         // pass, which spreads it by the material's profile and adds it back.
         float share = scatter && (m.flags & MATERIAL_SUBSURFACE) != 0 ? m.subsurface : 0.0;
         float3 under = direct.diffuse + ambient.diffuse + direct.transmitted + ambient.transmitted;
         scattered = under * share;
-        color = direct.specular + ambient.specular + under * (1.0 - share);
+        color = direct.specular + ambient.specular + direct.sheen + ambient.sheen + under * (1.0 - share);
         // What travelled under or through the surface, alone.
         if (g.debugView == 16) color = (direct.transmitted + ambient.transmitted) * (1.0 - share);
+        if (g.debugView == 17) return shaded(float4(direct.sheen + ambient.sheen, 1.0));
     }
-    if (g.debugView == 15) return shaded(float4(0.0, 0.0, 0.0, 1.0));
+    if (g.debugView == 15 || g.debugView == 17) return shaded(float4(0.0, 0.0, 0.0, 1.0));
     if (g.debugView == 16) return shaded(float4(color, 1.0), scattered);
     color += s.emissive * g.exposure.y;
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
@@ -368,7 +382,8 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         // is counted once).
         float NoV = max(dot(N, V), 1e-4);
         float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
-        float3 share = s.transmission * (1.0 - s.metallic) * (1.0 - envBRDFApprox(f0, s.roughness, NoV));
+        float3 share = s.transmission * (1.0 - s.metallic) * (1.0 - envBRDFApprox(f0, s.roughness, NoV)) *
+                       (1.0 - max3(s.sheenColor) * s.sheenAlbedoV); // under the sheen
         color -= fog.rgb * share;
         if (ocean) {
             color += oceanBody(g, m, s, i.worldPos, V, i.position.xy, viewDepth, fog) * share;

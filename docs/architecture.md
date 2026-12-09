@@ -1001,6 +1001,33 @@ about joints or blend shapes.
   a divergent branch, llvmpipe's compiled shader crashes, the same family of bug as the
   ocean's null-pointer loads.
 
+## Sheen (M23)
+
+- **Lobe.** Charlie (Estevez and Kulla 2017), `D = (2 + 1/α) sin(θh)^(1/α) / 2π` with
+  `α = sheenRoughness²`, and their shadowing term `1 / ((1 + Λ(N·V) + Λ(N·L)) 4 N·V N·L)` in
+  the Khronos sample viewer's curve fit, clamped to 1. No Fresnel: the sheen color is the
+  reflectance. Roughness is clamped to 0.07, where `1/α` reaches about 200 and the lobe is
+  already a thin rim; below that it can no longer be shaded or tabulated reliably.
+- **Albedo scaling.** `KHR_materials_sheen`'s
+  `min(1 − max(C) E(N·V), 1 − max(C) E(N·L))` scales everything under the sheen (diffuse,
+  specular, diffuse transmission, and so the subsurface share). `E(N·V)` is looked up once
+  per fragment (`prepareSheen`, before the lights), `E(N·L)` per light. The environment
+  uses `E(N·V)` alone, which is also the sheen's split-sum term, so a single table serves
+  both.
+- **The table.** 32 × 32 `R16F` by (N·V, roughness), texel centers at `(i + 0.5) / 32`,
+  integrated offline (midpoint quadrature over the hemisphere, 2048 × 256 directions per
+  texel) by `tools/assets/make_sheen_lut.py` and compiled in (`sheen_lut.inc`, 2 KiB). It
+  is uploaded when the scene is created, not computed on the GPU with the split-sum
+  table, because the split-sum table only exists with the image-based environment, and
+  the sheen also needs it under the hemispheric ambient light. Values are clamped to 1
+  (low-roughness grazing texels come out slightly above).
+- **Environment.** The GGX-prefiltered cube at the sheen roughness's mip stands in for a
+  Charlie-prefiltered one (Filament does the same), along the reflection vector bent
+  toward the normal like the specular lookup.
+- **llvmpipe.** The table index in `SurfaceData` is always valid (the scene's table), so
+  the lookups inside the sheen branches never read a missing descriptor in inactive
+  lanes.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

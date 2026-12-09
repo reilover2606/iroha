@@ -102,10 +102,12 @@ struct Material {
     glm::vec3 diffuseTransmissionColor;
     u32 diffuseTransmissionTexture;      ///< A channel
     u32 diffuseTransmissionColorTexture; ///< sRGB RGB
-    u32 pad0;
-    u32 pad1;
+    u32 sheenColorTexture;     ///< sRGB RGB
+    u32 sheenRoughnessTexture; ///< A channel
+    glm::vec3 sheenColor;      ///< KHR_materials_sheen color, 0 = no sheen
+    f32 sheenRoughness;        ///< perceptual
 };
-static_assert(sizeof(Material) == 176);
+static_assert(sizeof(Material) == 192);
 
 struct Draw {
     glm::vec4 model[3];
@@ -303,8 +305,10 @@ struct SceneGlobals {
     u32 environmentCube;///< sampled cube: GGX-prefiltered environment
     u32 brdfLut;        ///< sampled 2D: split-sum scale and bias
     u32 ambientMode;    ///< kAmbient*
+    u32 sheenLut;       ///< sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
+    u32 pad0;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 16);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 24);
 
 /// Push constants of the environment passes (passes/environment.slang).
 struct EnvironmentPush {

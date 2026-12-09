@@ -176,6 +176,16 @@ struct Material {
     TextureBinding diffuseTransmissionTexture;      ///< A channel, multiplies diffuseTransmission
     glm::vec3 diffuseTransmissionColor{1.f};        ///< color of the light that gets through
     TextureBinding diffuseTransmissionColorTexture; ///< sRGB, RGB multiplies diffuseTransmissionColor
+    /// Sheen (KHR_materials_sheen): a soft, view-dependent glow of fibers at grazing
+    /// angles over the base material (velvet, satin, felt, peach fuzz). A Charlie lobe
+    /// (Estevez and Kulla 2017) of this color; black = no sheen. The base material
+    /// below loses what the sheen reflects, so it never gains energy.
+    glm::vec3 sheenColor{0.f};
+    TextureBinding sheenColorTexture;     ///< sRGB, RGB multiplies sheenColor
+    /// Perceptual roughness of the sheen: low = a thin rim at grazing angles (satin),
+    /// high = a broad glow (velvet, felt). Clamped to 0.07.
+    f32 sheenRoughness = 0.f;
+    TextureBinding sheenRoughnessTexture; ///< A channel, multiplies sheenRoughness
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -327,6 +337,7 @@ enum class SceneDebugView : u32 {
     Caustics,       ///< sun light reaching the surface through transmissive surfaces, x 0.5 (grey = unaffected)
     Ambient,        ///< the ambient light alone (image-based or hemispheric)
     Subsurface,     ///< the light scattered under surfaces (after diffusion) and diffuse transmission alone
+    Sheen,          ///< the sheen lobe alone (direct and ambient light)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.

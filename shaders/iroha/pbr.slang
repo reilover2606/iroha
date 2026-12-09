@@ -1,10 +1,17 @@
 // Physically based shading: glTF metallic-roughness BRDF (GGX, height-correlated Smith,
 // Schlick Fresnel, Lambert diffuse), diffuse transmission (KHR_materials_diffuse_
-// transmission: a Lambert BTDF on the far side), and a hemispheric ambient term. Diffuse
-// and specular light are kept apart so subsurface materials can scatter the diffuse part.
+// transmission: a Lambert BTDF on the far side), sheen (KHR_materials_sheen: a Charlie
+// lobe over the base, which loses what the sheen reflects), and a hemispheric ambient
+// term. Diffuse and specular light are kept apart so subsurface materials can scatter
+// the diffuse part.
 module pbr;
 
 import iroha.common;
+import iroha.bindless;
+
+/// Sheen roughness floor: the Charlie lobe gets too narrow to shade (and to tabulate)
+/// below it. Keep in sync with tools/assets/make_sheen_lut.py.
+public static const float kMinSheenRoughness = 0.07;
 
 public struct SurfaceData {
     public float3 albedo;     // linear base color
@@ -19,6 +26,10 @@ public struct SurfaceData {
     public float3 diffuseTransmissionColor; // color of the light that gets through
     public float3 backTransmittance;        // light left after crossing the object where no shadow map tells (1 = thin)
     public float3 scatterRadius;            // Burley scatter distance per channel (world units)
+    public float3 sheenColor;               // KHR_materials_sheen color (0 = no sheen)
+    public float sheenRoughness;            // perceptual, >= kMinSheenRoughness
+    public uint sheenLut;                   // sampled 2D: sheen directional albedo by (NoV, sheen roughness)
+    public float sheenAlbedoV;              // the sheen's directional albedo toward the eye (prepareSheen)
 };
 
 /// Light leaving a surface toward the eye, kept apart: subsurface materials scatter the
@@ -27,6 +38,7 @@ public struct Lighting {
     public float3 diffuse;     // diffuse reflection
     public float3 specular;    // specular reflection
     public float3 transmitted; // diffuse transmission: light from the far side
+    public float3 sheen;       // the sheen lobe (the other parts are already dimmed by it)
 };
 
 public Lighting lighting(float3 diffuse, float3 specular, float3 transmitted = float3(0.0)) {
@@ -34,7 +46,60 @@ public Lighting lighting(float3 diffuse, float3 specular, float3 transmitted = f
     l.diffuse = diffuse;
     l.specular = specular;
     l.transmitted = transmitted;
+    l.sheen = float3(0.0);
     return l;
+}
+
+/// The material has a sheen layer.
+public bool hasSheen(SurfaceData s) {
+    return max3(s.sheenColor) > 0.0;
+}
+
+/// Directional albedo of a white sheen lobe of the surface's roughness at cosine `NoX`
+/// (the table made by tools/assets/make_sheen_lut.py).
+public float sheenAlbedo(SurfaceData s, float NoX) {
+    return sampleTexture2DLevel(s.sheenLut, SAMPLER_LINEAR_CLAMP, float2(NoX, s.sheenRoughness), 0.0).r;
+}
+
+/// Share of light the base material keeps under the sheen, seen at cosine NoV and lit
+/// at NoL (KHR_materials_sheen albedo scaling: the sheen reflects the rest).
+public float sheenScaling(SurfaceData s, float albedoV, float albedoL) {
+    float c = max3(s.sheenColor);
+    return min(1.0 - c * albedoV, 1.0 - c * albedoL);
+}
+
+/// Set the view-dependent sheen term once per fragment, before the evaluate functions.
+public void prepareSheen(inout SurfaceData s, float3 V) {
+    s.sheenAlbedoV = hasSheen(s) ? sheenAlbedo(s, max(dot(s.normal, V), 1e-4)) : 0.0;
+}
+
+/// Charlie sheen distribution (Estevez and Kulla 2017), alpha = roughness^2.
+public float D_Charlie(float NoH, float roughness) {
+    float invAlpha = 1.0 / (roughness * roughness);
+    float sin2h = max(1.0 - NoH * NoH, 0.0078125); // keeps pow() finite
+    return (2.0 + invAlpha) * pow(sin2h, invAlpha * 0.5) / (2.0 * PI);
+}
+
+float sheenLambdaFit(float x, float alpha) {
+    float t = (1.0 - alpha) * (1.0 - alpha);
+    float a = lerp(21.5473, 25.3245, t);
+    float b = lerp(3.82987, 3.32435, t);
+    float c = lerp(0.19823, 0.16801, t);
+    float d = lerp(-1.97760, -1.27393, t);
+    float e = lerp(-4.32054, -4.85967, t);
+    return a / (1.0 + b * pow(max(x, 1e-6), c)) + d * x + e;
+}
+
+float sheenLambda(float cosTheta, float alpha) {
+    return cosTheta < 0.5 ? exp(sheenLambdaFit(cosTheta, alpha))
+                          : exp(2.0 * sheenLambdaFit(0.5, alpha) - sheenLambdaFit(1.0 - cosTheta, alpha));
+}
+
+/// Visibility of the Charlie lobe: Estevez and Kulla's shadowing, with the curve fit of
+/// the Khronos glTF sample viewer, clamped to 1.
+public float V_Sheen(float NoV, float NoL, float roughness) {
+    float alpha = roughness * roughness;
+    return saturate(1.0 / ((1.0 + sheenLambda(NoV, alpha) + sheenLambda(NoL, alpha)) * (4.0 * NoV * NoL)));
 }
 
 /// Share of light left after crossing `distance` inside a scattering medium of Burley
@@ -89,14 +154,24 @@ public Lighting evaluateLight(SurfaceData s, float3 V, float3 L, float3 lightCol
     float3 F = F_Schlick(f0, VoH);
     float3 specular = D_GGX(NoH, a) * V_SmithGGXCorrelated(NoV, NoL, a) * F;
     float3 diffuse = (1.0 - F) * diffuseWeight(s) * (1.0 - s.diffuseTransmission) * s.albedo * INV_PI;
-    return lighting(diffuse * lightColor * NoL, specular * lightColor * NoL);
+    Lighting l = lighting(diffuse * lightColor * NoL, specular * lightColor * NoL);
+    if (hasSheen(s)) {
+        // The sheen layer on top; the base keeps what it does not reflect.
+        float3 sheen = s.sheenColor * D_Charlie(NoH, s.sheenRoughness) * V_Sheen(NoV, NoL, s.sheenRoughness);
+        float keep = sheenScaling(s, s.sheenAlbedoV, sheenAlbedo(s, NoL));
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.sheen = sheen * lightColor * NoL;
+    }
+    return l;
 }
 
 /// Diffuse transmission of a light of radiance `lightColor` arriving from L on the far
 /// side of the surface (already dimmed by what it crossed): diffuseTransmissionColor / pi.
 public float3 evaluateTransmittedLight(SurfaceData s, float3 L, float3 lightColor) {
     float NoL = saturate(-dot(s.normal, L));
-    return diffuseWeight(s) * s.diffuseTransmission * s.diffuseTransmissionColor * INV_PI * lightColor * NoL;
+    float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV; // leaving through the sheen
+    return diffuseWeight(s) * s.diffuseTransmission * s.diffuseTransmissionColor * INV_PI * lightColor * NoL * keep;
 }
 
 /// Analytic approximation of the split-sum environment BRDF (Karis, "Physically Based
@@ -126,5 +201,14 @@ public Lighting evaluateAmbient(SurfaceData s, float3 V, float3 sky, float3 grou
         transmitted = behind * s.diffuseTransmissionColor * s.backTransmittance * diffuseWeight(s) * s.diffuseTransmission;
     }
     float3 specular = reflected * envBRDFApprox(f0, s.roughness, NoV);
-    return lighting(diffuse * s.occlusion, specular * s.occlusion, transmitted * s.occlusion);
+    Lighting l = lighting(diffuse * s.occlusion, specular * s.occlusion, transmitted * s.occlusion);
+    if (hasSheen(s)) {
+        float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
+        float3 sheenLight = lerp(lerp(ground, sky, R.y * 0.5 + 0.5), irradiance, s.sheenRoughness * s.sheenRoughness);
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.transmitted *= keep;
+        l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * s.occlusion;
+    }
+    return l;
 }

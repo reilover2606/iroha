@@ -4,6 +4,7 @@
 #include "iroha/core/log.hpp"
 #include "iroha/render/device.hpp"
 #include "iroha/render/renderer.hpp"
+#include "sheen_lut.inc"
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -368,6 +369,7 @@ struct GpuScene::Impl {
     PipelineHandle drawPso[GpuScene::kBucketCount];
     /// Opaque and masked buckets (0..3) and the sky with the two subsurface targets.
     PipelineHandle subsurfaceDrawPso[4], subsurfaceSkyPso, subsurfacePso;
+    Image sheenLut; ///< Charlie sheen directional albedo (sheen_lut.inc), R16F
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
     PipelineHandle fogScatterPso, fogIntegratePso;
@@ -465,6 +467,7 @@ struct GpuScene::Impl {
         device.destroyBuffer(causticAccumVolume);
         destroyCausticImages();
         destroyEnvironmentMaps();
+        device.destroyImage(sheenLut);
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
         device.destroyBuffer(clusterLights);
@@ -554,6 +557,16 @@ struct GpuScene::Impl {
             frames[i].ocean = *oc;
         }
         if (auto r = ensureCommandCapacity(1024); !r) return r;
+        // The sheen albedo table, precomputed offline (tools/assets/make_sheen_lut.py):
+        // every shading path reads it, with or without the image-based environment.
+        auto lut = device.createImage({.format = VK_FORMAT_R16_SFLOAT,
+                                       .width = kSheenLutSize,
+                                       .height = kSheenLutSize,
+                                       .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                       .debugName = "sheen albedo lut"});
+        if (!lut) return Unexpected(lut.error());
+        sheenLut = *lut;
+        if (auto r = device.uploadImage(sheenLut, kSheenLut, sizeof(kSheenLut)); !r) return r;
         auto cnt = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -1322,7 +1335,10 @@ struct GpuScene::Impl {
         g.diffuseTransmissionColor = glm::clamp(m.diffuseTransmissionColor, 0.f, 1.f);
         g.diffuseTransmissionTexture = resolveTexture(m.diffuseTransmissionTexture);
         g.diffuseTransmissionColorTexture = resolveTexture(m.diffuseTransmissionColorTexture);
-        g.pad0 = g.pad1 = 0;
+        g.sheenColor = glm::clamp(m.sheenColor, 0.f, 1.f);
+        g.sheenRoughness = std::clamp(m.sheenRoughness, 0.f, 1.f);
+        g.sheenColorTexture = resolveTexture(m.sheenColorTexture);
+        g.sheenRoughnessTexture = resolveTexture(m.sheenRoughnessTexture);
         ++materialsVersion;
     }
 };
@@ -1631,7 +1647,8 @@ void GpuScene::destroyTexture(TextureHandle texture) {
         for (TextureBinding* b : {&m.baseColorTexture, &m.metallicRoughnessTexture, &m.normalTexture,
                                   &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
                                   &m.thicknessTexture, &m.displacementTexture, &m.diffuseTransmissionTexture,
-                                  &m.diffuseTransmissionColorTexture}) {
+                                  &m.diffuseTransmissionColorTexture, &m.sheenColorTexture,
+                                  &m.sheenRoughnessTexture}) {
             if (b->texture == texture) {
                 b->texture = {};
                 touched = true;
@@ -1924,6 +1941,8 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mark(m.thicknessTexture, false);
         mark(m.diffuseTransmissionTexture, false);
         mark(m.diffuseTransmissionColorTexture, true);
+        mark(m.sheenColorTexture, true);
+        mark(m.sheenRoughnessTexture, false);
     }
 
     // Upload each (image, color space) pair once.
@@ -1986,6 +2005,10 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.diffuseTransmissionTexture = binding(m.diffuseTransmissionTexture, false);
         mat.diffuseTransmissionColor = m.diffuseTransmissionColorFactor;
         mat.diffuseTransmissionColorTexture = binding(m.diffuseTransmissionColorTexture, true);
+        mat.sheenColor = m.sheenColorFactor;
+        mat.sheenColorTexture = binding(m.sheenColorTexture, true);
+        mat.sheenRoughness = m.sheenRoughnessFactor;
+        mat.sheenRoughnessTexture = binding(m.sheenRoughnessTexture, false);
         auto h = createMaterial(mat);
         if (!h) return fail(h.error());
         info.materials.push_back(*h);
@@ -2617,6 +2640,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.environmentCube = environmentOn ? s.env.specular.sampledIndex : gpu::kNoIndex;
     g.brdfLut = environmentOn ? s.env.brdfLut.sampledIndex : gpu::kNoIndex;
     g.ambientMode = environmentOn ? gpu::kAmbientEnvironment : gpu::kAmbientHemisphere;
+    g.sheenLut = s.sheenLut.sampledIndex;
     s.lastEnvironmentLighting = environmentOn;
 
     // -- Volumetric fog.

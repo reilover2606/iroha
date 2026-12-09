@@ -21,6 +21,11 @@ public float3 srgbToLinear(float3 c) {
     return select(c <= 0.04045, lo, hi);
 }
 
+/// Largest component.
+public float max3(float3 v) {
+    return max(v.x, max(v.y, v.z));
+}
+
 /// Rec.709 luminance of a linear color.
 public float luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));

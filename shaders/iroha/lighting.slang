@@ -279,6 +279,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
             Lighting l = evaluateLight(s, V, L, light.color);
             result.diffuse += l.diffuse * visibility;
             result.specular += l.specular * visibility;
+            result.sheen += l.sheen * visibility;
         }
         if (transmits) {
             // Lit from behind (zero otherwise).
@@ -312,6 +313,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
         Lighting l = evaluateLight(s, V, L, radiance * shadow);
         result.diffuse += l.diffuse;
         result.specular += l.specular;
+        result.sheen += l.sheen;
         if (transmits) {
             float far = 1.0;
             float thickness = -1.0;
@@ -407,5 +409,21 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, b
     // Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).
     float ao = s.occlusion;
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao);
-    return lighting(diffuse * ao, specular * specularAO, transmitted * ao);
+    Lighting l = lighting(diffuse * ao, specular * specularAO, transmitted * ao);
+    if (hasSheen(s)) {
+        // The sheen lobe from the prefiltered environment at the sheen's roughness (as
+        // Filament does) times its directional albedo; the base keeps the rest.
+        float sa = s.sheenRoughness * s.sheenRoughness;
+        float3 Rs = normalize(lerp(reflect(-V, N), N, sa * sa));
+        if (skyOnly) Rs.y = abs(Rs.y);
+        float3 sheenLight = gTexturesCube[g.environmentCube]
+                                .SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], Rs, s.sheenRoughness * g.environment.y)
+                                .rgb * g.environment.x;
+        float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.transmitted *= keep;
+        l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * ao;
+    }
+    return l;
 }

@@ -138,6 +138,10 @@ struct MaterialData {
     /// distance per channel taken from the volume's attenuation (its mean free path).
     f32 subsurface = 0.f;
     glm::vec3 subsurfaceRadius{0.008f, 0.003f, 0.0015f}; ///< scatter distance per channel (mesh units)
+    glm::vec3 sheenColorFactor{0.f};          ///< KHR_materials_sheen
+    TextureRef sheenColorTexture;             ///< sRGB, RGB
+    f32 sheenRoughnessFactor = 0.f;
+    TextureRef sheenRoughnessTexture;         ///< linear, A channel
 };
 
 enum class LightType : u8 { Directional, Point, Spot };

@@ -287,6 +287,13 @@ void loadMaterials(const fg::Asset& asset, ModelData& model) {
                                     m.volume->attenuationColor.z()};
             mat.attenuationDistance = std::isinf(m.volume->attenuationDistance) ? 0.f : m.volume->attenuationDistance;
         }
+        if (m.sheen) {
+            const auto& sh = *m.sheen;
+            mat.sheenColorFactor = {sh.sheenColorFactor.x(), sh.sheenColorFactor.y(), sh.sheenColorFactor.z()};
+            mat.sheenColorTexture = optionalRef(sh.sheenColorTexture, model, "sheenColorTexture");
+            mat.sheenRoughnessFactor = sh.sheenRoughnessFactor;
+            mat.sheenRoughnessTexture = optionalRef(sh.sheenRoughnessTexture, model, "sheenRoughnessTexture");
+        }
         if (m.diffuseTransmission) {
             const auto& dt = *m.diffuseTransmission;
             mat.diffuseTransmissionFactor = dt.diffuseTransmissionFactor;

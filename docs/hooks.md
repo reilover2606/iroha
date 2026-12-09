@@ -799,7 +799,8 @@ JPEG images, KTX2 images through `KHR_texture_basisu` (preferred over the textur
 JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` is used
 instead), samplers, the metallic-roughness model, node hierarchies with TRS or
 matrices, `KHR_lights_punctual`, `KHR_materials_emissive_strength`, `_unlit`, `_ior`,
-`_transmission`, `_volume`, `_dispersion`, `KHR_mesh_quantization`.
+`_transmission`, `_volume`, `_dispersion`, `_diffuse_transmission`, `_sheen`,
+`KHR_mesh_quantization`.
 
 Further joint sets (`JOINTS_1` / `WEIGHTS_1`, ...) are folded in: each vertex keeps its
 four largest weights, renormalized (with a warning if a nonzero weight was dropped).
@@ -819,7 +820,7 @@ uses are not decoded (they stay empty in `ModelData::images`).
 |---|---|
 | `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
-| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number), `diffuseTransmissionFactor` + `diffuseTransmissionTexture` (A), `diffuseTransmissionColorFactor` + `diffuseTransmissionColorTexture` (sRGB) (`KHR_materials_diffuse_transmission`), and `subsurface` + `subsurfaceRadius`: glTF has no published subsurface extension, so the loader sets `subsurface = 1` for thick translucent materials (diffuse transmission with a `KHR_materials_volume` thickness), each channel's scatter distance being the volume's mean free path, `attenuationDistance / -ln(attenuationColor)` (at most 10 × `attenuationDistance`; without an attenuation distance the default radius stays). See [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). |
+| `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number), `diffuseTransmissionFactor` + `diffuseTransmissionTexture` (A), `diffuseTransmissionColorFactor` + `diffuseTransmissionColorTexture` (sRGB) (`KHR_materials_diffuse_transmission`), and `subsurface` + `subsurfaceRadius`: glTF has no published subsurface extension, so the loader sets `subsurface = 1` for thick translucent materials (diffuse transmission with a `KHR_materials_volume` thickness), each channel's scatter distance being the volume's mean free path, `attenuationDistance / -ln(attenuationColor)` (at most 10 × `attenuationDistance`; without an attenuation distance the default radius stays). See [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). `sheenColorFactor` + `sheenColorTexture` (sRGB RGB), `sheenRoughnessFactor` + `sheenRoughnessTexture` (A) (`KHR_materials_sheen`; one texture may serve both, uploaded once per color space). See [Sheen](#sheen-cloth). |
 | `meshes` | `MeshData{name, vertices, indices, material, bounds, skin, morphTargets}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. `morphTargets` holds `MorphTarget{name, defaultWeight, positions, normals, tangents}`, each array one offset per vertex or empty when the target leaves that attribute alone. |
 | `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, skin, morphWeights, inScene}`. `world` is computed for the default scene; `skin` indexes `skins` (-1 = none) and deforms the node's skinned meshes; `morphWeights` (glTF node `weights`, empty = none) override its meshes' default weights. |
 | `skins` | `SkinData{name, joints (node indices), inverseBindMatrices (one per joint, identity when the file has none), skeleton (-1 = none)}`. |
@@ -1048,7 +1049,7 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
@@ -1281,6 +1282,39 @@ targets (`RGBA16F` and `R32F`), and the subsurface pass reads `samples` points p
 subsurface pixel; other frames are unchanged. Diffusion is screen-space: light from
 surfaces hidden behind others or off screen does not scatter in, and only what is in
 front is spread. Transmitting surfaces still cast full shadows on what is behind them.
+
+### Sheen (cloth)
+
+Fabric fibers catch light at grazing angles: velvet glows at its silhouette and darkens
+facing the eye, satin shows a soft sheen along its folds. `Material::sheenColor > 0`
+(`KHR_materials_sheen`) puts a sheen layer over the base material:
+
+- **The lobe** is Charlie's (Estevez and Kulla 2017): distribution
+  `(2 + 1/α) sin(θh)^(1/α) / 2π`, `α = sheenRoughness²`, with their shadowing term in the
+  curve fit of the Khronos glTF sample viewer, times `sheenColor`, without Fresnel. Low
+  roughness gives a thin rim at grazing angles, high roughness a broad glow.
+- **Energy:** the base material (diffuse, specular and diffuse transmission) keeps
+  `min(1 − max(sheenColor) E(N·V), 1 − max(sheenColor) E(N·L))` of its light, `E` being the
+  sheen's directional albedo (the extension's albedo scaling), so a white sheen over a white
+  base reflects no more than comes in. `E` is a 32 × 32 `R16F` table by (N·V, sheen
+  roughness), precomputed by `tools/assets/make_sheen_lut.py` into
+  `engine/src/render/sheen_lut.inc` and uploaded when the `GpuScene` is created.
+- **Lights and environment:** every light adds the lobe. The image-based environment adds
+  its prefiltered reflections at the sheen's roughness (as Filament does) times
+  `sheenColor · E(N·V)`; the hemispheric ambient light does the same with its sky and
+  ground colors. Ambient occlusion dims it like the diffuse light.
+
+`Material` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `sheenColor`, `sheenColorTexture` (sRGB RGB) | 0 | Color of the sheen. Black = no sheen (the base shades as before, at no cost). |
+| `sheenRoughness`, `sheenRoughnessTexture` (A) | 0 | Perceptual roughness of the sheen, clamped to 0.07..1 (the lobe gets too narrow to shade below that). |
+
+Sheen works on every material but unlit and ocean ones, blended and transmissive
+included, and on subsurface materials (the base's scattered light is dimmed first).
+Velvet: a dark base color with a bright `sheenColor` and `sheenRoughness` around 0.8.
+Satin: `sheenRoughness` around 0.3 over a smoother base.
 
 ### Caustics
 
@@ -2048,14 +2082,15 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M23 to M27):** cloth shading (`KHR_materials_sheen`), hair shading (anisotropic sheen
-  along the strand, `KHR_materials_anisotropy`), screen-space reflections, local reflection
-  probes (parallax-corrected cube maps captured in the scene), and clear coat
+- **Next (M24 to M27):** hair shading (anisotropic sheen along the strand,
+  `KHR_materials_anisotropy`), screen-space reflections, local reflection probes
+  (parallax-corrected cube maps captured in the scene), and clear coat
   (`KHR_materials_clearcoat`). Each adds material fields and loader support as it lands.
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
-- **Later:** for subsurface scattering, keeping neighboring subsurface materials from
+- **Later:** a Charlie-prefiltered environment for sheen (today the GGX-prefiltered one
+  stands in), multiple-scattering sheen (Zeltner et al. 2022); for subsurface scattering, keeping neighboring subsurface materials from
   bleeding into each other, post-scatter texturing (sharp albedo detail), colored shadows
   behind diffusely transmitting surfaces, and `KHR_materials_volume_scatter` should
   Khronos publish it; hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
