@@ -1988,7 +1988,12 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** glTF animation playback (joint, node and morph-weight clips, with blending
+- **Next (M22 to M27):** subsurface scattering (per-material scatter profiles, thin-object
+  transmission), cloth shading (`KHR_materials_sheen`), hair shading (anisotropic sheen
+  along the strand, `KHR_materials_anisotropy`), screen-space reflections, local reflection
+  probes (parallax-corrected cube maps captured in the scene), and clear coat
+  (`KHR_materials_clearcoat`). Each adds material fields and loader support as it lands.
+- **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
 - **Later:** hue-selective grading (adjust one hue range) and color lookup tables (LUTs)
@@ -1996,8 +2001,7 @@ Planned (see [roadmap.md](roadmap.md)):
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
   specs or OS settings), custom render-pass registration between the scene's passes (today, add
-  passes before or after `addPasses`), local reflection probes (parallax-corrected
-  cube maps captured in the scene), screen-space reflections, caustics from more than
+  passes before or after `addPasses`), caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
   files), shallow water that objects push (two-way coupling), foam and spray on
   shallow water, and a level of detail for large shallow water domains; for the ocean,
