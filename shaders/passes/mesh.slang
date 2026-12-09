@@ -26,6 +26,12 @@
 //                   psOpaque and psMasked on frames with subsurface materials: targets
 //                   2 and 3 receive the scattering share of subsurface materials' diffuse
 //                   light and their draw index + 1, for passes/subsurface
+//   psOpaqueReflections, psMaskedReflections
+//                   psOpaque and psMasked on frames with screen-space reflections:
+//                   targets 2 and 3 receive the shading normal and the reflectance of the
+//                   ambient specular term with the roughness, for passes/reflections
+//   psOpaqueSubsurfaceReflections, psMaskedSubsurfaceReflections
+//                   both: subsurface targets 2 and 3, reflection targets 4 and 5
 
 import iroha.common;
 import iroha.bindless;
@@ -224,17 +230,25 @@ float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos,
     return behind * transmittance + (inscatter * fog.a + fog.rgb) * (1.0 - transmittance);
 }
 
-/// A shaded fragment: its color, and the light that scatters under its surface (for the
-/// subsurface pass to spread; not in the color).
+/// A shaded fragment: its color, the light that scatters under its surface (for the
+/// subsurface pass to spread; not in the color), and what screen-space reflections need:
+/// the shading normal, the roughness and the reflectance of the ambient specular term in
+/// the color (fogged; 0 where they do not apply).
 struct Shaded {
     float4 color;
     float3 subsurface;
+    float3 normal;
+    float3 reflectance;
+    float roughness;
 };
 
 Shaded shaded(float4 color, float3 subsurface = float3(0.0)) {
     Shaded r;
     r.color = color;
     r.subsurface = subsurface;
+    r.normal = float3(0.0, 0.0, 1.0);
+    r.reflectance = float3(0.0);
+    r.roughness = 0.0;
     return r;
 }
 
@@ -392,6 +406,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
 
     float3 color;
     float3 scattered = float3(0.0);
+    float3 reflectance = float3(0.0);
     float3 V = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
                                                    : normalize(g.cameraPosition.xyz - i.worldPos);
     if ((m.flags & MATERIAL_UNLIT) != 0) {
@@ -402,6 +417,9 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         if (g.debugView == 15)
             return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted + ambient.sheen, 1.0));
         Lighting direct = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth, thin);
+        // Screen-space reflections replace the environment in the ambient specular term of
+        // isotropic surfaces (ambientReflection); anisotropic, hair and ocean surfaces keep it.
+        if (!ocean && !s.hair && s.anisotropy == 0.0) reflectance = ambient.reflectance;
         // Subsurface: the scattering share of the diffuse light goes to the subsurface
         // pass, which spreads it by the material's profile and adds it back.
         float share = scatter && (m.flags & MATERIAL_SUBSURFACE) != 0 ? m.subsurface : 0.0;
@@ -418,6 +436,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
     color = color * fog.a + fog.rgb;
     scattered *= fog.a;
+    reflectance *= fog.a;
     if (s.transmission > 0.0) {
         // Light from behind, through the surface: what the specular lobe does not reflect
         // of the transmitted share, tinted by the base color. The background already holds
@@ -434,7 +453,11 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
             color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
         }
     }
-    return shaded(float4(color, baseColor.a), scattered);
+    Shaded r = shaded(float4(color, baseColor.a), scattered);
+    r.normal = N;
+    r.reflectance = reflectance;
+    r.roughness = any(reflectance > 0.0) ? s.roughness : 0.0;
+    return r;
 }
 
 float4 shade(MeshVaryings i, bool frontFace, bool masked) {
@@ -514,4 +537,76 @@ SubsurfaceOutput psOpaqueSubsurface(MeshVaryings i, bool frontFace: SV_IsFrontFa
 [shader("fragment")]
 SubsurfaceOutput psMaskedSubsurface(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
     return subsurfaceOutput(i, frontFace, true);
+}
+
+// -- Screen-space reflections: the shading normal (target 2 or 4, unorm) and the
+// reflectance of the ambient specular term with the roughness (target 3 or 5; roughness 0
+// = no reflections here).
+
+float4 reflectionNormal(Shaded r) {
+    return float4(r.normal * 0.5 + 0.5, 1.0);
+}
+
+float4 reflectionWeight(Shaded r) {
+    return float4(r.reflectance, r.roughness);
+}
+
+struct ReflectionOutput {
+    float4 color : SV_Target0;
+    float2 velocity : SV_Target1;
+    float4 normal : SV_Target2;
+    float4 weight : SV_Target3;
+};
+
+ReflectionOutput reflectionOutput(MeshVaryings i, bool frontFace, bool masked) {
+    Shaded r = shadeSurface(i, frontFace, masked, false);
+    ReflectionOutput o;
+    o.color = r.color;
+    o.velocity = velocityOf(i);
+    o.normal = reflectionNormal(r);
+    o.weight = reflectionWeight(r);
+    return o;
+}
+
+[shader("fragment")]
+ReflectionOutput psOpaqueReflections(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    return reflectionOutput(i, frontFace, false);
+}
+
+[shader("fragment")]
+ReflectionOutput psMaskedReflections(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    return reflectionOutput(i, frontFace, true);
+}
+
+struct SubsurfaceReflectionOutput {
+    float4 color : SV_Target0;
+    float2 velocity : SV_Target1;
+    float4 scatter : SV_Target2;
+    float draw : SV_Target3;
+    float4 normal : SV_Target4;
+    float4 weight : SV_Target5;
+};
+
+SubsurfaceReflectionOutput subsurfaceReflectionOutput(MeshVaryings i, bool frontFace, bool masked) {
+    SceneGlobals* g = gPush.globals;
+    Shaded r = shadeSurface(i, frontFace, masked, true);
+    bool scatters = (g.materials[materialIndex(g.draws[i.drawIndex])].flags & MATERIAL_SUBSURFACE) != 0;
+    SubsurfaceReflectionOutput o;
+    o.color = r.color;
+    o.velocity = velocityOf(i);
+    o.scatter = float4(r.subsurface, 0.0);
+    o.draw = scatters ? float(i.drawIndex + 1) : 0.0;
+    o.normal = reflectionNormal(r);
+    o.weight = reflectionWeight(r);
+    return o;
+}
+
+[shader("fragment")]
+SubsurfaceReflectionOutput psOpaqueSubsurfaceReflections(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    return subsurfaceReflectionOutput(i, frontFace, false);
+}
+
+[shader("fragment")]
+SubsurfaceReflectionOutput psMaskedSubsurfaceReflections(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    return subsurfaceReflectionOutput(i, frontFace, true);
 }

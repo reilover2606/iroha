@@ -1051,12 +1051,13 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
+| `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
 | `wind` | `Wind{speed (m/s, 5), direction (degrees, 0)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
@@ -1285,6 +1286,48 @@ subsurface pixel; other frames are unchanged. Diffusion is screen-space: light f
 surfaces hidden behind others or off screen does not scatter in, and only what is in
 front is spread. Transmitting surfaces still cast full shadows on what is behind them.
 
+### Screen-space reflections
+
+Reflections of what is on screen, for opaque and masked surfaces. The ambient light's
+specular term (image-based or hemispheric) normally reflects the environment; where a
+ray from the surface finds something on screen, that replaces the environment, weighted
+by how sure the ray is (its confidence); elsewhere (rays leaving the screen, passing
+behind objects or reaching the sky) the environment stays, so the two blend without a
+seam. Direct light's highlights are unchanged.
+
+Per frame, at the `Lit` and `Reflections` debug views: the opaque and masked buckets
+write each pixel's shading normal and the reflectance of its ambient specular term (with
+its roughness) to two more targets; a closest-depth pyramid is built from `depth`; one
+ray per pixel of the trace resolution (half by default) marches it hierarchically,
+along the mirror direction leaned toward the normal for rough surfaces (as the
+environment lookup is); a hit reads the scene color (the mipmapped copy that refraction
+uses, made once for both) at the level that matches the width of a lobe of that
+roughness over the distance travelled, so rougher surfaces reflect a blurrier image; the
+result is blended with earlier frames (reprojected by velocity, clamped to its
+neighborhood); and a full-resolution pass gathers it around each pixel (wider for rougher
+surfaces, weighted by depth and normal) and adds `reflectance × (reflected − confidence ×
+environment)` to `color`.
+
+`ReflectionSettings` (`SceneView::reflections`, `Scene::settings.reflections`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | Screen-space reflections on. |
+| `halfResolution` | true | Trace one pixel of each 2 × 2 (a different one each frame under TAA, which the history averages). False traces every pixel: sharper, four times the rays. |
+| `steps` | 48 | March iterations per ray (8 to 256). Hierarchical steps cover long distances quickly; more find hits behind detailed geometry. |
+| `maxRoughness` | 0.6 | Rougher surfaces keep the environment; reflections fade out over the last quarter below it. |
+| `thickness` | 0.15 | How far (meters, plus 2 % of the distance) a surface is taken to extend behind its depth: a ray passing further behind it misses it. Larger values close gaps behind thin objects but can smear reflections. |
+| `temporal` | true | Blend with earlier frames: steadier, a little slower to follow motion. |
+| `feedback` | 0.85 | Weight of the earlier frames (0 to 0.98). |
+
+Limits: only what is on screen and in front can be reflected (no backs of objects, nothing
+behind the camera); reflections of reflections and of transparent surfaces drawn later
+are missing (the color copy is taken before them). Anisotropic, hair, transmissive,
+blended and ocean surfaces keep the environment. The reflected color carries the fog
+between the camera and what is hit, not between the surface and what is hit. Needs a GPU
+with 6 color attachments (desktop GPUs have 8); with fewer, reflections stay off (logged
+once).
+
 ### Sheen (cloth)
 
 Fabric fibers catch light at grazing angles: velvet glows at its silhouette and darkens
@@ -1499,9 +1542,13 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: caustic resolve` | Compute: sums to the caustic map (`RGBA16F`), and to the caustic volume (3D `RGBA16F`) when it is used. |
 | `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps, the caustic volume and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
-| `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
+| `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
+| `scene: depth pyramid` | Compute, with screen-space reflections, one pass per level: the largest (closest, reverse-Z) depth of each 2 × 2 of the level above (`depth` for the first), into transient `R32F` images, down to 1 × 1 or 11 levels. |
+| `scene: reflection trace` | Compute, at the trace resolution: one ray per pixel through the pyramid; premultiplied reflected radiance and confidence into a transient `RGBA16F` image. |
+| `scene: reflection temporal` | Compute, with `temporal`: blends the trace with last frame's result (reprojected by `velocity`, clamped to the 3 × 3 neighborhood) into a persistent `RGBA16F` image (two, alternating between frames). |
+| `scene: reflections` | Graphics, full-screen triangle over `color`, additive (opaque in the `Reflections` debug view): gathers the result around each reflecting pixel and swaps it for the environment's share of the ambient specular term. |
 | `scene: refraction depth` | Compute, when transmissive draws exist and ocean waves are set: copy `depth` (the opaque scene) into a transient `R32F` image, for the ocean's water depth under each pixel. |
 | `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy (and the refraction depth). |
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
@@ -1520,7 +1567,10 @@ lights in view drawn as emitters), `skinnedInstances` (instances of skinned or m
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `subsurfaceDraws` (draw records with subsurface
 materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `hairDraws`
-(draw records with hair materials) and `strandDraws` (draw records of strand meshes).
+(draw records with hair materials), `strandDraws` (draw records of strand meshes),
+`reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
+(their trace resolution) and `reflectionLevels` (the depth pyramid's levels, the depth
+buffer included).
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1531,7 +1581,8 @@ positions, so joint and morph motion show in the velocity too.
 
 Shadow maps are persistent `D32_SFLOAT` images, the fog froxels persistent 3D
 `RGBA16F` images (two for the lit froxels, alternating between frames, and one
-integrated), and the caustic images and photon buffers and the environment maps persistent too; all are created
+integrated), and the caustic images and photon buffers, the environment maps and the
+reflection history (two `RGBA16F` images at the trace resolution) persistent too; all are created
 the first time they are needed and kept for later frames.
 
 Passes added after `addPasses` that read `color` or `depth` are synchronized by the
@@ -2146,13 +2197,16 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M25 to M27):** screen-space reflections, local reflection probes
-  (parallax-corrected cube maps captured in the scene), and clear coat
-  (`KHR_materials_clearcoat`).
+- **Next (M26 and M27):** local reflection probes (parallax-corrected cube maps captured
+  in the scene, which screen-space reflections will fall back to before the sky), and
+  clear coat (`KHR_materials_clearcoat`).
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
-- **Later:** for hair, deep opacity maps (soft self-shadowing through the volume of
+- **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
+  for rough surfaces and anisotropy), reflections of transparent surfaces and of the
+  previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
+  for hair, deep opacity maps (soft self-shadowing through the volume of
   hair), strand simulation (gravity, wind, collisions), level of detail for strands, and
   order-independent transparency for thin strands; an anisotropic prefiltered environment
   (today a bent normal stretches reflections); a Charlie-prefiltered environment for sheen (today the GGX-prefiltered one

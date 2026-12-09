@@ -375,6 +375,39 @@ struct SubsurfacePush {
 };
 static_assert(sizeof(SubsurfacePush) == 40);
 
+// passes/reflections.slang
+struct DepthPyramidPush {
+    u32 source; ///< sampled: the depth buffer or the level above
+    u32 target; ///< storage R32F
+    glm::uvec2 sourceSize;
+    glm::uvec2 targetSize;
+    u32 pad[2];
+};
+static_assert(sizeof(DepthPyramidPush) == 32);
+
+struct ReflectionPush {
+    u32 pyramid[12];   ///< sampled: level 0 = the depth buffer, level n = 1 / 2^n of it
+    u64 globals;
+    u32 levels;        ///< pyramid levels, the depth buffer included
+    u32 color;         ///< sampled: the scene color, mipmapped
+    u32 colorLevels;
+    u32 depth;         ///< sampled: scene depth
+    u32 normal;        ///< sampled: shading normal x 0.5 + 0.5
+    u32 weight;        ///< sampled: reflectance (rgb), roughness (a)
+    u32 velocity;      ///< sampled: screen-space velocity
+    u32 source;        ///< sampled: the trace (temporal) or the accumulated result (composite)
+    u32 history;       ///< sampled: last frame's accumulated result
+    u32 target;        ///< storage: output
+    glm::uvec2 size;   ///< trace resolution
+    u32 frame;         ///< traced pixel of each 2 x 2 at half resolution (0 = fixed)
+    u32 steps;         ///< iterations per ray
+    f32 thickness;     ///< meters
+    f32 maxRoughness;
+    f32 feedback;      ///< history weight (0 = none)
+    f32 historyScale;  ///< pre-exposure change since last frame
+};
+static_assert(sizeof(ReflectionPush) == 128);
+
 struct SkinPush {
     u64 vertices;   ///< the scene vertex buffer
     u64 skin;       ///< the mesh's SkinVertex stream (unused without joints)

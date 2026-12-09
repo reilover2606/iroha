@@ -373,6 +373,7 @@ enum class SceneDebugView : u32 {
     Subsurface,     ///< the light scattered under surfaces (after diffusion) and diffuse transmission alone
     Sheen,          ///< the sheen lobe alone (direct and ambient light)
     Direction,      ///< the anisotropy (and hair strand) direction, as a color: xyz * 0.5 + 0.5
+    Reflections,    ///< screen-space reflections alone (what they see, times their confidence)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -476,6 +477,26 @@ struct SubsurfaceSettings {
     u32 samples = 32;     ///< disk samples per pixel (4..128); fewer are noisier without TAA
 };
 
+/// @brief Screen-space reflections, per frame.
+///
+/// The ambient specular term of opaque and masked surfaces reflects what is on screen
+/// instead of the environment wherever a ray marched through the depth buffer finds it;
+/// elsewhere (off screen, behind objects, the sky) the environment stays. Rough surfaces
+/// read a blurrier copy of the scene. Anisotropic, hair, transmissive and blended
+/// surfaces keep the environment alone. Lit and Reflections debug views only.
+struct ReflectionSettings {
+    bool enabled = true;
+    bool halfResolution = true; ///< trace a quarter of the pixels (a different one of each 2 x 2 per frame under TAA)
+    u32 steps = 48;             ///< march iterations per ray (8..256): more find hits further away
+    /// Rougher surfaces keep the environment (reflections fade out over the last quarter).
+    f32 maxRoughness = 0.6f;
+    /// How far behind its depth a surface is taken to extend (meters, plus 2 % of its
+    /// distance): rays that pass further behind it miss it.
+    f32 thickness = 0.15f;
+    bool temporal = true;       ///< blend with earlier frames (steadier, slower to react)
+    f32 feedback = 0.85f;       ///< weight of the earlier frames (0..0.98)
+};
+
 /// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
 /// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
 struct CameraLens {
@@ -503,6 +524,7 @@ struct SceneView {
     VolumetricFogSettings fog;
     TransparencySettings transparency;
     SubsurfaceSettings subsurface;
+    ReflectionSettings reflections;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
@@ -601,6 +623,9 @@ struct GpuSceneStats {
     bool subsurfaceLastFrame = false; ///< the last frame ran the subsurface pass
     u32 hairDraws = 0;           ///< draw records with hair materials
     u32 strandDraws = 0;         ///< draw records of strand meshes (createStrandMesh)
+    bool reflectionsLastFrame = false; ///< the last frame traced screen-space reflections
+    glm::uvec2 reflectionSize{0};      ///< their trace resolution
+    u32 reflectionLevels = 0;          ///< depth pyramid levels they marched (the depth buffer included)
 };
 
 /// @brief A morph target of a mesh, as GpuScene keeps it.

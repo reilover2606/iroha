@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <tuple>
 
 namespace iroha {
 
@@ -25,6 +26,11 @@ constexpr VkFormat kOitAccumFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kOitWeightFormat = VK_FORMAT_R16_SFLOAT;
 constexpr VkFormat kSubsurfaceScatterFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // rgb: light to spread
 constexpr VkFormat kSubsurfaceDrawFormat = VK_FORMAT_R32_SFLOAT;             // draw index + 1, exact to 2^24
+constexpr VkFormat kReflectionNormalFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32; // shading normal x 0.5 + 0.5
+constexpr VkFormat kReflectionWeightFormat = VK_FORMAT_R16G16B16A16_SFLOAT;     // reflectance, roughness
+constexpr VkFormat kReflectionFormat = VK_FORMAT_R16G16B16A16_SFLOAT;           // premultiplied radiance, confidence
+constexpr VkFormat kDepthPyramidFormat = VK_FORMAT_R32_SFLOAT;
+constexpr u32 kMaxPyramidLevels = 12; // the depth buffer included
 constexpr VkFormat kCausticNormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticTintFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticDrawFormat = VK_FORMAT_R32_SFLOAT; ///< draw index + 1, exact up to 2^24
@@ -351,6 +357,18 @@ struct GpuScene::Impl {
     u32 hairDraws = 0;          ///< draw records with hair materials (updateBucketLayout)
     u32 strandDraws = 0;        ///< draw records of strand meshes (updateBucketLayout)
     bool subsurfaceLastFrame = false;
+    // Screen-space reflections: the accumulated result (ping-pong with the previous
+    // frame) at the trace resolution, created when reflections first run.
+    Image reflectionHistory[2];
+    u32 reflectionHistoryIndex = 0; ///< the image written next
+    glm::uvec2 reflectionHistorySize{0};
+    bool reflectionHistoryValid = false;
+    f32 reflectionPreExposure = 0.f; ///< pre-exposure of the history
+    u64 reflectionFrame = ~0ull;     ///< frame index that last wrote the history
+    bool reflectionsLastFrame = false;
+    glm::uvec2 reflectionSize{0};
+    u32 reflectionLevels = 0;
+    bool reflectionsAvailable = true; ///< enough color attachments for the reflection targets
     u64 skinnedVerticesLastFrame = 0;
     std::optional<glm::mat4> prevViewProj;        ///< last frame's unjittered camera viewProj
     u64 drawsVersion = 1;
@@ -373,6 +391,12 @@ struct GpuScene::Impl {
     PipelineHandle drawPso[GpuScene::kBucketCount];
     /// Opaque and masked buckets (0..3) and the sky with the two subsurface targets.
     PipelineHandle subsurfaceDrawPso[4], subsurfaceSkyPso, subsurfacePso;
+    /// The same with the two reflection targets (after the subsurface ones, if any), and
+    /// the reflection passes.
+    PipelineHandle reflectionDrawPso[4], reflectionSkyPso;
+    PipelineHandle subsurfaceReflectionDrawPso[4], subsurfaceReflectionSkyPso;
+    PipelineHandle depthPyramidPso, reflectionTracePso, reflectionTemporalPso, reflectionCompositePso;
+    PipelineHandle reflectionDebugPso; ///< the composite without blending (SceneDebugView::Reflections)
     Image sheenLut; ///< Charlie sheen directional albedo (sheen_lut.inc), R16F
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
@@ -472,6 +496,7 @@ struct GpuScene::Impl {
         destroyCausticImages();
         destroyEnvironmentMaps();
         device.destroyImage(sheenLut);
+        for (Image& img : reflectionHistory) device.destroyImage(img);
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
         device.destroyBuffer(clusterLights);
@@ -517,6 +542,29 @@ struct GpuScene::Impl {
         for (auto& p : subsurfaceDrawPso) pm.destroy(p);
         pm.destroy(subsurfaceSkyPso);
         pm.destroy(subsurfacePso);
+        for (auto& p : reflectionDrawPso) pm.destroy(p);
+        for (auto& p : subsurfaceReflectionDrawPso) pm.destroy(p);
+        for (PipelineHandle* p : {&reflectionSkyPso, &subsurfaceReflectionSkyPso, &depthPyramidPso, &reflectionTracePso,
+                                  &reflectionTemporalPso, &reflectionCompositePso, &reflectionDebugPso})
+            pm.destroy(*p);
+    }
+
+    /// The reflection history at the trace resolution.
+    Expected<void> ensureReflectionHistory(glm::uvec2 size) {
+        if (reflectionHistorySize == size && reflectionHistory[0].valid()) return {};
+        for (Image& img : reflectionHistory) device.destroyImage(img);
+        for (Image& img : reflectionHistory) {
+            auto made = device.createImage({.format = kReflectionFormat,
+                                            .width = size.x,
+                                            .height = size.y,
+                                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                                            .debugName = "scene reflection history"});
+            if (!made) return Unexpected(made.error());
+            img = *made;
+        }
+        reflectionHistorySize = size;
+        reflectionHistoryValid = false;
+        return {};
     }
 
     Expected<void> init() {
@@ -665,6 +713,28 @@ struct GpuScene::Impl {
         auto sks = pm.createGraphics(sky);
         if (!sks) return Unexpected(sks.error());
         subsurfaceSkyPso = *sks;
+        // Screen-space reflections need two more targets: 4 with the color and velocity, 6
+        // with the subsurface ones too.
+        reflectionsAvailable = device.info().limits.maxColorAttachments >= 6;
+        if (reflectionsAvailable) {
+            sky.colorFormats = {config.colorFormat, config.velocityFormat, kReflectionNormalFormat,
+                                kReflectionWeightFormat};
+            sky.blend = {BlendState::opaque(), BlendState::opaque(), untouched, untouched};
+            sky.debugName = "scene sky (reflections)";
+            auto skr = pm.createGraphics(sky);
+            if (!skr) return Unexpected(skr.error());
+            reflectionSkyPso = *skr;
+            sky.colorFormats = {config.colorFormat,     config.velocityFormat,   kSubsurfaceScatterFormat,
+                                kSubsurfaceDrawFormat,  kReflectionNormalFormat, kReflectionWeightFormat};
+            sky.blend = {BlendState::opaque(), BlendState::opaque(), untouched, untouched, untouched, untouched};
+            sky.debugName = "scene sky (subsurface, reflections)";
+            auto sksr = pm.createGraphics(sky);
+            if (!sksr) return Unexpected(sksr.error());
+            subsurfaceReflectionSkyPso = *sksr;
+        } else {
+            log::warn("GpuScene: {} color attachments, screen-space reflections need 6: off",
+                      device.info().limits.maxColorAttachments);
+        }
 
         for (u32 b = 0; b < kBucketCount; ++b) {
             const u32 alpha = b < 6 ? b / 2 : 0; // transmissive buckets draw like opaque ones
@@ -702,6 +772,35 @@ struct GpuScene::Impl {
                 auto sss = pm.createGraphics(desc);
                 if (!sss) return Unexpected(sss.error());
                 subsurfaceDrawPso[b] = *sss;
+                if (reflectionsAvailable) {
+                    // Frames with screen-space reflections: two more targets for
+                    // passes/reflections, after the subsurface ones if both run.
+                    desc.fragment = {"passes/mesh", alpha == 1 ? "psMaskedReflections" : "psOpaqueReflections"};
+                    desc.colorFormats = {config.colorFormat, config.velocityFormat, kReflectionNormalFormat,
+                                         kReflectionWeightFormat};
+                    desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(),
+                                  BlendState::opaque()};
+                    static constexpr const char* kReflectionNames[] = {
+                        "scene opaque (reflections)", "scene opaque 2-sided (reflections)",
+                        "scene masked (reflections)", "scene masked 2-sided (reflections)"};
+                    desc.debugName = kReflectionNames[b];
+                    auto refl = pm.createGraphics(desc);
+                    if (!refl) return Unexpected(refl.error());
+                    reflectionDrawPso[b] = *refl;
+                    desc.fragment = {"passes/mesh",
+                                     alpha == 1 ? "psMaskedSubsurfaceReflections" : "psOpaqueSubsurfaceReflections"};
+                    desc.colorFormats = {config.colorFormat,    config.velocityFormat,   kSubsurfaceScatterFormat,
+                                         kSubsurfaceDrawFormat, kReflectionNormalFormat, kReflectionWeightFormat};
+                    desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(),
+                                  BlendState::opaque(), BlendState::opaque(), BlendState::opaque()};
+                    static constexpr const char* kBothNames[] = {
+                        "scene opaque (subsurface, reflections)", "scene opaque 2-sided (subsurface, reflections)",
+                        "scene masked (subsurface, reflections)", "scene masked 2-sided (subsurface, reflections)"};
+                    desc.debugName = kBothNames[b];
+                    auto both = pm.createGraphics(desc);
+                    if (!both) return Unexpected(both.error());
+                    subsurfaceReflectionDrawPso[b] = *both;
+                }
             }
         }
         GraphicsPipelineDesc subsurface;
@@ -718,6 +817,26 @@ struct GpuScene::Impl {
         auto ssp = pm.createGraphics(subsurface);
         if (!ssp) return Unexpected(ssp.error());
         subsurfacePso = *ssp;
+        if (reflectionsAvailable) {
+            GraphicsPipelineDesc composite = subsurface;
+            composite.fragment = {"passes/reflections", "psComposite"};
+            composite.debugName = "scene reflections";
+            auto rc = pm.createGraphics(composite);
+            if (!rc) return Unexpected(rc.error());
+            reflectionCompositePso = *rc;
+            composite.blend = {BlendState::opaque()};
+            composite.debugName = "scene reflections (debug view)";
+            auto rd = pm.createGraphics(composite);
+            if (!rd) return Unexpected(rd.error());
+            reflectionDebugPso = *rd;
+            for (auto [pso, entry, name] : {std::tuple{&depthPyramidPso, "csDepthPyramid", "scene depth pyramid"},
+                                            std::tuple{&reflectionTracePso, "csTrace", "scene reflection trace"},
+                                            std::tuple{&reflectionTemporalPso, "csTemporal", "scene reflection temporal"}}) {
+                auto pipe = pm.createCompute({.compute = {"passes/reflections", entry}, .debugName = name});
+                if (!pipe) return Unexpected(pipe.error());
+                *pso = *pipe;
+            }
+        }
 
         // Weighted blended OIT. Both targets share one blend state, so drivers without
         // (or with broken) independent blending work too: color channels add up, the
@@ -3301,11 +3420,31 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         subsurfaceDraw = graph.createImage("scene subsurface draws",
                                            {.format = kSubsurfaceDrawFormat, .width = cd.width, .height = cd.height});
     }
+    // Screen-space reflections: opaque and masked surfaces write their normal and the
+    // reflectance of their ambient specular term (with their roughness) to two more
+    // targets, for the reflection passes after the subsurface pass.
+    const bool reflectionsOn = s.reflectionsAvailable && view.reflections.enabled && drawCount > 0 &&
+                               (view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::Reflections);
+    GraphImage reflectionNormal, reflectionWeight;
+    if (reflectionsOn) {
+        const GraphImageDesc& cd = graph.desc(color);
+        reflectionNormal = graph.createImage("scene reflection normal",
+                                             {.format = kReflectionNormalFormat, .width = cd.width, .height = cd.height});
+        reflectionWeight = graph.createImage("scene reflection weight",
+                                             {.format = kReflectionWeightFormat, .width = cd.width, .height = cd.height});
+    }
     std::array<PipelineHandle, kBucketCount> psos;
     std::copy(std::begin(s.drawPso), std::end(s.drawPso), psos.begin());
     std::array<PipelineHandle, kBucketCount> opaquePsos = psos;
-    if (subsurfaceOn) std::copy(std::begin(s.subsurfaceDrawPso), std::end(s.subsurfaceDrawPso), opaquePsos.begin());
-    const PipelineHandle skyPso = subsurfaceOn ? s.subsurfaceSkyPso : s.skyPso;
+    const PipelineHandle* opaqueVariant = subsurfaceOn && reflectionsOn ? s.subsurfaceReflectionDrawPso
+                                          : reflectionsOn               ? s.reflectionDrawPso
+                                          : subsurfaceOn                ? s.subsurfaceDrawPso
+                                                                        : nullptr;
+    if (opaqueVariant) std::copy(opaqueVariant, opaqueVariant + 4, opaquePsos.begin());
+    const PipelineHandle skyPso = subsurfaceOn && reflectionsOn ? s.subsurfaceReflectionSkyPso
+                                  : reflectionsOn               ? s.reflectionSkyPso
+                                  : subsurfaceOn                ? s.subsurfaceSkyPso
+                                                                : s.skyPso;
     const bool drawSky = g.skyMode != gpu::kSkyNone;
     const std::optional<glm::vec4> clearColor = view.clearColor;
     const bool clearDepth = view.clearDepth;
@@ -3336,6 +3475,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (subsurfaceOn) {
                 b.color(subsurfaceScatter, LoadOp::Clear, glm::vec4(0.f));
                 b.color(subsurfaceDraw, LoadOp::Clear, glm::vec4(0.f));
+            }
+            if (reflectionsOn) {
+                b.color(reflectionNormal, LoadOp::Clear, glm::vec4(0.5f, 0.5f, 1.f, 0.f));
+                b.color(reflectionWeight, LoadOp::Clear, glm::vec4(0.f));
             }
             b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
             shadingReads(b);
@@ -3386,7 +3529,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool blended = bucketsUsed(4, 6);
     const TransparencySettings& ts = view.transparency;
     GraphImage background;
-    if (ts.refraction && (transmissive || (blended && s.blendedTransmission))) {
+    const bool refractionBackground = ts.refraction && (transmissive || (blended && s.blendedTransmission));
+    // Reflections read the same mipmapped copy (rougher surfaces, blurrier levels).
+    if (refractionBackground || reflectionsOn) {
         const GraphImageDesc& cd = graph.desc(color);
         const u32 mips = fullMipCount(cd.width, cd.height);
         background = graph.createImage("scene refraction background", {.format = cd.format,
@@ -3450,7 +3595,150 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 }
             });
     }
-    const bool hasBackground = background.valid();
+    const bool hasBackground = background.valid() && refractionBackground;
+
+    // -- Screen-space reflections (passes/reflections.slang): a closest-depth pyramid, a
+    // hierarchical march per pixel of the trace resolution, temporal accumulation, then a
+    // roughness-aware gather that swaps the environment's share of the ambient specular
+    // term for what the rays found.
+    s.reflectionsLastFrame = reflectionsOn;
+    if (reflectionsOn) {
+        const ReflectionSettings& rs = view.reflections;
+        const GraphImageDesc& cd = graph.desc(color);
+        const glm::uvec2 full{cd.width, cd.height};
+        const glm::uvec2 traceSize = rs.halfResolution ? glm::max((full + 1u) / 2u, glm::uvec2(1u)) : full;
+        std::array<GraphImage, kMaxPyramidLevels> pyramid{};
+        glm::uvec2 levelSize = full;
+        pyramid[0] = depth;
+        u32 levels = 1;
+        while (levels < kMaxPyramidLevels && (levelSize.x > 1 || levelSize.y > 1)) {
+            const glm::uvec2 next = (levelSize + 1u) / 2u;
+            const GraphImage src = pyramid[levels - 1];
+            const GraphImage dst = graph.createImage("scene depth pyramid",
+                                                     {.format = kDepthPyramidFormat, .width = next.x, .height = next.y});
+            pyramid[levels] = dst;
+            graph.addComputePass(
+                "scene: depth pyramid",
+                [&](PassBuilder& b) {
+                    b.sampled(src, ShaderStages::Compute);
+                    b.storageWrite(dst, ShaderStages::Compute);
+                },
+                [src, dst, srcSize = levelSize, next, pso = s.depthPyramidPso](PassContext& ctx) {
+                    gpu::DepthPyramidPush p{};
+                    p.source = ctx.sampledIndex(src);
+                    p.target = ctx.storageIndex(dst);
+                    p.sourceSize = srcSize;
+                    p.targetSize = next;
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(p);
+                    ctx.dispatchFor(next.x, next.y);
+                });
+            levelSize = next;
+            ++levels;
+        }
+        s.reflectionSize = traceSize;
+        s.reflectionLevels = levels;
+
+        gpu::ReflectionPush base{};
+        base.globals = fb.globals.address;
+        base.levels = levels;
+        base.colorLevels = graph.desc(background).mipLevels;
+        base.size = traceSize;
+        // Under TAA a different pixel of each 2 x 2 is traced each frame.
+        base.frame = view.jitter != glm::vec2(0.f) ? static_cast<u32>(frame.frameIndex) : 0u;
+        base.steps = std::clamp(rs.steps, 8u, 256u);
+        base.thickness = std::max(rs.thickness, 0.f);
+        base.maxRoughness = std::clamp(rs.maxRoughness, 0.05f, 1.f);
+
+        const GraphImage trace = graph.createImage("scene reflection trace",
+                                                   {.format = kReflectionFormat, .width = traceSize.x, .height = traceSize.y});
+        graph.addComputePass(
+            "scene: reflection trace",
+            [&](PassBuilder& b) {
+                for (u32 l = 0; l < levels; ++l) b.sampled(pyramid[l], ShaderStages::Compute);
+                b.sampled(background, ShaderStages::Compute);
+                b.sampled(reflectionNormal, ShaderStages::Compute);
+                b.sampled(reflectionWeight, ShaderStages::Compute);
+                b.storageWrite(trace, ShaderStages::Compute);
+            },
+            [=, pso = s.reflectionTracePso](PassContext& ctx) {
+                gpu::ReflectionPush p = base;
+                for (u32 l = 0; l < levels; ++l) p.pyramid[l] = ctx.sampledIndex(pyramid[l]);
+                p.color = ctx.sampledIndex(background);
+                p.depth = ctx.sampledIndex(depth);
+                p.normal = ctx.sampledIndex(reflectionNormal);
+                p.weight = ctx.sampledIndex(reflectionWeight);
+                p.target = ctx.storageIndex(trace);
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(traceSize.x, traceSize.y);
+            });
+
+        // Temporal accumulation, once per frame (a second view in the same frame uses its
+        // trace as it is).
+        GraphImage accumulated = trace;
+        bool temporal = rs.temporal && frame.frameIndex != s.reflectionFrame;
+        if (temporal) {
+            if (auto r = s.ensureReflectionHistory(traceSize); !r) {
+                log::error("GpuScene: {}", r.error().message);
+                temporal = false;
+            }
+        }
+        if (temporal) {
+            const u32 write = s.reflectionHistoryIndex;
+            const GraphImage historyIn = graph.importImage("scene reflection history", s.reflectionHistory[1 - write]);
+            const GraphImage historyOut = graph.importImage("scene reflections", s.reflectionHistory[write]);
+            const bool continuous = s.reflectionHistoryValid && !view.resetHistory &&
+                                    frame.frameIndex == s.reflectionFrame + 1 && s.reflectionPreExposure > 0.f;
+            gpu::ReflectionPush tp = base;
+            tp.feedback = continuous ? std::clamp(rs.feedback, 0.f, 0.98f) : 0.f;
+            tp.historyScale = continuous ? pre / s.reflectionPreExposure : 1.f;
+            graph.addComputePass(
+                "scene: reflection temporal",
+                [&](PassBuilder& b) {
+                    b.sampled(trace, ShaderStages::Compute);
+                    b.sampled(velocity, ShaderStages::Compute);
+                    b.sampled(historyIn, ShaderStages::Compute);
+                    b.storageWrite(historyOut, ShaderStages::Compute);
+                },
+                [=, pso = s.reflectionTemporalPso](PassContext& ctx) {
+                    gpu::ReflectionPush p = tp;
+                    p.source = ctx.sampledIndex(trace);
+                    p.velocity = ctx.sampledIndex(velocity);
+                    p.history = ctx.sampledIndex(historyIn);
+                    p.target = ctx.storageIndex(historyOut);
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(p);
+                    ctx.dispatchFor(traceSize.x, traceSize.y);
+                });
+            accumulated = historyOut;
+            s.reflectionHistoryIndex = 1 - write;
+            s.reflectionHistoryValid = true;
+            s.reflectionPreExposure = pre;
+            s.reflectionFrame = frame.frameIndex;
+        }
+
+        graph.addGraphicsPass(
+            "scene: reflections",
+            [&](PassBuilder& b) {
+                b.color(color, LoadOp::Load);
+                b.sampled(accumulated, ShaderStages::Fragment);
+                b.sampled(depth, ShaderStages::Fragment);
+                b.sampled(reflectionNormal, ShaderStages::Fragment);
+                b.sampled(reflectionWeight, ShaderStages::Fragment);
+            },
+            [=, pso = view.debugView == SceneDebugView::Reflections ? s.reflectionDebugPso : s.reflectionCompositePso](
+                PassContext& ctx) {
+                gpu::ReflectionPush p = base;
+                p.source = ctx.sampledIndex(accumulated);
+                p.depth = ctx.sampledIndex(depth);
+                p.normal = ctx.sampledIndex(reflectionNormal);
+                p.weight = ctx.sampledIndex(reflectionWeight);
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.drawFullscreen();
+            });
+    }
     // The ocean measures the water between its surface and what lies under it: a copy of
     // the depth so far (the opaque scene) for its fragments to read.
     GraphImage backgroundDepth;
@@ -3706,6 +3994,9 @@ GpuSceneStats GpuScene::stats() const {
     st.hairDraws = s.hairDraws;
     st.strandDraws = s.strandDraws;
     st.subsurfaceLastFrame = s.subsurfaceLastFrame;
+    st.reflectionsLastFrame = s.reflectionsLastFrame;
+    st.reflectionSize = s.reflectionSize;
+    st.reflectionLevels = s.reflectionLevels;
     st.verticesUsed = s.vertexRanges.used();
     st.vertexCapacity = s.vertexRanges.capacity();
     st.indicesUsed = s.indexRanges.used();

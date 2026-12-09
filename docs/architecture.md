@@ -1069,6 +1069,63 @@ about joints or blend shapes.
 - **glTF hair.** `iroha_hair` in a material's `extras` is read in the loader's extras
   callback (which already reads mesh `targetNames`), since no glTF extension covers hair.
 
+## Screen-space reflections (M25)
+
+```
+ scene: draw (Lit and Reflections views)
+   color, velocity, [subsurface targets], + normal      (A2B10G10R10: shading normal)
+                                          + reflectance (RGBA16F: ambient specular weight, fogged; a = roughness)
+ scene: subsurface
+ scene: refraction background   color -> mipmapped copy (shared with refraction)
+ scene: depth pyramid x levels  closest depth of each 2 x 2, R32F, level 0 = depth itself
+ scene: reflection trace        trace resolution (half): premultiplied radiance, confidence
+ scene: reflection temporal     reprojected, clamped history (persistent, ping-pong)
+ scene: reflections             full resolution, additive over color
+```
+
+- **What is replaced.** Only the ambient specular term: `Lighting.reflectance` is its
+  weight (split-sum albedo × specular occlusion × the sheen's share, or the hemispheric
+  approximation × occlusion), so the term is `reflectance × ambientReflection(N, V,
+  roughness)`. The composite adds `reflectance × (reflected − confidence × environment)`:
+  where rays hit, what they see replaces the environment; where they miss, nothing
+  changes, which is the blend with the image-based environment the roadmap asks for, with
+  no seam. `ambientReflection` recomputes the environment from the stored normal and
+  roughness exactly as the forward pass looked it up, so two targets suffice (storing
+  the term itself would need a third, and the variant with the subsurface targets would
+  then need 7 attachments). Anisotropic surfaces, whose lookup uses a bent normal, hair
+  and the ocean keep the environment (their reflectance is written as 0).
+- **Variants.** As for subsurface, the opaque and masked pipelines and the sky have
+  variants with the extra targets, now four sets (none, subsurface, reflections, both);
+  frames that use neither pay nothing. The sky's pipelines leave the extra targets as
+  cleared (write mask 0).
+- **Tracing.** Screen space, with depth interpolated linearly (reverse-Z NDC depth is
+  linear in screen space for both projections). The pyramid holds the closest depth of
+  each cell, so a ray in front of a cell's value over the whole cell cannot hit anything
+  in it: it climbs a level; where it reaches that depth inside the cell it moves there and
+  descends; at level 0 (the depth buffer itself, so hits are exact to the pixel) a ray
+  behind the pixel's surface by less than `thickness` + 2 % of the distance hits, else it
+  steps on. The origin is lifted off the surface along the normal (0.4 % of its distance
+  + 2 mm) and the march starts 1.5 pixels out: within a pixel the surface's depth varies,
+  and grazing rays would otherwise meet their own surface. The direction is the mirror
+  direction leaned toward the normal by `a²` like the environment lookup, a single ray
+  (no stochastic lobe sampling), with the roughness handled by the cone: the color copy's
+  mip is `log2(distance in pixels × α)` (Uludag's cone tracing, simplified). Confidence
+  fades at the screen's edges, near `maxRoughness` and on back-facing hits.
+- **Filtering.** At half resolution the traced pixel of each 2 × 2 rotates per frame
+  under TAA; the temporal pass (velocity reprojection of the surface, 3 × 3 min/max clamp,
+  history rescaled by the pre-exposure change) averages them. The composite gathers 3 × 3
+  taps spaced 1 to 3 trace texels apart by roughness, weighted by a Gaussian, depth
+  (relative), normal (cos¹⁶) and whether the tap reflects at all, falling back to the
+  nearest texel. Temporal accumulation runs once per frame: a second view in the same
+  frame uses its raw trace.
+- **The color.** The trace reads the mipmapped copy of `color` that refraction uses
+  (made once when either needs it), taken after the opaque scene, the sky and subsurface
+  scattering, so reflections are single-bounce (the environment's reflection inside
+  reflections) and miss transparent surfaces.
+- **llvmpipe.** Every bindless index in the reflection shaders is valid in every lane,
+  and pixel coordinates are clamped before loads, including after the composite's
+  discard.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

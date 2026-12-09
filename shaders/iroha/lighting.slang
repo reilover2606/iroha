@@ -412,6 +412,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, b
     float ao = s.occlusion;
     float specularAO = saturate(pow(NoV + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao);
     Lighting l = lighting(diffuse * ao, specular * specularAO, transmitted * ao);
+    l.reflectance = specularAlbedo * specularAO;
     if (hasSheen(s)) {
         // The sheen lobe from the prefiltered environment at the sheen's roughness (as
         // Filament does) times its directional albedo; the base keeps the rest.
@@ -425,7 +426,24 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, b
         l.diffuse *= keep;
         l.specular *= keep;
         l.transmitted *= keep;
+        l.reflectance *= keep;
         l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * ao;
     }
     return l;
+}
+
+/// The environment's radiance that the ambient light's specular term reflects toward V
+/// off an isotropic surface (normal N, perceptual roughness): `Lighting.reflectance`
+/// times this is that term. Must match evaluateAmbientLight and evaluateAmbient, which
+/// screen-space reflections rely on to swap it for what they see.
+public float3 ambientReflection(SceneGlobals* g, float3 N, float3 V, float roughness) {
+    if (g.ambientMode != AMBIENT_ENVIRONMENT) {
+        float3 R = reflect(-V, N);
+        float3 irradiance = lerp(g.ambientGround.rgb, g.ambientSky.rgb, N.y * 0.5 + 0.5);
+        return lerp(lerp(g.ambientGround.rgb, g.ambientSky.rgb, R.y * 0.5 + 0.5), irradiance, roughness * roughness);
+    }
+    float a = roughness * roughness;
+    float3 R = normalize(lerp(reflect(-V, N), N, a * a));
+    return gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, roughness * g.environment.y)
+               .rgb * g.environment.x;
 }

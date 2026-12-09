@@ -47,6 +47,10 @@ public struct Lighting {
     public float3 specular;    // specular reflection
     public float3 transmitted; // diffuse transmission: light from the far side
     public float3 sheen;       // the sheen lobe (the other parts are already dimmed by it)
+    // Ambient light only: what the specular part reflects of the environment, so that
+    // specular = reflectance x the environment's radiance along the reflection
+    // (ambientReflection in iroha.lighting; screen-space reflections replace that radiance).
+    public float3 reflectance;
 };
 
 public Lighting lighting(float3 diffuse, float3 specular, float3 transmitted = float3(0.0)) {
@@ -55,6 +59,7 @@ public Lighting lighting(float3 diffuse, float3 specular, float3 transmitted = f
     l.specular = specular;
     l.transmitted = transmitted;
     l.sheen = float3(0.0);
+    l.reflectance = float3(0.0);
     return l;
 }
 
@@ -334,13 +339,15 @@ public Lighting evaluateAmbient(SurfaceData s, float3 V, float3 sky, float3 grou
         float3 behind = lerp(ground, sky, -N.y * 0.5 + 0.5);
         transmitted = behind * s.diffuseTransmissionColor * s.backTransmittance * diffuseWeight(s) * s.diffuseTransmission;
     }
-    float3 specular = reflected * envBRDFApprox(f0, s.roughness, NoV);
-    Lighting l = lighting(diffuse * s.occlusion, specular * s.occlusion, transmitted * s.occlusion);
+    float3 reflectance = envBRDFApprox(f0, s.roughness, NoV) * s.occlusion;
+    Lighting l = lighting(diffuse * s.occlusion, reflected * reflectance, transmitted * s.occlusion);
+    l.reflectance = reflectance;
     if (hasSheen(s)) {
         float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
         float3 sheenLight = lerp(lerp(ground, sky, R.y * 0.5 + 0.5), irradiance, s.sheenRoughness * s.sheenRoughness);
         l.diffuse *= keep;
         l.specular *= keep;
+        l.reflectance *= keep;
         l.transmitted *= keep;
         l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * s.occlusion;
     }

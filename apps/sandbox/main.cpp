@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 18)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 19)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -117,6 +117,7 @@
 //   --no-caustics   start with caustics off
 //   --no-sun-shafts start with sun shafts off
 //   --no-subsurface start with subsurface scattering off (subsurface materials shade with plain diffuse)
+//   --no-reflections  start with screen-space reflections off (the environment alone)
 //   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
 //   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 //   --display MODE  sdr (default), hdr10 or scrgb swapchain (SDR if the display has no HDR)
@@ -201,7 +202,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics",  "ambient",    "subsurface", "sheen", "direction"};
+                                       "caustics",  "ambient",    "subsurface", "sheen", "direction", "reflections"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -293,6 +294,7 @@ struct SandboxOptions {
     bool caustics = true;
     bool sunShafts = true;
     bool subsurface = true;
+    bool reflections = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
@@ -437,6 +439,7 @@ protected:
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
         scene_->settings.subsurface.enabled = options_.subsurface;
+        scene_->settings.reflections.enabled = options_.reflections;
         scene_->settings.caustics.enabled = options_.caustics;
         scene_->settings.sunShafts.enabled = options_.sunShafts;
         if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
@@ -1368,6 +1371,22 @@ private:
             post.tonemapper = Tonemapper::KhronosNeutral;
             post.exposure.mode = ExposureMode::Auto;
             break;
+        case 9:
+            // Screen-space reflections (frame 8: lit, TAA): traced at half resolution.
+            if (options_.reflections) {
+                const GpuSceneStats st = gpu_->stats();
+                const VkExtent2D e = renderer()->swapchain().extent();
+                check(st.reflectionsLastFrame, "reflections traced");
+                check(st.reflectionSize == glm::uvec2((e.width + 1) / 2, (e.height + 1) / 2),
+                      "reflections traced at half resolution");
+                check(st.reflectionLevels >= 2, "depth pyramid built");
+                testReflectionSize_ = st.reflectionSize;
+                testReflectionLevels_ = st.reflectionLevels;
+            }
+            testReflections_ = scene_->settings.reflections;
+            scene_->settings.reflections.halfResolution = false;
+            scene_->settings.reflections.temporal = false;
+            break;
         case 10:
             post.tonemapper = Tonemapper::None;
             debugView_ = SceneDebugView::Normals; // passthrough: no TAA, no exposure
@@ -1376,6 +1395,18 @@ private:
             debugView_ = SceneDebugView::Lit;
             post.tonemapper = Tonemapper::AgX;
             applyPreset(2); // night
+            break;
+        case 12:
+            // Frame 11 (lit again): reflections at full resolution without the history.
+            if (options_.reflections) {
+                const GpuSceneStats st = gpu_->stats();
+                const VkExtent2D e = renderer()->swapchain().extent();
+                check(st.reflectionsLastFrame && st.reflectionSize == glm::uvec2(e.width, e.height),
+                      "reflections traced at full resolution");
+            }
+            break;
+        case 14:
+            debugView_ = SceneDebugView::Reflections;
             break;
         case 13: {
             // The night preset changed only the sky's intensity: a shading-time scale.
@@ -1391,6 +1422,9 @@ private:
             break;
         }
         case 15:
+            check(gpu_->stats().reflectionsLastFrame == options_.reflections, "reflections in their debug view");
+            debugView_ = SceneDebugView::Lit;
+            scene_->settings.reflections.enabled = false;
             if (models_.size() > 1) removeModel(0);
             break;
         case 16:
@@ -1437,6 +1471,10 @@ private:
                                               .tint = {0.01f, 0.02f}};
             break;
         case 17: {
+            check(!gpu_->stats().reflectionsLastFrame, "reflections skipped when off");
+            scene_->settings.reflections = testReflections_;
+            log::info("Reflections self-test: traced at {} x {}, {} depth pyramid levels",
+                      testReflectionSize_.x, testReflectionSize_.y, testReflectionLevels_);
             Renderer& r = *renderer();
             check(r.displayMode() == (r.displayModeSupported(DisplayMode::Hdr10) ? DisplayMode::Hdr10 : DisplayMode::Sdr),
                   "HDR10 swapchain or SDR fallback");
@@ -1659,7 +1697,8 @@ private:
             scene_->settings.fog.density = options_.fogDensity.value_or(kPresetValues[preset_].fogDensity);
             scene_->settings.transparency.orderIndependent = options_.oit;
             scene_->settings.transparency.refraction = options_.refraction;
-        scene_->settings.subsurface.enabled = options_.subsurface;
+            scene_->settings.subsurface.enabled = options_.subsurface;
+            scene_->settings.reflections.enabled = options_.reflections;
             scene_->settings.caustics = CausticSettings{};
             scene_->settings.caustics.enabled = options_.caustics;
 #ifdef SANDBOX_ASSET_DIR
@@ -2434,6 +2473,19 @@ private:
         int sssSamples = static_cast<int>(ss.samples);
         if (ImGui::SliderInt("samples", &sssSamples, 4, 128)) ss.samples = static_cast<u32>(sssSamples);
 
+        ReflectionSettings& rfs = scene_->settings.reflections;
+        ImGui::SeparatorText("Screen-space reflections");
+        ImGui::Checkbox("reflections", &rfs.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("half resolution", &rfs.halfResolution);
+        ImGui::SameLine();
+        ImGui::Checkbox("temporal##reflections", &rfs.temporal);
+        int reflectionSteps = static_cast<int>(rfs.steps);
+        if (ImGui::SliderInt("steps##reflections", &reflectionSteps, 8, 256)) rfs.steps = static_cast<u32>(reflectionSteps);
+        ImGui::SliderFloat("max roughness", &rfs.maxRoughness, 0.05f, 1.f, "%.2f");
+        ImGui::SliderFloat("thickness (m)", &rfs.thickness, 0.f, 2.f, "%.2f");
+        ImGui::SliderFloat("feedback##reflections", &rfs.feedback, 0.f, 0.98f, "%.2f");
+
         CausticSettings& cs = scene_->settings.caustics;
         ImGui::SeparatorText("Caustics");
         ImGui::Checkbox("caustics", &cs.enabled);
@@ -2558,6 +2610,12 @@ private:
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
         ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
         ImGui::Text("hair: %u draws, %u of strands", st.hairDraws, st.strandDraws);
+        if (st.reflectionsLastFrame) {
+            ImGui::Text("reflections: traced at %ux%u, %u pyramid levels", st.reflectionSize.x, st.reflectionSize.y,
+                        st.reflectionLevels);
+        } else {
+            ImGui::TextUnformatted("reflections: off");
+        }
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2938,6 +2996,9 @@ private:
     Entity testMorphed_ = kNullEntity;
     Sphere testMorphBounds_{0.f};
     bool testSubsurface_ = true;
+    ReflectionSettings testReflections_;
+    glm::uvec2 testReflectionSize_{0};
+    u32 testReflectionLevels_ = 0;
     Entity hairBall_ = kNullEntity; ///< strand mesh added with the test scene
     Sphere testSkinBounds_{0.f};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
@@ -3186,6 +3247,8 @@ int main(int argc, char** argv) {
             options.sunShafts = false;
         } else if (arg == "--no-subsurface") {
             options.subsurface = false;
+        } else if (arg == "--no-reflections") {
+            options.reflections = false;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {
             f32 v = 0.f;
             parseNumber(argv[++i], v);
