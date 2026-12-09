@@ -16,6 +16,7 @@ public static const uint MATERIAL_DOUBLE_SIDED = 1u << 0;
 public static const uint MATERIAL_UNLIT = 1u << 1;
 public static const uint MATERIAL_TRANSMISSIVE = 1u << 2; // transmission > 0 and not blended
 public static const uint MATERIAL_OCEAN = 1u << 3;        // Material::oceanSurface: GpuOcean waves, world-space UVs
+public static const uint MATERIAL_SUBSURFACE = 1u << 4;   // subsurface > 0, opaque or masked: scattered on screen
 
 public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
 
@@ -99,6 +100,14 @@ public struct GpuMaterial {
     public uint displacementTexture;  // packed, RGB: object-space offset (NO_TEXTURE = none)
     public float displacementScale;
     public float displacementBound;   // largest offset length (object units), widens culling
+    public float subsurface;          // share of the diffuse lobe that scatters under the surface
+    public float3 subsurfaceRadius;   // Burley scatter distance per channel (mesh units)
+    public float diffuseTransmission; // KHR_materials_diffuse_transmission factor
+    public float3 diffuseTransmissionColor;
+    public uint diffuseTransmissionTexture;      // packed, A channel
+    public uint diffuseTransmissionColorTexture; // packed, sRGB RGB
+    public uint pad0;
+    public uint pad1;
 };
 
 public struct GpuDraw {

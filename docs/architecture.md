@@ -956,6 +956,51 @@ about joints or blend shapes.
   `extras.targetNames`, read with a fastgltf extras callback (simdjson, now a direct
   dependency at the version fastgltf requires).
 
+## Subsurface scattering (M22)
+
+```
+ scene: draw (frames with subsurface materials)
+   color, velocity, + scatter (RGBA16F: the scattering share of the diffuse light, fogged)
+                     + draws   (R32F: draw index + 1 of subsurface materials, 0 = none)
+ scene: subsurface   full-screen, additive over color: disk gather by the Burley profile
+```
+
+- **Split lighting.** `evaluateLights` and `evaluateAmbientLight` return a `Lighting`
+  (diffuse, specular, transmitted) instead of one color. Subsurface materials keep
+  `subsurface` × (diffuse + transmitted) out of the color and write it to the scatter
+  target; everything else (specular, emissive, the non-scattering share, fog in-scatter)
+  stays in the color. The draw target identifies the material and the instance scale
+  per pixel; R32F holds draw indices exactly to 2^24. Opaque and masked buckets and the
+  sky have pipeline variants with the two extra targets, chosen per frame, so frames
+  without subsurface materials pay nothing (not even the clears).
+- **Diffusion.** Burley's normalized diffusion, R(r) = (e^(-r/d) + e^(-r/3d)) / (8 pi d r),
+  sampled on a camera-facing disk as in Golubev (2018): radii from the exact inverse of
+  the profile's CDF for the largest of the three scatter distances (stratified, 99.5 % of
+  the energy), golden-angle angles with a per-pixel interleaved-gradient-noise rotation
+  (advancing per frame only under TAA). Each channel's weight is its own profile at the
+  3D distance (the depth difference added) over the sampling density; the sums are
+  normalized per channel, so samples off subsurface pixels or off screen drop out
+  without darkening. A single pass, not separable: the profile is not a Gaussian and the
+  per-channel radii differ by up to 10×.
+- **Pre-scatter albedo.** The base color is applied before the diffusion, so one extra
+  target suffices (post-scatter would need the albedo too); texture detail softens
+  within the scatter distance, which is part of how skin looks anyway.
+- **Diffuse transmission.** A Lambert BTDF on the far side (`KHR_materials_diffuse_
+  transmission`), in the same lighting loop. Thin-walled: the back light's visibility is
+  the light's own shadow lookup with the normal offset flipped toward the light, which
+  steps past the surface itself. Thick: the distance the light travels inside, from the
+  light's shadow map (raw depth, nearest texel): linear depth for sun cascades, A + B / w
+  solved from two points on the ray for spot maps, a + b / m for point cube maps; then
+  the profile's own falloff per channel. Lights without a shadow map and the ambient
+  light use the material's thickness.
+- **glTF.** `KHR_materials_volume_scatter` was planned but is not a published Khronos
+  extension, so subsurface comes from diffuse transmission inside a volume: the loader
+  maps the volume's attenuation to a scatter distance per channel (its mean free path).
+- **llvmpipe.** The back-light term is added after the front lighting rather than in an
+  `else`: with the front lighting (shadow and caustic lookups with early returns) under
+  a divergent branch, llvmpipe's compiled shader crashes, the same family of bug as the
+  ocean's null-pointer loads.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

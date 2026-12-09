@@ -22,6 +22,8 @@ constexpr u32 kFrames = Renderer::kFramesInFlight;
 constexpr u32 kMaxCascades = 4;
 constexpr VkFormat kOitAccumFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kOitWeightFormat = VK_FORMAT_R16_SFLOAT;
+constexpr VkFormat kSubsurfaceScatterFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // rgb: light to spread
+constexpr VkFormat kSubsurfaceDrawFormat = VK_FORMAT_R32_SFLOAT;             // draw index + 1, exact to 2^24
 constexpr VkFormat kCausticNormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticTintFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticDrawFormat = VK_FORMAT_R32_SFLOAT; ///< draw index + 1, exact up to 2^24
@@ -342,6 +344,8 @@ struct GpuScene::Impl {
     std::vector<InstanceHandle> movingInstances; ///< prevTransform != transform until the next frame
     std::vector<InstanceHandle> skinnedInstances;
     u32 skinnedLastFrame = 0;   ///< instances posed by the last frame's skinning pass
+    u32 subsurfaceDraws = 0;    ///< draw records with subsurface materials (updateBucketLayout)
+    bool subsurfaceLastFrame = false;
     u64 skinnedVerticesLastFrame = 0;
     std::optional<glm::mat4> prevViewProj;        ///< last frame's unjittered camera viewProj
     u64 drawsVersion = 1;
@@ -362,6 +366,8 @@ struct GpuScene::Impl {
 
     PipelineHandle cullPso, clusterPso, skyPso;
     PipelineHandle drawPso[GpuScene::kBucketCount];
+    /// Opaque and masked buckets (0..3) and the sky with the two subsurface targets.
+    PipelineHandle subsurfaceDrawPso[4], subsurfaceSkyPso, subsurfacePso;
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
     PipelineHandle fogScatterPso, fogIntegratePso;
@@ -501,6 +507,9 @@ struct GpuScene::Impl {
         for (PipelineHandle* p : {&envCapturePso, &envDownsamplePso, &envPrefilterPso, &envShPso, &envLutPso})
             pm.destroy(*p);
         for (auto& p : drawPso) pm.destroy(p);
+        for (auto& p : subsurfaceDrawPso) pm.destroy(p);
+        pm.destroy(subsurfaceSkyPso);
+        pm.destroy(subsurfacePso);
     }
 
     Expected<void> init() {
@@ -629,6 +638,16 @@ struct GpuScene::Impl {
         auto skp = pm.createGraphics(sky);
         if (!skp) return Unexpected(skp.error());
         skyPso = *skp;
+        // The sky leaves the subsurface targets as cleared (nothing scatters there).
+        BlendState untouched = BlendState::opaque();
+        untouched.writeMask = 0;
+        sky.colorFormats = {config.colorFormat, config.velocityFormat, kSubsurfaceScatterFormat,
+                            kSubsurfaceDrawFormat};
+        sky.blend = {BlendState::opaque(), BlendState::opaque(), untouched, untouched};
+        sky.debugName = "scene sky (subsurface)";
+        auto sks = pm.createGraphics(sky);
+        if (!sks) return Unexpected(sks.error());
+        subsurfaceSkyPso = *sks;
 
         for (u32 b = 0; b < kBucketCount; ++b) {
             const u32 alpha = b < 6 ? b / 2 : 0; // transmissive buckets draw like opaque ones
@@ -653,7 +672,35 @@ struct GpuScene::Impl {
             auto pso = pm.createGraphics(desc);
             if (!pso) return Unexpected(pso.error());
             drawPso[b] = *pso;
+            if (b < 4) {
+                // Frames with subsurface materials: two more targets for passes/subsurface.
+                desc.fragment = {"passes/mesh", alpha == 1 ? "psMaskedSubsurface" : "psOpaqueSubsurface"};
+                desc.colorFormats = {config.colorFormat, config.velocityFormat, kSubsurfaceScatterFormat,
+                                     kSubsurfaceDrawFormat};
+                desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(), BlendState::opaque()};
+                static constexpr const char* kSubsurfaceNames[] = {
+                    "scene opaque (subsurface)", "scene opaque 2-sided (subsurface)", "scene masked (subsurface)",
+                    "scene masked 2-sided (subsurface)"};
+                desc.debugName = kSubsurfaceNames[b];
+                auto sss = pm.createGraphics(desc);
+                if (!sss) return Unexpected(sss.error());
+                subsurfaceDrawPso[b] = *sss;
+            }
         }
+        GraphicsPipelineDesc subsurface;
+        subsurface.vertex = {"passes/fullscreen", "vsMain"};
+        subsurface.fragment = {"passes/subsurface", "psSubsurface"};
+        subsurface.colorFormats = {config.colorFormat};
+        BlendState add;
+        add.enable = true;
+        add.srcColor = add.dstColor = VK_BLEND_FACTOR_ONE;
+        add.srcAlpha = VK_BLEND_FACTOR_ZERO;
+        add.dstAlpha = VK_BLEND_FACTOR_ONE;
+        subsurface.blend = {add};
+        subsurface.debugName = "scene subsurface";
+        auto ssp = pm.createGraphics(subsurface);
+        if (!ssp) return Unexpected(ssp.error());
+        subsurfacePso = *ssp;
 
         // Weighted blended OIT. Both targets share one blend state, so drivers without
         // (or with broken) independent blending work too: color channels add up, the
@@ -1005,6 +1052,7 @@ struct GpuScene::Impl {
         if (bucketDrawsVersion == drawsVersion && bucketMaterialsVersion == materialsVersion) return;
         std::array<u32, GpuScene::kBucketCount> sizes{};
         blendedTransmission = false;
+        subsurfaceDraws = 0;
         for (const gpu::Draw& d : draws) {
             const u32 mi = d.material & gpu::kDrawMaterialMask;
             const gpu::Material& m = gpuMaterials[mi < gpuMaterials.size() ? mi : defaultMaterialIndex];
@@ -1012,6 +1060,7 @@ struct GpuScene::Impl {
             const u32 base = (m.flags & gpu::kMaterialTransmissive) ? 6u : m.alphaMode * 2;
             ++sizes[base + ((m.flags & gpu::kMaterialDoubleSided) ? 1u : 0u)];
             if (m.alphaMode == static_cast<u32>(AlphaMode::Blend) && m.transmission > 0.f) blendedTransmission = true;
+            if (m.flags & gpu::kMaterialSubsurface) ++subsurfaceDraws;
         }
         u32 offset = 0;
         for (u32 b = 0; b < GpuScene::kBucketCount; ++b) {
@@ -1264,6 +1313,16 @@ struct GpuScene::Impl {
         g.displacementBound = g.displacementTexture != gpu::kNoTexture || m.oceanSurface
                                   ? std::max(m.displacementBound, 0.f)
                                   : 0.f;
+        g.subsurface = std::clamp(m.subsurface, 0.f, 1.f);
+        g.subsurfaceRadius = glm::max(m.subsurfaceRadius, glm::vec3(1e-6f));
+        if (g.subsurface > 0.f && !transmissive && m.alphaMode != AlphaMode::Blend && !m.unlit && !m.oceanSurface) {
+            g.flags |= gpu::kMaterialSubsurface;
+        }
+        g.diffuseTransmission = std::clamp(m.diffuseTransmission, 0.f, 1.f);
+        g.diffuseTransmissionColor = glm::clamp(m.diffuseTransmissionColor, 0.f, 1.f);
+        g.diffuseTransmissionTexture = resolveTexture(m.diffuseTransmissionTexture);
+        g.diffuseTransmissionColorTexture = resolveTexture(m.diffuseTransmissionColorTexture);
+        g.pad0 = g.pad1 = 0;
         ++materialsVersion;
     }
 };
@@ -1571,7 +1630,8 @@ void GpuScene::destroyTexture(TextureHandle texture) {
         bool touched = false;
         for (TextureBinding* b : {&m.baseColorTexture, &m.metallicRoughnessTexture, &m.normalTexture,
                                   &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
-                                  &m.thicknessTexture, &m.displacementTexture}) {
+                                  &m.thicknessTexture, &m.displacementTexture, &m.diffuseTransmissionTexture,
+                                  &m.diffuseTransmissionColorTexture}) {
             if (b->texture == texture) {
                 b->texture = {};
                 touched = true;
@@ -1862,6 +1922,8 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mark(m.occlusionTexture, false);
         mark(m.transmissionTexture, false);
         mark(m.thicknessTexture, false);
+        mark(m.diffuseTransmissionTexture, false);
+        mark(m.diffuseTransmissionColorTexture, true);
     }
 
     // Upload each (image, color space) pair once.
@@ -1918,6 +1980,12 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.attenuationColor = m.attenuationColor;
         mat.attenuationDistance = m.attenuationDistance;
         mat.dispersion = m.dispersion;
+        mat.subsurface = m.subsurface;
+        mat.subsurfaceRadius = m.subsurfaceRadius;
+        mat.diffuseTransmission = m.diffuseTransmissionFactor;
+        mat.diffuseTransmissionTexture = binding(m.diffuseTransmissionTexture, false);
+        mat.diffuseTransmissionColor = m.diffuseTransmissionColorFactor;
+        mat.diffuseTransmissionColorTexture = binding(m.diffuseTransmissionColorTexture, true);
         auto h = createMaterial(mat);
         if (!h) return fail(h.error());
         info.materials.push_back(*h);
@@ -3095,9 +3163,25 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
+    // Subsurface scattering: opaque and masked subsurface materials write the light they
+    // scatter (and their draw index) to two more targets, spread by the subsurface pass.
+    // Debug views other than Lit and Subsurface show no scattered light.
+    const bool subsurfaceOn = view.subsurface.enabled && s.subsurfaceDraws > 0 && drawCount > 0 &&
+                              (view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::Subsurface);
+    s.subsurfaceLastFrame = subsurfaceOn;
+    GraphImage subsurfaceScatter, subsurfaceDraw;
+    if (subsurfaceOn) {
+        const GraphImageDesc& cd = graph.desc(color);
+        subsurfaceScatter = graph.createImage(
+            "scene subsurface scatter", {.format = kSubsurfaceScatterFormat, .width = cd.width, .height = cd.height});
+        subsurfaceDraw = graph.createImage("scene subsurface draws",
+                                           {.format = kSubsurfaceDrawFormat, .width = cd.width, .height = cd.height});
+    }
     std::array<PipelineHandle, kBucketCount> psos;
     std::copy(std::begin(s.drawPso), std::end(s.drawPso), psos.begin());
-    const PipelineHandle skyPso = s.skyPso;
+    std::array<PipelineHandle, kBucketCount> opaquePsos = psos;
+    if (subsurfaceOn) std::copy(std::begin(s.subsurfaceDrawPso), std::end(s.subsurfaceDrawPso), opaquePsos.begin());
+    const PipelineHandle skyPso = subsurfaceOn ? s.subsurfaceSkyPso : s.skyPso;
     const bool drawSky = g.skyMode != gpu::kSkyNone;
     const std::optional<glm::vec4> clearColor = view.clearColor;
     const bool clearDepth = view.clearDepth;
@@ -3125,11 +3209,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.color(color, LoadOp::Load);
             }
             b.color(velocity, LoadOp::Clear, glm::vec4(0.f));
+            if (subsurfaceOn) {
+                b.color(subsurfaceScatter, LoadOp::Clear, glm::vec4(0.f));
+                b.color(subsurfaceDraw, LoadOp::Clear, glm::vec4(0.f));
+            }
             b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
             shadingReads(b);
         },
         [=](PassContext& ctx) {
-            auto pipelineFor = [&](u32 bucket) { return psos[bucket]; };
+            auto pipelineFor = [&](u32 bucket) { return opaquePsos[bucket]; };
             if (drawCount > 0) {
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 drawBuckets(ctx, 0, 0, 4, pipelineFor); // opaque and masked (depth writes on)
@@ -3140,6 +3228,32 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 vkCmdDraw(ctx.cmd(), 3, 1, 0, 0);
             }
         });
+
+    if (subsurfaceOn) {
+        const u32 samples = std::clamp(view.subsurface.samples, 4u, 128u);
+        // Rotate the sample pattern per frame only when TAA (jitter) averages frames.
+        const u32 rotation = view.jitter != glm::vec2(0.f) ? static_cast<u32>(frame.frameIndex) : 0u;
+        graph.addGraphicsPass(
+            "scene: subsurface",
+            [&](PassBuilder& b) {
+                b.color(color, LoadOp::Load);
+                b.sampled(subsurfaceScatter, ShaderStages::Fragment);
+                b.sampled(subsurfaceDraw, ShaderStages::Fragment);
+                b.sampled(depth, ShaderStages::Fragment);
+            },
+            [=, globals = fb.globals.address, pso = s.subsurfacePso](PassContext& ctx) {
+                gpu::SubsurfacePush p{};
+                p.globals = globals;
+                p.scatter = ctx.sampledIndex(subsurfaceScatter);
+                p.draws = ctx.sampledIndex(subsurfaceDraw);
+                p.depth = ctx.sampledIndex(depth);
+                p.samples = samples;
+                p.frame = rotation;
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.drawFullscreen();
+            });
+    }
 
     // -- Transparency. Transmissive surfaces refract a mipmapped copy of the opaque scene
     // and sky (the background; rougher surfaces read blurrier levels), then blended
@@ -3464,6 +3578,8 @@ GpuSceneStats GpuScene::stats() const {
     st.skinnedInstances = static_cast<u32>(s.skinnedInstances.size());
     st.skinnedLastFrame = s.skinnedLastFrame;
     st.skinnedVertices = s.skinnedVerticesLastFrame;
+    st.subsurfaceDraws = s.subsurfaceDraws;
+    st.subsurfaceLastFrame = s.subsurfaceLastFrame;
     st.verticesUsed = s.vertexRanges.used();
     st.vertexCapacity = s.vertexRanges.capacity();
     st.indicesUsed = s.indexRanges.used();

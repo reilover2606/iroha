@@ -9,7 +9,8 @@ Contents:
     BasisLZ, sRGB), normal and metallic-roughness (UASTC + Zstandard, linear) maps are
     KTX2 files with mips through KHR_texture_basisu, each with a PNG fallback
   - node hierarchy: a rotated parent with two children sharing one mesh (instancing)
-  - alpha-masked, double-sided leaf cards
+  - alpha-masked, double-sided leaf cards with thin-walled diffuse transmission
+    (KHR_materials_diffuse_transmission: sunlight through the leaves)
   - alpha-blended, double-sided glass panes (order-independent transparency)
   - refractive glass: a solid sphere (KHR_materials_transmission, _ior, _volume with
     tinted attenuation, slight KHR_materials_dispersion) and a rough, frosted block with
@@ -21,10 +22,13 @@ Contents:
   - skinned tentacle: a tapered tube on a chain of four joints (skin with inverse bind
     matrices; JOINTS_0 as unsigned bytes, WEIGHTS_0 as normalized unsigned shorts, plus an
     all-zero JOINTS_1 / WEIGHTS_1 set), bent by its joints' rotations in the default scene,
-    with a "swell" morph target (the tip thickens) blended before skinning
+    with a "swell" morph target (the tip thickens) blended before skinning; fleshy, with
+    diffuse transmission in a KHR_materials_volume (the loader's subsurface scattering)
   - morph targets: a blob (sphere) with "squash" (POSITION and NORMAL offsets), "spikes"
     (POSITION only) and "rest" (a POSITION accessor without a buffer view: all zero)
     targets, named in extras.targetNames, default mesh weights overridden by node weights
+  - subsurface scattering: a wax sphere and a jade cube (diffuse transmission with a volume
+    thickness and attenuation, which the loader turns into a scatter profile)
   - KHR_lights_punctual point light and a perspective camera (parsed, used from M3)
 
 Also writes test_sky.ktx2 next to the .glb: a 512x256 LDR equirectangular sky panorama
@@ -79,7 +83,7 @@ class GltfBuilder:
             "asset": {"version": "2.0", "generator": "iroha make_test_scene.py"},
             "extensionsUsed": ["KHR_lights_punctual", "KHR_materials_emissive_strength",
                                "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
-                               "KHR_materials_dispersion"],
+                               "KHR_materials_dispersion", "KHR_materials_diffuse_transmission"],
             "buffers": [], "bufferViews": [], "accessors": [], "images": [], "samplers": [],
             "textures": [], "materials": [], "meshes": [], "nodes": [], "scenes": [], "cameras": [],
             "extensions": {"KHR_lights_punctual": {"lights": []}},
@@ -465,7 +469,9 @@ def main():
         extensions={"KHR_materials_emissive_strength": {"emissiveStrength": 4.0}})
     leaf_mat = g.material(name="leaf", pbrMetallicRoughness={"baseColorTexture": {"index": leaf},
                           "metallicFactor": 0.0, "roughnessFactor": 0.7},
-                          alphaMode="MASK", alphaCutoff=0.5, doubleSided=True)
+                          alphaMode="MASK", alphaCutoff=0.5, doubleSided=True,
+                          extensions={"KHR_materials_diffuse_transmission": {
+                              "diffuseTransmissionFactor": 0.45, "diffuseTransmissionColorFactor": [0.75, 1.0, 0.3]}})
     glass_mats = [g.material(name=f"glass {i}", pbrMetallicRoughness={"baseColorFactor": c, "metallicFactor": 0.0,
                              "roughnessFactor": 0.05}, alphaMode="BLEND", doubleSided=True)
                   for i, c in enumerate([[0.2, 0.6, 1.0, 0.35], [1.0, 0.3, 0.3, 0.35], [0.3, 1.0, 0.4, 0.35]])]
@@ -612,7 +618,11 @@ def main():
     # Skinned tentacle: the mesh node and the joint chain are siblings under one root, so
     # each inverse bind matrix is the inverse of its joint's bind transform under the root.
     tentacle_mat = g.material(name="tentacle", pbrMetallicRoughness={"baseColorFactor": [0.95, 0.42, 0.38, 1.0],
-                              "metallicFactor": 0.0, "roughnessFactor": 0.45})
+                              "metallicFactor": 0.0, "roughnessFactor": 0.45},
+                              extensions={"KHR_materials_diffuse_transmission": {
+                                  "diffuseTransmissionFactor": 0.2, "diffuseTransmissionColorFactor": [1.0, 0.45, 0.35]},
+                                  "KHR_materials_volume": {"thicknessFactor": 0.2, "attenuationDistance": 0.01,
+                                                           "attenuationColor": [0.85, 0.4, 0.3]}})
     tg = tentacle()
     tprim = g.primitive(tg, tentacle_mat)
     tprim["attributes"]["JOINTS_0"] = g.accessor(tg["joints"], "VEC4")
@@ -667,6 +677,26 @@ def main():
     g.doc["meshes"][blob]["weights"] = [0.0, 0.0, 0.0]
     g.doc["meshes"][blob]["extras"] = {"targetNames": ["squash", "spikes", "rest"]}
     nodes.append(g.node(name="blob", mesh=blob, translation=[4.6, 0.45, 2.0], weights=[0.3, 0.6, 0.0]))
+
+    # Subsurface scattering: thick translucent materials (diffuse transmission inside a
+    # volume). The loader derives each channel's scatter distance from the attenuation.
+    wax_mat = g.material(name="wax", pbrMetallicRoughness={"baseColorFactor": [0.95, 0.85, 0.7, 1.0],
+                         "metallicFactor": 0.0, "roughnessFactor": 0.35},
+                         extensions={"KHR_materials_diffuse_transmission": {
+                             "diffuseTransmissionFactor": 0.3, "diffuseTransmissionColorFactor": [1.0, 0.75, 0.45]},
+                             "KHR_materials_volume": {"thicknessFactor": 0.7, "attenuationDistance": 0.02,
+                                                      "attenuationColor": [0.8, 0.45, 0.25]}})
+    jade_mat = g.material(name="jade", pbrMetallicRoughness={"baseColorFactor": [0.35, 0.75, 0.45, 1.0],
+                          "metallicFactor": 0.0, "roughnessFactor": 0.15},
+                          extensions={"KHR_materials_diffuse_transmission": {
+                              "diffuseTransmissionFactor": 0.2, "diffuseTransmissionColorFactor": [0.4, 1.0, 0.55]},
+                              "KHR_materials_volume": {"thicknessFactor": 0.5, "attenuationDistance": 0.03,
+                                                       "attenuationColor": [0.3, 0.75, 0.45]}})
+    wax = g.mesh("wax", [g.primitive(sphere(0.35), wax_mat)])
+    nodes.append(g.node(name="wax", mesh=wax, translation=[-4.0, 0.35, 3.0]))
+    jade = g.mesh("jade", [g.primitive(cube(0.5), jade_mat)])
+    nodes.append(g.node(name="jade", mesh=jade, translation=[-4.6, 0.25, 3.9],
+                        rotation=[0.0, math.sin(0.3), 0.0, math.cos(0.3)]))
 
     g.doc["extensions"]["KHR_lights_punctual"]["lights"].append(
         {"name": "lamp", "type": "point", "color": [1.0, 0.8, 0.6], "intensity": 40.0, "range": 12.0})

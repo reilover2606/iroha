@@ -128,6 +128,16 @@ struct MaterialData {
     glm::vec3 attenuationColor{1.f};          ///< color white light turns after attenuationDistance
     f32 attenuationDistance = 0.f;            ///< 0 = infinite (no absorption)
     f32 dispersion = 0.f;                     ///< KHR_materials_dispersion: 20 / Abbe number, 0 = none
+    f32 diffuseTransmissionFactor = 0.f;      ///< KHR_materials_diffuse_transmission
+    TextureRef diffuseTransmissionTexture;    ///< linear, A channel
+    glm::vec3 diffuseTransmissionColorFactor{1.f};
+    TextureRef diffuseTransmissionColorTexture; ///< sRGB
+    /// Subsurface scattering (GpuScene's Material::subsurface). glTF has no published
+    /// extension for it: the loader turns it on (1) for thick translucent materials
+    /// (diffuse transmission with a KHR_materials_volume thickness), with the scatter
+    /// distance per channel taken from the volume's attenuation (its mean free path).
+    f32 subsurface = 0.f;
+    glm::vec3 subsurfaceRadius{0.008f, 0.003f, 0.0015f}; ///< scatter distance per channel (mesh units)
 };
 
 enum class LightType : u8 { Directional, Point, Spot };

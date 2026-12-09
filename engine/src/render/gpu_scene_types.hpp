@@ -18,6 +18,7 @@ inline constexpr u32 kMaterialDoubleSided = 1u << 0;
 inline constexpr u32 kMaterialUnlit = 1u << 1;
 inline constexpr u32 kMaterialTransmissive = 1u << 2; ///< transmission > 0 and not blended: own bucket
 inline constexpr u32 kMaterialOcean = 1u << 3;        ///< Material::oceanSurface
+inline constexpr u32 kMaterialSubsurface = 1u << 4;   ///< subsurface > 0 (opaque or masked)
 inline constexpr u32 kOceanMaxCascades = 4;
 
 // SceneGlobals::flags
@@ -95,8 +96,16 @@ struct Material {
     u32 displacementTexture; ///< RGB: object-space offset
     f32 displacementScale;
     f32 displacementBound;   ///< largest offset length (object units)
+    f32 subsurface;          ///< share of the diffuse lobe that scatters (0 = off)
+    glm::vec3 subsurfaceRadius; ///< Burley scatter distance per channel (mesh units)
+    f32 diffuseTransmission;
+    glm::vec3 diffuseTransmissionColor;
+    u32 diffuseTransmissionTexture;      ///< A channel
+    u32 diffuseTransmissionColorTexture; ///< sRGB RGB
+    u32 pad0;
+    u32 pad1;
 };
-static_assert(sizeof(Material) == 128);
+static_assert(sizeof(Material) == 176);
 
 struct Draw {
     glm::vec4 model[3];
@@ -339,6 +348,17 @@ struct DepthCopyPush {
     glm::uvec2 size;
 };
 static_assert(sizeof(DepthCopyPush) == 16);
+
+struct SubsurfacePush {
+    u64 globals;
+    u32 scatter; ///< sampled: rgb scattering light
+    u32 draws;   ///< sampled R32F: draw index + 1 of subsurface materials, 0 = none
+    u32 depth;   ///< sampled: scene depth
+    u32 samples; ///< disk samples per pixel
+    u32 frame;   ///< rotates the sample pattern (0 = fixed)
+    u32 pad[3];
+};
+static_assert(sizeof(SubsurfacePush) == 40);
 
 struct SkinPush {
     u64 vertices;   ///< the scene vertex buffer

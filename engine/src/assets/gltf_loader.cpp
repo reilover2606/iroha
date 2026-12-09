@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -285,6 +286,29 @@ void loadMaterials(const fg::Asset& asset, ModelData& model) {
             mat.attenuationColor = {m.volume->attenuationColor.x(), m.volume->attenuationColor.y(),
                                     m.volume->attenuationColor.z()};
             mat.attenuationDistance = std::isinf(m.volume->attenuationDistance) ? 0.f : m.volume->attenuationDistance;
+        }
+        if (m.diffuseTransmission) {
+            const auto& dt = *m.diffuseTransmission;
+            mat.diffuseTransmissionFactor = dt.diffuseTransmissionFactor;
+            mat.diffuseTransmissionTexture =
+                optionalRef(dt.diffuseTransmissionTexture, model, "diffuseTransmissionTexture");
+            mat.diffuseTransmissionColorFactor = {dt.diffuseTransmissionColorFactor.x(),
+                                                  dt.diffuseTransmissionColorFactor.y(),
+                                                  dt.diffuseTransmissionColorFactor.z()};
+            mat.diffuseTransmissionColorTexture =
+                optionalRef(dt.diffuseTransmissionColorTexture, model, "diffuseTransmissionColorTexture");
+            // A translucent volume (the extension's thick case): light scatters under the
+            // surface. Its mean free path per channel is the distance over which the
+            // volume's attenuation leaves 1/e of the light.
+            if (mat.diffuseTransmissionFactor > 0.f && mat.thicknessFactor > 0.f) {
+                mat.subsurface = 1.f;
+                if (mat.attenuationDistance > 0.f) {
+                    for (int c = 0; c < 3; ++c) {
+                        const f32 decay = -std::log(std::clamp(mat.attenuationColor[c], 1e-4f, 1.f));
+                        mat.subsurfaceRadius[c] = mat.attenuationDistance / std::max(decay, 0.1f);
+                    }
+                }
+            }
         }
         if (m.specularGlossiness) model.warnings.push_back("material '" + m.name + "' uses specular-glossiness (ignored)");
         model.materials.push_back(std::move(mat));
@@ -581,6 +605,7 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         fg::Extensions::KHR_materials_specular | fg::Extensions::KHR_materials_clearcoat |
         fg::Extensions::KHR_materials_sheen | fg::Extensions::KHR_materials_iridescence |
         fg::Extensions::KHR_materials_anisotropy | fg::Extensions::KHR_materials_dispersion |
+        fg::Extensions::KHR_materials_diffuse_transmission |
         fg::Extensions::KHR_materials_pbrSpecularGlossiness | fg::Extensions::KHR_texture_basisu |
         fg::Extensions::EXT_texture_webp | fg::Extensions::MSFT_texture_dds;
 

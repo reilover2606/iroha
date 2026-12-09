@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 15)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 16)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -116,6 +116,7 @@
 //   --no-refraction transmissive surfaces do not refract (no background copy)
 //   --no-caustics   start with caustics off
 //   --no-sun-shafts start with sun shafts off
+//   --no-subsurface start with subsurface scattering off (subsurface materials shade with plain diffuse)
 //   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
 //   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 //   --display MODE  sdr (default), hdr10 or scrgb swapchain (SDR if the display has no HDR)
@@ -200,7 +201,7 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics",  "ambient"};
+                                       "caustics",  "ambient",    "subsurface"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -291,6 +292,7 @@ struct SandboxOptions {
     bool refraction = true;
     bool caustics = true;
     bool sunShafts = true;
+    bool subsurface = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
@@ -434,6 +436,7 @@ protected:
         scene_->settings.fog.heightFalloff = 0.15f;
         scene_->settings.transparency.orderIndependent = options_.oit;
         scene_->settings.transparency.refraction = options_.refraction;
+        scene_->settings.subsurface.enabled = options_.subsurface;
         scene_->settings.caustics.enabled = options_.caustics;
         scene_->settings.sunShafts.enabled = options_.sunShafts;
         if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
@@ -1611,6 +1614,7 @@ private:
             scene_->settings.fog.density = options_.fogDensity.value_or(kPresetValues[preset_].fogDensity);
             scene_->settings.transparency.orderIndependent = options_.oit;
             scene_->settings.transparency.refraction = options_.refraction;
+        scene_->settings.subsurface.enabled = options_.subsurface;
             scene_->settings.caustics = CausticSettings{};
             scene_->settings.caustics.enabled = options_.caustics;
 #ifdef SANDBOX_ASSET_DIR
@@ -1782,9 +1786,38 @@ private:
             check(weights.size() == 3 && weights[0] == 0.3f && weights[1] == 0.6f, "node morph weights applied");
             testMorphBounds_ = gpu_->instanceBounds(mrb.instance).value_or(Sphere(0.f));
             scene_->setMorphWeights(testMorphed_, {0.f, 1.f, 0.f}); // full spikes, no squash
+
+            // Subsurface scattering: the loader turns diffuse transmission inside a volume
+            // into a scatter profile (wax, jade, tentacle); the leaves transmit, thin-walled.
+            auto materialOf = [&](const char* name) -> const Material* {
+                const Entity e = scene_->find(name);
+                const auto* r = e != kNullEntity ? scene_->registry().try_get<MeshRenderer>(e) : nullptr;
+                return r ? gpu_->material(r->material) : nullptr;
+            };
+            const Material* wax = materialOf("wax");
+            check(wax && wax->subsurface == 1.f && wax->diffuseTransmission == 0.3f &&
+                      std::abs(wax->subsurfaceRadius.r - 0.02f / -std::log(0.8f)) < 1e-4f &&
+                      wax->subsurfaceRadius.r > wax->subsurfaceRadius.g &&
+                      wax->subsurfaceRadius.g > wax->subsurfaceRadius.b,
+                  "thick translucent material scatters with its volume's profile");
+            const Material* leafMat = materialOf("leaf 0");
+            check(leafMat && leafMat->subsurface == 0.f && leafMat->diffuseTransmission == 0.45f &&
+                      leafMat->thicknessFactor == 0.f && leafMat->diffuseTransmissionColor.g == 1.f,
+                  "thin leaves transmit without scattering");
+            const GpuSceneStats sst = gpu_->stats();
+            check(sst.subsurfaceDraws >= 3, "subsurface draws counted");
+            check(sst.subsurfaceLastFrame == (scene_->settings.subsurface.enabled && debugView_ == SceneDebugView::Lit),
+                  "subsurface pass runs with subsurface materials");
+            log::info("Subsurface self-test: {} draws, wax scatter distance {:.3f} / {:.3f} / {:.3f} m",
+                      sst.subsurfaceDraws, wax ? wax->subsurfaceRadius.r : 0.f, wax ? wax->subsurfaceRadius.g : 0.f,
+                      wax ? wax->subsurfaceRadius.b : 0.f);
+            testSubsurface_ = scene_->settings.subsurface.enabled;
+            scene_->settings.subsurface.enabled = false;
             break;
         }
         case 38:
+            check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
+            scene_->settings.subsurface.enabled = testSubsurface_;
             if (testSkinned_ != kNullEntity && scene_->valid(testSkinned_)) {
                 const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
                 const auto bounds = gpu_->instanceBounds(mr.instance);
@@ -2299,6 +2332,13 @@ private:
         ImGui::SameLine();
         ImGui::Checkbox("refraction", &tr.refraction);
 
+        SubsurfaceSettings& ss = scene_->settings.subsurface;
+        ImGui::SeparatorText("Subsurface scattering");
+        ImGui::Checkbox("subsurface", &ss.enabled);
+        ImGui::SameLine();
+        int sssSamples = static_cast<int>(ss.samples);
+        if (ImGui::SliderInt("samples", &sssSamples, 4, 128)) ss.samples = static_cast<u32>(sssSamples);
+
         CausticSettings& cs = scene_->settings.caustics;
         ImGui::SeparatorText("Caustics");
         ImGui::Checkbox("caustics", &cs.enabled);
@@ -2421,6 +2461,7 @@ private:
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
+        ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2782,6 +2823,7 @@ private:
     Entity testSkinned_ = kNullEntity;
     Entity testMorphed_ = kNullEntity;
     Sphere testMorphBounds_{0.f};
+    bool testSubsurface_ = true;
     Sphere testSkinBounds_{0.f};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
@@ -3027,6 +3069,8 @@ int main(int argc, char** argv) {
             options.caustics = false;
         } else if (arg == "--no-sun-shafts") {
             options.sunShafts = false;
+        } else if (arg == "--no-subsurface") {
+            options.subsurface = false;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {
             f32 v = 0.f;
             parseNumber(argv[++i], v);

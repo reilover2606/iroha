@@ -154,6 +154,28 @@ struct Material {
     /// scattering, at that point. For transmissive materials with an ior of about 1.33.
     /// Without ocean waves set, it draws as a plain material.
     bool oceanSurface = false;
+
+    /// Subsurface scattering (not a glTF feature; see docs/hooks.md): the share of the
+    /// diffuse light that enters the surface and leaves it nearby, spread over the screen
+    /// by a Burley diffusion profile (skin, wax, marble, leaves, milk). 0 = off, 1 = all
+    /// of the diffuse lobe. Opaque and masked materials only (transmissive and blended
+    /// ones shade without it); needs SubsurfaceSettings::enabled.
+    f32 subsurface = 0.f;
+    /// How far light travels under the surface, per color channel: the profile's scatter
+    /// distance d, in mesh units scaled by the instance (the light spreads over a few d).
+    /// Red travels furthest in skin. Also sets how much light gets through thick
+    /// translucent objects (see diffuseTransmission).
+    glm::vec3 subsurfaceRadius{0.008f, 0.003f, 0.0015f};
+    /// Diffuse transmission (KHR_materials_diffuse_transmission): the share of the diffuse
+    /// lobe that leaves the other side of the surface instead (leaves, paper, lamp shades,
+    /// ears). Thin-walled materials (thicknessFactor 0) pass it straight through; thick
+    /// ones (thicknessFactor > 0) dim it by the distance light travels inside them,
+    /// measured in the light's shadow map (else thicknessFactor) against
+    /// subsurfaceRadius. Transmissive materials ignore it (transmission overrides it).
+    f32 diffuseTransmission = 0.f;
+    TextureBinding diffuseTransmissionTexture;      ///< A channel, multiplies diffuseTransmission
+    glm::vec3 diffuseTransmissionColor{1.f};        ///< color of the light that gets through
+    TextureBinding diffuseTransmissionColorTexture; ///< sRGB, RGB multiplies diffuseTransmissionColor
 };
 
 /// @brief A light in the GPU scene. Position and direction are world space.
@@ -304,6 +326,7 @@ enum class SceneDebugView : u32 {
     FogTransmittance, ///< fraction of the surface's light that reaches the camera through the fog
     Caustics,       ///< sun light reaching the surface through transmissive surfaces, x 0.5 (grey = unaffected)
     Ambient,        ///< the ambient light alone (image-based or hemispheric)
+    Subsurface,     ///< the light scattered under surfaces (after diffusion) and diffuse transmission alone
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -395,6 +418,18 @@ struct TransparencySettings {
     bool refraction = true;
 };
 
+/// @brief Subsurface scattering (Material::subsurface), per frame.
+///
+/// Opaque and masked materials with subsurface > 0 write the scattering share of their
+/// diffuse light to a separate target; a fullscreen pass then spreads it over the screen
+/// by each material's Burley diffusion profile (disk samples, importance sampled by the
+/// profile, rotated per pixel and per frame so TAA averages them) and adds it back.
+/// The pass and its two targets only exist on frames that draw such materials.
+struct SubsurfaceSettings {
+    bool enabled = true;  ///< false = subsurface materials shade with plain (local) diffuse
+    u32 samples = 32;     ///< disk samples per pixel (4..128); fewer are noisier without TAA
+};
+
 /// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
 /// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
 struct CameraLens {
@@ -421,6 +456,7 @@ struct SceneView {
     ShadowSettings shadows;
     VolumetricFogSettings fog;
     TransparencySettings transparency;
+    SubsurfaceSettings subsurface;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
@@ -515,6 +551,8 @@ struct GpuSceneStats {
     u32 skinnedInstances = 0;    ///< instances of skinned or morphed meshes
     u32 skinnedLastFrame = 0;    ///< of which the last frame's skinning pass posed (pose or weights changed recently)
     u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
+    u32 subsurfaceDraws = 0;     ///< draw records whose material scatters under the surface
+    bool subsurfaceLastFrame = false; ///< the last frame ran the subsurface pass
 };
 
 /// @brief A morph target of a mesh, as GpuScene keeps it.

@@ -22,6 +22,10 @@
 //   psOit           blended materials, weighted blended OIT: target 0 sums weighted
 //                   premultiplied colors (rgb) and multiplies the revealage (a),
 //                   target 1 sums the weights
+//   psOpaqueSubsurface, psMaskedSubsurface
+//                   psOpaque and psMasked on frames with subsurface materials: targets
+//                   2 and 3 receive the scattering share of subsurface materials' diffuse
+//                   light and their draw index + 1, for passes/subsurface
 
 import iroha.common;
 import iroha.bindless;
@@ -211,7 +215,23 @@ float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos,
     return behind * transmittance + (inscatter * fog.a + fog.rgb) * (1.0 - transmittance);
 }
 
-float4 shade(MeshVaryings i, bool frontFace, bool masked) {
+/// A shaded fragment: its color, and the light that scatters under its surface (for the
+/// subsurface pass to spread; not in the color).
+struct Shaded {
+    float4 color;
+    float3 subsurface;
+};
+
+Shaded shaded(float4 color, float3 subsurface = float3(0.0)) {
+    Shaded r;
+    r.color = color;
+    r.subsurface = subsurface;
+    return r;
+}
+
+/// `scatter`: the pass has subsurface targets, so subsurface materials keep the
+/// scattering share of their diffuse light apart (else it stays in the color, unspread).
+Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[i.drawIndex];
     GpuMaterial m = g.materials[materialIndex(draw)];
@@ -231,6 +251,20 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     if (gPush.background != NO_INDEX && m.transmission > 0.0 && (m.flags & MATERIAL_UNLIT) == 0) {
         s.transmission = saturate(m.transmission * sampleOr(m.transmissionTexture, i.uv, float4(1.0)).r);
     }
+    // Diffuse transmission. Thin-walled without a volume thickness; thick ones dim the
+    // light that crosses them by the subsurface profile.
+    s.scatterRadius = m.subsurfaceRadius * maxScale(draw);
+    s.diffuseTransmission = 0.0;
+    s.diffuseTransmissionColor = float3(1.0);
+    s.backTransmittance = float3(1.0);
+    bool thin = true;
+    if (m.diffuseTransmission > 0.0 && (m.flags & MATERIAL_UNLIT) == 0) {
+        s.diffuseTransmission = saturate(m.diffuseTransmission * sampleOr(m.diffuseTransmissionTexture, i.uv, float4(1.0)).a);
+        s.diffuseTransmissionColor = m.diffuseTransmissionColor * sampleOr(m.diffuseTransmissionColorTexture, i.uv, float4(1.0)).rgb;
+        float thickness = m.thickness * sampleOr(m.thicknessTexture, i.uv, float4(1.0)).g * maxScale(draw);
+        thin = thickness <= 0.0;
+        if (!thin) s.backTransmittance = burleyTransmittance(s.scatterRadius, thickness);
+    }
     // The ocean: waves and foam from its cascades at the fragment's world xz (its UV). Its
     // water body is shaded below even without the refraction background; foam is a rough
     // white layer that covers it.
@@ -241,6 +275,7 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         s.albedo = g.ocean.foamColor;
         s.transmission = (m.flags & MATERIAL_UNLIT) == 0 ? saturate(m.transmission) * (1.0 - waves.foam) : 0.0;
         s.roughness = lerp(s.roughness, 0.7, waves.foam);
+        s.diffuseTransmission = 0.0;
     }
 
     // Normal: geometric, flipped for back faces of double-sided materials, then the normal map.
@@ -264,15 +299,15 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
     s.normal = N;
 
     switch (g.debugView) {
-    case 1: return float4(s.albedo, 1.0);
-    case 2: return float4(N * 0.5 + 0.5, 1.0);
-    case 3: return float4(s.metallic.xxx, 1.0);
-    case 4: return float4(s.roughness.xxx, 1.0);
-    case 5: return float4(s.occlusion.xxx, 1.0);
-    case 6: return float4(s.emissive, 1.0);
-    case 7: return float4(frac(i.uv), 0.0, 1.0);
-    case 8: return float4(hashColor(i.drawIndex), 1.0);
-    case 9: return float4(hashColor(materialIndex(draw)), 1.0);
+    case 1: return shaded(float4(s.albedo, 1.0));
+    case 2: return shaded(float4(N * 0.5 + 0.5, 1.0));
+    case 3: return shaded(float4(s.metallic.xxx, 1.0));
+    case 4: return shaded(float4(s.roughness.xxx, 1.0));
+    case 5: return shaded(float4(s.occlusion.xxx, 1.0));
+    case 6: return shaded(float4(s.emissive, 1.0));
+    case 7: return shaded(float4(frac(i.uv), 0.0, 1.0));
+    case 8: return shaded(float4(hashColor(i.drawIndex), 1.0));
+    case 9: return shaded(float4(hashColor(materialIndex(draw)), 1.0));
     default: break;
     }
 
@@ -283,38 +318,49 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
         uint c = clusterIndex(g, i.position.xy, viewDepth);
         uint n = g.clusterCounts[c];
         // Log scale: 1 light is dark blue, CLUSTER_MAX_LIGHTS is red.
-        return float4(n == 0 ? float3(0.02) : heatColor(log2(float(n) + 1.0) / log2(float(CLUSTER_MAX_LIGHTS) + 1.0)), 1.0);
+        return shaded(float4(n == 0 ? float3(0.02) : heatColor(log2(float(n) + 1.0) / log2(float(CLUSTER_MAX_LIGHTS) + 1.0)), 1.0));
     }
     case 11: {
         uint c = cascadeIndex(g, viewDepth);
         const float3 tints[5] = { float3(1, 0.3, 0.3), float3(0.3, 1, 0.3), float3(0.3, 0.3, 1), float3(1, 1, 0.3),
                                   float3(1) };
-        return float4(s.albedo * 0.3 + tints[min(c, 4u)] * 0.7, 1.0);
+        return shaded(float4(s.albedo * 0.3 + tints[min(c, 4u)] * 0.7, 1.0));
     }
-    case 12: return float4(hashColor(clusterIndex(g, i.position.xy, viewDepth)), 1.0);
-    case 13: return float4(fogAtPoint(g, i.worldPos, i.position.xy, viewDepth).aaa, 1.0);
+    case 12: return shaded(float4(hashColor(clusterIndex(g, i.position.xy, viewDepth)), 1.0));
+    case 13: return shaded(float4(fogAtPoint(g, i.worldPos, i.position.xy, viewDepth).aaa, 1.0));
     case 14: {
         // The caustic light's visibility without shadow maps, halved: grey = unaffected.
         float3 v = g.causticLight >= 0 ? causticSurfaceLight(g, i.worldPos, geometricNormal, 1.0) : float3(1.0);
-        return float4(v * 0.5, 1.0);
+        return shaded(float4(v * 0.5, 1.0));
     }
     default: break;
     }
 
     float3 color;
+    float3 scattered = float3(0.0);
     float3 V = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
                                                    : normalize(g.cameraPosition.xyz - i.worldPos);
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
-        float3 ambient = evaluateAmbientLight(g, s, V, ocean);
-        if (g.debugView == 15) return float4(ambient, 1.0);
-        color = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth) + ambient;
+        Lighting ambient = evaluateAmbientLight(g, s, V, ocean);
+        if (g.debugView == 15) return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted, 1.0));
+        Lighting direct = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth, thin);
+        // Subsurface: the scattering share of the diffuse light goes to the subsurface
+        // pass, which spreads it by the material's profile and adds it back.
+        float share = scatter && (m.flags & MATERIAL_SUBSURFACE) != 0 ? m.subsurface : 0.0;
+        float3 under = direct.diffuse + ambient.diffuse + direct.transmitted + ambient.transmitted;
+        scattered = under * share;
+        color = direct.specular + ambient.specular + under * (1.0 - share);
+        // What travelled under or through the surface, alone.
+        if (g.debugView == 16) color = (direct.transmitted + ambient.transmitted) * (1.0 - share);
     }
-    if (g.debugView == 15) return float4(0.0, 0.0, 0.0, 1.0);
+    if (g.debugView == 15) return shaded(float4(0.0, 0.0, 0.0, 1.0));
+    if (g.debugView == 16) return shaded(float4(color, 1.0), scattered);
     color += s.emissive * g.exposure.y;
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
     color = color * fog.a + fog.rgb;
+    scattered *= fog.a;
     if (s.transmission > 0.0) {
         // Light from behind, through the surface: what the specular lobe does not reflect
         // of the transmitted share, tinted by the base color. The background already holds
@@ -330,7 +376,11 @@ float4 shade(MeshVaryings i, bool frontFace, bool masked) {
             color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
         }
     }
-    return float4(color, baseColor.a);
+    return shaded(float4(color, baseColor.a), scattered);
+}
+
+float4 shade(MeshVaryings i, bool frontFace, bool masked) {
+    return shadeSurface(i, frontFace, masked, false).color;
 }
 
 [shader("fragment")]
@@ -377,4 +427,33 @@ SceneOutput psMasked(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
     o.color = shade(i, frontFace, true);
     o.velocity = velocityOf(i);
     return o;
+}
+
+struct SubsurfaceOutput {
+    float4 color : SV_Target0;
+    float2 velocity : SV_Target1;
+    float4 scatter : SV_Target2; // rgb: the light that scatters under the surface (spread by passes/subsurface)
+    float draw : SV_Target3;     // draw index + 1 of subsurface materials, 0 = none
+};
+
+SubsurfaceOutput subsurfaceOutput(MeshVaryings i, bool frontFace, bool masked) {
+    SceneGlobals* g = gPush.globals;
+    Shaded r = shadeSurface(i, frontFace, masked, true);
+    bool scatters = (g.materials[materialIndex(g.draws[i.drawIndex])].flags & MATERIAL_SUBSURFACE) != 0;
+    SubsurfaceOutput o;
+    o.color = r.color;
+    o.velocity = velocityOf(i);
+    o.scatter = float4(r.subsurface, 0.0);
+    o.draw = scatters ? float(i.drawIndex + 1) : 0.0;
+    return o;
+}
+
+[shader("fragment")]
+SubsurfaceOutput psOpaqueSubsurface(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    return subsurfaceOutput(i, frontFace, false);
+}
+
+[shader("fragment")]
+SubsurfaceOutput psMaskedSubsurface(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
+    return subsurfaceOutput(i, frontFace, true);
 }
