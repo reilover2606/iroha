@@ -1705,7 +1705,7 @@ struct GpuScene::Impl {
         g.windFlutter = std::max(m.windFlutter, 0.f);
         g.windFrequency = std::max(m.windFrequency, 0.f);
         g.windHeight = std::max(m.windHeight, 0.f);
-        g.pad1 = 0;
+        g.windGroup = m.windGroup;
         g.pad2 = 0;
         if (m.hair && !m.unlit && !m.oceanSurface) {
             g.flags |= gpu::kMaterialHair;
@@ -2527,6 +2527,7 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.windFlutter = m.windFlutter;
         mat.windFrequency = m.windFrequency;
         mat.windHeight = m.windHeight;
+        mat.windGroup = m.windGroup;
         auto h = createMaterial(mat);
         if (!h) return fail(h.error());
         info.materials.push_back(*h);
@@ -3389,6 +3390,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const glm::vec2 w = view.wind.vector();
         g.wind = glm::vec4(w.x, w.y, std::max(view.wind.speed, 0.f), std::clamp(view.wind.gustStrength, 0.f, 1.f));
         g.gustSize = std::max(view.wind.gustSize, 0.1f);
+        g.windTurbulence = std::clamp(view.wind.turbulence, 0.f, 1.f);
+        g.windDetailDistance = std::max(view.wind.detailDistance, 0.f);
+        g.windEye = glm::vec4(cameraPos, 1.f);
         // Last frame's wind and time, for the motion vectors of swaying vegetation.
         g.prevWind = s.prevWind.value_or(g.wind);
         g.prevTime = s.prevWind ? s.prevTime : view.time;

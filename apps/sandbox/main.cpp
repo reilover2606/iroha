@@ -103,8 +103,9 @@
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
-//   --wind S,DEG    global wind: speed in m/s and the direction it blows toward in degrees
-//                   (0 = +X, 90 = +Z; default 5,0); drives the ocean's waves
+//   --wind S,DEG[,T] global wind: speed in m/s and the direction it blows toward in degrees
+//                   (0 = +X, 90 = +Z; default 5,0), and the gusts' turbulence (0..1,
+//                   default 0.5); drives the ocean's waves and sways vegetation
 //   --no-spikes     start with diffraction spikes off
 //   --spike-points N     4 or 6 point diffraction spikes (default 6)
 //   --light-source-radius X  radius of the visible bulb of point and spot lights in meters
@@ -1433,6 +1434,7 @@ private:
         if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
         meadowPosition_ = glm::vec3(bounds.center().x, bounds.min.y, bounds.min.z - 7.f);
         meadow_ = scene_->createEntity("meadow", kNullEntity, Transform{.position = meadowPosition_});
+        log::info("Meadow at ({:.1f}, {:.1f}, {:.1f})", meadowPosition_.x, meadowPosition_.y, meadowPosition_.z);
         std::mt19937 rng(29);
         std::uniform_real_distribution<f32> unit(0.f, 1.f);
 
@@ -1444,7 +1446,8 @@ private:
 
         // Grass: tapered blades of three segments (7 vertices), leaning and turned at
         // random, over a 10 x 8 m patch. The mesh's origin is the ground, so each blade
-        // bends by its own height.
+        // bends by its own height, and each run of 7 vertices (Material::windGroup) sways
+        // as a stem of its own.
         std::vector<Vertex> vertices;
         std::vector<u32> indices;
         constexpr u32 kBlades = 6000;
@@ -1488,7 +1491,8 @@ private:
                                                    .windBend = 0.35f,
                                                    .windFlutter = 0.01f,
                                                    .windFrequency = 1.6f,
-                                                   .windHeight = 0.5f});
+                                                   .windHeight = 0.5f,
+                                                   .windGroup = 7}); // one stem per blade
         if (grassMesh && grass) {
             scene_->setMesh(scene_->createEntity("grass", meadow_), *grassMesh, *grass);
         }
@@ -2322,12 +2326,14 @@ private:
                   "thin leaves transmit without scattering");
             // Wind: the leaves sway, from their material's extras.iroha_wind.
             check(leafMat && leafMat->windBend == 0.15f && leafMat->windFlutter == 0.03f &&
-                      leafMat->windFrequency == 1.2f && leafMat->windHeight == 0.f,
+                      leafMat->windFrequency == 1.2f && leafMat->windHeight == 0.f && leafMat->windGroup == 4,
                   "leaf wind settings loaded from extras");
             check(wax && wax->windBend == 0.f && wax->windFlutter == 0.f, "materials without extras do not sway");
-            log::info("Wind self-test: leaves bend {:.2f}, flutter {:.3f} at {:.1f} Hz in a {:.1f} m/s wind",
+            log::info("Wind self-test: leaves bend {:.2f}, flutter {:.3f} at {:.1f} Hz in stems of {} vertices, "
+                      "in a {:.1f} m/s wind of turbulence {:.2f}",
                       leafMat ? leafMat->windBend : 0.f, leafMat ? leafMat->windFlutter : 0.f,
-                      leafMat ? leafMat->windFrequency : 0.f, scene_->settings.wind.speed);
+                      leafMat ? leafMat->windFrequency : 0.f, leafMat ? leafMat->windGroup : 0u,
+                      scene_->settings.wind.speed, scene_->settings.wind.turbulence);
             const GpuSceneStats sst = gpu_->stats();
             check(sst.subsurfaceDraws >= 3, "subsurface draws counted");
             check(sst.subsurfaceLastFrame == (scene_->settings.subsurface.enabled && debugView_ == SceneDebugView::Lit),
@@ -3048,6 +3054,8 @@ private:
         ImGui::SliderFloat("wind direction", &wind.direction, -180.f, 180.f, "%.0f deg");
         ImGui::SliderFloat("gusts", &wind.gustStrength, 0.f, 1.f);
         ImGui::SliderFloat("gust size (m)", &wind.gustSize, 2.f, 100.f, "%.0f");
+        ImGui::SliderFloat("turbulence", &wind.turbulence, 0.f, 1.f);
+        ImGui::SliderFloat("sway detail (m)", &wind.detailDistance, 0.f, 200.f, "%.0f (0 = everywhere)");
         if (!scene_->valid(meadow_) && ImGui::Button("add meadow")) createMeadow();
         if (!ocean_) {
             static int resolution = 256;
@@ -3344,6 +3352,11 @@ private:
         changed |= ImGui::SliderFloat("flutter", &m.windFlutter, 0.f, 0.1f, "%.3f");
         changed |= ImGui::SliderFloat("sway frequency", &m.windFrequency, 0.05f, 4.f, "%.2f Hz");
         changed |= ImGui::SliderFloat("bend height", &m.windHeight, 0.f, 10.f, "%.2f (0 = bounds)");
+        int group = static_cast<int>(m.windGroup);
+        if (ImGui::InputInt("vertices per stem", &group)) {
+            m.windGroup = static_cast<u32>(std::max(group, 0));
+            changed = true;
+        }
         ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
@@ -3739,7 +3752,12 @@ int main(int argc, char** argv) {
             const usize comma = v.find(',');
             Wind wind;
             parseNumber(v.substr(0, comma), wind.speed);
-            if (comma != std::string_view::npos) parseNumber(v.substr(comma + 1), wind.direction);
+            if (comma != std::string_view::npos) {
+                const std::string_view rest = v.substr(comma + 1);
+                const usize second = rest.find(',');
+                parseNumber(rest.substr(0, second), wind.direction);
+                if (second != std::string_view::npos) parseNumber(rest.substr(second + 1), wind.turbulence);
+            }
             options.wind = wind;
         } else if (arg == "--no-spikes") {
             options.spikes = false;

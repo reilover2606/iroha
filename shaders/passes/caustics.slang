@@ -34,7 +34,7 @@ CausticVaryings vsCaustic(uint vertexId: SV_VertexID, uint drawIndex: SV_StartIn
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     CausticVaryings o;
-    o.position = mul(g.views[gPush.view].viewProj, float4(displacedWorldPosition(g, draw, v, o.uv), 1.0));
+    o.position = mul(g.views[gPush.view].viewProj, float4(displacedWorldPosition(g, draw, v, vertexId, o.uv), 1.0));
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
     o.drawIndex = drawIndex;

@@ -1079,7 +1079,7 @@ Per-frame input to `addPasses`:
 | `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
 | `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
-| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0), gustStrength (0.4), gustSize (m, 20)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it and [vegetation](#wind-on-vegetation) sways with it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed, gust strength). See [Ocean and wind](#25-ocean-and-wind). |
+| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0), gustStrength (0.4), gustSize (m, 20), turbulence (0.5), detailDistance (m, 40)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it and [vegetation](#wind-on-vegetation) sways with it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed, gust strength). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `time` | Seconds, for shaders that animate: vegetation's sway and gusts, and custom surface shaders (`CustomSurface::time`, `SceneGlobals.time`). Not advanced by the engine: set it every frame (0 by default; `Scene::view` leaves it 0, and vegetation then holds still, bent by the wind). |
@@ -1519,9 +1519,10 @@ and motion blur follow it.
 
 ```cpp
 iroha::Material grass{.name = "grass", .baseColorFactor = {0.16f, 0.36f, 0.06f, 1.f}, .doubleSided = true,
-                      .windBend = 0.35f, .windFlutter = 0.01f, .windFrequency = 1.6f, .windHeight = 0.5f};
+                      .windBend = 0.35f, .windFlutter = 0.01f, .windFrequency = 1.6f, .windHeight = 0.5f,
+                      .windGroup = 7};    // each blade: 7 consecutive vertices
 view.time = float(time().elapsed);   // sway needs time (Scene::view leaves it 0)
-view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
+view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f, .turbulence = 0.6f};
 ```
 
 - **Bend.** The mesh bends over its root, the object's origin, with +Y up: a vertex at
@@ -1530,17 +1531,35 @@ view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
   less (by the square of their relative height) and higher ones more (up to 1.25 times
   `windHeight`). Vertices move on an arc around a point under them, so leaning tops sink
   instead of stretching.
-- **Sway.** The lean oscillates around its mean at `windFrequency` (two sines), with a
-  phase taken from the instance's position, so neighbouring plants are out of step.
-- **Gusts.** The push varies by `gustStrength` (0 = steady, 1 = from calm to twice the
-  mean) in bands `gustSize` meters apart that travel downwind at the wind's speed, so
-  waves run across a field of grass.
+- **Stems.** `windGroup` splits a mesh into stems of that many consecutive vertices (a
+  blade of grass, a leaf card), each swaying on its own: its own phase, a pace of 0.8 to
+  1.25 × `windFrequency` and a stiffness of 0.8 to 1.2. With 0 (the default) the whole
+  mesh is one stem, its phase taken from the instance's position, so neighbouring plants
+  are out of step but pieces of one plant (trunk and canopy) stay together.
+- **Sway.** The lean oscillates around its mean at the stem's pace, with the top lagging
+  behind the base, so a stem curves as it swings back instead of tilting like a board. A
+  second, faster mode with a node about two thirds up whips the tip, and the stem also
+  sways a little across the wind (more with `turbulence`).
+- **Gusts.** The push varies by `gustStrength` (0 = steady, 1 = from calm to about twice
+  the mean) in fronts `gustSize` meters apart that drift downwind at the wind's speed, so
+  waves run across a field of grass. They behave like a fluid by `turbulence`: the fronts
+  are laid out in coordinates warped by a noise field that drifts more slowly than the
+  air, so they bend, curl and break and keep changing shape; their strength is patchy;
+  how turbulent the air is varies from area to area (a large, slow field); and the wind's
+  direction wanders with the eddies (up to about 30° at full turbulence). At 0 the fronts
+  are only a little uneven.
+- **Detail near the camera.** Within `Wind::detailDistance` (40 m) of the camera,
+  vegetation gets the stems' second mode, the sway across the wind, flutter and a finer
+  octave of gusts; they fade out over the last quarter of the distance and are skipped
+  beyond it, which saves most of the per-vertex sway work on distant vegetation (the gust
+  fronts and the main sway stay). 0 = full detail everywhere. The distance is measured
+  from the camera even in reflection probe captures (`SceneGlobals.windEye`).
 - **Flutter.** Leaves and blade tips move along their normal by `windFlutter` (mesh units
-  at 10 m/s, linear in the speed, times the gusts) at 8 × `windFrequency`, out of step
-  along the mesh.
+  at 10 m/s, linear in the speed, times the gusts) at 8 × the stem's pace, out of step
+  between stems (or, without stems, along the mesh).
 - **One plant, several materials.** Parts of a plant (trunk and canopy) that share
-  `windBend`, `windFrequency`, `windHeight` and the instance transform bend together;
-  only the leaves need `windFlutter`.
+  `windBend`, `windFrequency`, `windHeight`, `windGroup` = 0 and the instance transform
+  bend together; only the leaves need `windFlutter`.
 - **Culling** widens the mesh's bounds by the largest offset the wind can produce.
 
 `Material` fields:
@@ -1551,16 +1570,24 @@ view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
 | `windFlutter` | 0 | Flutter amplitude (mesh units) at 10 m/s. 0 = none. Leaves 0.01 to 0.05. |
 | `windFrequency` | 1 | Sway frequency, Hz: about 0.3 for trees, 1 for shrubs, 2 for grass. Flutter runs 8 times faster. |
 | `windHeight` | 0 | Height above the root (mesh units) at which the lean is `windBend`; 0 = the top of the mesh's bounds. Set it per plant type for a mesh of many plants (a field of grass: the blade height), so every blade bends by its own height. |
+| `windGroup` | 0 | Vertices per stem: runs of this many consecutive vertices (by index in the mesh's vertex buffer) sway independently. 0 = one stem (whole plants; keep 0 on the parts of one plant). Gusts still move neighbouring stems together. |
 
 glTF has no wind extension: the loader reads these from the material's extras,
-`"iroha_wind": {"bend": .., "flutter": .., "frequency": .., "height": ..}` (each optional),
+`"iroha_wind": {"bend": .., "flutter": .., "frequency": .., "height": .., "group": ..}` (each optional),
 as Blender writes custom properties. Materials without them do not sway, at the cost of
 one material read per vertex.
 
+Cost: a swaying vertex evaluates the gust field (five 2D gradient noises, six within the
+detail distance) and a few sines, in every pass that draws it, twice in the camera pass
+(this frame and last, for motion vectors). Stems need no vertex data: the vertex shaders
+pass `SV_VertexID` (the index within the mesh) to `displacedWorldPosition`.
+
 Limits: normals are not bent (lighting follows the rest pose, which reads well for leaning
-of a few tens of degrees); the bend is a single arc over the root, without branches
-bending on their own; gusts are the same for every plant at a point, so vegetation does not
-shelter what is downwind of it.
+of a few tens of degrees); stems are runs of consecutive vertices, so a mesh whose blades
+are not stored that way (or are welded together) needs `windGroup` = 0; branches of one
+plant do not bend on their own; the gust field is analytic (noise carried by the wind, not
+a fluid simulation), the same for every plant at a point, so vegetation does not shelter
+what is downwind of it.
 
 ### Anisotropy and hair
 
@@ -2215,10 +2242,13 @@ yet: add or remove water with `addWater` and sources.
 `SceneView::wind`); `GpuScene` uploads it every frame as `SceneGlobals.wind` = (x, z of the
 direction, speed, gust strength), for any shader. The ocean follows it (without gusts), and
 vegetation sways with it, gusts included (see [Wind on vegetation](#wind-on-vegetation)):
-`gustStrength` (0.4) is how much the push varies (0 = steady, 1 = from calm to twice the
-mean), `gustSize` (20 m) the distance between gusts, which travel downwind at the wind's
-speed. `SceneGlobals.gustSize` holds the latter, and `prevWind` / `prevTime` last frame's
-wind and time (for motion vectors).
+`gustStrength` (0.4) is how much the push varies (0 = steady, 1 = from calm to about twice
+the mean), `gustSize` (20 m) the distance between gust fronts, which drift downwind at the
+wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
+`detailDistance` (40 m) how far from the camera vegetation sways in full detail.
+`SceneGlobals` holds them as `gustSize`, `windTurbulence`, `windDetailDistance` and
+`windEye` (the camera's position, which probe captures keep), and `prevWind` / `prevTime`
+last frame's wind and time (for motion vectors).
 
 ### Ocean
 

@@ -132,7 +132,7 @@ struct Material {
     f32 windFlutter;               ///< flutter amplitude (mesh units) at 10 m/s
     f32 windFrequency;             ///< sway (Hz)
     f32 windHeight;                ///< mesh units, 0 = the top of the mesh's bounds
-    u32 pad1;
+    u32 windGroup;                 ///< vertices per stem, 0 = one stem
     u32 pad2;
 };
 static_assert(sizeof(Material) == 320);
@@ -345,10 +345,11 @@ struct SceneGlobals {
     glm::vec4 prevWind;      ///< `wind` last frame (vegetation's motion vectors)
     f32 prevTime;            ///< `time` last frame
     f32 gustSize;            ///< meters between gusts
-    u32 pad1;
-    u32 pad2;
+    f32 windTurbulence;      ///< Wind::turbulence
+    f32 windDetailDistance;  ///< Wind::detailDistance, 0 = everywhere
+    glm::vec4 windEye;       ///< xyz: the camera vegetation's detail is measured from (kept by probe captures)
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 32);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48);
 
 /// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
 struct Probe {

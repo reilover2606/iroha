@@ -212,11 +212,14 @@ struct Material {
     /// wind (SceneView::wind) in every pass that draws it, shadows included. The mesh bends
     /// over its root (the object's origin, +Y up): a vertex at windHeight above it leans
     /// downwind by windBend of that height at 10 m/s (growing with the wind's square, like
-    /// drag, up to 3 times that), on an arc, so it also sinks a little. Gusts travel
-    /// across the scene with the wind, and the lean sways at windFrequency, out of step
-    /// between instances. 0 = no bend (the default; no cost but a material read per vertex).
-    /// Pieces of one plant (trunk, leaves) that share these four values and the
-    /// instance's transform bend together.
+    /// drag, up to 3 times that), on an arc, so it also sinks a little. Gusts drift across
+    /// the scene with the wind and curl as they go (Wind::turbulence), and the lean sways
+    /// at windFrequency, out of step between instances (and between stems, windGroup):
+    /// the top lags behind the base and a second, faster mode with a node part way up
+    /// whips the tip, so stems curve instead of tilting like a board, and near the camera
+    /// (Wind::detailDistance) they also sway across the wind. 0 = no bend (the default; no
+    /// cost but a material read per vertex). Pieces of one plant (trunk, leaves) that share
+    /// these values and the instance's transform bend together.
     f32 windBend = 0.f;
     /// Leaves and blade tips fluttering along their normal: amplitude in mesh units at
     /// 10 m/s (linear in the wind speed), at 8 times windFrequency, out of step along the
@@ -227,6 +230,11 @@ struct Material {
     /// the mesh's bounds. Vertices below lean less (by the square of their height), above
     /// more (up to 1.25 times the height).
     f32 windHeight = 0.f;
+    /// Stems: runs of this many consecutive vertices (a blade of grass, a leaf card) sway
+    /// on their own, each with its own phase, pace and stiffness, though gusts still move
+    /// neighbors together. 0 = the whole mesh is one stem (a tree, or the pieces of one
+    /// plant, which must keep 0 to bend together).
+    u32 windGroup = 0;
     /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
     /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
     /// secondary highlight tinted by the base color shifted toward the tip, light through
@@ -473,9 +481,18 @@ struct Wind {
     /// +Z.
     f32 direction = 0.f;
     /// Gusts: how much the wind's push on vegetation varies, 0 = steady, 1 = from calm to
-    /// twice the mean. They are bands that travel downwind at the wind's speed.
+    /// about twice the mean. They are patches of noise carried downwind at the wind's
+    /// speed, wider across the wind than along it.
     f32 gustStrength = 0.4f;
-    f32 gustSize = 20.f; ///< meters between gusts (their wavelength along the wind)
+    f32 gustSize = 20.f; ///< meters between gusts along the wind
+    /// How much the gusts behave like a fluid: their fronts bend, curl and split as they
+    /// drift, and the wind's direction wanders in eddies (up to about 25 degrees at 1). It
+    /// varies across the scene, calmer in some places than others. 0 = straight fronts.
+    f32 turbulence = 0.5f;
+    /// Meters from the camera within which vegetation sways in full detail (each stem's
+    /// second mode, sway across the wind, flutter, and the gusts' finer eddies); fading
+    /// out over the last quarter, so distant vertices skip that work. 0 = everywhere.
+    f32 detailDistance = 40.f;
     /// Unit vector (x, z) the wind blows toward.
     [[nodiscard]] glm::vec2 vector() const;
 };
