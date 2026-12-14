@@ -208,6 +208,25 @@ struct Material {
     /// geometry, not the base's normal map (a smooth varnish over a bumpy material).
     TextureBinding clearcoatNormalTexture;
     f32 clearcoatNormalScale = 1.f;
+    /// Wind (not a glTF feature; see docs/hooks.md): vegetation that sways with the global
+    /// wind (SceneView::wind) in every pass that draws it, shadows included. The mesh bends
+    /// over its root (the object's origin, +Y up): a vertex at windHeight above it leans
+    /// downwind by windBend of that height at 10 m/s (growing with the wind's square, like
+    /// drag, up to 3 times that), on an arc, so it also sinks a little. Gusts travel
+    /// across the scene with the wind, and the lean sways at windFrequency, out of step
+    /// between instances. 0 = no bend (the default; no cost but a material read per vertex).
+    /// Pieces of one plant (trunk, leaves) that share these four values and the
+    /// instance's transform bend together.
+    f32 windBend = 0.f;
+    /// Leaves and blade tips fluttering along their normal: amplitude in mesh units at
+    /// 10 m/s (linear in the wind speed), at 8 times windFrequency, out of step along the
+    /// mesh. 0 = none.
+    f32 windFlutter = 0.f;
+    f32 windFrequency = 1.f; ///< sway in Hz: about 0.3 for trees, 1 for shrubs, 2 for grass
+    /// Height above the root (mesh units) at which the bend is windBend: 0 = the top of
+    /// the mesh's bounds. Vertices below lean less (by the square of their height), above
+    /// more (up to 1.25 times the height).
+    f32 windHeight = 0.f;
     /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
     /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
     /// secondary highlight tinted by the base color shifted toward the tip, light through
@@ -446,12 +465,17 @@ struct SunShaftSettings {
 };
 
 /// @brief The global wind, per frame (SceneView::wind): what the ocean's waves grow from,
-/// and what vegetation will sway with. Shaders read it from SceneGlobals::wind.
+/// and what vegetation sways with (Material::windBend). Shaders read it from
+/// SceneGlobals::wind.
 struct Wind {
     f32 speed = 5.f;     ///< m/s, 10 m above the surface (a breeze: 3-5, a gale: 15-20)
     /// Degrees: the direction the wind blows toward, around +Y, 0 = toward +X, 90 = toward
     /// +Z.
     f32 direction = 0.f;
+    /// Gusts: how much the wind's push on vegetation varies, 0 = steady, 1 = from calm to
+    /// twice the mean. They are bands that travel downwind at the wind's speed.
+    f32 gustStrength = 0.4f;
+    f32 gustSize = 20.f; ///< meters between gusts (their wavelength along the wind)
     /// Unit vector (x, z) the wind blows toward.
     [[nodiscard]] glm::vec2 vector() const;
 };

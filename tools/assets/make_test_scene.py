@@ -10,7 +10,8 @@ Contents:
     KTX2 files with mips through KHR_texture_basisu, each with a PNG fallback
   - node hierarchy: a rotated parent with two children sharing one mesh (instancing)
   - alpha-masked, double-sided leaf cards with thin-walled diffuse transmission
-    (KHR_materials_diffuse_transmission: sunlight through the leaves)
+    (KHR_materials_diffuse_transmission: sunlight through the leaves) that sway with the
+    wind (material extras "iroha_wind")
   - alpha-blended, double-sided glass panes (order-independent transparency)
   - refractive glass: a solid sphere (KHR_materials_transmission, _ior, _volume with
     tinted attenuation, slight KHR_materials_dispersion) and a rough, frosted block with
@@ -548,7 +549,8 @@ def main():
                           "metallicFactor": 0.0, "roughnessFactor": 0.7},
                           alphaMode="MASK", alphaCutoff=0.5, doubleSided=True,
                           extensions={"KHR_materials_diffuse_transmission": {
-                              "diffuseTransmissionFactor": 0.45, "diffuseTransmissionColorFactor": [0.75, 1.0, 0.3]}})
+                              "diffuseTransmissionFactor": 0.45, "diffuseTransmissionColorFactor": [0.75, 1.0, 0.3]}},
+                          extras={"iroha_wind": {"bend": 0.15, "flutter": 0.03, "frequency": 1.2}})
     glass_mats = [g.material(name=f"glass {i}", pbrMetallicRoughness={"baseColorFactor": c, "metallicFactor": 0.0,
                              "roughnessFactor": 0.05}, alphaMode="BLEND", doubleSided=True)
                   for i, c in enumerate([[0.2, 0.6, 1.0, 0.35], [1.0, 0.3, 0.3, 0.35], [0.3, 1.0, 0.4, 0.35]])]

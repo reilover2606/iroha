@@ -128,10 +128,14 @@ struct Material {
     f32 clearcoat;                 ///< KHR_materials_clearcoat weight, 0 = no coat
     f32 clearcoatRoughness;        ///< perceptual
     f32 clearcoatNormalScale;
+    f32 windBend;                  ///< lean (fraction of windHeight) at 10 m/s, 0 = none
+    f32 windFlutter;               ///< flutter amplitude (mesh units) at 10 m/s
+    f32 windFrequency;             ///< sway (Hz)
+    f32 windHeight;                ///< mesh units, 0 = the top of the mesh's bounds
     u32 pad1;
     u32 pad2;
 };
-static_assert(sizeof(Material) == 304);
+static_assert(sizeof(Material) == 320);
 
 struct Draw {
     glm::vec4 model[3];
@@ -300,7 +304,7 @@ struct SceneGlobals {
     glm::vec4 shadowParams;  ///< normal bias (texels), filter radius (texels), cascade fade fraction, unused
     glm::vec4 exposure;      ///< pre-exposure, emissive scale (luminance per unit * pre-exposure), unused, unused
     glm::vec4 environment;   ///< radiance scale of the environment maps, last specular mip, unused, unused
-    glm::vec4 wind;          ///< x, z of the unit direction the wind blows toward, speed (m/s), unused
+    glm::vec4 wind;          ///< x, z of the unit direction the wind blows toward, speed (m/s), gust strength
     u64 vertices;
     u64 draws;
     u64 materials;
@@ -338,8 +342,13 @@ struct SceneGlobals {
     u64 probeSH;        ///< vec4 x 9 per probe slot: L2 SH of each probe's irradiance / pi
     u32 probeCount;
     u32 pad0;
+    glm::vec4 prevWind;      ///< `wind` last frame (vegetation's motion vectors)
+    f32 prevTime;            ///< `time` last frame
+    f32 gustSize;            ///< meters between gusts
+    u32 pad1;
+    u32 pad2;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 32);
 
 /// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
 struct Probe {

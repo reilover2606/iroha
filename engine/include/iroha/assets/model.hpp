@@ -158,6 +158,13 @@ struct MaterialData {
     f32 hairShift = 0.035f;
     f32 hairScatter = 0.5f;
     f32 hairSpecular = 1.f;
+    /// Wind (GpuScene's Material::windBend and the fields after it): glTF has no wind
+    /// extension; the loader reads it from the material's extras, `"iroha_wind": {"bend": ..,
+    /// "flutter": .., "frequency": .., "height": ..}` (each optional).
+    f32 windBend = 0.f;
+    f32 windFlutter = 0.f;
+    f32 windFrequency = 1.f;
+    f32 windHeight = 0.f;
 };
 
 enum class LightType : u8 { Directional, Point, Spot };

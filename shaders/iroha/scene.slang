@@ -131,6 +131,10 @@ public struct GpuMaterial {
     public float clearcoat;                // KHR_materials_clearcoat weight (0 = no coat)
     public float clearcoatRoughness;       // perceptual
     public float clearcoatNormalScale;
+    public float windBend;                 // lean (fraction of windHeight) at 10 m/s, 0 = none
+    public float windFlutter;              // flutter amplitude (mesh units) at 10 m/s
+    public float windFrequency;            // sway (Hz)
+    public float windHeight;               // mesh units, 0 = the top of the mesh's bounds
     public uint pad1;
     public uint pad2;
 };
@@ -298,7 +302,7 @@ public struct SceneGlobals {
     public float4 shadowParams;    // normal bias (texels), filter radius (texels), cascade fade, unused
     public float4 exposure;        // pre-exposure, emissive scale, unused, unused
     public float4 environment;     // radiance scale of the environment maps, last specular mip, unused, unused
-    public float4 wind;            // the global wind: x, z of the unit direction it blows toward, speed (m/s), unused
+    public float4 wind;            // the global wind: x, z of the unit direction it blows toward, speed (m/s), gust strength
     public Vertex* vertices;
     public GpuDraw* draws;
     public GpuMaterial* materials;
@@ -336,6 +340,11 @@ public struct SceneGlobals {
     public float4* probeSH;        // 9 SH coefficients per probe slot (GpuProbe.sh), like environmentSH
     public uint probeCount;
     public uint pad0;
+    public float4 prevWind;        // `wind` last frame (vegetation's motion vectors)
+    public float prevTime;         // `time` last frame
+    public float gustSize;         // meters between gusts
+    public uint pad1;
+    public uint pad2;
 };
 
 /// A local reflection probe: a prefiltered cube captured in the scene, applied inside a
@@ -426,9 +435,79 @@ public float3 oceanDisplacement(SceneGlobals* g, float2 xz) {
     return d;
 }
 
+/// Largest push of the wind on vegetation (the drag at 10 m/s, times this), and the
+/// highest relative height that bends further.
+static const float kWindMaxForce = 3.0;
+static const float kWindMaxHeight = 1.25;
+static const float kWindTwoPi = 6.28318530717958647692;
+
+/// Height above the root (mesh units) at which the material's bend is windBend.
+public float windHeight(GpuMaterial* m, GpuDraw draw) {
+    return m.windHeight > 0.0 ? m.windHeight : max(draw.boundsSphere.y + draw.boundsSphere.w, 1e-3);
+}
+
+/// How far (mesh units) the wind can move the draw's vertices: widens its bounds for culling.
+public float windBound(GpuMaterial* m, GpuDraw draw) {
+    if (m.windBend <= 0.0 && m.windFlutter <= 0.0) return 0.0;
+    float top = max(draw.boundsSphere.y + draw.boundsSphere.w, 0.0);
+    float lean = m.windBend * kWindMaxForce * 2.0 * 1.45 * kWindMaxHeight * kWindMaxHeight * windHeight(m, draw);
+    return min(lean, top * kWindMaxHeight) + m.windFlutter * kWindMaxForce * 2.0;
+}
+
+float windHash(float3 p) {
+    p = frac(p * float3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+/// The wind's offset (world) of a vegetation vertex (Material::windBend, windFlutter): `p`
+/// its object-space position, `rest` its world position before the wind, `normal` its
+/// world normal; `previous`: last frame's (for motion vectors). The mesh bends over its
+/// root, the object's origin, along an arc; gusts travel downwind across the world, the
+/// lean sways at the material's frequency (out of step between instances), and leaves
+/// flutter along their normal.
+public float3 windOffset(SceneGlobals* g, GpuDraw draw, float3 p, float3 rest, float3 normal, bool previous) {
+    GpuMaterial* m = g.materials + materialIndex(draw);
+    if (m.windBend <= 0.0 && m.windFlutter <= 0.0) return float3(0.0);
+    float4 w = previous ? g.prevWind : g.wind;
+    float t = previous ? g.prevTime : g.time;
+    float speed = w.z;
+    if (speed <= 0.0) return float3(0.0);
+    float2 dir = w.xy;
+    float3 root = previous ? float3(draw.prevModel[0].w, draw.prevModel[1].w, draw.prevModel[2].w)
+                           : float3(draw.model[0].w, draw.model[1].w, draw.model[2].w);
+    float scale = maxScale(draw);
+    float H = windHeight(m, draw);
+    float h = clamp(p.y / H, 0.0, kWindMaxHeight);
+
+    // Gusts: bands moving downwind at the wind's speed, slightly skewed across it.
+    float k = kWindTwoPi / max(g.gustSize, 0.1);
+    float along = dot(rest.xz, dir) - speed * t;
+    float across = dot(rest.xz, float2(-dir.y, dir.x));
+    float gust = 1.0 + w.w * (0.6 * sin(k * along) + 0.4 * sin(2.3 * k * along + 0.7 * k * across));
+    float force = min(speed * speed * 0.01 * gust, kWindMaxForce);
+
+    // The bend: a lean that sways around its mean, on an arc over the root.
+    float phase = windHash(root) * kWindTwoPi;
+    float omega = kWindTwoPi * m.windFrequency;
+    float sway = 1.0 + 0.3 * sin(omega * t + phase) + 0.15 * sin(2.7 * omega * t + 1.7 * phase);
+    float above = max(rest.y - root.y, 0.0);
+    float lean = min(m.windBend * force * sway * H * scale * h * h, 0.95 * above);
+    float2 bend = dir * lean;
+    float3 o = float3(bend.x, sqrt(max(above * above - lean * lean, 0.0)) - above, bend.y);
+
+    // Flutter: fast, small, along the normal, out of step along the mesh.
+    if (m.windFlutter > 0.0) {
+        float flutterPhase = dot(rest, float3(3.1, 1.9, 2.7)) * kWindTwoPi + phase;
+        float amplitude = m.windFlutter * scale * min(speed * 0.1, kWindMaxForce) * gust * saturate(h);
+        o += normal * (amplitude * sin(8.0 * omega * t + flutterPhase));
+    }
+    return o;
+}
+
 /// World position of a vertex as every scene pass places it: the object's transform of
-/// its displaced position, or for ocean draws, the transformed point moved by the waves
-/// at its world xz (`rest` receives that xz, the UV of ocean fragments).
+/// its displaced position moved by the wind, or for ocean draws, the transformed point
+/// moved by the waves at its world xz (`rest` receives that xz, the UV of ocean fragments).
 public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v, out float2 rest) {
     if (isOcean(g, draw)) {
         float3 p = transformPoint(draw, v.position);
@@ -436,7 +515,21 @@ public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v, ou
         return p + oceanDisplacement(g, p.xz);
     }
     rest = v.uv;
-    return transformPoint(draw, displacedPosition(g, draw, v));
+    float3 p = displacedPosition(g, draw, v);
+    float3 world = transformPoint(draw, p);
+    float3 n = transformNormal(draw, v.normal);
+    n *= rsqrt(max(dot(n, n), 1e-12));
+    return world + windOffset(g, draw, p, world, n, false);
+}
+
+/// Last frame's world position of a vertex (`v` holds its previous pose for skinned
+/// draws): for motion vectors. Not for ocean draws.
+public float3 previousWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {
+    float3 p = displacedPosition(g, draw, v);
+    float3 world = transformPointPrev(draw, p);
+    float3 n = transformNormal(draw, v.normal);
+    n *= rsqrt(max(dot(n, n), 1e-12));
+    return world + windOffset(g, draw, p, world, n, true);
 }
 
 public float3 displacedWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {

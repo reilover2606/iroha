@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M28 (clear coat). On top of the Vulkan core from M1,
+**Status:** milestone M29 (wind on vegetation). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -25,7 +25,8 @@ full-screen passes hooked in after the opaque scene and before and after tonemap
 and rooms reflect themselves: local reflection probes captured in the scene, parallax-corrected
 against their box or ellipsoid and blended by priority, under screen-space reflections (M27),
 and materials can wear a clear coat: a second GGX layer with its own roughness and normal over
-car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28).
+car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and grass and trees
+sway with the global wind, gusts traveling across them, in every pass and in the motion vectors (M29).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -44,6 +45,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Subsurface scattering (Burley diffusion profiles, screen space) and diffuse transmission (`KHR_materials_diffuse_transmission`), thin or thick
 - Cloth sheen (`KHR_materials_sheen`): Charlie distribution with energy compensation, lit by lights and the environment
 - Screen-space reflections: Hi-Z ray marching at half resolution, roughness-aware cone filtering, temporal accumulation, falling back to the image-based environment
+- Wind on vegetation: bend over the root on an arc, sway, traveling gusts and leaf flutter in every pass (shadows included), with motion vectors
 - Clear coat (`KHR_materials_clearcoat`): a second specular layer with its own roughness and normal map, energy-conserving over the base, emission and transmission
 - Local reflection probes: box or ellipsoid volumes captured in the scene into prefiltered cube maps and SH, parallax-corrected, blended by priority, recaptured when moved or when the sky changes
 - Hair: strand meshes drawn as camera-facing ribbons, Marschner-style R, TT and TRT lobes with multiple scattering; anisotropic GGX (`KHR_materials_anisotropy`)

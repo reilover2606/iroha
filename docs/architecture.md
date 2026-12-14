@@ -1028,6 +1028,27 @@ about joints or blend shapes.
   the lookups inside the sheen branches never read a missing descriptor in inactive
   lanes.
 
+## Wind on vegetation (M29)
+
+- **Where.** `displacedWorldPosition` (`iroha.scene`) is the one place every scene pass
+  (camera, shadows, caustics, probe captures) places a vertex, so the wind's offset
+  (`windOffset`) goes there, after the transform; `previousWorldPosition` evaluates it with
+  last frame's wind and time (`SceneGlobals.prevWind`, `prevTime`, kept by `GpuScene`
+  between frames and reset on a cut) for the motion vectors.
+- **No vertex data.** Bend weights come from the height above the object's origin
+  (normalized by `windHeight`), phases from positions: the root for the sway (whole plants
+  stay coherent), the rest position for flutter, world xz for gusts. No vertex colors, so
+  any mesh can sway; the price is that a branch cannot bend on its own.
+- **Arc, not shear.** The horizontal lean is clamped below the vertex's height and the
+  vertex sinks to stay on a circle around the point beneath it, so strong wind folds grass
+  over instead of stretching it.
+- **Gusts** are two sines along the wind (one skewed across it) moving at the wind's
+  speed, evaluated per vertex at its world xz, so they read as bands crossing a field.
+- **Culling.** `windBound` (the largest lean plus flutter) widens the draw's bounds in the
+  cull pass, like `displacementBound`.
+- **Material size.** `GpuMaterial` grows to 320 bytes (four floats and two pads; it stays a
+  multiple of 16, the stride Slang uses for the material pointer).
+
 ## Clear coat (M28)
 
 - **Layering.** The extension's model: `coated = base · (1 − clearcoat · F(N_c · V)) +

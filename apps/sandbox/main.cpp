@@ -122,6 +122,8 @@
 //                   inside, an ellipsoid at its opening), and the camera looking in
 //   --no-probes     start with reflection probes off (with --probes: the room lit by the sky's
 //                   reflections alone, to compare)
+//   --vegetation    a meadow beyond the scene: grass and three trees swaying with the wind
+//                   (see --wind), and the camera looking at it
 //   --custom-shaders  start with the app's custom shaders on (sandbox/surface on the pyramid and
 //                     the painted blocks; outline, fringe and vignette passes at the hook points)
 //   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
@@ -313,6 +315,7 @@ struct SandboxOptions {
     bool reflections = true;
     bool customShaders = false;
     bool probes = false;
+    bool vegetation = false;
     bool probesEnabled = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
@@ -543,6 +546,17 @@ protected:
                 // From outside the opening, looking in at the mirror block.
                 const glm::vec3 eye = probeRoomPosition_ + glm::vec3(-7.f, 1.6f, 1.2f);
                 const glm::vec3 target = probeRoomPosition_ + glm::vec3(0.5f, 0.9f, 0.f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
+        if (options_.vegetation) {
+            createMeadow();
+            if (!options_.view && !options_.probes) {
+                // From the scene's side of the meadow, across the grass to the trees.
+                const glm::vec3 eye = meadowPosition_ + glm::vec3(-1.f, 1.4f, 6.5f);
+                const glm::vec3 target = meadowPosition_ + glm::vec3(0.5f, 1.f, -2.f);
                 fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
                 scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
                 scene_->setActiveCamera(editorCamera_);
@@ -1408,6 +1422,151 @@ private:
                                       Transform{.position = {-5.f, 2.f, 0.f}, .scale = {8.f, 5.f, 8.f}}, probeRoom_);
     }
 
+    /// --vegetation: a meadow beyond the scene (-z), swaying with the global wind: a patch of
+    /// grass (one mesh of tapered blades) on a dirt slab, and three trees whose trunk and
+    /// canopy of leaf cards share their wind settings, so they bend together.
+    void createMeadow() {
+        if (scene_->valid(meadow_)) return;
+        const MeshHandle box = boxMesh();
+        if (!box.valid()) return;
+        Aabb bounds = sceneBounds();
+        if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+        meadowPosition_ = glm::vec3(bounds.center().x, bounds.min.y, bounds.min.z - 7.f);
+        meadow_ = scene_->createEntity("meadow", kNullEntity, Transform{.position = meadowPosition_});
+        std::mt19937 rng(29);
+        std::uniform_real_distribution<f32> unit(0.f, 1.f);
+
+        auto dirt = gpu_->createMaterial(Material{.name = "dirt", .baseColorFactor = {0.16f, 0.11f, 0.07f, 1.f},
+                                                  .metallicFactor = 0.f, .roughnessFactor = 0.95f});
+        const Entity slab = scene_->createEntity("meadow ground", meadow_,
+                                                 Transform{.position = {0.f, -0.05f, 0.f}, .scale = {12.f, 0.1f, 10.f}});
+        scene_->setMesh(slab, box, dirt ? *dirt : MaterialHandle{});
+
+        // Grass: tapered blades of three segments (7 vertices), leaning and turned at
+        // random, over a 10 x 8 m patch. The mesh's origin is the ground, so each blade
+        // bends by its own height.
+        std::vector<Vertex> vertices;
+        std::vector<u32> indices;
+        constexpr u32 kBlades = 6000;
+        for (u32 b = 0; b < kBlades; ++b) {
+            const glm::vec3 root((unit(rng) - 0.5f) * 10.f, 0.f, (unit(rng) - 0.5f) * 8.f);
+            const f32 height = 0.25f + 0.3f * unit(rng);
+            const f32 width = 0.025f + 0.015f * unit(rng);
+            const f32 yaw = unit(rng) * 6.2831853f;
+            const glm::vec3 side(std::cos(yaw), 0.f, std::sin(yaw));
+            const glm::vec3 facing(-side.z, 0.f, side.x);
+            const glm::vec3 lean = facing * (0.15f * height * (unit(rng) - 0.3f));
+            const glm::vec3 normal = glm::normalize(facing + glm::vec3(0.f, 0.6f, 0.f));
+            const u32 base = static_cast<u32>(vertices.size());
+            for (u32 k = 0; k < 4; ++k) {
+                const f32 t = static_cast<f32>(k) / 3.f;
+                const glm::vec3 center = root + glm::vec3(0.f, height * t, 0.f) + lean * (t * t);
+                const f32 w = width * (1.f - t);
+                const u32 count = k < 3 ? 2u : 1u;
+                for (u32 e = 0; e < count; ++e) {
+                    const f32 s = count == 1 ? 0.f : (e == 0 ? -0.5f : 0.5f);
+                    vertices.push_back({.position = center + side * (w * s),
+                                        .normal = normal,
+                                        .tangent = glm::vec4(side, 1.f),
+                                        .uv = {s + 0.5f, 1.f - t}});
+                }
+            }
+            for (u32 k = 0; k < 2; ++k) {
+                const u32 a = base + 2 * k;
+                for (u32 i : {a, a + 1, a + 3, a, a + 3, a + 2}) indices.push_back(i);
+            }
+            for (u32 i : {base + 4, base + 5, base + 6}) indices.push_back(i);
+        }
+        auto grassMesh = gpu_->createMesh(vertices, indices, "grass");
+        auto grass = gpu_->createMaterial(Material{.name = "grass",
+                                                   .baseColorFactor = {0.16f, 0.36f, 0.06f, 1.f},
+                                                   .metallicFactor = 0.f,
+                                                   .roughnessFactor = 0.6f,
+                                                   .doubleSided = true,
+                                                   .diffuseTransmission = 0.35f,
+                                                   .diffuseTransmissionColor = {0.7f, 1.f, 0.3f},
+                                                   .windBend = 0.35f,
+                                                   .windFlutter = 0.01f,
+                                                   .windFrequency = 1.6f,
+                                                   .windHeight = 0.5f});
+        if (grassMesh && grass) {
+            scene_->setMesh(scene_->createEntity("grass", meadow_), *grassMesh, *grass);
+        }
+
+        // Trees: a tapered trunk and a canopy of small leaf cards around its crown.
+        vertices.clear();
+        indices.clear();
+        constexpr u32 kSides = 10;
+        for (u32 k = 0; k <= 4; ++k) {
+            const f32 t = static_cast<f32>(k) / 4.f;
+            const f32 radius = glm::mix(0.14f, 0.05f, t);
+            for (u32 s = 0; s <= kSides; ++s) {
+                const f32 a = static_cast<f32>(s) / kSides * 6.2831853f;
+                const glm::vec3 n(std::cos(a), 0.f, std::sin(a));
+                vertices.push_back({.position = n * radius + glm::vec3(0.f, 3.f * t, 0.f),
+                                    .normal = n,
+                                    .tangent = glm::vec4(-n.z, 0.f, n.x, 1.f),
+                                    .uv = {static_cast<f32>(s) / kSides, t}});
+            }
+        }
+        for (u32 k = 0; k < 4; ++k) {
+            for (u32 s = 0; s < kSides; ++s) {
+                const u32 a = k * (kSides + 1) + s, b = a + kSides + 1;
+                for (u32 i : {a, b, a + 1, a + 1, b, b + 1}) indices.push_back(i);
+            }
+        }
+        auto trunkMesh = gpu_->createMesh(vertices, indices, "trunk");
+        vertices.clear();
+        indices.clear();
+        for (u32 l = 0; l < 500; ++l) {
+            glm::vec3 d(unit(rng) * 2.f - 1.f, unit(rng) * 2.f - 1.f, unit(rng) * 2.f - 1.f);
+            if (glm::dot(d, d) > 1.f || glm::dot(d, d) < 1e-3f) {
+                --l;
+                continue;
+            }
+            const glm::vec3 center = glm::vec3(0.f, 3.f, 0.f) + d * glm::vec3(1.3f, 1.f, 1.3f);
+            const glm::vec3 n = glm::normalize(d + glm::vec3(0.f, 0.5f, 0.f));
+            const glm::vec3 t = glm::normalize(glm::cross(n, std::abs(n.y) < 0.9f ? glm::vec3(0.f, 1.f, 0.f)
+                                                                                  : glm::vec3(1.f, 0.f, 0.f)));
+            const glm::vec3 bt = glm::cross(n, t);
+            const u32 base = static_cast<u32>(vertices.size());
+            for (int k = 0; k < 4; ++k) {
+                const glm::vec2 st((k & 1) ? 0.12f : -0.12f, (k & 2) ? 0.16f : -0.16f);
+                vertices.push_back({.position = center + t * st.x + bt * st.y,
+                                    .normal = n,
+                                    .tangent = glm::vec4(t, 1.f),
+                                    .uv = st * 3.f + 0.5f});
+            }
+            for (u32 i : {0u, 1u, 3u, 0u, 3u, 2u}) indices.push_back(base + i);
+        }
+        auto canopyMesh = gpu_->createMesh(vertices, indices, "canopy");
+        // Both parts bend with the same settings (the leaves also flutter).
+        Material bark{.name = "bark", .baseColorFactor = {0.2f, 0.13f, 0.08f, 1.f}, .metallicFactor = 0.f,
+                      .roughnessFactor = 0.9f, .windBend = 0.05f, .windFrequency = 0.35f, .windHeight = 4.f};
+        Material leaves = bark;
+        leaves.name = "tree leaves";
+        leaves.baseColorFactor = {0.1f, 0.3f, 0.05f, 1.f};
+        leaves.roughnessFactor = 0.55f;
+        leaves.doubleSided = true;
+        leaves.diffuseTransmission = 0.4f;
+        leaves.diffuseTransmissionColor = {0.75f, 1.f, 0.3f};
+        leaves.windFlutter = 0.03f;
+        auto barkMat = gpu_->createMaterial(bark);
+        auto leafMat = gpu_->createMaterial(leaves);
+        if (trunkMesh && canopyMesh && barkMat && leafMat) {
+            const glm::vec3 spots[3] = {{-3.5f, 0.f, -2.5f}, {0.5f, 0.f, -3.f}, {4.f, 0.f, -1.5f}};
+            for (int i = 0; i < 3; ++i) {
+                const Entity tree = scene_->createEntity(
+                    "tree " + std::to_string(i), meadow_,
+                    Transform{.position = spots[i],
+                              .rotation = glm::angleAxis(1.7f * static_cast<f32>(i), glm::vec3(0.f, 1.f, 0.f)),
+                              .scale = glm::vec3(0.9f + 0.15f * static_cast<f32>(i))});
+                scene_->setMesh(scene_->createEntity("trunk", tree), *trunkMesh, *barkMat);
+                scene_->setMesh(scene_->createEntity("canopy", tree), *canopyMesh, *leafMat);
+            }
+        }
+    }
+
     Entity addFogVolume(bool overScene) {
         glm::vec3 pos = fly_.position + fly_.forward() * 4.f;
         glm::vec3 size(3.f, 1.5f, 3.f);
@@ -2161,6 +2320,14 @@ private:
             check(leafMat && leafMat->subsurface == 0.f && leafMat->diffuseTransmission == 0.45f &&
                       leafMat->thicknessFactor == 0.f && leafMat->diffuseTransmissionColor.g == 1.f,
                   "thin leaves transmit without scattering");
+            // Wind: the leaves sway, from their material's extras.iroha_wind.
+            check(leafMat && leafMat->windBend == 0.15f && leafMat->windFlutter == 0.03f &&
+                      leafMat->windFrequency == 1.2f && leafMat->windHeight == 0.f,
+                  "leaf wind settings loaded from extras");
+            check(wax && wax->windBend == 0.f && wax->windFlutter == 0.f, "materials without extras do not sway");
+            log::info("Wind self-test: leaves bend {:.2f}, flutter {:.3f} at {:.1f} Hz in a {:.1f} m/s wind",
+                      leafMat ? leafMat->windBend : 0.f, leafMat ? leafMat->windFlutter : 0.f,
+                      leafMat ? leafMat->windFrequency : 0.f, scene_->settings.wind.speed);
             const GpuSceneStats sst = gpu_->stats();
             check(sst.subsurfaceDraws >= 3, "subsurface draws counted");
             check(sst.subsurfaceLastFrame == (scene_->settings.subsurface.enabled && debugView_ == SceneDebugView::Lit),
@@ -2879,6 +3046,9 @@ private:
         Wind& wind = scene_->settings.wind;
         ImGui::SliderFloat("wind speed (m/s)", &wind.speed, 0.f, 30.f, "%.1f");
         ImGui::SliderFloat("wind direction", &wind.direction, -180.f, 180.f, "%.0f deg");
+        ImGui::SliderFloat("gusts", &wind.gustStrength, 0.f, 1.f);
+        ImGui::SliderFloat("gust size (m)", &wind.gustSize, 2.f, 100.f, "%.0f");
+        if (!scene_->valid(meadow_) && ImGui::Button("add meadow")) createMeadow();
         if (!ocean_) {
             static int resolution = 256;
             ImGui::SliderInt("cascade texels", &resolution, 64, 512);
@@ -3169,6 +3339,11 @@ private:
         changed |= ImGui::SliderFloat("cuticle shift", &m.hairShift, -0.2f, 0.2f, "%.3f rad");
         changed |= ImGui::SliderFloat("scatter", &m.hairScatter, 0.f, 1.f);
         changed |= ImGui::SliderFloat("hair specular", &m.hairSpecular, 0.f, 2.f);
+        ImGui::SeparatorText("wind");
+        changed |= ImGui::SliderFloat("bend", &m.windBend, 0.f, 1.f);
+        changed |= ImGui::SliderFloat("flutter", &m.windFlutter, 0.f, 0.1f, "%.3f");
+        changed |= ImGui::SliderFloat("sway frequency", &m.windFrequency, 0.05f, 4.f, "%.2f Hz");
+        changed |= ImGui::SliderFloat("bend height", &m.windHeight, 0.f, 10.f, "%.2f (0 = bounds)");
         ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
@@ -3355,6 +3530,8 @@ private:
     ReflectionProbeSettings testProbeSettings_;
     MeshHandle boxMesh_;
     Entity probeRoom_ = kNullEntity;
+    Entity meadow_ = kNullEntity;
+    glm::vec3 meadowPosition_{0.f};
     glm::vec3 probeRoomPosition_{0.f};
     u32 testEnvironmentUpdates_ = 0;
     SkyMode testSky_ = SkyMode::Procedural;
@@ -3602,6 +3779,8 @@ int main(int argc, char** argv) {
             options.customShaders = true;
         } else if (arg == "--probes") {
             options.probes = true;
+        } else if (arg == "--vegetation") {
+            options.vegetation = true;
         } else if (arg == "--no-probes") {
             options.probesEnabled = false;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {

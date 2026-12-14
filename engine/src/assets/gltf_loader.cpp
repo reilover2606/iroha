@@ -509,26 +509,42 @@ struct Extras {
         f32 shift = 0.035f, scatter = 0.5f, specular = 1.f;
     };
     std::vector<Hair> hair; ///< per glTF material
+    struct Wind {
+        bool present = false;
+        f32 bend = 0.f, flutter = 0.f, frequency = 1.f, height = 0.f;
+    };
+    std::vector<Wind> wind; ///< per glTF material
 };
 
 /// fastgltf extras callback: a mesh's `extras.targetNames` (written by Blender and other
-/// exporters) into a per-mesh list; a material's `extras.iroha_hair`.
+/// exporters) into a per-mesh list; a material's `extras.iroha_hair` and `extras.iroha_wind`.
 void readExtras(simdjson::dom::object* extras, std::size_t index, fg::Category category, void* user) {
     if (!extras || !user) return;
     auto& out = *static_cast<Extras*>(user);
     if (category == fg::Category::Materials) {
-        simdjson::dom::object hair;
-        if ((*extras)["iroha_hair"].get_object().get(hair) != simdjson::SUCCESS) return;
-        if (out.hair.size() <= index) out.hair.resize(index + 1);
-        Extras::Hair& h = out.hair[index];
-        h.present = true;
-        auto number = [&](const char* key, f32& value) {
+        auto number = [](simdjson::dom::object& o, const char* key, f32& value) {
             double d = 0.0;
-            if (hair[key].get_double().get(d) == simdjson::SUCCESS) value = static_cast<f32>(d);
+            if (o[key].get_double().get(d) == simdjson::SUCCESS) value = static_cast<f32>(d);
         };
-        number("shift", h.shift);
-        number("scatter", h.scatter);
-        number("specular", h.specular);
+        simdjson::dom::object hair;
+        if ((*extras)["iroha_hair"].get_object().get(hair) == simdjson::SUCCESS) {
+            if (out.hair.size() <= index) out.hair.resize(index + 1);
+            Extras::Hair& h = out.hair[index];
+            h.present = true;
+            number(hair, "shift", h.shift);
+            number(hair, "scatter", h.scatter);
+            number(hair, "specular", h.specular);
+        }
+        simdjson::dom::object wind;
+        if ((*extras)["iroha_wind"].get_object().get(wind) == simdjson::SUCCESS) {
+            if (out.wind.size() <= index) out.wind.resize(index + 1);
+            Extras::Wind& w = out.wind[index];
+            w.present = true;
+            number(wind, "bend", w.bend);
+            number(wind, "flutter", w.flutter);
+            number(wind, "frequency", w.frequency);
+            number(wind, "height", w.height);
+        }
         return;
     }
     if (category != fg::Category::Meshes) return;
@@ -701,6 +717,15 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         mat.hairShift = h.shift;
         mat.hairScatter = h.scatter;
         mat.hairSpecular = h.specular;
+    }
+    for (usize i = 0; i < extras.wind.size() && i < model.materials.size(); ++i) {
+        const Extras::Wind& w = extras.wind[i];
+        if (!w.present) continue;
+        MaterialData& mat = model.materials[i];
+        mat.windBend = w.bend;
+        mat.windFlutter = w.flutter;
+        mat.windFrequency = w.frequency;
+        mat.windHeight = w.height;
     }
 
     // Meshes: one MeshData per triangle primitive.
