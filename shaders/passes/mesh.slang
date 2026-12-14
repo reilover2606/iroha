@@ -32,6 +32,11 @@
 //                   ambient specular term with the roughness, for passes/reflections
 //   psOpaqueSubsurfaceReflections, psMaskedSubsurfaceReflections
 //                   both: subsurface targets 2 and 3, reflection targets 4 and 5
+//
+// Applications shade their own materials by including this file after defining
+// IROHA_CUSTOM_SURFACE and/or IROHA_CUSTOM_COLOR and their hook functions (see
+// iroha/custom.slang): customSurface changes the surface before lighting, customColor the
+// lit color before emission and fog, for materials with a custom shader id.
 
 import iroha.common;
 import iroha.bindless;
@@ -40,6 +45,9 @@ import iroha.pbr;
 import iroha.lighting;
 import iroha.fog;
 import iroha.caustics;
+#if defined(IROHA_CUSTOM_SURFACE) || defined(IROHA_CUSTOM_COLOR)
+import iroha.custom; // an application's surface shader includes this file (iroha/custom.slang)
+#endif
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -365,6 +373,33 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         s.sheenColor = float3(0.0);
     }
 
+#if defined(IROHA_CUSTOM_SURFACE) || defined(IROHA_CUSTOM_COLOR)
+    // An application's surface shader (GpuScene::setSurfaceShader): its hooks see the
+    // surface as the engine filled it in.
+    CustomSurface custom;
+    custom.shader = m.customShader;
+    custom.params = m.customParams;
+    custom.textures = m.customTextures;
+    custom.uv = i.uv;
+    custom.worldPos = i.worldPos;
+    custom.geometricNormal = geometricNormal;
+    custom.toEye = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
+                                                       : normalize(g.cameraPosition.xyz - i.worldPos);
+    custom.pixel = i.position.xy;
+    custom.frontFace = frontFace;
+    custom.drawIndex = i.drawIndex;
+    custom.materialIndex = materialIndex(draw);
+    custom.time = g.time;
+    custom.globals = g;
+#endif
+#ifdef IROHA_CUSTOM_SURFACE
+    if (m.customShader != 0) {
+        customSurface(s, custom);
+        s.normal = normalize(s.normal);
+        N = s.normal;
+    }
+#endif
+
     switch (g.debugView) {
     case 1: return shaded(float4(s.albedo, 1.0));
     case 2: return shaded(float4(N * 0.5 + 0.5, 1.0));
@@ -432,6 +467,9 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     }
     if (g.debugView == 15 || g.debugView == 17) return shaded(float4(0.0, 0.0, 0.0, 1.0));
     if (g.debugView == 16) return shaded(float4(color, 1.0), scattered);
+#ifdef IROHA_CUSTOM_COLOR
+    if (m.customShader != 0) color = customColor(color, s, custom);
+#endif
     color += s.emissive * g.exposure.y;
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
     color = color * fog.a + fog.rgb;

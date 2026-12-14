@@ -3,6 +3,8 @@ iroha_add_shaders(iroha_sandbox_shaders
     SOURCES
         shaders/sandbox/false_color.slang
         shaders/sandbox/hdr_preview.slang
+        shaders/sandbox/surface.slang
+        shaders/sandbox/hooks.slang
 )
 
 add_executable(iroha_sandbox main.cpp fly_camera.hpp)

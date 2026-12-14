@@ -117,8 +117,10 @@ public struct GpuMaterial {
     public float hairShift;            // cuticle tilt (radians)
     public float hairScatter;          // multiple scattering (diffuse) amount
     public float hairSpecular;         // primary highlight scale
+    public uint customShader;          // Material::customShader, 0 = none (iroha/custom.slang)
+    public uint customTextures[4];     // packed, NO_TEXTURE = none
     public uint pad0;
-    public uint pad1;
+    public float4 customParams[2];
 };
 
 public struct GpuDraw {
@@ -317,7 +319,7 @@ public struct SceneGlobals {
     public uint brdfLut;           // sampled 2D: split-sum scale (r) and bias (g) by (NoV, roughness)
     public uint ambientMode;       // AMBIENT_*
     public uint sheenLut;          // sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
-    public uint pad0;
+    public float time;             // SceneView::time (seconds), for custom shaders
 };
 
 /// Mean radiance of the ambient light over the sphere (what isotropic fog scatters).

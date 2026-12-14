@@ -20,6 +20,7 @@
 #include "iroha/render/device.hpp"
 #include "iroha/render/display.hpp"
 #include "iroha/render/gpu_scene.hpp"
+#include "iroha/render/pass_hooks.hpp"
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/post_process.hpp"
 #include "iroha/render/render_graph.hpp"

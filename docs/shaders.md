@@ -25,6 +25,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `iroha.fog` | Volumetric fog shared by the fog passes and the forward shaders: `fogSliceDepth`, `fogSliceCoord` (quadratic slices), `henyeyGreenstein`, `heightFogDensity`, `heightFogOpticalDepth` (exact integral along a segment), `farFogRadiance`, `evaluateFog` (integrated froxels plus analytic far fog: rgb in-scattered light, a transmittance), `fogAtPoint`, `fogViewPoint` |
 | `iroha.postfx` | `PostState` (the `PostProcess` GPU state: exposure, auto focus); `viewDistance(depth, p22, p32)` from reverse-Z depth; `circleOfConfusion` (thin lens, signed, in pixels); `karisWeight` |
 | `iroha.lighting` | `distanceAttenuation`, `spotAttenuation`, `lightBounds`; clusters: `clusterSlice`, `sliceDepth`, `clusterIndex`; shadows: `sampleShadow` (3 × 3 tent PCF), `cascadeIndex`, `sunShadow`, `spotShadow`, `pointShadow` (cube map, tent filter in the plane facing the light), `localLightShadow` (point or spot), and for the fog `shadowVisibility` (one comparison), `cubeShadowVisibility`, `localLightShadowVolume` and `sunShadowVolume`; `orthoShadowThickness`, `perspectiveShadowThickness`, `cubeShadowThickness` (how far light travels from the first surface a shadow map saw to a point); `evaluateLights` (directional lights plus the fragment's cluster, returning a `Lighting`; the caustic light through `causticSurfaceLight`; light from behind diffusely transmitting surfaces, thin through the flipped-normal shadow, thick dimmed by the shadow-map thickness); `skyBackground` (the sky without its sun), `skyRadiance`; `environmentIrradiance` (L2 SH), `evaluateAmbientLight` (image-based or hemispheric ambient, with specular occlusion; `skyOnly` mirrors reflections that point below the horizon, for water; `Lighting.reflectance` is its specular term's weight), `ambientReflection` (the environment's radiance that term reflects, which screen-space reflections swap out) |
+| `iroha.custom` | For applications' surface shaders (see [hooks.md](hooks.md#27-custom-shaders-surface-shaders-and-pass-hooks)): re-exports `iroha.common`, `iroha.bindless`, `iroha.scene` and `iroha.pbr`; `CustomSurface` (the material's custom shader id, parameters and textures, uv, world position, normals, the direction to the eye, pixel, time and the scene globals), `customTexture(c, slot, uv, fallback)`, `customSunLight(c, out toLight, out radiance)` |
 | `iroha.caustics` | Caustics shared by the photon passes, the forward shaders and the fog: `causticCoord` / `causticWorld` (world to and from the caustic light's clip space), `causticTexel`, `insideBox`, `behindTransmissive` (and filtered over 2 × 2 texels), `causticSurfaceLight` (a surface's visibility of the caustic light, rgb), `causticVolumeLight` (the same for a point in the fog) |
 
 | Pass module | Entry points |
@@ -36,7 +37,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/cull` | `csCull`: frustum culling and indirect command generation for every view (64 threads per group; dispatch y = view) |
 | `passes/clusters` | `csClusterLights`: assigns point and spot lights to the light clusters (one thread per cluster) |
 | `passes/shadow` | `vsShadow`, `vsShadowMasked`, `psShadowMasked` (alpha test): depth-only shadow-map rendering of `ScenePush::view` (strands widened toward the light, at least a texel: `shadowWorldPosition`); `vsShadowLayered`, `vsShadowMaskedLayered`: the same into layer `ScenePush::layer` (cube faces) |
-| `passes/mesh` | `vsMesh` (vertex pulling; previous positions from `prevBaseVertex` for skinned and morphed draws; strands widened toward the camera, at least a pixel), `psOpaque` (also alpha-blended surfaces without OIT), `psMasked` (alpha test), `psTransmission` (refracts the background copy, per channel with dispersion; ocean draws: the water body under the surface, absorbed and scattered over the depth to the opaque scene), `psOit` (weighted blended OIT accumulation), `psOpaqueSubsurface` / `psMaskedSubsurface` (frames with subsurface materials: targets 2 and 3 get their scattering light and draw index + 1), `psOpaqueReflections` / `psMaskedReflections` (frames with screen-space reflections: targets 2 and 3 get the shading normal and the ambient specular reflectance with the roughness), `psOpaqueSubsurfaceReflections` / `psMaskedSubsurfaceReflections` (both: targets 2 to 5); lighting, fog, refraction and debug views |
+| `passes/mesh` | `vsMesh` (vertex pulling; previous positions from `prevBaseVertex` for skinned and morphed draws; strands widened toward the camera, at least a pixel), `psOpaque` (also alpha-blended surfaces without OIT), `psMasked` (alpha test), `psTransmission` (refracts the background copy, per channel with dispersion; ocean draws: the water body under the surface, absorbed and scattered over the depth to the opaque scene), `psOit` (weighted blended OIT accumulation), `psOpaqueSubsurface` / `psMaskedSubsurface` (frames with subsurface materials: targets 2 and 3 get their scattering light and draw index + 1), `psOpaqueReflections` / `psMaskedReflections` (frames with screen-space reflections: targets 2 and 3 get the shading normal and the ambient specular reflectance with the roughness), `psOpaqueSubsurfaceReflections` / `psMaskedSubsurfaceReflections` (both: targets 2 to 5); lighting, fog, refraction and debug views. Applications' surface shaders `#include` it with `IROHA_CUSTOM_SURFACE` / `IROHA_CUSTOM_COLOR` defined (the hooks `customSurface` and `customColor`) |
 | `passes/subsurface` | `psSubsurface`: screen-space subsurface scattering (full screen, with `passes/fullscreen` `vsMain`, additive): a disk gather by each material's Burley profile, importance sampled through its inverse CDF |
 | `passes/reflections` | Screen-space reflections: `csDepthPyramid` (closest depth of each 2 × 2, one level per dispatch), `csTrace` (one ray per pixel of the trace resolution, hierarchical march through the pyramid, scene color from the mip of the lobe's footprint; premultiplied radiance and confidence), `csTemporal` (reprojected history, neighborhood-clamped), `psComposite` (full screen, additive: roughness-aware bilateral gather, then reflectance × (reflected − confidence × `ambientReflection`)) |
 | `passes/oit` | `psComposite`: weighted blended OIT composite (full screen, with `passes/fullscreen` `vsMain`) |
@@ -116,6 +117,20 @@ recompiles every shader that imports it, because depfiles track the imports.
 iroha_shaderc [-I dir]... [-D NAME[=VALUE]]... [-g] [-O0..3] [--depfile out.d] -o out.spv in.slang
 ```
 
+Modules land in the engine's shader folder by default, where `PipelineManager` finds
+them by name (`"game/water"`). With an `OUTPUT_DIR` of your own, add that folder with
+`PipelineManager::addSearchPath` or `RendererConfig::shaderSearchPaths`.
+
+## Custom material shading
+
+To shade your own materials inside the scene's passes, write a surface shader: a module
+that defines `customSurface` and/or `customColor`, says which with
+`#define IROHA_CUSTOM_SURFACE` / `#define IROHA_CUSTOM_COLOR`, imports `iroha.custom` and
+ends with `#include "passes/mesh.slang"`. Compile it like any other module and pass its
+name to `GpuScene::setSurfaceShader`. The sandbox's `apps/sandbox/shaders/sandbox/surface.slang`
+is a complete example; [hooks.md](hooks.md#27-custom-shaders-surface-shaders-and-pass-hooks)
+documents the hooks, `CustomSurface` and the pass hooks for full-screen and compute passes.
+
 ## Runtime compilation (hot reload)
 
 With `IROHA_SHADER_HOT_RELOAD` (default ON), the engine links Slang through the same
@@ -124,7 +139,9 @@ debug info (so RenderDoc shows Slang source).
 When `RendererConfig::shaderHotReload` is on (debug builds), saving a `.slang` file
 recompiles it and rebuilds the pipelines that use it; a compile error is logged and the
 previous pipeline keeps running. Watched folders are the engine's `shaders/` (development
-builds) plus `RendererConfig::shaderSourceDirs`. Build-time SPIR-V stays the shipping
+builds) plus `RendererConfig::shaderSourceDirs` and folders added with
+`PipelineManager::addSourcePath`. A surface shader recompiles when it or any engine
+module it includes or imports changes. Build-time SPIR-V stays the shipping
 path: a release build can turn the option off and drop the Slang runtime library.
 
 On Windows, call `iroha_copy_slang_runtime(<exe>)` so the Slang DLLs sit next to your

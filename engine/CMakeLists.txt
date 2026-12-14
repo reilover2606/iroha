@@ -19,6 +19,7 @@ add_library(iroha STATIC
     src/render/gpu_scene.cpp
     src/scene/scene.cpp
     src/render/gui_layer.cpp
+    src/render/pass_hooks.cpp
     src/render/pipeline.cpp
     src/render/post_process.cpp
     src/render/ocean.cpp

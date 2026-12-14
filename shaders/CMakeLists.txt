@@ -45,4 +45,5 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/tonemap.slang
     iroha/display.slang
     iroha/oklab.slang
-    iroha/postfx.slang)
+    iroha/postfx.slang
+    iroha/custom.slang)

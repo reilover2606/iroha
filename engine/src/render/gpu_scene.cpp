@@ -388,20 +388,29 @@ struct GpuScene::Impl {
     u64 commandCapacity = 0; ///< in commands
 
     PipelineHandle cullPso, clusterPso, skyPso;
-    PipelineHandle drawPso[GpuScene::kBucketCount];
-    /// Opaque and masked buckets (0..3) and the sky with the two subsurface targets.
-    PipelineHandle subsurfaceDrawPso[4], subsurfaceSkyPso, subsurfacePso;
-    /// The same with the two reflection targets (after the subsurface ones, if any), and
-    /// the reflection passes.
-    PipelineHandle reflectionDrawPso[4], reflectionSkyPso;
-    PipelineHandle subsurfaceReflectionDrawPso[4], subsurfaceReflectionSkyPso;
+    /// The mesh draw pipelines of one surface module (createMeshPipelines).
+    struct MeshPipelines {
+        PipelineHandle drawPso[GpuScene::kBucketCount];
+        /// Opaque and masked buckets (0..3) with the two subsurface targets.
+        PipelineHandle subsurfaceDrawPso[4];
+        /// The same with the two reflection targets (after the subsurface ones, if any).
+        PipelineHandle reflectionDrawPso[4];
+        PipelineHandle subsurfaceReflectionDrawPso[4];
+        PipelineHandle oitPso[2];
+    };
+    MeshPipelines meshPsos;
+    std::string surfaceModule = "passes/mesh"; ///< setSurfaceShader
+    /// The sky with the subsurface targets, the reflection targets, or both; and the
+    /// subsurface and reflection passes.
+    PipelineHandle subsurfaceSkyPso, subsurfacePso;
+    PipelineHandle reflectionSkyPso, subsurfaceReflectionSkyPso;
     PipelineHandle depthPyramidPso, reflectionTracePso, reflectionTemporalPso, reflectionCompositePso;
     PipelineHandle reflectionDebugPso; ///< the composite without blending (SceneDebugView::Reflections)
     Image sheenLut; ///< Charlie sheen directional albedo (sheen_lut.inc), R16F
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
     PipelineHandle fogScatterPso, fogIntegratePso;
-    PipelineHandle oitPso[2], oitCompositePso;
+    PipelineHandle oitCompositePso;
     PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
     PipelineHandle depthCopyPso;
     PipelineHandle skinPso;
@@ -521,7 +530,6 @@ struct GpuScene::Impl {
         pm.destroy(shadowMaskedLayeredPso);
         pm.destroy(fogScatterPso);
         pm.destroy(fogIntegratePso);
-        for (auto& p : oitPso) pm.destroy(p);
         pm.destroy(oitCompositePso);
         pm.destroy(sunShaftMaskPso);
         pm.destroy(depthCopyPso);
@@ -538,12 +546,9 @@ struct GpuScene::Impl {
         pm.destroy(causticResolveVolumePso);
         for (PipelineHandle* p : {&envCapturePso, &envDownsamplePso, &envPrefilterPso, &envShPso, &envLutPso})
             pm.destroy(*p);
-        for (auto& p : drawPso) pm.destroy(p);
-        for (auto& p : subsurfaceDrawPso) pm.destroy(p);
+        destroyMeshPipelines(meshPsos);
         pm.destroy(subsurfaceSkyPso);
         pm.destroy(subsurfacePso);
-        for (auto& p : reflectionDrawPso) pm.destroy(p);
-        for (auto& p : subsurfaceReflectionDrawPso) pm.destroy(p);
         for (PipelineHandle* p : {&reflectionSkyPso, &subsurfaceReflectionSkyPso, &depthPyramidPso, &reflectionTracePso,
                                   &reflectionTemporalPso, &reflectionCompositePso, &reflectionDebugPso})
             pm.destroy(*p);
@@ -565,6 +570,118 @@ struct GpuScene::Impl {
         reflectionHistorySize = size;
         reflectionHistoryValid = false;
         return {};
+    }
+
+    /// The scene's mesh draw pipelines from `module` (passes/mesh, or an application's
+    /// surface shader that includes it): every bucket and target variant, and OIT. On
+    /// failure, those created are destroyed and `out` is left as it was.
+    Expected<void> createMeshPipelines(const std::string& module, MeshPipelines& result) {
+        PipelineManager& pm = renderer.pipelines();
+        MeshPipelines out;
+        auto fail = [&](const Error& e) -> Expected<void> {
+            destroyMeshPipelines(out);
+            return Unexpected(e);
+        };
+        for (u32 b = 0; b < kBucketCount; ++b) {
+            const u32 alpha = b < 6 ? b / 2 : 0; // transmissive buckets draw like opaque ones
+            const bool doubleSided = (b % 2) != 0;
+            GraphicsPipelineDesc desc;
+            desc.vertex = {module, "vsMesh"};
+            desc.fragment = {module, b >= 6 ? "psTransmission" : alpha == 1 ? "psMasked" : "psOpaque"};
+            desc.colorFormats = {config.colorFormat, config.velocityFormat};
+            desc.depthFormat = GpuScene::kDepthFormat;
+            desc.cullMode = doubleSided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+            desc.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            desc.depthTest = true;
+            desc.depthWrite = alpha != 2;
+            // Blended surfaces keep the velocity of what is behind them.
+            BlendState velocityBlend = BlendState::opaque();
+            if (alpha == 2) velocityBlend.writeMask = 0;
+            desc.blend = {alpha == 2 ? BlendState::alphaBlend() : BlendState::opaque(), velocityBlend};
+            static constexpr const char* kNames[] = {
+                "scene opaque", "scene opaque 2-sided", "scene masked",       "scene masked 2-sided",
+                "scene blend",  "scene blend 2-sided",  "scene transmission", "scene transmission 2-sided"};
+            desc.debugName = kNames[b];
+            auto pso = pm.createGraphics(desc);
+            if (!pso) return fail(pso.error());
+            out.drawPso[b] = *pso;
+            if (b < 4) {
+                // Frames with subsurface materials: two more targets for passes/subsurface.
+                desc.fragment = {module, alpha == 1 ? "psMaskedSubsurface" : "psOpaqueSubsurface"};
+                desc.colorFormats = {config.colorFormat, config.velocityFormat, kSubsurfaceScatterFormat,
+                                     kSubsurfaceDrawFormat};
+                desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(), BlendState::opaque()};
+                static constexpr const char* kSubsurfaceNames[] = {
+                    "scene opaque (subsurface)", "scene opaque 2-sided (subsurface)", "scene masked (subsurface)",
+                    "scene masked 2-sided (subsurface)"};
+                desc.debugName = kSubsurfaceNames[b];
+                auto sss = pm.createGraphics(desc);
+                if (!sss) return fail(sss.error());
+                out.subsurfaceDrawPso[b] = *sss;
+                if (reflectionsAvailable) {
+                    // Frames with screen-space reflections: two more targets for
+                    // passes/reflections, after the subsurface ones if both run.
+                    desc.fragment = {module, alpha == 1 ? "psMaskedReflections" : "psOpaqueReflections"};
+                    desc.colorFormats = {config.colorFormat, config.velocityFormat, kReflectionNormalFormat,
+                                         kReflectionWeightFormat};
+                    desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(),
+                                  BlendState::opaque()};
+                    static constexpr const char* kReflectionNames[] = {
+                        "scene opaque (reflections)", "scene opaque 2-sided (reflections)",
+                        "scene masked (reflections)", "scene masked 2-sided (reflections)"};
+                    desc.debugName = kReflectionNames[b];
+                    auto refl = pm.createGraphics(desc);
+                    if (!refl) return fail(refl.error());
+                    out.reflectionDrawPso[b] = *refl;
+                    desc.fragment = {module,
+                                     alpha == 1 ? "psMaskedSubsurfaceReflections" : "psOpaqueSubsurfaceReflections"};
+                    desc.colorFormats = {config.colorFormat,    config.velocityFormat,   kSubsurfaceScatterFormat,
+                                         kSubsurfaceDrawFormat, kReflectionNormalFormat, kReflectionWeightFormat};
+                    desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(),
+                                  BlendState::opaque(), BlendState::opaque(), BlendState::opaque()};
+                    static constexpr const char* kBothNames[] = {
+                        "scene opaque (subsurface, reflections)", "scene opaque 2-sided (subsurface, reflections)",
+                        "scene masked (subsurface, reflections)", "scene masked 2-sided (subsurface, reflections)"};
+                    desc.debugName = kBothNames[b];
+                    auto both = pm.createGraphics(desc);
+                    if (!both) return fail(both.error());
+                    out.subsurfaceReflectionDrawPso[b] = *both;
+                }
+            }
+        }
+        for (u32 k = 0; k < 2; ++k) {
+            GraphicsPipelineDesc desc;
+            desc.vertex = {module, "vsMesh"};
+            desc.fragment = {module, "psOit"};
+            desc.colorFormats = {kOitAccumFormat, kOitWeightFormat};
+            desc.depthFormat = GpuScene::kDepthFormat;
+            desc.cullMode = k == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+            desc.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            desc.depthTest = true;
+            desc.depthWrite = false;
+            BlendState oit;
+            oit.enable = true;
+            oit.srcColor = oit.dstColor = VK_BLEND_FACTOR_ONE;
+            oit.srcAlpha = VK_BLEND_FACTOR_ZERO;
+            oit.dstAlpha = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            desc.blend = {oit, oit};
+            desc.debugName = k == 1 ? "scene oit 2-sided" : "scene oit";
+            auto pso = pm.createGraphics(desc);
+            if (!pso) return fail(pso.error());
+            out.oitPso[k] = *pso;
+        }
+        result = out;
+        return {};
+    }
+
+    void destroyMeshPipelines(MeshPipelines& p) {
+        PipelineManager& pm = renderer.pipelines();
+        for (auto& h : p.drawPso) pm.destroy(h);
+        for (auto& h : p.subsurfaceDrawPso) pm.destroy(h);
+        for (auto& h : p.reflectionDrawPso) pm.destroy(h);
+        for (auto& h : p.subsurfaceReflectionDrawPso) pm.destroy(h);
+        for (auto& h : p.oitPso) pm.destroy(h);
+        p = {};
     }
 
     Expected<void> init() {
@@ -736,73 +853,6 @@ struct GpuScene::Impl {
                       device.info().limits.maxColorAttachments);
         }
 
-        for (u32 b = 0; b < kBucketCount; ++b) {
-            const u32 alpha = b < 6 ? b / 2 : 0; // transmissive buckets draw like opaque ones
-            const bool doubleSided = (b % 2) != 0;
-            GraphicsPipelineDesc desc;
-            desc.vertex = {"passes/mesh", "vsMesh"};
-            desc.fragment = {"passes/mesh", b >= 6 ? "psTransmission" : alpha == 1 ? "psMasked" : "psOpaque"};
-            desc.colorFormats = {config.colorFormat, config.velocityFormat};
-            desc.depthFormat = GpuScene::kDepthFormat;
-            desc.cullMode = doubleSided ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
-            desc.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-            desc.depthTest = true;
-            desc.depthWrite = alpha != 2;
-            // Blended surfaces keep the velocity of what is behind them.
-            BlendState velocityBlend = BlendState::opaque();
-            if (alpha == 2) velocityBlend.writeMask = 0;
-            desc.blend = {alpha == 2 ? BlendState::alphaBlend() : BlendState::opaque(), velocityBlend};
-            static constexpr const char* kNames[] = {
-                "scene opaque", "scene opaque 2-sided", "scene masked",       "scene masked 2-sided",
-                "scene blend",  "scene blend 2-sided",  "scene transmission", "scene transmission 2-sided"};
-            desc.debugName = kNames[b];
-            auto pso = pm.createGraphics(desc);
-            if (!pso) return Unexpected(pso.error());
-            drawPso[b] = *pso;
-            if (b < 4) {
-                // Frames with subsurface materials: two more targets for passes/subsurface.
-                desc.fragment = {"passes/mesh", alpha == 1 ? "psMaskedSubsurface" : "psOpaqueSubsurface"};
-                desc.colorFormats = {config.colorFormat, config.velocityFormat, kSubsurfaceScatterFormat,
-                                     kSubsurfaceDrawFormat};
-                desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(), BlendState::opaque()};
-                static constexpr const char* kSubsurfaceNames[] = {
-                    "scene opaque (subsurface)", "scene opaque 2-sided (subsurface)", "scene masked (subsurface)",
-                    "scene masked 2-sided (subsurface)"};
-                desc.debugName = kSubsurfaceNames[b];
-                auto sss = pm.createGraphics(desc);
-                if (!sss) return Unexpected(sss.error());
-                subsurfaceDrawPso[b] = *sss;
-                if (reflectionsAvailable) {
-                    // Frames with screen-space reflections: two more targets for
-                    // passes/reflections, after the subsurface ones if both run.
-                    desc.fragment = {"passes/mesh", alpha == 1 ? "psMaskedReflections" : "psOpaqueReflections"};
-                    desc.colorFormats = {config.colorFormat, config.velocityFormat, kReflectionNormalFormat,
-                                         kReflectionWeightFormat};
-                    desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(),
-                                  BlendState::opaque()};
-                    static constexpr const char* kReflectionNames[] = {
-                        "scene opaque (reflections)", "scene opaque 2-sided (reflections)",
-                        "scene masked (reflections)", "scene masked 2-sided (reflections)"};
-                    desc.debugName = kReflectionNames[b];
-                    auto refl = pm.createGraphics(desc);
-                    if (!refl) return Unexpected(refl.error());
-                    reflectionDrawPso[b] = *refl;
-                    desc.fragment = {"passes/mesh",
-                                     alpha == 1 ? "psMaskedSubsurfaceReflections" : "psOpaqueSubsurfaceReflections"};
-                    desc.colorFormats = {config.colorFormat,    config.velocityFormat,   kSubsurfaceScatterFormat,
-                                         kSubsurfaceDrawFormat, kReflectionNormalFormat, kReflectionWeightFormat};
-                    desc.blend = {BlendState::opaque(), BlendState::opaque(), BlendState::opaque(),
-                                  BlendState::opaque(), BlendState::opaque(), BlendState::opaque()};
-                    static constexpr const char* kBothNames[] = {
-                        "scene opaque (subsurface, reflections)", "scene opaque 2-sided (subsurface, reflections)",
-                        "scene masked (subsurface, reflections)", "scene masked 2-sided (subsurface, reflections)"};
-                    desc.debugName = kBothNames[b];
-                    auto both = pm.createGraphics(desc);
-                    if (!both) return Unexpected(both.error());
-                    subsurfaceReflectionDrawPso[b] = *both;
-                }
-            }
-        }
         GraphicsPipelineDesc subsurface;
         subsurface.vertex = {"passes/fullscreen", "vsMain"};
         subsurface.fragment = {"passes/subsurface", "psSubsurface"};
@@ -842,27 +892,8 @@ struct GpuScene::Impl {
         // (or with broken) independent blending work too: color channels add up, the
         // alpha channel multiplies by (1 - source alpha). Target 0 holds the weighted
         // premultiplied colors (rgb) and the revealage (a), target 1 the weights.
-        for (u32 k = 0; k < 2; ++k) {
-            GraphicsPipelineDesc desc;
-            desc.vertex = {"passes/mesh", "vsMesh"};
-            desc.fragment = {"passes/mesh", "psOit"};
-            desc.colorFormats = {kOitAccumFormat, kOitWeightFormat};
-            desc.depthFormat = GpuScene::kDepthFormat;
-            desc.cullMode = k == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
-            desc.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-            desc.depthTest = true;
-            desc.depthWrite = false;
-            BlendState oit;
-            oit.enable = true;
-            oit.srcColor = oit.dstColor = VK_BLEND_FACTOR_ONE;
-            oit.srcAlpha = VK_BLEND_FACTOR_ZERO;
-            oit.dstAlpha = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-            desc.blend = {oit, oit};
-            desc.debugName = k == 1 ? "scene oit 2-sided" : "scene oit";
-            auto pso = pm.createGraphics(desc);
-            if (!pso) return Unexpected(pso.error());
-            oitPso[k] = *pso;
-        }
+        if (auto mesh = createMeshPipelines("passes/mesh", meshPsos); !mesh) return Unexpected(mesh.error());
+
         GraphicsPipelineDesc composite;
         composite.vertex = {"passes/fullscreen", "vsMain"};
         composite.fragment = {"passes/oit", "psComposite"};
@@ -1479,7 +1510,11 @@ struct GpuScene::Impl {
         g.hairShift = m.hairShift;
         g.hairScatter = std::clamp(m.hairScatter, 0.f, 1.f);
         g.hairSpecular = std::max(m.hairSpecular, 0.f);
-        g.pad0 = g.pad1 = 0;
+        g.customShader = m.customShader;
+        for (u32 k = 0; k < 4; ++k) g.customTextures[k] = resolveTexture(m.customTextures[k]);
+        g.customParams[0] = m.customParams[0];
+        g.customParams[1] = m.customParams[1];
+        g.pad0 = 0;
         ++materialsVersion;
     }
 };
@@ -2302,6 +2337,21 @@ std::vector<ModelHandle> GpuScene::models() const {
 
 // -- Rendering ----------------------------------------------------------------------------
 
+Expected<void> GpuScene::setSurfaceShader(std::string_view module) {
+    Impl& s = *impl_;
+    const std::string name = module.empty() ? std::string("passes/mesh") : std::string(module);
+    if (name == s.surfaceModule) return {};
+    Impl::MeshPipelines made;
+    if (auto r = s.createMeshPipelines(name, made); !r) return Unexpected(r.error());
+    s.destroyMeshPipelines(s.meshPsos); // deferred: frames in flight keep theirs
+    s.meshPsos = made;
+    s.surfaceModule = name;
+    log::info("GpuScene: meshes drawn with '{}'", name);
+    return {};
+}
+
+const std::string& GpuScene::surfaceShader() const { return impl_->surfaceModule; }
+
 void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth) {
     const GraphImageDesc& d = frame.graph.desc(color);
     const GraphImage velocity = frame.graph.createImage(
@@ -2860,6 +2910,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.brdfLut = environmentOn ? s.env.brdfLut.sampledIndex : gpu::kNoIndex;
     g.ambientMode = environmentOn ? gpu::kAmbientEnvironment : gpu::kAmbientHemisphere;
     g.sheenLut = s.sheenLut.sampledIndex;
+    g.time = view.time;
     s.lastEnvironmentLighting = environmentOn;
 
     // -- Volumetric fog.
@@ -3434,11 +3485,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                                              {.format = kReflectionWeightFormat, .width = cd.width, .height = cd.height});
     }
     std::array<PipelineHandle, kBucketCount> psos;
-    std::copy(std::begin(s.drawPso), std::end(s.drawPso), psos.begin());
+    std::copy(std::begin(s.meshPsos.drawPso), std::end(s.meshPsos.drawPso), psos.begin());
     std::array<PipelineHandle, kBucketCount> opaquePsos = psos;
-    const PipelineHandle* opaqueVariant = subsurfaceOn && reflectionsOn ? s.subsurfaceReflectionDrawPso
-                                          : reflectionsOn               ? s.reflectionDrawPso
-                                          : subsurfaceOn                ? s.subsurfaceDrawPso
+    const PipelineHandle* opaqueVariant = subsurfaceOn && reflectionsOn ? s.meshPsos.subsurfaceReflectionDrawPso
+                                          : reflectionsOn               ? s.meshPsos.reflectionDrawPso
+                                          : subsurfaceOn                ? s.meshPsos.subsurfaceDrawPso
                                                                         : nullptr;
     if (opaqueVariant) std::copy(opaqueVariant, opaqueVariant + 4, opaquePsos.begin());
     const PipelineHandle skyPso = subsurfaceOn && reflectionsOn ? s.subsurfaceReflectionSkyPso
@@ -3520,6 +3571,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 ctx.pushConstants(p);
                 ctx.drawFullscreen();
             });
+    }
+
+    // -- Application passes after the opaque scene (Renderer::passHooks): before the
+    // reflections, the refraction background and transparency, which all see them.
+    if (PassHooks& hooks = frame.renderer.passHooks(); !hooks.empty(PassHookPoint::AfterOpaque)) {
+        const GraphImageDesc& cd = graph.desc(color);
+        PassHookContext hc{frame,       view, PassHookPoint::AfterOpaque, color, depth, velocity, {cd.width, cd.height},
+                           cd.format,   frame.display};
+        hooks.run(hc);
     }
 
     // -- Transparency. Transmissive surfaces refract a mipmapped copy of the opaque scene
@@ -3787,7 +3847,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             graph.createImage("scene oit accum", {.format = kOitAccumFormat, .width = cd.width, .height = cd.height});
         const GraphImage weight =
             graph.createImage("scene oit weight", {.format = kOitWeightFormat, .width = cd.width, .height = cd.height});
-        const std::array<PipelineHandle, 2> oit = {s.oitPso[0], s.oitPso[1]};
+        const std::array<PipelineHandle, 2> oit = {s.meshPsos.oitPso[0], s.meshPsos.oitPso[1]};
         graph.addGraphicsPass(
             "scene: oit accumulate",
             [&](PassBuilder& b) {

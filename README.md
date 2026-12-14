@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M25 (screen-space reflections). On top of the Vulkan core from M1,
+**Status:** milestone M26 (custom shaders). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -18,8 +18,10 @@ Burley profile and glTF diffuse transmission, with thickness taken from the shad
 (M22), and fabrics can show a sheen (velvet, satin): a Charlie lobe over the base,
 energy-compensated, from glTF `KHR_materials_sheen` (M23), hair can be drawn as strands
 or cards with Marschner's highlights, and metals brushed with anisotropic GGX (M24),
-and surfaces reflect what is on screen: hierarchical depth tracing, blended with the
-environment where rays miss (M25).
+surfaces reflect what is on screen: hierarchical depth tracing, blended with the
+environment where rays miss (M25), and applications can plug in their own Slang shaders:
+surface shaders that shade their materials inside the scene's passes, and compute or
+full-screen passes hooked in after the opaque scene and before and after tonemapping (M26).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -39,6 +41,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Cloth sheen (`KHR_materials_sheen`): Charlie distribution with energy compensation, lit by lights and the environment
 - Screen-space reflections: Hi-Z ray marching at half resolution, roughness-aware cone filtering, temporal accumulation, falling back to the image-based environment
 - Hair: strand meshes drawn as camera-facing ribbons, Marschner-style R, TT and TRT lobes with multiple scattering; anisotropic GGX (`KHR_materials_anisotropy`)
+- Custom shaders: application surface shaders (per-material id, parameters and textures) inside the scene's passes, and pass hooks after the opaque scene and around tonemapping
 - Froxel volumetric fog
 - Weighted blended order-independent transparency with refraction
 - Caustics from glass and water with chromatic dispersion and underwater light shafts

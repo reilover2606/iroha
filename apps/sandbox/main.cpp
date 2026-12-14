@@ -118,6 +118,8 @@
 //   --no-sun-shafts start with sun shafts off
 //   --no-subsurface start with subsurface scattering off (subsurface materials shade with plain diffuse)
 //   --no-reflections  start with screen-space reflections off (the environment alone)
+//   --custom-shaders  start with the app's custom shaders on (sandbox/surface on the pyramid and
+//                     the painted blocks; outline, fringe and vignette passes at the hook points)
 //   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
 //   --hemisphere-ambient  hemispheric ambient light instead of image-based lighting
 //   --display MODE  sdr (default), hdr10 or scrgb swapchain (SDR if the display has no HDR)
@@ -166,6 +168,15 @@ struct FalseColorParams {
     f32 exposureScale;
     u32 pad;
     glm::uvec2 size;
+};
+
+/// sandbox/hooks.slang
+struct HookParams {
+    BindlessIndex color;
+    BindlessIndex source;
+    glm::uvec2 size;
+    f32 strength;
+    f32 pad[3];
 };
 
 struct HdrPreviewParams {
@@ -295,6 +306,7 @@ struct SandboxOptions {
     bool sunShafts = true;
     bool subsurface = true;
     bool reflections = true;
+    bool customShaders = false;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
@@ -426,6 +438,16 @@ protected:
             return false;
         }
         hdrPreviewPso_ = *hdrPreview;
+        // App passes for the engine's pass hook points (sandbox/hooks.slang).
+        for (auto [pso, entry] : {std::pair{&outlinePso_, "csOutline"}, std::pair{&fringePso_, "csFringe"},
+                                  std::pair{&vignettePso_, "csVignette"}}) {
+            auto made = r.pipelines().createCompute({.compute = {"sandbox/hooks", entry}, .debugName = entry});
+            if (!made) {
+                log::error("Pipeline creation failed: {}", made.error().message);
+                return false;
+            }
+            *pso = *made;
+        }
         hdrPreview_ = options_.hdrPreview;
         hdrPreviewStops_ = options_.hdrPreviewStops;
         if (r.displayMode() != options_.display)
@@ -478,6 +500,7 @@ protected:
             addModel(*data, options_.grid);
         }
         if (options_.fogVolume) addFogVolume(true);
+        if (options_.customShaders) setCustomShaders(true);
         // Start from the first glTF camera's pose and FOV when there is one.
         Entity gltfCamera = kNullEntity;
         for (Entity c : scene_->cameras()) {
@@ -633,6 +656,7 @@ protected:
             frozenViewProj_.reset();
         }
         view.clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
+        view.time = static_cast<f32>(time().elapsed);
         // A camera switch is a cut: no motion vectors or TAA history across it.
         const Entity viewCamera = scene_->activeCamera();
         view.resetHistory = viewCamera != lastViewCamera_;
@@ -723,6 +747,8 @@ protected:
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(falseColorPso_);
         r.pipelines().destroy(hdrPreviewPso_);
+        setCustomShaders(false);
+        for (PipelineHandle p : {outlinePso_, fringePso_, vignettePso_}) r.pipelines().destroy(p);
         r.device().destroyImage(testDirt_);
         post_.reset();
         testOpenWater_.reset();
@@ -758,6 +784,7 @@ private:
         LoadedModel m;
         m.handle = *handle;
         m.name = data.name;
+        if (customShaders_) assignCustomMaterials(true);
         m.bounds = data.bounds;
         m.lightCount = data.lights.size();
         m.cameraCount = data.cameras.size();
@@ -887,6 +914,89 @@ private:
 
     [[nodiscard]] TextureCompression textureCompression() const {
         return options_.textureCompression.value_or(gpu_->textureCompression());
+    }
+
+    // -- Custom shaders --------------------------------------------------------------------
+
+    /// Turn the app's custom shaders on or off: the surface shader (sandbox/surface) for
+    /// the scene's meshes, the demo materials that use it, and the hook passes.
+    bool setCustomShaders(bool on) {
+        Renderer& r = *renderer();
+        if (on == customShaders_) return true;
+        if (on) {
+            if (auto ok = gpu_->setSurfaceShader("sandbox/surface"); !ok) {
+                log::error("Surface shader: {}", ok.error().message);
+                return false;
+            }
+            addHooks(r.passHooks());
+        } else {
+            for (u32 id : hookIds_) r.passHooks().remove(id);
+            hookIds_.clear();
+            if (auto ok = gpu_->setSurfaceShader(""); !ok) log::error("Surface shader: {}", ok.error().message);
+        }
+        customShaders_ = on;
+        assignCustomMaterials(on);
+        return true;
+    }
+
+    /// The demo materials of the test scene: the pyramid in toon bands, the painted blocks
+    /// with scrolling stripes.
+    void assignCustomMaterials(bool on) {
+        for (MaterialHandle h : gpu_->materials()) {
+            const Material* cur = gpu_->material(h);
+            if (!cur) continue;
+            Material m = *cur;
+            u32 shader = 0;
+            if (m.name == "pyramid") {
+                shader = 1;
+                m.customParams[0] = glm::vec4(0.3f, 0.2f, 0.45f, 3.f);
+            } else if (m.name == "painted") {
+                shader = 2;
+                m.customParams[0] = glm::vec4(0.2f, 0.9f, 1.f, 5.f);
+                m.customParams[1] = glm::vec4(0.4f, 2.f, 0.f, 0.f);
+            } else {
+                continue;
+            }
+            m.customShader = on ? shader : 0u;
+            if (m.customShader != cur->customShader || m.customParams != cur->customParams) gpu_->updateMaterial(h, m);
+        }
+    }
+
+    /// One compute pass of sandbox/hooks.slang on the hook's color; `source` (depth or a
+    /// copy of the color) is sampled.
+    static void addHookPass(PassHookContext& c, const char* name, PipelineHandle pso, GraphImage source, f32 strength) {
+        c.frame.graph.addComputePass(
+            name,
+            [&](PassBuilder& b) {
+                b.storageReadWrite(c.color, ShaderStages::Compute);
+                if (source.valid()) b.sampled(source, ShaderStages::Compute);
+            },
+            [pso, color = c.color, source, size = c.size, strength](PassContext& ctx) {
+                HookParams p{};
+                p.color = ctx.storageIndex(color);
+                p.source = source.valid() ? ctx.sampledIndex(source) : 0u;
+                p.size = size;
+                p.strength = strength;
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(size.x, size.y);
+            });
+    }
+
+    void addHooks(PassHooks& hooks) {
+        hookIds_.push_back(hooks.add(PassHookPoint::AfterOpaque, [this](PassHookContext& c) {
+            ++hookRuns_[0];
+            if (outlineStrength_ > 0.f) addHookPass(c, "sandbox: outline", outlinePso_, c.depth, outlineStrength_);
+        }));
+        hookIds_.push_back(hooks.add(PassHookPoint::BeforeTonemap, [this](PassHookContext& c) {
+            ++hookRuns_[1];
+            if (fringeStrength_ > 0.f)
+                addHookPass(c, "sandbox: fringe", fringePso_, c.copyColor("sandbox: fringe source"), fringeStrength_);
+        }));
+        hookIds_.push_back(hooks.add(PassHookPoint::AfterTonemap, [this](PassHookContext& c) {
+            ++hookRuns_[2];
+            if (vignetteStrength_ > 0.f) addHookPass(c, "sandbox: vignette", vignettePso_, {}, vignetteStrength_);
+        }));
     }
 
     void pollPendingLoads() {
@@ -1611,6 +1721,19 @@ private:
                 }
             }
             break;
+        case 21: {
+            // Custom shaders: a module that is not there is refused and changes nothing;
+            // then the app's surface shader and hook passes (frames 21 to 31).
+            const std::string before = gpu_->surfaceShader();
+            check(!gpu_->setSurfaceShader("sandbox/no_such_shader").has_value() && gpu_->surfaceShader() == before,
+                  "missing surface shader refused");
+            check(!renderer()->pipelines().findModule("sandbox/surface").empty(), "app shader module found");
+            check(!renderer()->pipelines().addSearchPath("no/such/folder"), "missing search path refused");
+            testCustomShaders_ = customShaders_;
+            hookRuns_ = {};
+            check(setCustomShaders(true) && gpu_->surfaceShader() == "sandbox/surface", "surface shader set");
+            break;
+        }
         case 22: {
             testPoint_ = addLightAtView(LightType::Point);
             testSpot_ = addLightAtView(LightType::Spot);
@@ -1772,6 +1895,21 @@ private:
             scene_->settings.wind = {.speed = 10.f, .direction = 30.f};
             if (check(createOcean(64, 2, 64), "ocean created")) ocean_->settings.windResponse = 0.f;
             break;
+        case 32: {
+            // Frames 21 to 24 were lit: every hook point ran (BeforeTonemap is lit-only).
+            check(hookRuns_[0] >= 4 && hookRuns_[1] >= 3 && hookRuns_[2] >= 4, "pass hooks run at their points");
+            u32 custom = 0;
+            for (MaterialHandle h : gpu_->materials()) {
+                if (const Material* m = gpu_->material(h); m && m->customShader != 0) ++custom;
+            }
+            check(options_.models.empty() || custom >= 2, "custom shader materials assigned");
+            log::info("Custom shader self-test: '{}', {} custom materials, hooks ran {} / {} / {} times",
+                      gpu_->surfaceShader(), custom, hookRuns_[0], hookRuns_[1], hookRuns_[2]);
+            setCustomShaders(testCustomShaders_);
+            check(gpu_->surfaceShader() == (testCustomShaders_ ? "sandbox/surface" : "passes/mesh"),
+                  "surface shader restored");
+            break;
+        }
         case 33:
             if (ocean_) {
                 const OceanStats& os = ocean_->stats();
@@ -2486,6 +2624,15 @@ private:
         ImGui::SliderFloat("thickness (m)", &rfs.thickness, 0.f, 2.f, "%.2f");
         ImGui::SliderFloat("feedback##reflections", &rfs.feedback, 0.f, 0.98f, "%.2f");
 
+        ImGui::SeparatorText("Custom shaders");
+        bool custom = customShaders_;
+        if (ImGui::Checkbox("app shaders", &custom)) setCustomShaders(custom);
+        ImGui::SameLine();
+        ImGui::TextDisabled("surface: %s", gpu_->surfaceShader().c_str());
+        ImGui::SliderFloat("outline", &outlineStrength_, 0.f, 1.f, "%.2f");
+        ImGui::SliderFloat("fringe", &fringeStrength_, 0.f, 4.f, "%.2f");
+        ImGui::SliderFloat("vignette", &vignetteStrength_, 0.f, 1.f, "%.2f");
+
         CausticSettings& cs = scene_->settings.caustics;
         ImGui::SeparatorText("Caustics");
         ImGui::Checkbox("caustics", &cs.enabled);
@@ -3009,6 +3156,7 @@ private:
     f32 hdrPreviewStops_ = 0.f;
 
     u32 selfTestFrame_ = 0;
+    bool testCustomShaders_ = false;
     Entity testPoint_ = kNullEntity;
     Entity testSpot_ = kNullEntity;
     Entity testFogBox_ = kNullEntity;
@@ -3038,6 +3186,12 @@ private:
     f32 testSignificantHeight_ = 0.f;
     u32 testSpectrumUpdates_ = 0;
     PipelineHandle falseColorPso_;
+    // Custom shaders (--custom-shaders): the surface shader and the hook passes.
+    PipelineHandle outlinePso_, fringePso_, vignettePso_;
+    bool customShaders_ = false;
+    std::vector<u32> hookIds_;
+    std::array<u32, kPassHookPointCount> hookRuns_{}; ///< hooks run per point (self-test)
+    f32 outlineStrength_ = 0.8f, fringeStrength_ = 1.f, vignetteStrength_ = 0.45f;
     bool falseColor_ = false;
     Entity lastViewCamera_ = kNullEntity;
     u32 preset_ = 0;
@@ -3249,6 +3403,8 @@ int main(int argc, char** argv) {
             options.subsurface = false;
         } else if (arg == "--no-reflections") {
             options.reflections = false;
+        } else if (arg == "--custom-shaders") {
+            options.customShaders = true;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {
             f32 v = 0.f;
             parseNumber(argv[++i], v);
