@@ -1693,6 +1693,14 @@ struct GpuScene::Impl {
         g.anisotropyStrength = std::clamp(m.anisotropyStrength, 0.f, 1.f);
         g.anisotropyRotation = m.anisotropyRotation;
         g.anisotropyTexture = resolveTexture(m.anisotropyTexture);
+        g.clearcoat = std::clamp(m.clearcoat, 0.f, 1.f);
+        g.clearcoatRoughness = std::clamp(m.clearcoatRoughness, 0.f, 1.f);
+        g.clearcoatTexture = resolveTexture(m.clearcoatTexture);
+        g.clearcoatRoughnessTexture = resolveTexture(m.clearcoatRoughnessTexture);
+        g.clearcoatNormalTexture = resolveTexture(m.clearcoatNormalTexture);
+        g.clearcoatNormalScale = m.clearcoatNormalScale;
+        g.pad1 = 0;
+        g.pad2 = 0;
         if (m.hair && !m.unlit && !m.oceanSurface) {
             g.flags |= gpu::kMaterialHair;
             g.flags &= ~gpu::kMaterialSubsurface;
@@ -2075,7 +2083,8 @@ void GpuScene::destroyTexture(TextureHandle texture) {
                                   &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
                                   &m.thicknessTexture, &m.displacementTexture, &m.diffuseTransmissionTexture,
                                   &m.diffuseTransmissionColorTexture, &m.sheenColorTexture,
-                                  &m.sheenRoughnessTexture, &m.anisotropyTexture}) {
+                                  &m.sheenRoughnessTexture, &m.anisotropyTexture, &m.clearcoatTexture,
+                                  &m.clearcoatRoughnessTexture, &m.clearcoatNormalTexture}) {
             if (b->texture == texture) {
                 b->texture = {};
                 touched = true;
@@ -2426,6 +2435,9 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mark(m.sheenColorTexture, true);
         mark(m.sheenRoughnessTexture, false);
         mark(m.anisotropyTexture, false);
+        mark(m.clearcoatTexture, false);
+        mark(m.clearcoatRoughnessTexture, false);
+        mark(m.clearcoatNormalTexture, false);
     }
 
     // Upload each (image, color space) pair once.
@@ -2495,6 +2507,12 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.anisotropyStrength = m.anisotropyStrength;
         mat.anisotropyRotation = m.anisotropyRotation;
         mat.anisotropyTexture = binding(m.anisotropyTexture, false);
+        mat.clearcoat = m.clearcoatFactor;
+        mat.clearcoatTexture = binding(m.clearcoatTexture, false);
+        mat.clearcoatRoughness = m.clearcoatRoughnessFactor;
+        mat.clearcoatRoughnessTexture = binding(m.clearcoatRoughnessTexture, false);
+        mat.clearcoatNormalTexture = binding(m.clearcoatNormalTexture, false);
+        mat.clearcoatNormalScale = m.clearcoatNormalScale;
         mat.hair = m.hair;
         mat.hairShift = m.hairShift;
         mat.hairScatter = m.hairScatter;

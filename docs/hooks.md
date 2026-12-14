@@ -1070,7 +1070,7 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
@@ -1344,7 +1344,9 @@ environment)` to `color`.
 Limits: only what is on screen and in front can be reflected (no backs of objects, nothing
 behind the camera); reflections of reflections and of transparent surfaces drawn later
 are missing (the color copy is taken before them). Anisotropic, hair, transmissive,
-blended and ocean surfaces keep the environment. The reflected color carries the fog
+blended and ocean surfaces keep the environment. A pixel reflects along one lobe: on a
+[clear-coated](#clear-coat) surface, the coat's (its normal and roughness) where it reflects
+more than the base, else the base's. The reflected color carries the fog
 between the camera and what is hit, not between the surface and what is hit. Needs a GPU
 with 6 color attachments (desktop GPUs have 8); with fewer, reflections stay off (logged
 once).
@@ -1471,6 +1473,41 @@ Sheen works on every material but unlit and ocean ones, blended and transmissive
 included, and on subsurface materials (the base's scattered light is dimmed first).
 Velvet: a dark base color with a bright `sheenColor` and `sheenRoughness` around 0.8.
 Satin: `sheenRoughness` around 0.3 over a smoother base.
+
+### Clear coat
+
+A clear, thin dielectric layer over the whole material: car paint (a sharp coat over rough
+metallic flakes), lacquered wood, varnish, polished stone, a wet surface. `Material::clearcoat
+> 0` (`KHR_materials_clearcoat`) adds it:
+
+- **The lobe** is GGX with the coat's own roughness and normal, a dielectric of ior 1.5
+  (F0 = 0.04, `kClearcoatF0`), times `clearcoat`: a second highlight and a second reflection
+  of the environment over the base's.
+- **Energy:** everything under the coat (diffuse, specular, sheen, diffuse transmission,
+  the refracted background of transmissive materials, subsurface light and emission) keeps
+  `1 − clearcoat · F(N_coat · V)` of its light, the extension's layering, so a coat reflects
+  more and lets less through at grazing angles.
+- **Normal:** `clearcoatNormalTexture` in the mesh's tangent frame; without it the coat
+  follows the geometry, not the base's normal map, so a smooth varnish over a bumpy material
+  has sharp reflections over a bumpy base. The coat catches light from its own normal, even
+  where the base's faces away.
+- **Lights and environment:** every light adds the lobe; the image-based environment (and
+  reflection probes) adds the prefiltered radiance at the coat's roughness along its normal,
+  times its split-sum albedo, with its own specular occlusion; the hemispheric ambient light
+  does the same with its sky and ground colors. Screen-space reflections follow the coat
+  where it reflects more than the base (see [Screen-space reflections](#screen-space-reflections)).
+
+`Material` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `clearcoat`, `clearcoatTexture` (R) | 0 | Weight of the coat, 0..1. 0 = no coat (the material shades as before). |
+| `clearcoatRoughness`, `clearcoatRoughnessTexture` (G) | 0 | Perceptual roughness of the coat, clamped to 0.045..1 like the base's. |
+| `clearcoatNormalTexture`, `clearcoatNormalScale` | none, 1 | Tangent-space normal map of the coat (orange peel, brush strokes in varnish); the scale multiplies its x and y. |
+
+The coat works on every material but unlit, hair and ocean ones, blended and transmissive
+included. The `Clearcoat` debug view shows its lobe alone. A surface shader can set the
+coat's fields in `customSurface` (`clearcoat`, `clearcoatRoughness`, `clearcoatNormal`).
 
 ### Anisotropy and hair
 
@@ -2361,7 +2398,8 @@ and its pre-exposed radiance).
 
 `SurfaceData` (`iroha/pbr.slang`) holds what the engine's lighting reads: `albedo`,
 `metallic`, `roughness`, `occlusion`, `normal` (renormalized after the hook), `emissive`,
-`f0`, `transmission`, diffuse transmission, sheen, anisotropy and hair terms.
+`f0`, `transmission`, diffuse transmission, sheen, anisotropy, hair and clear coat terms
+(`clearcoat`, `clearcoatRoughness`, `clearcoatNormal`, all renormalized or clamped after the hook).
 
 Behaviour:
 
@@ -2467,13 +2505,15 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M28):** clear coat (`KHR_materials_clearcoat`).
+- **Next:** none chosen yet; the candidates are below.
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
 - **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
+  for clear coat, absorption in a tinted coat and the coat's refraction of the base (its
+  lobes seen through the coat), and `KHR_materials_iridescence` (thin-film colors);
   for reflection probes, probes that see each other (several bounces), probes placed and
   fitted automatically, captures spread over frames (a face at a time), real-time probes
   that follow a moving object, and probes for the ocean;

@@ -3,7 +3,9 @@
 // transmission: a Lambert BTDF on the far side), sheen (KHR_materials_sheen: a Charlie
 // lobe over the base, which loses what the sheen reflects), anisotropic GGX
 // (KHR_materials_anisotropy), a hair fiber model (Marschner's lobes as approximated by
-// Karis 2016), and a hemispheric ambient term. Diffuse and specular light are kept apart so subsurface materials can scatter
+// Karis 2016), clear coat (KHR_materials_clearcoat: a second GGX lobe of a clear ior 1.5
+// layer over everything, which takes its Fresnel share of the light leaving the layers
+// under it), and a hemispheric ambient term. Diffuse and specular light are kept apart so subsurface materials can scatter
 // the diffuse part.
 module pbr;
 
@@ -13,6 +15,9 @@ import iroha.bindless;
 /// Sheen roughness floor: the Charlie lobe gets too narrow to shade (and to tabulate)
 /// below it. Keep in sync with tools/assets/make_sheen_lut.py.
 public static const float kMinSheenRoughness = 0.07;
+
+/// Reflectance at normal incidence of the clear coat (ior 1.5, KHR_materials_clearcoat).
+public static const float kClearcoatF0 = 0.04;
 
 public struct SurfaceData {
     public float3 albedo;     // linear base color
@@ -38,6 +43,10 @@ public struct SurfaceData {
     public float hairShift;                 // cuticle tilt (radians)
     public float hairScatter;               // multiple scattering between strands (0..1)
     public float hairSpecular;              // primary highlight scale
+    public float clearcoat;                 // KHR_materials_clearcoat weight (0 = no coat)
+    public float clearcoatRoughness;        // perceptual
+    public float3 clearcoatNormal;          // world, normalized: the geometry's, or the coat's normal map
+    public float clearcoatFresnelV;         // the coat's share of the light toward the eye (prepareLayers)
 };
 
 /// Light leaving a surface toward the eye, kept apart: subsurface materials scatter the
@@ -47,10 +56,14 @@ public struct Lighting {
     public float3 specular;    // specular reflection
     public float3 transmitted; // diffuse transmission: light from the far side
     public float3 sheen;       // the sheen lobe (the other parts are already dimmed by it)
+    public float3 clearcoat;   // the clear coat lobe (every other part is already dimmed by it)
     // Ambient light only: what the specular part reflects of the environment, so that
     // specular = reflectance x the environment's radiance along the reflection
     // (ambientReflection in iroha.lighting; screen-space reflections replace that radiance).
     public float3 reflectance;
+    // Ambient light only: the same for the clear coat's lobe (`clearcoat` = this x the
+    // radiance along the coat's reflection, from its own normal and roughness).
+    public float3 clearcoatReflectance;
 };
 
 public Lighting lighting(float3 diffuse, float3 specular, float3 transmitted = float3(0.0)) {
@@ -59,8 +72,48 @@ public Lighting lighting(float3 diffuse, float3 specular, float3 transmitted = f
     l.specular = specular;
     l.transmitted = transmitted;
     l.sheen = float3(0.0);
+    l.clearcoat = float3(0.0);
     l.reflectance = float3(0.0);
+    l.clearcoatReflectance = float3(0.0);
     return l;
+}
+
+/// The material has a clear coat.
+public bool hasClearcoat(SurfaceData s) {
+    return s.clearcoat > 0.0;
+}
+
+/// Share of the light from the layers under the clear coat that gets out through it
+/// toward the eye (KHR_materials_clearcoat: 1 - clearcoat x Fresnel(coat normal, V)).
+public float clearcoatScaling(SurfaceData s) {
+    return 1.0 - s.clearcoatFresnelV;
+}
+
+/// Set the view-dependent clear coat term once per fragment, before the evaluate functions.
+public void prepareClearcoat(inout SurfaceData s, float3 V) {
+    s.clearcoatFresnelV = hasClearcoat(s)
+                              ? s.clearcoat * F_Schlick(float3(kClearcoatF0), max(dot(s.clearcoatNormal, V), 1e-4)).x
+                              : 0.0;
+}
+
+/// Set every view-dependent layer term (sheen, clear coat) once per fragment.
+public void prepareLayers(inout SurfaceData s, float3 V) {
+    prepareSheen(s, V);
+    prepareClearcoat(s, V);
+}
+
+/// The clear coat's GGX lobe toward V for light from L (per unit radiance, with the
+/// cosine and the coat's weight).
+public float clearcoatLight(SurfaceData s, float3 V, float3 L) {
+    float3 N = s.clearcoatNormal;
+    float NoL = saturate(dot(N, L));
+    if (NoL <= 0.0) return 0.0;
+    float3 H = normalize(V + L);
+    float NoV = max(dot(N, V), 1e-4);
+    float NoH = saturate(dot(N, H));
+    float VoH = saturate(dot(V, H));
+    float a = max(s.clearcoatRoughness * s.clearcoatRoughness, 0.002);
+    return s.clearcoat * D_GGX(NoH, a) * V_SmithGGXCorrelated(NoV, NoL, a) * F_Schlick(float3(kClearcoatF0), VoH).x * NoL;
 }
 
 /// The material has a sheen layer.
@@ -261,10 +314,16 @@ public Lighting evaluateLight(SurfaceData s, float3 V, float3 L, float3 lightCol
         hairBSDF(s, L, V, 1.0, 0.0, primary, rest);
         return lighting(rest * lightColor, primary * lightColor);
     }
+    // The clear coat has its own normal: it can catch light the base does not.
+    float3 coat = hasClearcoat(s) ? clearcoatLight(s, V, L) * lightColor : float3(0.0);
     float3 N = s.normal;
     float3 H = normalize(V + L);
     float NoL = saturate(dot(N, L));
-    if (NoL <= 0.0) return lighting(float3(0.0), float3(0.0));
+    if (NoL <= 0.0) {
+        Lighting none = lighting(float3(0.0), float3(0.0));
+        none.clearcoat = coat;
+        return none;
+    }
     float NoV = max(dot(N, V), 1e-4);
     float NoH = saturate(dot(N, H));
     float VoH = saturate(dot(V, H));
@@ -293,6 +352,14 @@ public Lighting evaluateLight(SurfaceData s, float3 V, float3 L, float3 lightCol
         l.specular *= keep;
         l.sheen = sheen * lightColor * NoL;
     }
+    if (hasClearcoat(s)) {
+        // Everything under the coat loses what it reflects toward the eye.
+        float keep = clearcoatScaling(s);
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.sheen *= keep;
+        l.clearcoat = coat;
+    }
     return l;
 }
 
@@ -300,7 +367,8 @@ public Lighting evaluateLight(SurfaceData s, float3 V, float3 L, float3 lightCol
 /// side of the surface (already dimmed by what it crossed): diffuseTransmissionColor / pi.
 public float3 evaluateTransmittedLight(SurfaceData s, float3 L, float3 lightColor) {
     float NoL = saturate(-dot(s.normal, L));
-    float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV; // leaving through the sheen
+    // Leaving through the sheen and the clear coat.
+    float keep = (1.0 - max3(s.sheenColor) * s.sheenAlbedoV) * clearcoatScaling(s);
     return diffuseWeight(s) * s.diffuseTransmission * s.diffuseTransmissionColor * INV_PI * lightColor * NoL * keep;
 }
 
@@ -350,6 +418,26 @@ public Lighting evaluateAmbient(SurfaceData s, float3 V, float3 sky, float3 grou
         l.reflectance *= keep;
         l.transmitted *= keep;
         l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * s.occlusion;
+    }
+    if (hasClearcoat(s)) {
+        // The coat's mirror of the hemisphere, as ambientReflection in iroha.lighting
+        // computes it (screen-space reflections swap it out).
+        float keep = clearcoatScaling(s);
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.reflectance *= keep;
+        l.transmitted *= keep;
+        l.sheen *= keep;
+        float3 Nc = s.clearcoatNormal;
+        float3 Rc = reflect(-V, Nc);
+        float3 coatIrradiance = lerp(ground, sky, Nc.y * 0.5 + 0.5);
+        float3 coatLight = lerp(lerp(ground, sky, Rc.y * 0.5 + 0.5), coatIrradiance,
+                                s.clearcoatRoughness * s.clearcoatRoughness);
+        float3 coatReflectance = s.clearcoat *
+                                 envBRDFApprox(float3(kClearcoatF0), s.clearcoatRoughness, max(dot(Nc, V), 1e-4)) *
+                                 s.occlusion;
+        l.clearcoat = coatLight * coatReflectance;
+        l.clearcoatReflectance = coatReflectance;
     }
     return l;
 }

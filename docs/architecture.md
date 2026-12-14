@@ -1028,6 +1028,28 @@ about joints or blend shapes.
   the lookups inside the sheen branches never read a missing descriptor in inactive
   lanes.
 
+## Clear coat (M28)
+
+- **Layering.** The extension's model: `coated = base · (1 − clearcoat · F(N_c · V)) +
+  clearcoat · coat`, with the Fresnel term of the coat (F0 = 0.04) toward the eye. It is a
+  per-fragment constant (`prepareClearcoat`, like the sheen's albedo), so it also scales
+  what is added outside the lighting functions: emission, the refracted background, and
+  (through the diffuse light) the subsurface share. The coat lobe itself uses the Fresnel
+  term at the half vector for lights and the split-sum table for the environment.
+- **No new tables.** The coat is a GGX dielectric, so the split-sum BRDF table already
+  serves it (`F0 · A + B`); the hemispheric ambient uses `envBRDFApprox`.
+- **Normals.** The coat's normal is the geometric one (after the back-face flip) or its own
+  map in the same tangent frame, never the base's normal map: a varnish fills the base's
+  bumps. Its lobe is evaluated before the base's `N·L` test, since it can face a light the
+  base does not.
+- **Screen-space reflections.** The targets hold one normal, roughness and reflectance per
+  pixel, so a pixel traces the lobe that reflects more of the ambient light (usually the coat
+  over rough paint, the base for a thin coat over polished metal). Each lobe's ambient
+  term is `reflectance × ambientReflection(normal, roughness)`, so the swap stays exact
+  whichever lobe wins; the other keeps the environment.
+- **Material size.** `GpuMaterial` grows by 32 bytes to 304 (three packed textures, weight,
+  roughness, normal scale, two pads).
+
 ## Hair and anisotropy (M24)
 
 - **Anisotropic GGX.** Burley's anisotropic distribution and Heitz's height-correlated

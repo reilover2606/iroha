@@ -195,6 +195,19 @@ struct Material {
     /// texture's direction. Also the strand direction of hair materials.
     f32 anisotropyRotation = 0.f;
     TextureBinding anisotropyTexture; ///< linear: RG = direction in tangent space (-1..1), B multiplies the strength
+    /// Clear coat (KHR_materials_clearcoat): a thin, clear dielectric layer (ior 1.5) over
+    /// the whole material, with its own roughness and normal: car paint, lacquered wood,
+    /// varnish, polished stone, wet surfaces. Its weight (0 = none, 1 = a full coat) scales
+    /// a second GGX lobe; everything under it (diffuse, specular, sheen, transmission,
+    /// emission) loses what the coat reflects toward the eye (its Fresnel term).
+    f32 clearcoat = 0.f;
+    TextureBinding clearcoatTexture;          ///< R channel, multiplies clearcoat
+    f32 clearcoatRoughness = 0.f;             ///< perceptual roughness of the coat
+    TextureBinding clearcoatRoughnessTexture; ///< G channel, multiplies clearcoatRoughness
+    /// Normal map of the coat (tangent space), e.g. orange peel. None: the coat follows the
+    /// geometry, not the base's normal map (a smooth varnish over a bumpy material).
+    TextureBinding clearcoatNormalTexture;
+    f32 clearcoatNormalScale = 1.f;
     /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
     /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
     /// secondary highlight tinted by the base color shifted toward the tip, light through
@@ -202,7 +215,7 @@ struct Material {
     /// strands. The base color is the fiber's color, roughnessFactor its longitudinal
     /// roughness, and the strand runs along the anisotropy direction (the tangent by
     /// default). For strand meshes (GpuScene::createStrandMesh) and hair cards. Metallic,
-    /// transmission, sheen, subsurface and anisotropyStrength are ignored.
+    /// transmission, sheen, clear coat, subsurface and anisotropyStrength are ignored.
     bool hair = false;
     f32 hairShift = 0.035f;   ///< tilt of the fiber's cuticle scales (radians): how far the highlights shift
     f32 hairScatter = 0.5f;   ///< light scattered between strands (the diffuse term), 0..1
@@ -384,6 +397,7 @@ enum class SceneDebugView : u32 {
     Direction,      ///< the anisotropy (and hair strand) direction, as a color: xyz * 0.5 + 0.5
     Reflections,    ///< screen-space reflections alone (what they see, times their confidence)
     ReflectionProbes, ///< what a mirror would reflect of the reflection probes and the environment (black without image-based ambient)
+    Clearcoat,      ///< the clear coat lobe alone (direct and ambient light; black where there is none)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.

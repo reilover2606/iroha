@@ -299,6 +299,17 @@ void loadMaterials(const fg::Asset& asset, ModelData& model) {
             mat.sheenRoughnessFactor = sh.sheenRoughnessFactor;
             mat.sheenRoughnessTexture = optionalRef(sh.sheenRoughnessTexture, model, "sheenRoughnessTexture");
         }
+        if (m.clearcoat) {
+            const auto& cc = *m.clearcoat;
+            mat.clearcoatFactor = cc.clearcoatFactor;
+            mat.clearcoatTexture = optionalRef(cc.clearcoatTexture, model, "clearcoatTexture");
+            mat.clearcoatRoughnessFactor = cc.clearcoatRoughnessFactor;
+            mat.clearcoatRoughnessTexture = optionalRef(cc.clearcoatRoughnessTexture, model, "clearcoatRoughnessTexture");
+            if (cc.clearcoatNormalTexture) {
+                mat.clearcoatNormalTexture = textureRef(*cc.clearcoatNormalTexture, model, "clearcoatNormalTexture");
+                mat.clearcoatNormalScale = cc.clearcoatNormalTexture->scale;
+            }
+        }
         if (m.diffuseTransmission) {
             const auto& dt = *m.diffuseTransmission;
             mat.diffuseTransmissionFactor = dt.diffuseTransmissionFactor;

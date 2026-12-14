@@ -122,8 +122,16 @@ struct Material {
     u32 customTextures[4];     ///< packed, NO_TEXTURE = none
     u32 pad0;
     glm::vec4 customParams[2];
+    u32 clearcoatTexture;          ///< R channel
+    u32 clearcoatRoughnessTexture; ///< G channel
+    u32 clearcoatNormalTexture;
+    f32 clearcoat;                 ///< KHR_materials_clearcoat weight, 0 = no coat
+    f32 clearcoatRoughness;        ///< perceptual
+    f32 clearcoatNormalScale;
+    u32 pad1;
+    u32 pad2;
 };
-static_assert(sizeof(Material) == 272);
+static_assert(sizeof(Material) == 304);
 
 struct Draw {
     glm::vec4 model[3];

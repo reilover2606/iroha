@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 19)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 21)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -218,7 +218,7 @@ constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",    
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
                                        "caustics",  "ambient",    "subsurface", "sheen", "direction", "reflections",
-                                       "reflection probes"};
+                                       "reflection probes", "clear coat"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -2189,6 +2189,29 @@ private:
                       velvet ? velvet->sheenColor.r : 0.f, velvet ? velvet->sheenColor.g : 0.f,
                       velvet ? velvet->sheenColor.b : 0.f, velvet ? velvet->sheenRoughness : 0.f);
 
+            // Clear coat (KHR_materials_clearcoat): factors, a coat normal map with its
+            // scale, and one linear texture read as the weight (R) and the roughness (G),
+            // uploaded once. Shown alone for two frames (the clear coat debug view).
+            const Material* paint = materialOf("car paint");
+            check(paint && paint->clearcoat == 1.f && paint->clearcoatRoughness == 0.04f &&
+                      !paint->clearcoatTexture.texture.valid() && !paint->clearcoatNormalTexture.texture.valid(),
+                  "car paint loaded with its clear coat");
+            const Material* peelMat = materialOf("orange peel");
+            check(peelMat && peelMat->clearcoatNormalTexture.texture.valid() && peelMat->clearcoatNormalScale == 0.6f &&
+                      !peelMat->normalTexture.texture.valid(),
+                  "orange peel coat normal map bound");
+            const Material* lacquer = materialOf("lacquered tiles");
+            check(lacquer && lacquer->clearcoatTexture.texture.valid() &&
+                      lacquer->clearcoatTexture.texture == lacquer->clearcoatRoughnessTexture.texture &&
+                      lacquer->normalTexture.texture.valid() && !lacquer->clearcoatNormalTexture.texture.valid(),
+                  "lacquer coat weight and roughness from one texture");
+            check(velvet && velvet->clearcoat == 0.f, "materials without the extension have no clear coat");
+            log::info("Clear coat self-test: car paint coat {:.2f} at roughness {:.2f}, orange peel scale {:.2f}",
+                      paint ? paint->clearcoat : 0.f, paint ? paint->clearcoatRoughness : 0.f,
+                      peelMat ? peelMat->clearcoatNormalScale : 0.f);
+            testDebugView_ = debugView_;
+            debugView_ = SceneDebugView::Clearcoat;
+
             // Anisotropy (KHR_materials_anisotropy) and hair: cards from the material's extras,
             // and the sandbox's strand mesh.
             const Material* steel = materialOf("brushed plate");
@@ -2224,6 +2247,7 @@ private:
         }
         case 38:
             check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
+            debugView_ = testDebugView_;
             scene_->settings.subsurface.enabled = testSubsurface_;
             if (testSkinned_ != kNullEntity && scene_->valid(testSkinned_)) {
                 const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
@@ -3132,6 +3156,12 @@ private:
         ImGui::SeparatorText("sheen");
         changed |= ImGui::ColorEdit3("sheen color", &m.sheenColor.x);
         changed |= ImGui::SliderFloat("sheen roughness", &m.sheenRoughness, 0.f, 1.f);
+        ImGui::SeparatorText("clear coat");
+        changed |= ImGui::SliderFloat("clear coat", &m.clearcoat, 0.f, 1.f);
+        changed |= ImGui::SliderFloat("coat roughness", &m.clearcoatRoughness, 0.f, 1.f);
+        if (m.clearcoatNormalTexture.texture.valid()) {
+            changed |= ImGui::SliderFloat("coat normal scale", &m.clearcoatNormalScale, 0.f, 2.f);
+        }
         ImGui::SeparatorText("anisotropy and hair");
         changed |= ImGui::SliderFloat("anisotropy", &m.anisotropyStrength, 0.f, 1.f);
         changed |= ImGui::SliderAngle("direction", &m.anisotropyRotation, -180.f, 180.f);
@@ -3139,7 +3169,7 @@ private:
         changed |= ImGui::SliderFloat("cuticle shift", &m.hairShift, -0.2f, 0.2f, "%.3f rad");
         changed |= ImGui::SliderFloat("scatter", &m.hairScatter, 0.f, 1.f);
         changed |= ImGui::SliderFloat("hair specular", &m.hairSpecular, 0.f, 2.f);
-        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
+        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
@@ -3148,7 +3178,11 @@ private:
                             m.thicknessTexture.texture.valid() ? "thickness " : "",
                             m.sheenColorTexture.texture.valid() || m.sheenRoughnessTexture.texture.valid() ? "sheen "
                                                                                                              : "",
-                            m.anisotropyTexture.texture.valid() ? "anisotropy" : "");
+                            m.anisotropyTexture.texture.valid() ? "anisotropy " : "",
+                            m.clearcoatTexture.texture.valid() || m.clearcoatRoughnessTexture.texture.valid() ||
+                                    m.clearcoatNormalTexture.texture.valid()
+                                ? "clear coat"
+                                : "");
         if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 
@@ -3281,6 +3315,7 @@ private:
     std::optional<std::pair<Entity, Entity>> pendingReparent_;
 
     SceneDebugView debugView_ = SceneDebugView::Lit;
+    SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
     bool freezeCulling_ = false;
     std::optional<glm::mat4> frozenViewProj_;

@@ -280,6 +280,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
             result.diffuse += l.diffuse * visibility;
             result.specular += l.specular * visibility;
             result.sheen += l.sheen * visibility;
+            result.clearcoat += l.clearcoat * visibility;
         }
         if (transmits) {
             // Lit from behind (zero otherwise).
@@ -314,6 +315,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
         result.diffuse += l.diffuse;
         result.specular += l.specular;
         result.sheen += l.sheen;
+        result.clearcoat += l.clearcoat;
         if (transmits) {
             float far = 1.0;
             float thickness = -1.0;
@@ -519,12 +521,33 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
         l.reflectance *= keep;
         l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * ao;
     }
+    if (hasClearcoat(s)) {
+        // The clear coat: its own normal and roughness, a dielectric of ior 1.5. Its lookup
+        // matches ambientReflection, so screen-space reflections can swap it out.
+        float keep = clearcoatScaling(s);
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.transmitted *= keep;
+        l.reflectance *= keep;
+        l.sheen *= keep;
+        float3 Nc = s.clearcoatNormal;
+        float NcV = max(dot(Nc, V), 1e-4);
+        float ca = s.clearcoatRoughness * s.clearcoatRoughness;
+        float3 Rc = normalize(lerp(reflect(-V, Nc), Nc, ca * ca));
+        if (skyOnly) Rc.y = abs(Rc.y);
+        float2 abc = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NcV, s.clearcoatRoughness), 0.0).rg;
+        float coatAO = saturate(pow(NcV + ao, exp2(-16.0 * ca - 1.0)) - 1.0 + ao);
+        float3 coatReflectance = float3(s.clearcoat * (kClearcoatF0 * abc.x + abc.y) * coatAO);
+        l.clearcoat = ambientRadiance(g, worldPos, Rc, s.clearcoatRoughness, probes) * coatReflectance;
+        l.clearcoatReflectance = coatReflectance;
+    }
     return l;
 }
 
 /// The ambient radiance that the ambient light's specular term reflects toward V off an
 /// isotropic surface at `worldPos` (normal N, perceptual roughness): `Lighting.reflectance`
-/// times this is that term. Must match evaluateAmbientLight and evaluateAmbient, which
+/// times this is that term (and `Lighting.clearcoatReflectance` times this, with the
+/// coat's normal and roughness, the clear coat's). Must match evaluateAmbientLight and evaluateAmbient, which
 /// screen-space reflections rely on to swap it for what they see (and to fall back to it,
 /// the probes included, where they miss).
 public float3 ambientReflection(SceneGlobals* g, float3 worldPos, float3 N, float3 V, float roughness) {

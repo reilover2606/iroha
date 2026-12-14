@@ -125,6 +125,14 @@ public struct GpuMaterial {
     public uint customTextures[4];     // packed, NO_TEXTURE = none
     public uint pad0;
     public float4 customParams[2];
+    public uint clearcoatTexture;          // packed, R channel
+    public uint clearcoatRoughnessTexture; // packed, G channel
+    public uint clearcoatNormalTexture;    // packed, tangent space
+    public float clearcoat;                // KHR_materials_clearcoat weight (0 = no coat)
+    public float clearcoatRoughness;       // perceptual
+    public float clearcoatNormalScale;
+    public uint pad1;
+    public uint pad2;
 };
 
 public struct GpuDraw {
