@@ -73,9 +73,8 @@ float2 velocityOf(MeshVaryings i) {
     return (curr - prev) * 0.5; // NDC -> UV (both flip y the same way)
 }
 
-[shader("vertex")]
-MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
-    SceneGlobals* g = gPush.globals;
+/// A vertex of draw `drawIndex` seen through `viewProj` from `eye` (GpuView.eye).
+MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4 viewProj, float4 eye) {
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     // Displacement maps move the vertex now; velocity follows the object's motion only.
@@ -87,10 +86,10 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     if (isStrand(draw)) {
         float pixel = 2.0 / max(g.viewport.y * abs(g.projParams.y), 1e-6);
         float2 minWidth = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? float2(0.0, pixel) : float2(pixel, 0.0);
-        strand = strandOffset(draw, v, o.worldPos, g.views[0].eye, minWidth, o.normal);
+        strand = strandOffset(draw, v, o.worldPos, eye, minWidth, o.normal);
         o.worldPos += strand;
     }
-    o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
+    o.position = mul(viewProj, float4(o.worldPos, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
     // The ocean's mesh follows the camera, but the water it shows stays in place.
     // Skinned draws keep last frame's posed positions in a range of their own.
@@ -101,6 +100,29 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     // Strands keep a positive tangent sign (w is the ribbon's side).
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), isStrand(draw) ? 1.0 : v.tangent.w);
     o.drawIndex = drawIndex;
+    return o;
+}
+
+[shader("vertex")]
+MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
+    SceneGlobals* g = gPush.globals;
+    return meshVertex(g, vertexId, drawIndex, g.viewProj, g.views[0].eye);
+}
+
+/// Reflection probe captures: the six faces of a cube in one layered pass, view
+/// gPush.view drawn into layer gPush.layer.
+struct ProbeVaryings {
+    MeshVaryings mesh;
+    uint layer : SV_RenderTargetArrayIndex;
+};
+
+[shader("vertex")]
+ProbeVaryings vsProbe(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
+    SceneGlobals* g = gPush.globals;
+    GpuView view = g.views[gPush.view];
+    ProbeVaryings o;
+    o.mesh = meshVertex(g, vertexId, drawIndex, view.viewProj, view.eye);
+    o.layer = gPush.layer;
     return o;
 }
 
@@ -306,6 +328,15 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         s.sheenRoughness = clamp(m.sheenRoughness * sampleOr(m.sheenRoughnessTexture, i.uv, float4(1.0)).a,
                                  kMinSheenRoughness, 1.0);
     }
+    // Clear coat (KHR_materials_clearcoat): a clear layer over everything.
+    s.clearcoat = 0.0;
+    s.clearcoatRoughness = 0.045;
+    s.clearcoatFresnelV = 0.0;
+    if (m.clearcoat > 0.0 && (m.flags & MATERIAL_UNLIT) == 0) {
+        s.clearcoat = saturate(m.clearcoat * sampleOr(m.clearcoatTexture, i.uv, float4(1.0)).r);
+        s.clearcoatRoughness = clamp(m.clearcoatRoughness * sampleOr(m.clearcoatRoughnessTexture, i.uv, float4(1.0)).g,
+                                     0.045, 1.0);
+    }
     // The ocean: waves and foam from its cascades at the fragment's world xz (its UV). Its
     // water body is shaded below even without the refraction background; foam is a rough
     // white layer that covers it.
@@ -318,6 +349,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         s.roughness = lerp(s.roughness, 0.7, waves.foam);
         s.diffuseTransmission = 0.0;
         s.sheenColor = float3(0.0);
+        s.clearcoat = 0.0;
     }
 
     // Normal: geometric, flipped for back faces of double-sided materials, then the normal map.
@@ -339,6 +371,19 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         N = normalize(tn.x * T + tn.y * B + tn.z * N);
     }
     s.normal = N;
+    // The clear coat follows the geometry, or its own normal map (in the same tangent frame).
+    s.clearcoatNormal = geometricNormal;
+    if (s.clearcoat > 0.0 && m.clearcoatNormalTexture != NO_TEXTURE) {
+        float3 tn = sampleOr(m.clearcoatNormalTexture, i.uv, float4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
+        tn.xy *= m.clearcoatNormalScale;
+        float3 Tc = frontFace ? i.tangent.xyz : -i.tangent.xyz;
+        Tc = Tc - geometricNormal * dot(geometricNormal, Tc);
+        if (dot(Tc, Tc) > 1e-12) {
+            Tc = normalize(Tc);
+            float3 Bc = cross(geometricNormal, Tc) * (i.tangent.w < 0.0 ? -1.0 : 1.0);
+            s.clearcoatNormal = normalize(tn.x * Tc + tn.y * Bc + tn.z * geometricNormal);
+        }
+    }
 
     // The tangent frame around the shading normal, and in it the anisotropy direction
     // (KHR_materials_anisotropy), which is also the strand direction of hair.
@@ -371,6 +416,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         s.transmission = 0.0;
         s.diffuseTransmission = 0.0;
         s.sheenColor = float3(0.0);
+        s.clearcoat = 0.0;
     }
 
 #if defined(IROHA_CUSTOM_SURFACE) || defined(IROHA_CUSTOM_COLOR)
@@ -396,6 +442,9 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     if (m.customShader != 0) {
         customSurface(s, custom);
         s.normal = normalize(s.normal);
+        s.clearcoatNormal = normalize(s.clearcoatNormal);
+        s.clearcoat = saturate(s.clearcoat);
+        s.clearcoatRoughness = clamp(s.clearcoatRoughness, 0.045, 1.0);
         N = s.normal;
     }
 #endif
@@ -442,35 +491,53 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     float3 color;
     float3 scattered = float3(0.0);
     float3 reflectance = float3(0.0);
+    float3 reflectionNormal = N;
+    float reflectionRoughness = s.roughness;
     float3 V = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? normalize(float3(g.view[2].xyz))
                                                    : normalize(g.cameraPosition.xyz - i.worldPos);
     if ((m.flags & MATERIAL_UNLIT) != 0) {
         color = s.albedo;
     } else {
-        prepareSheen(s, V);
-        Lighting ambient = evaluateAmbientLight(g, s, V, ocean);
+        prepareLayers(s, V);
+        if (g.debugView == 20) {
+            // What a mirror reflects from the probes and the environment.
+            float3 mirror = g.ambientMode == AMBIENT_ENVIRONMENT
+                                ? ambientRadiance(g, i.worldPos, reflect(-V, N), 0.0, g.probeCount > 0)
+                                : float3(0.0);
+            return shaded(float4(mirror, 1.0));
+        }
+        Lighting ambient = evaluateAmbientLight(g, s, i.worldPos, V, ocean);
         if (g.debugView == 15)
-            return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted + ambient.sheen, 1.0));
+            return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted + ambient.sheen +
+                                     ambient.clearcoat, 1.0));
         Lighting direct = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth, thin);
         // Screen-space reflections replace the environment in the ambient specular term of
         // isotropic surfaces (ambientReflection); anisotropic, hair and ocean surfaces keep it.
         if (!ocean && !s.hair && s.anisotropy == 0.0) reflectance = ambient.reflectance;
+        // They follow one lobe per pixel: the clear coat's where it reflects more.
+        if (max3(ambient.clearcoatReflectance) > max3(reflectance)) {
+            reflectance = ambient.clearcoatReflectance;
+            reflectionNormal = s.clearcoatNormal;
+            reflectionRoughness = s.clearcoatRoughness;
+        }
         // Subsurface: the scattering share of the diffuse light goes to the subsurface
         // pass, which spreads it by the material's profile and adds it back.
         float share = scatter && (m.flags & MATERIAL_SUBSURFACE) != 0 ? m.subsurface : 0.0;
         float3 under = direct.diffuse + ambient.diffuse + direct.transmitted + ambient.transmitted;
         scattered = under * share;
-        color = direct.specular + ambient.specular + direct.sheen + ambient.sheen + under * (1.0 - share);
+        color = direct.specular + ambient.specular + direct.sheen + ambient.sheen + direct.clearcoat +
+                ambient.clearcoat + under * (1.0 - share);
         // What travelled under or through the surface, alone.
         if (g.debugView == 16) color = (direct.transmitted + ambient.transmitted) * (1.0 - share);
         if (g.debugView == 17) return shaded(float4(direct.sheen + ambient.sheen, 1.0));
+        if (g.debugView == 21) return shaded(float4(direct.clearcoat + ambient.clearcoat, 1.0));
     }
-    if (g.debugView == 15 || g.debugView == 17) return shaded(float4(0.0, 0.0, 0.0, 1.0));
+    if (g.debugView == 15 || g.debugView == 17 || g.debugView == 21) return shaded(float4(0.0, 0.0, 0.0, 1.0));
     if (g.debugView == 16) return shaded(float4(color, 1.0), scattered);
 #ifdef IROHA_CUSTOM_COLOR
     if (m.customShader != 0) color = customColor(color, s, custom);
 #endif
-    color += s.emissive * g.exposure.y;
+    color += s.emissive * (g.exposure.y * clearcoatScaling(s)); // emission is under the coat too
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
     color = color * fog.a + fog.rgb;
     scattered *= fog.a;
@@ -483,7 +550,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         float NoV = max(dot(N, V), 1e-4);
         float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
         float3 share = s.transmission * (1.0 - s.metallic) * (1.0 - envBRDFApprox(f0, s.roughness, NoV)) *
-                       (1.0 - max3(s.sheenColor) * s.sheenAlbedoV); // under the sheen
+                       (1.0 - max3(s.sheenColor) * s.sheenAlbedoV) * clearcoatScaling(s); // under the sheen and coat
         color -= fog.rgb * share;
         if (ocean) {
             color += oceanBody(g, m, s, i.worldPos, V, i.position.xy, viewDepth, fog) * share;
@@ -492,9 +559,9 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         }
     }
     Shaded r = shaded(float4(color, baseColor.a), scattered);
-    r.normal = N;
+    r.normal = reflectionNormal;
     r.reflectance = reflectance;
-    r.roughness = any(reflectance > 0.0) ? s.roughness : 0.0;
+    r.roughness = any(reflectance > 0.0) ? reflectionRoughness : 0.0;
     return r;
 }
 
@@ -538,6 +605,22 @@ OitOutput psOit(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
     o.accum = float4(min(c.rgb, float3(1000.0)) * a * w, a);
     o.weight = float4(a * w);
     return o;
+}
+
+/// Reflection probe captures: radiance only (pre-exposed), clamped below the FP16 limit.
+float4 probeColor(MeshVaryings i, bool frontFace, bool masked) {
+    float3 c = shade(i, frontFace, masked).rgb;
+    return float4(clamp(c, float3(0.0), float3(65000.0)), 1.0);
+}
+
+[shader("fragment")]
+float4 psProbe(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
+    return probeColor(i, frontFace, false);
+}
+
+[shader("fragment")]
+float4 psProbeMasked(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
+    return probeColor(i, frontFace, true);
 }
 
 [shader("fragment")]

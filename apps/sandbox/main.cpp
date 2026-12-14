@@ -54,7 +54,7 @@
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
 //                   shorter --frames run) and write it to F as a binary PPM
-//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 19)
+//   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 21)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
@@ -118,6 +118,10 @@
 //   --no-sun-shafts start with sun shafts off
 //   --no-subsurface start with subsurface scattering off (subsurface materials shade with plain diffuse)
 //   --no-reflections  start with screen-space reflections off (the environment alone)
+//   --probes        a mirrored room beside the scene with two local reflection probes (a box
+//                   inside, an ellipsoid at its opening), and the camera looking in
+//   --no-probes     start with reflection probes off (with --probes: the room lit by the sky's
+//                   reflections alone, to compare)
 //   --custom-shaders  start with the app's custom shaders on (sandbox/surface on the pyramid and
 //                     the painted blocks; outline, fringe and vignette passes at the hook points)
 //   --shaft-intensity X  haze optical depth of the sun shafts (default 0.05)
@@ -213,7 +217,8 @@ const char* deviceTypeName(VkPhysicalDeviceType t) {
 constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",     "metallic",        "roughness",
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
-                                       "caustics",  "ambient",    "subsurface", "sheen", "direction", "reflections"};
+                                       "caustics",  "ambient",    "subsurface", "sheen", "direction", "reflections",
+                                       "reflection probes", "clear coat"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -307,6 +312,8 @@ struct SandboxOptions {
     bool subsurface = true;
     bool reflections = true;
     bool customShaders = false;
+    bool probes = false;
+    bool probesEnabled = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
@@ -462,6 +469,7 @@ protected:
         scene_->settings.transparency.refraction = options_.refraction;
         scene_->settings.subsurface.enabled = options_.subsurface;
         scene_->settings.reflections.enabled = options_.reflections;
+        scene_->settings.probes.enabled = options_.probesEnabled;
         scene_->settings.caustics.enabled = options_.caustics;
         scene_->settings.sunShafts.enabled = options_.sunShafts;
         if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
@@ -529,6 +537,17 @@ protected:
             }
         }
         if (options_.lights > 0) addRandomLights(options_.lights);
+        if (options_.probes) {
+            createProbeRoom();
+            if (!options_.view) {
+                // From outside the opening, looking in at the mirror block.
+                const glm::vec3 eye = probeRoomPosition_ + glm::vec3(-7.f, 1.6f, 1.2f);
+                const glm::vec3 target = probeRoomPosition_ + glm::vec3(0.5f, 0.9f, 0.f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
         if (!options_.sky.empty()) (void)loadSky(options_.sky);
         if (options_.wind) scene_->settings.wind = *options_.wind;
         if (options_.ocean) {
@@ -1315,6 +1334,80 @@ private:
     }
 
     /// A box of fog in front of the camera (or over the scene), glowing faintly.
+    /// A unit cube ([-0.5, 0.5]^3) with normals, tangents and UVs per face.
+    MeshHandle boxMesh() {
+        if (boxMesh_.valid()) return boxMesh_;
+        std::vector<Vertex> vertices;
+        std::vector<u32> indices;
+        const glm::vec3 axes[3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+        for (int a = 0; a < 3; ++a) {
+            for (f32 sign : {1.f, -1.f}) {
+                const glm::vec3 n = axes[a] * sign;
+                const glm::vec3 t = axes[(a + 1) % 3] * sign;
+                const glm::vec3 b = glm::cross(n, t);
+                const u32 base = static_cast<u32>(vertices.size());
+                for (int k = 0; k < 4; ++k) {
+                    const glm::vec2 st((k & 1) ? 1.f : -1.f, (k & 2) ? 1.f : -1.f);
+                    vertices.push_back({.position = 0.5f * (n + st.x * t + st.y * b),
+                                        .normal = n,
+                                        .tangent = glm::vec4(t, 1.f),
+                                        .uv = st * 0.5f + 0.5f});
+                }
+                for (u32 i : {0u, 1u, 3u, 0u, 3u, 2u}) indices.push_back(base + i);
+            }
+        }
+        auto mesh = gpu_->createMesh(vertices, indices, "box");
+        if (mesh) boxMesh_ = *mesh;
+        return boxMesh_;
+    }
+
+    /// --probes: a room beside the scene, open toward it, with colored walls, a mirror
+    /// block and a rough gold block on a polished floor, lit by the sun through the
+    /// opening and a lamp; a box probe fills the room and an ellipsoid probe covers the
+    /// ground in front of the opening, blending with it there.
+    void createProbeRoom() {
+        if (scene_->valid(probeRoom_)) return;
+        const MeshHandle box = boxMesh();
+        if (!box.valid()) return;
+        Aabb bounds = sceneBounds();
+        if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+        probeRoomPosition_ = glm::vec3(bounds.max.x + 9.f, bounds.min.y, bounds.center().z);
+        probeRoom_ = scene_->createEntity("probe room", kNullEntity, Transform{.position = probeRoomPosition_});
+        auto material = [&](std::string name, glm::vec3 color, f32 metallic, f32 roughness) {
+            auto m = gpu_->createMaterial(Material{.name = std::move(name),
+                                                   .baseColorFactor = glm::vec4(color, 1.f),
+                                                   .metallicFactor = metallic,
+                                                   .roughnessFactor = roughness});
+            return m ? *m : MaterialHandle{};
+        };
+        auto part = [&](std::string_view name, glm::vec3 center, glm::vec3 size, MaterialHandle m) {
+            const Entity e = scene_->createEntity(name, probeRoom_, Transform{.position = center, .scale = size});
+            scene_->setMesh(e, box, m);
+            return e;
+        };
+        // 6 x 3 x 6 m inside, open toward -x.
+        part("room floor", {0.f, -0.05f, 0.f}, {7.f, 0.12f, 6.4f}, material("polished floor", glm::vec3(0.04f), 0.f, 0.06f));
+        part("room back wall", {3.1f, 1.5f, 0.f}, {0.2f, 3.f, 6.4f}, material("red wall", {0.62f, 0.09f, 0.06f}, 0.f, 0.8f));
+        part("room left wall", {0.f, 1.5f, 3.1f}, {6.f, 3.f, 0.2f}, material("green wall", {0.1f, 0.5f, 0.14f}, 0.f, 0.8f));
+        part("room right wall", {0.f, 1.5f, -3.1f}, {6.f, 3.f, 0.2f}, material("blue wall", {0.1f, 0.18f, 0.62f}, 0.f, 0.8f));
+        part("room ceiling", {0.f, 3.1f, 0.f}, {6.4f, 0.2f, 6.4f}, material("ceiling", glm::vec3(0.8f), 0.f, 0.9f));
+        part("mirror block", {0.6f, 0.6f, 0.f}, {1.2f, 1.2f, 1.2f}, material("mirror", glm::vec3(0.95f), 1.f, 0.04f));
+        part("gold block", {1.4f, 0.4f, -1.8f}, {0.8f, 0.8f, 0.8f}, material("rough gold", {1.f, 0.78f, 0.34f}, 1.f, 0.35f));
+        scene_->createLight("room lamp",
+                            Light{.type = LightType::Point, .color = {1.f, 0.85f, 0.65f}, .intensity = 1500.f, .range = 12.f,
+                                  .castShadows = true, .sourceRadius = options_.lightSourceRadius},
+                            Transform{.position = {1.f, 2.6f, 1.2f}}, probeRoom_);
+        scene_->createReflectionProbe("room probe",
+                                      ReflectionProbe{.blendDistance = 0.25f, .captureDistance = 60.f, .priority = 1},
+                                      Transform{.position = {0.f, 1.5f, 0.f}, .scale = {6.f, 3.f, 6.f}}, probeRoom_);
+        scene_->createReflectionProbe("porch probe",
+                                      ReflectionProbe{.shape = ReflectionProbeShape::Ellipsoid,
+                                                      .captureOffset = {0.f, -1.f, 0.f},
+                                                      .blendDistance = 1.5f,
+                                                      .captureDistance = 60.f},
+                                      Transform{.position = {-5.f, 2.f, 0.f}, .scale = {8.f, 5.f, 8.f}}, probeRoom_);
+    }
+
     Entity addFogVolume(bool overScene) {
         glm::vec3 pos = fly_.position + fly_.forward() * 4.f;
         glm::vec3 size(3.f, 1.5f, 3.f);
@@ -1748,12 +1841,37 @@ private:
             scene_->destroyEntity(a);
             check(!scene_->valid(b), "children destroyed with their parent");
             addRandomLights(64);
+            // Reflection probes (frames 22 to 28): a box around the scene and a ball near
+            // the camera's target, two captures per frame.
+            testProbeSettings_ = scene_->settings.probes;
+            scene_->settings.probes.capturesPerFrame = 2;
+            scene_->settings.probes.recaptureOnSkyChange = true;
+            testProbeCaptures_ = gpu_->stats().probeCaptures;
+            testProbeCount_ = gpu_->stats().reflectionProbes;
+            testProbeRoom_ = scene_->createReflectionProbe("test probe box", ReflectionProbe{.captureDistance = 40.f},
+                                                           Transform{.position = {0.f, 1.5f, 0.f}, .scale = {12.f, 4.f, 12.f}});
+            testProbeBall_ = scene_->createReflectionProbe(
+                "test probe ball", ReflectionProbe{.shape = ReflectionProbeShape::Ellipsoid, .blendDistance = 1.f, .priority = 1},
+                Transform{.position = {0.5f, 1.f, 0.5f}, .scale = glm::vec3(3.f)});
             testFogBox_ = addFogVolume(true);
             testFogBall_ = addFogVolume(false);
             scene_->setParent(testFogBall_, testSpot_);
             break;
         }
-        case 23:
+        case 23: {
+            // Both probes captured in frame 22 and blended (inside the box's volume).
+            const GpuSceneStats pst = gpu_->stats();
+            check(pst.reflectionProbes == testProbeCount_ + 2, "reflection probes added");
+            check(pst.probeCaptures == testProbeCaptures_ + 2 && pst.probeCapturesLastFrame == 2,
+                  "two probes captured in one frame");
+            const auto& ball = scene_->registry().get<ReflectionProbe>(testProbeBall_);
+            check(gpu_->reflectionProbeReady(ball.handle), "captured probe ready");
+            if (options_.environmentLighting) check(pst.visibleReflectionProbes >= 1, "probes blended in the view");
+            testProbeCaptures_ = pst.probeCaptures;
+            // Moving a probe captures it again; its intensity does not.
+            scene_->setPosition(testProbeBall_, glm::vec3(-0.5f, 1.f, 0.5f));
+            scene_->patch<ReflectionProbe>(testProbeRoom_, [](ReflectionProbe& p) { p.intensity = 0.8f; });
+        }
             // Caustics (the test camera is close to the glass): on surfaces only, brighter,
             // over a shorter range.
             scene_->settings.caustics.volumetric = false;
@@ -1761,6 +1879,8 @@ private:
             scene_->settings.caustics.distance = 10.f;
             break;
         case 24:
+            check(gpu_->stats().probeCaptures == testProbeCaptures_ + 1, "moved probe captured again");
+            testProbeCaptures_ = gpu_->stats().probeCaptures;
             if (options_.caustics) check(gpu_->stats().causticExtent > 0.f, "caustic region fitted (short range)");
             if (options_.shadows) check(gpu_->stats().pointShadowMaps > 0, "point light cube shadow map drawn");
             // Orthographic view: fog froxels, clusters and the lens effects take another path.
@@ -1778,6 +1898,7 @@ private:
         case 26: {
             if (options_.environmentLighting)
                 check(gpu_->stats().environmentUpdates > testEnvironmentUpdates_, "sky color change refilters");
+            check(gpu_->stats().probeCaptures == testProbeCaptures_, "probe intensity needs no capture");
             scene_->settings.environment.ambient = AmbientMode::Hemisphere;
             scene_->removeLight(testPoint_);
             const glm::vec3 before = scene_->worldPosition(testSpot_);
@@ -1799,7 +1920,21 @@ private:
             scene_->settings.transparency.refraction = false;
             break;
         }
-        case 27:
+        case 27: {
+            // Frame 25 changed the sky: frame 26 captured both probes again.
+            const GpuSceneStats pst = gpu_->stats();
+            if (options_.environmentLighting) {
+                check(pst.probeCaptures == testProbeCaptures_ + 2, "sky change recaptures the probes");
+            }
+            check(pst.visibleReflectionProbes == 0, "probes not blended under hemispheric ambient light");
+            log::info("Reflection probe self-test: {} probes, {} captures", pst.reflectionProbes, pst.probeCaptures);
+            scene_->destroyEntity(testProbeBall_);
+            check(gpu_->stats().reflectionProbes == testProbeCount_ + 1, "probe removed with its entity");
+            scene_->removeReflectionProbe(testProbeRoom_);
+            check(gpu_->stats().reflectionProbes == testProbeCount_, "probe component removed");
+            scene_->destroyEntity(testProbeRoom_);
+            scene_->settings.probes = testProbeSettings_;
+        }
             check(!gpu_->stats().environmentLighting, "hemispheric ambient light");
             scene_->settings.environment.ambient = options_.environmentLighting ? AmbientMode::Environment
                                                                                 : AmbientMode::Hemisphere;
@@ -2054,6 +2189,29 @@ private:
                       velvet ? velvet->sheenColor.r : 0.f, velvet ? velvet->sheenColor.g : 0.f,
                       velvet ? velvet->sheenColor.b : 0.f, velvet ? velvet->sheenRoughness : 0.f);
 
+            // Clear coat (KHR_materials_clearcoat): factors, a coat normal map with its
+            // scale, and one linear texture read as the weight (R) and the roughness (G),
+            // uploaded once. Shown alone for two frames (the clear coat debug view).
+            const Material* paint = materialOf("car paint");
+            check(paint && paint->clearcoat == 1.f && paint->clearcoatRoughness == 0.04f &&
+                      !paint->clearcoatTexture.texture.valid() && !paint->clearcoatNormalTexture.texture.valid(),
+                  "car paint loaded with its clear coat");
+            const Material* peelMat = materialOf("orange peel");
+            check(peelMat && peelMat->clearcoatNormalTexture.texture.valid() && peelMat->clearcoatNormalScale == 0.6f &&
+                      !peelMat->normalTexture.texture.valid(),
+                  "orange peel coat normal map bound");
+            const Material* lacquer = materialOf("lacquered tiles");
+            check(lacquer && lacquer->clearcoatTexture.texture.valid() &&
+                      lacquer->clearcoatTexture.texture == lacquer->clearcoatRoughnessTexture.texture &&
+                      lacquer->normalTexture.texture.valid() && !lacquer->clearcoatNormalTexture.texture.valid(),
+                  "lacquer coat weight and roughness from one texture");
+            check(velvet && velvet->clearcoat == 0.f, "materials without the extension have no clear coat");
+            log::info("Clear coat self-test: car paint coat {:.2f} at roughness {:.2f}, orange peel scale {:.2f}",
+                      paint ? paint->clearcoat : 0.f, paint ? paint->clearcoatRoughness : 0.f,
+                      peelMat ? peelMat->clearcoatNormalScale : 0.f);
+            testDebugView_ = debugView_;
+            debugView_ = SceneDebugView::Clearcoat;
+
             // Anisotropy (KHR_materials_anisotropy) and hair: cards from the material's extras,
             // and the sandbox's strand mesh.
             const Material* steel = materialOf("brushed plate");
@@ -2089,6 +2247,7 @@ private:
         }
         case 38:
             check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
+            debugView_ = testDebugView_;
             scene_->settings.subsurface.enabled = testSubsurface_;
             if (testSkinned_ != kNullEntity && scene_->valid(testSkinned_)) {
                 const auto& mr = scene_->registry().get<MeshRenderer>(testSkinned_);
@@ -2624,6 +2783,21 @@ private:
         ImGui::SliderFloat("thickness (m)", &rfs.thickness, 0.f, 2.f, "%.2f");
         ImGui::SliderFloat("feedback##reflections", &rfs.feedback, 0.f, 0.98f, "%.2f");
 
+        ImGui::SeparatorText("Reflection probes");
+        ReflectionProbeSettings& rps = scene_->settings.probes;
+        ImGui::Checkbox("enabled##probes", &rps.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("recapture on sky change", &rps.recaptureOnSkyChange);
+        int captures = static_cast<int>(rps.capturesPerFrame);
+        if (ImGui::SliderInt("captures per frame", &captures, 0, 4)) rps.capturesPerFrame = static_cast<u32>(captures);
+        if (ImGui::Button("capture all")) gpu_->captureReflectionProbes();
+        ImGui::SameLine();
+        if (!scene_->valid(probeRoom_) && ImGui::Button("add probe room")) createProbeRoom();
+        if (ImGui::Button("add probe here")) {
+            selected_ = scene_->createReflectionProbe("reflection probe", ReflectionProbe{},
+                                                      Transform{.position = fly_.position, .scale = glm::vec3(6.f)});
+        }
+
         ImGui::SeparatorText("Custom shaders");
         bool custom = customShaders_;
         if (ImGui::Checkbox("app shaders", &custom)) setCustomShaders(custom);
@@ -2763,6 +2937,8 @@ private:
         } else {
             ImGui::TextUnformatted("reflections: off");
         }
+        ImGui::Text("reflection probes: %u (%u captured, %u blended), %u captures (%u last frame)", st.reflectionProbes,
+                    st.readyReflectionProbes, st.visibleReflectionProbes, st.probeCaptures, st.probeCapturesLastFrame);
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -2980,6 +3156,12 @@ private:
         ImGui::SeparatorText("sheen");
         changed |= ImGui::ColorEdit3("sheen color", &m.sheenColor.x);
         changed |= ImGui::SliderFloat("sheen roughness", &m.sheenRoughness, 0.f, 1.f);
+        ImGui::SeparatorText("clear coat");
+        changed |= ImGui::SliderFloat("clear coat", &m.clearcoat, 0.f, 1.f);
+        changed |= ImGui::SliderFloat("coat roughness", &m.clearcoatRoughness, 0.f, 1.f);
+        if (m.clearcoatNormalTexture.texture.valid()) {
+            changed |= ImGui::SliderFloat("coat normal scale", &m.clearcoatNormalScale, 0.f, 2.f);
+        }
         ImGui::SeparatorText("anisotropy and hair");
         changed |= ImGui::SliderFloat("anisotropy", &m.anisotropyStrength, 0.f, 1.f);
         changed |= ImGui::SliderAngle("direction", &m.anisotropyRotation, -180.f, 180.f);
@@ -2987,7 +3169,7 @@ private:
         changed |= ImGui::SliderFloat("cuticle shift", &m.hairShift, -0.2f, 0.2f, "%.3f rad");
         changed |= ImGui::SliderFloat("scatter", &m.hairScatter, 0.f, 1.f);
         changed |= ImGui::SliderFloat("hair specular", &m.hairSpecular, 0.f, 2.f);
-        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
+        ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
                             m.occlusionTexture.texture.valid() ? "occlusion " : "",
@@ -2996,7 +3178,11 @@ private:
                             m.thicknessTexture.texture.valid() ? "thickness " : "",
                             m.sheenColorTexture.texture.valid() || m.sheenRoughnessTexture.texture.valid() ? "sheen "
                                                                                                              : "",
-                            m.anisotropyTexture.texture.valid() ? "anisotropy" : "");
+                            m.anisotropyTexture.texture.valid() ? "anisotropy " : "",
+                            m.clearcoatTexture.texture.valid() || m.clearcoatRoughnessTexture.texture.valid() ||
+                                    m.clearcoatNormalTexture.texture.valid()
+                                ? "clear coat"
+                                : "");
         if (changed) gpu_->updateMaterial(mats[selectedMaterial_], m);
     }
 
@@ -3129,6 +3315,7 @@ private:
     std::optional<std::pair<Entity, Entity>> pendingReparent_;
 
     SceneDebugView debugView_ = SceneDebugView::Lit;
+    SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
     bool freezeCulling_ = false;
     std::optional<glm::mat4> frozenViewProj_;
@@ -3161,6 +3348,14 @@ private:
     Entity testSpot_ = kNullEntity;
     Entity testFogBox_ = kNullEntity;
     Entity testFogBall_ = kNullEntity;
+    Entity testProbeRoom_ = kNullEntity;
+    Entity testProbeBall_ = kNullEntity;
+    u32 testProbeCaptures_ = 0;
+    u32 testProbeCount_ = 0;
+    ReflectionProbeSettings testProbeSettings_;
+    MeshHandle boxMesh_;
+    Entity probeRoom_ = kNullEntity;
+    glm::vec3 probeRoomPosition_{0.f};
     u32 testEnvironmentUpdates_ = 0;
     SkyMode testSky_ = SkyMode::Procedural;
     u32 testCompressed_ = 0;
@@ -3405,6 +3600,10 @@ int main(int argc, char** argv) {
             options.reflections = false;
         } else if (arg == "--custom-shaders") {
             options.customShaders = true;
+        } else if (arg == "--probes") {
+            options.probes = true;
+        } else if (arg == "--no-probes") {
+            options.probesEnabled = false;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {
             f32 v = 0.f;
             parseNumber(argv[++i], v);

@@ -6,7 +6,8 @@
 // Views: 0 is the camera; then shadow maps (sun cascades, spot lights), which skip
 // blended and transmissive draws and draws that do not cast shadows; then, with
 // caustics, the caustic view, which skips blended draws and opaque non-casters but keeps
-// transmissive draws (the photon emitters).
+// transmissive draws (the photon emitters); then the faces of reflection probe captures,
+// which skip blended and transmissive draws but keep non-casters.
 
 import iroha.scene;
 
@@ -33,10 +34,11 @@ void csCull(uint3 id: SV_DispatchThreadID) {
     GpuDraw draw = g.draws[index];
     bool shadowView = (view.flags & VIEW_SHADOW) != 0;
     bool causticView = (view.flags & VIEW_CAUSTIC) != 0;
+    bool probeView = (view.flags & VIEW_PROBE) != 0;
     GpuMaterial* material = g.materials + materialIndex(draw);
     bool transmissive = (material.flags & MATERIAL_TRANSMISSIVE) != 0;
     if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
-    if (shadowView && (material.alphaMode == ALPHA_BLEND || transmissive)) return;
+    if ((shadowView || probeView) && (material.alphaMode == ALPHA_BLEND || transmissive)) return;
     if (causticView && (material.alphaMode == ALPHA_BLEND || (!transmissive && (draw.material & DRAW_NO_SHADOW) != 0))) {
         return;
     }

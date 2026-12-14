@@ -280,6 +280,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
             result.diffuse += l.diffuse * visibility;
             result.specular += l.specular * visibility;
             result.sheen += l.sheen * visibility;
+            result.clearcoat += l.clearcoat * visibility;
         }
         if (transmits) {
             // Lit from behind (zero otherwise).
@@ -314,6 +315,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
         result.diffuse += l.diffuse;
         result.specular += l.specular;
         result.sheen += l.sheen;
+        result.clearcoat += l.clearcoat;
         if (transmits) {
             float far = 1.0;
             float thickness = -1.0;
@@ -365,26 +367,120 @@ public float3 skyRadiance(SceneGlobals* g, float3 dir) {
 
 // -- Ambient light --------------------------------------------------------------------
 
-/// Irradiance / pi of the environment arriving at a surface facing `n` (pre-exposed):
-/// the diffuse light of a white Lambertian surface.
-public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
-    float4* c = g.environmentSH;
+/// Irradiance / pi from 9 L2 SH coefficients, facing `n` (unscaled).
+public float3 shIrradiance(float4* c, float3 n) {
     float3 e = c[0].rgb * 0.2820948;
     e += c[1].rgb * (0.4886025 * n.y) + c[2].rgb * (0.4886025 * n.z) + c[3].rgb * (0.4886025 * n.x);
     e += c[4].rgb * (1.0925484 * n.x * n.y) + c[5].rgb * (1.0925484 * n.y * n.z);
     e += c[6].rgb * (0.3153916 * (3.0 * n.z * n.z - 1.0)) + c[7].rgb * (1.0925484 * n.x * n.z);
     e += c[8].rgb * (0.5462742 * (n.x * n.x - n.y * n.y));
-    return max(e, float3(0.0)) * g.environment.x;
+    return max(e, float3(0.0));
 }
 
-/// Light reflected toward V from the ambient light: image-based (the sky's SH irradiance
-/// and GGX-prefiltered cube with the split-sum BRDF) or hemispheric.
+/// Irradiance / pi of the environment arriving at a surface facing `n` (pre-exposed):
+/// the diffuse light of a white Lambertian surface.
+public float3 environmentIrradiance(SceneGlobals* g, float3 n) {
+    return shIrradiance(g.environmentSH, n) * g.environment.x;
+}
+
+// -- Reflection probes ----------------------------------------------------------------
+
+/// `worldPos` in the probe's unit volume.
+public float3 probeLocal(GpuProbe p, float3 worldPos) {
+    float4 w = float4(worldPos, 1.0);
+    return float3(dot(p.worldToLocal[0], w), dot(p.worldToLocal[1], w), dot(p.worldToLocal[2], w));
+}
+
+/// The probe's weight at a point (unit-volume position `local`): 1 inside the volume,
+/// falling to 0 over the blend distance outside it.
+public float probeWeight(GpuProbe p, float3 local) {
+    float inside;
+    if ((p.flags & PROBE_SPHERE) != 0) {
+        inside = (1.0 - length(local)) * min(p.extent.x, min(p.extent.y, p.extent.z));
+    } else {
+        float3 d = (1.0 - abs(local)) * p.extent.xyz;
+        inside = min(d.x, min(d.y, d.z));
+    }
+    return p.extent.w > 0.0 ? saturate(1.0 + inside / p.extent.w) : (inside >= 0.0 ? 1.0 : 0.0);
+}
+
+/// The direction to look up in the probe's cube for a ray from `worldPos` along `R`: with
+/// parallax correction, toward where the ray leaves the volume as seen from the capture
+/// point (the volume stands in for the surroundings), else R.
+public float3 probeDirection(GpuProbe p, float3 local, float3 worldPos, float3 R) {
+    if ((p.flags & PROBE_PARALLAX) == 0) return R;
+    float3 d = float3(dot(p.worldToLocal[0].xyz, R), dot(p.worldToLocal[1].xyz, R), dot(p.worldToLocal[2].xyz, R));
+    float t;
+    if ((p.flags & PROBE_SPHERE) != 0) {
+        // The far root of |local + t d| = 1.
+        float a = max(dot(d, d), 1e-12);
+        float b = dot(local, d);
+        float c = dot(local, local) - 1.0;
+        t = (-b + sqrt(max(b * b - a * c, 0.0))) / a;
+    } else {
+        float3 safe = select(abs(d) < 1e-6, float3(1e-6), d);
+        float3 inv = 1.0 / safe;
+        float3 far = max((1.0 - local) * inv, (-1.0 - local) * inv);
+        t = min(far.x, min(far.y, far.z));
+    }
+    return worldPos + max(t, 0.0) * R - p.capture.xyz;
+}
+
+/// Prefiltered radiance arriving at `worldPos` along R at a perceptual roughness
+/// (pre-exposed): the local reflection probes around the point, each taking its weight of
+/// what the ones before it left, then the environment for the rest. `probes` false: the
+/// environment alone.
+public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 R, float roughness, bool probes = true) {
+    float3 sum = float3(0.0);
+    float remaining = 1.0;
+    if (probes) {
+        for (uint i = 0; i < g.probeCount; ++i) {
+            GpuProbe p = g.probes[i];
+            float3 local = probeLocal(p, worldPos);
+            float w = probeWeight(p, local) * remaining;
+            if (w <= 0.0) continue;
+            float3 dir = probeDirection(p, local, worldPos, R);
+            sum += sampleTextureCubeLevel(p.cube, SAMPLER_LINEAR_CLAMP, dir, roughness * p.lodScale).rgb * (p.capture.w * w);
+            remaining -= w;
+            if (remaining <= 1e-3) break;
+        }
+    }
+    if (remaining > 1e-3) {
+        sum += gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, roughness * g.environment.y)
+                   .rgb * (g.environment.x * remaining);
+    }
+    return sum;
+}
+
+/// Irradiance / pi at `worldPos` facing `n` (pre-exposed), blended like ambientRadiance.
+public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool probes = true) {
+    float3 sum = float3(0.0);
+    float remaining = 1.0;
+    if (probes) {
+        for (uint i = 0; i < g.probeCount; ++i) {
+            GpuProbe p = g.probes[i];
+            float w = probeWeight(p, probeLocal(p, worldPos)) * remaining;
+            if (w <= 0.0) continue;
+            sum += shIrradiance(g.probeSH + p.sh * 9, n) * (p.capture.w * w);
+            remaining -= w;
+            if (remaining <= 1e-3) break;
+        }
+    }
+    if (remaining > 1e-3) sum += environmentIrradiance(g, n) * remaining;
+    return sum;
+}
+
+/// Light reflected toward V from the ambient light: image-based (the SH irradiance and
+/// GGX-prefiltered cubes of the reflection probes around `worldPos` and of the sky, with
+/// the split-sum BRDF) or hemispheric.
 /// `skyOnly`: reflections that point below the horizon are mirrored up (a water surface,
-/// whose downward reflections meet more water, which reflects the sky).
-public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, bool skyOnly = false) {
+/// whose downward reflections meet more water, which reflects the sky), and the probes
+/// are not used.
+public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worldPos, float3 V, bool skyOnly = false) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT)
         return evaluateAmbient(s, V, g.ambientSky.rgb, skyOnly ? g.ambientSky.rgb : g.ambientGround.rgb);
-    if (s.hair) return evaluateHairAmbient(s, V, environmentIrradiance(g, hairNormal(s, V)));
+    bool probes = !skyOnly && g.probeCount > 0;
+    if (s.hair) return evaluateHairAmbient(s, V, ambientIrradiance(g, worldPos, hairNormal(s, V), probes));
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
     float a = s.roughness * s.roughness;
@@ -395,18 +491,16 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, b
     float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
     float3 specularAlbedo = f0 * ab.x + ab.y;
-    float3 prefiltered = gTexturesCube[g.environmentCube]
-                             .SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, s.roughness * g.environment.y)
-                             .rgb * g.environment.x;
+    float3 prefiltered = ambientRadiance(g, worldPos, R, s.roughness, probes);
     float3 specular = prefiltered * specularAlbedo;
     // The diffuse lobe gets what the specular lobe does not reflect.
-    float3 diffuse = environmentIrradiance(g, N) * s.albedo * diffuseWeight(s) * (1.0 - s.diffuseTransmission) *
-                     (1.0 - specularAlbedo);
+    float3 diffuse = ambientIrradiance(g, worldPos, N, probes) * s.albedo * diffuseWeight(s) *
+                     (1.0 - s.diffuseTransmission) * (1.0 - specularAlbedo);
     float3 transmitted = float3(0.0);
     if (s.diffuseTransmission > 0.0) {
         // Diffuse transmission: the environment behind the surface, through it.
-        transmitted = environmentIrradiance(g, -N) * s.diffuseTransmissionColor * s.backTransmittance * diffuseWeight(s) *
-                   s.diffuseTransmission * (1.0 - specularAlbedo);
+        transmitted = ambientIrradiance(g, worldPos, -N, probes) * s.diffuseTransmissionColor * s.backTransmittance *
+                      diffuseWeight(s) * s.diffuseTransmission * (1.0 - specularAlbedo);
     }
     // Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).
     float ao = s.occlusion;
@@ -419,9 +513,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, b
         float sa = s.sheenRoughness * s.sheenRoughness;
         float3 Rs = normalize(lerp(reflect(-V, N), N, sa * sa));
         if (skyOnly) Rs.y = abs(Rs.y);
-        float3 sheenLight = gTexturesCube[g.environmentCube]
-                                .SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], Rs, s.sheenRoughness * g.environment.y)
-                                .rgb * g.environment.x;
+        float3 sheenLight = ambientRadiance(g, worldPos, Rs, s.sheenRoughness, probes);
         float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
         l.diffuse *= keep;
         l.specular *= keep;
@@ -429,14 +521,36 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 V, b
         l.reflectance *= keep;
         l.sheen = sheenLight * s.sheenColor * s.sheenAlbedoV * ao;
     }
+    if (hasClearcoat(s)) {
+        // The clear coat: its own normal and roughness, a dielectric of ior 1.5. Its lookup
+        // matches ambientReflection, so screen-space reflections can swap it out.
+        float keep = clearcoatScaling(s);
+        l.diffuse *= keep;
+        l.specular *= keep;
+        l.transmitted *= keep;
+        l.reflectance *= keep;
+        l.sheen *= keep;
+        float3 Nc = s.clearcoatNormal;
+        float NcV = max(dot(Nc, V), 1e-4);
+        float ca = s.clearcoatRoughness * s.clearcoatRoughness;
+        float3 Rc = normalize(lerp(reflect(-V, Nc), Nc, ca * ca));
+        if (skyOnly) Rc.y = abs(Rc.y);
+        float2 abc = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NcV, s.clearcoatRoughness), 0.0).rg;
+        float coatAO = saturate(pow(NcV + ao, exp2(-16.0 * ca - 1.0)) - 1.0 + ao);
+        float3 coatReflectance = float3(s.clearcoat * (kClearcoatF0 * abc.x + abc.y) * coatAO);
+        l.clearcoat = ambientRadiance(g, worldPos, Rc, s.clearcoatRoughness, probes) * coatReflectance;
+        l.clearcoatReflectance = coatReflectance;
+    }
     return l;
 }
 
-/// The environment's radiance that the ambient light's specular term reflects toward V
-/// off an isotropic surface (normal N, perceptual roughness): `Lighting.reflectance`
-/// times this is that term. Must match evaluateAmbientLight and evaluateAmbient, which
-/// screen-space reflections rely on to swap it for what they see.
-public float3 ambientReflection(SceneGlobals* g, float3 N, float3 V, float roughness) {
+/// The ambient radiance that the ambient light's specular term reflects toward V off an
+/// isotropic surface at `worldPos` (normal N, perceptual roughness): `Lighting.reflectance`
+/// times this is that term (and `Lighting.clearcoatReflectance` times this, with the
+/// coat's normal and roughness, the clear coat's). Must match evaluateAmbientLight and evaluateAmbient, which
+/// screen-space reflections rely on to swap it for what they see (and to fall back to it,
+/// the probes included, where they miss).
+public float3 ambientReflection(SceneGlobals* g, float3 worldPos, float3 N, float3 V, float roughness) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT) {
         float3 R = reflect(-V, N);
         float3 irradiance = lerp(g.ambientGround.rgb, g.ambientSky.rgb, N.y * 0.5 + 0.5);
@@ -444,6 +558,5 @@ public float3 ambientReflection(SceneGlobals* g, float3 N, float3 V, float rough
     }
     float a = roughness * roughness;
     float3 R = normalize(lerp(reflect(-V, N), N, a * a));
-    return gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, roughness * g.environment.y)
-               .rgb * g.environment.x;
+    return ambientRadiance(g, worldPos, R, roughness, g.probeCount > 0);
 }

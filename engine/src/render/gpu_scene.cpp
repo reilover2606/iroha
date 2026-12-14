@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <tuple>
 
@@ -30,6 +31,7 @@ constexpr VkFormat kReflectionNormalFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr VkFormat kReflectionWeightFormat = VK_FORMAT_R16G16B16A16_SFLOAT;     // reflectance, roughness
 constexpr VkFormat kReflectionFormat = VK_FORMAT_R16G16B16A16_SFLOAT;           // premultiplied radiance, confidence
 constexpr VkFormat kDepthPyramidFormat = VK_FORMAT_R32_SFLOAT;
+constexpr VkFormat kProbeFormat = VK_FORMAT_R16G16B16A16_SFLOAT; // reflection probe cubes (pre-exposed radiance)
 constexpr u32 kMaxPyramidLevels = 12; // the depth buffer included
 constexpr VkFormat kCausticNormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticTintFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -272,6 +274,12 @@ gpu::Light toGpuLight(const LightDesc& l, f32 preExposure) {
 }
 
 /// CPU twin of lightBounds() in shaders/iroha/lighting.slang.
+// Cube face order and orientation as Vulkan samples them (+X, -X, +Y, -Y, +Z, -Z). With
+// these up vectors and a projection whose y is flipped (proj[1][1] negated), each face's
+// render lands in the texel layout cube sampling expects.
+constexpr glm::vec3 kCubeFaceDir[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+constexpr glm::vec3 kCubeFaceUp[6] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
+
 Sphere lightBounds(const gpu::Light& l) {
     if (l.type != gpu::kLightSpot) return Sphere(l.position, l.range);
     const f32 cosA = std::clamp(-l.spotOffset / std::max(l.spotScale, 1e-6f), 0.f, 1.f);
@@ -376,6 +384,8 @@ struct GpuScene::Impl {
 
     struct FrameBuffers {
         Buffer globals, draws, materials, readback, views, lights, shadows, fog, caustics, ocean;
+        Buffer probes;        ///< gpu::Probe x maxReflectionProbes: the probes blended this frame
+        Buffer probeGlobals;  ///< per capture: SceneGlobals and its shadows (probeGlobalsStride); then a Fog that is off
         Buffer skinPalette;       ///< joint matrices of the instances skinned this frame
         u64 skinPaletteRows = 0;  ///< capacity in vec4 rows
         u64 drawsVersion = 0, materialsVersion = 0;
@@ -397,6 +407,7 @@ struct GpuScene::Impl {
         PipelineHandle reflectionDrawPso[4];
         PipelineHandle subsurfaceReflectionDrawPso[4];
         PipelineHandle oitPso[2];
+        PipelineHandle probePso[4]; ///< reflection probe captures (opaque and masked buckets, layered)
     };
     MeshPipelines meshPsos;
     std::string surfaceModule = "passes/mesh"; ///< setSurfaceShader
@@ -418,6 +429,7 @@ struct GpuScene::Impl {
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
     PipelineHandle causticPhotonPso, causticResolveMapPso, causticResolveVolumePso;
     PipelineHandle envCapturePso, envDownsamplePso, envPrefilterPso, envShPso, envLutPso;
+    PipelineHandle probeCopyPso;
     Sampler shadowSampler;
 
     // Image-based lighting: the sky captured into a cube (full mip chain), its GGX-
@@ -433,6 +445,27 @@ struct GpuScene::Impl {
     } env;
     u32 environmentUpdates = 0;
     bool lastEnvironmentLighting = false;
+
+    // Reflection probes: each has its prefiltered cube and an SH slot (its handle's
+    // index); captures share one rendered cube, its depth and the source mip chain.
+    static constexpr u32 kMaxProbeCaptures = 4; ///< per frame
+    struct ProbeRecord {
+        ReflectionProbeDesc desc;
+        Image specular;
+        std::vector<ImageView> specularMips; ///< storage, one per mip
+        bool ready = false;   ///< captured at least once
+        bool queued = false;  ///< waiting in probeQueue
+        f32 capturePre = 1.f; ///< pre-exposure the capture was rendered with
+    };
+    Pool<ProbeRecord, ReflectionProbeTag> probePool;
+    std::deque<ReflectionProbeHandle> probeQueue;
+    struct ProbeImages {
+        Image capture, depth, source;
+        std::vector<ImageView> sourceMips; ///< storage, one per mip
+        Buffer sh;                         ///< vec4 x 9 per slot
+    } probeImages;
+    std::vector<Image> probeShadowMaps;
+    u32 probeCaptures = 0, lastProbeCaptures = 0, lastVisibleProbes = 0;
     bool lastSunShafts = false;
     u32 lastLightSources = 0;
 
@@ -479,7 +512,18 @@ struct GpuScene::Impl {
     /// The camera, the sun cascades, the spot shadows, six faces per point shadow and the
     /// caustic view.
     [[nodiscard]] u32 maxViews() const {
-        return 1 + kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows + 1;
+        return 1 + kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows + 1 + 7 * kMaxProbeCaptures;
+    }
+
+    /// One capture's block of FrameBuffers::probeGlobals: its globals, its shadows, then
+    /// its one light cluster (a count and the light indices).
+    [[nodiscard]] u64 probeShadowsOffset() const { return sizeof(gpu::SceneGlobals); }
+    [[nodiscard]] u64 probeClusterOffset() const {
+        return probeShadowsOffset() + u64(maxViews()) * sizeof(gpu::Shadow);
+    }
+    [[nodiscard]] u64 probeGlobalsStride() const {
+        const u64 bytes = probeClusterOffset() + (1 + u64(gpu::kClusterMaxLights)) * sizeof(u32);
+        return (bytes + 255) & ~u64(255);
     }
 
     Impl(Renderer& r, const GpuSceneConfig& c) : renderer(r), device(r.device()), config(c) {}
@@ -497,7 +541,12 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.caustics);
             device.destroyBuffer(f.ocean);
             device.destroyBuffer(f.skinPalette);
+            device.destroyBuffer(f.probes);
+            device.destroyBuffer(f.probeGlobals);
         }
+        probePool.forEach([&](ReflectionProbeHandle, ProbeRecord& p) { destroyProbeMaps(p); });
+        destroyProbeImages();
+        for (auto& img : probeShadowMaps) device.destroyImage(img);
         for (Image& img : fogScatter) device.destroyImage(img);
         device.destroyImage(fogIntegrated);
         device.destroyBuffer(causticAccumMap);
@@ -544,7 +593,8 @@ struct GpuScene::Impl {
         pm.destroy(causticPhotonPso);
         pm.destroy(causticResolveMapPso);
         pm.destroy(causticResolveVolumePso);
-        for (PipelineHandle* p : {&envCapturePso, &envDownsamplePso, &envPrefilterPso, &envShPso, &envLutPso})
+        for (PipelineHandle* p : {&envCapturePso, &envDownsamplePso, &envPrefilterPso, &envShPso, &envLutPso,
+                                  &probeCopyPso})
             pm.destroy(*p);
         destroyMeshPipelines(meshPsos);
         pm.destroy(subsurfaceSkyPso);
@@ -649,6 +699,27 @@ struct GpuScene::Impl {
                 }
             }
         }
+        for (u32 b = 0; b < 4; ++b) {
+            // Reflection probe captures: the six faces in one layered pass. The faces'
+            // projections flip y (as point shadows do), which turns the winding over.
+            GraphicsPipelineDesc desc;
+            desc.vertex = {module, "vsProbe"};
+            desc.fragment = {module, b >= 2 ? "psProbeMasked" : "psProbe"};
+            desc.colorFormats = {kProbeFormat};
+            desc.depthFormat = GpuScene::kDepthFormat;
+            desc.cullMode = (b % 2) != 0 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+            desc.frontFace = VK_FRONT_FACE_CLOCKWISE;
+            desc.depthTest = true;
+            desc.depthWrite = true;
+            desc.blend = {BlendState::opaque()};
+            static constexpr const char* kProbeNames[] = {"scene probe capture", "scene probe capture 2-sided",
+                                                          "scene probe capture masked",
+                                                          "scene probe capture masked 2-sided"};
+            desc.debugName = kProbeNames[b];
+            auto pso = pm.createGraphics(desc);
+            if (!pso) return fail(pso.error());
+            out.probePso[b] = *pso;
+        }
         for (u32 k = 0; k < 2; ++k) {
             GraphicsPipelineDesc desc;
             desc.vertex = {module, "vsMesh"};
@@ -681,6 +752,7 @@ struct GpuScene::Impl {
         for (auto& h : p.reflectionDrawPso) pm.destroy(h);
         for (auto& h : p.subsurfaceReflectionDrawPso) pm.destroy(h);
         for (auto& h : p.oitPso) pm.destroy(h);
+        for (auto& h : p.probePso) pm.destroy(h);
         p = {};
     }
 
@@ -711,7 +783,12 @@ struct GpuScene::Impl {
                                            MemoryUsage::CpuToGpu, "scene caustics"});
             auto oc = device.createBuffer({sizeof(gpu::Ocean), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                            MemoryUsage::CpuToGpu, "scene ocean"});
-            if (!g || !d || !m || !rb || !v || !l || !sh || !fg || !ca || !oc) {
+            auto pr = device.createBuffer({u64(std::max(1u, config.maxReflectionProbes)) * sizeof(gpu::Probe),
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "scene probes"});
+            auto pg = device.createBuffer({kMaxProbeCaptures * probeGlobalsStride() + sizeof(gpu::Fog),
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
+                                           "scene probe capture globals"});
+            if (!g || !d || !m || !rb || !v || !l || !sh || !fg || !ca || !oc || !pr || !pg) {
                 return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
             }
             frames[i].globals = *g;
@@ -724,6 +801,12 @@ struct GpuScene::Impl {
             frames[i].fog = *fg;
             frames[i].caustics = *ca;
             frames[i].ocean = *oc;
+            frames[i].probes = *pr;
+            frames[i].probeGlobals = *pg;
+            // The Fog after the capture blocks stays off.
+            std::memset(static_cast<u8*>(frames[i].probeGlobals.mapped) + kMaxProbeCaptures * probeGlobalsStride(), 0,
+                        sizeof(gpu::Fog));
+            vmaFlushAllocation(device.allocator(), frames[i].probeGlobals.allocation, 0, VK_WHOLE_SIZE);
         }
         if (auto r = ensureCommandCapacity(1024); !r) return r;
         // The sheen albedo table, precomputed offline (tools/assets/make_sheen_lut.py):
@@ -1001,7 +1084,7 @@ struct GpuScene::Impl {
 
         const std::pair<PipelineHandle*, const char*> envPsos[] = {
             {&envCapturePso, "csCapture"}, {&envDownsamplePso, "csDownsample"}, {&envPrefilterPso, "csPrefilter"},
-            {&envShPso, "csSH"},           {&envLutPso, "csBrdfLut"},
+            {&envShPso, "csSH"},           {&envLutPso, "csBrdfLut"},     {&probeCopyPso, "csProbeCopy"},
         };
         for (const auto& [pso, entry] : envPsos) {
             auto envPso = pm.createCompute({.compute = {"passes/environment", entry}, .debugName = "scene environment"});
@@ -1074,6 +1157,113 @@ struct GpuScene::Impl {
             }
         }
         return true;
+    }
+
+    void destroyProbeImages() {
+        ProbeImages& p = probeImages;
+        for (ImageView& v : p.sourceMips) device.destroyImageView(v);
+        device.destroyImage(p.capture);
+        device.destroyImage(p.depth);
+        device.destroyImage(p.source);
+        device.destroyBuffer(p.sh);
+        p = ProbeImages{};
+    }
+
+    void destroyProbeMaps(ProbeRecord& p) {
+        for (ImageView& v : p.specularMips) device.destroyImageView(v);
+        device.destroyImage(p.specular);
+        p.specularMips.clear();
+        p.specular = {};
+    }
+
+    [[nodiscard]] u32 probeResolution() const { return std::max(config.reflectionProbeResolution, 4u); }
+
+    /// Mips of a probe's prefiltered cube: down to 4 texels (at most 8 roughness steps).
+    [[nodiscard]] u32 probeMipCount() const {
+        const u32 res = probeResolution();
+        return std::min(fullMipCount(res, res) - 2u, 8u);
+    }
+
+    /// The images every capture shares, on first use. False if they could not be made.
+    bool ensureProbeImages() {
+        if (probeImages.capture.valid()) return true;
+        const u32 res = probeResolution();
+        auto fail = [&](const Error& e) {
+            log::error("GpuScene: reflection probe images: {}", e.message);
+            destroyProbeImages();
+            return false;
+        };
+        ProbeImages& p = probeImages;
+        auto capture = device.createImage({.dimension = ImageDimension::Cube,
+                                           .format = kProbeFormat,
+                                           .width = res,
+                                           .height = res,
+                                           .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                           .debugName = "reflection probe capture"});
+        if (!capture) return fail(capture.error());
+        p.capture = *capture;
+        auto depth = device.createImage({.dimension = ImageDimension::Cube,
+                                         .format = GpuScene::kDepthFormat,
+                                         .width = res,
+                                         .height = res,
+                                         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                         .debugName = "reflection probe capture depth"});
+        if (!depth) return fail(depth.error());
+        p.depth = *depth;
+        auto source = device.createImage({.dimension = ImageDimension::Cube,
+                                          .format = kProbeFormat,
+                                          .width = res,
+                                          .height = res,
+                                          .mipLevels = 0,
+                                          .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                          .debugName = "reflection probe source"});
+        if (!source) return fail(source.error());
+        p.source = *source;
+        for (u32 m = 0; m < p.source.mipLevels; ++m) {
+            auto v = device.createImageView(p.source, {.baseMip = m, .mipCount = 1, .usage = ImageViewUsage::Storage});
+            if (!v) return fail(v.error());
+            p.sourceMips.push_back(*v);
+        }
+        auto sh = device.createBuffer({u64(std::max(1u, config.maxReflectionProbes)) * 9 * sizeof(glm::vec4),
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly, "reflection probe sh"});
+        if (!sh) return fail(sh.error());
+        p.sh = *sh;
+        return true;
+    }
+
+    /// A probe's prefiltered cube, on its first capture. False if it could not be made.
+    bool ensureProbeMaps(ProbeRecord& p) {
+        if (p.specular.valid()) return true;
+        const u32 res = probeResolution();
+        auto specular = device.createImage({.dimension = ImageDimension::Cube,
+                                            .format = kProbeFormat,
+                                            .width = res,
+                                            .height = res,
+                                            .mipLevels = probeMipCount(),
+                                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            .debugName = "reflection probe"});
+        if (!specular) {
+            log::error("GpuScene: reflection probe: {}", specular.error().message);
+            return false;
+        }
+        p.specular = *specular;
+        for (u32 m = 0; m < p.specular.mipLevels; ++m) {
+            auto v = device.createImageView(p.specular, {.baseMip = m, .mipCount = 1, .usage = ImageViewUsage::Storage});
+            if (!v) {
+                log::error("GpuScene: reflection probe: {}", v.error().message);
+                destroyProbeMaps(p);
+                return false;
+            }
+            p.specularMips.push_back(*v);
+        }
+        return true;
+    }
+
+    void queueProbe(ReflectionProbeHandle h) {
+        ProbeRecord* p = probePool.get(h);
+        if (!p || p->queued) return;
+        p->queued = true;
+        probeQueue.push_back(h);
     }
 
     void destroyCausticImages() {
@@ -1503,6 +1693,14 @@ struct GpuScene::Impl {
         g.anisotropyStrength = std::clamp(m.anisotropyStrength, 0.f, 1.f);
         g.anisotropyRotation = m.anisotropyRotation;
         g.anisotropyTexture = resolveTexture(m.anisotropyTexture);
+        g.clearcoat = std::clamp(m.clearcoat, 0.f, 1.f);
+        g.clearcoatRoughness = std::clamp(m.clearcoatRoughness, 0.f, 1.f);
+        g.clearcoatTexture = resolveTexture(m.clearcoatTexture);
+        g.clearcoatRoughnessTexture = resolveTexture(m.clearcoatRoughnessTexture);
+        g.clearcoatNormalTexture = resolveTexture(m.clearcoatNormalTexture);
+        g.clearcoatNormalScale = m.clearcoatNormalScale;
+        g.pad1 = 0;
+        g.pad2 = 0;
         if (m.hair && !m.unlit && !m.oceanSurface) {
             g.flags |= gpu::kMaterialHair;
             g.flags &= ~gpu::kMaterialSubsurface;
@@ -1885,7 +2083,8 @@ void GpuScene::destroyTexture(TextureHandle texture) {
                                   &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
                                   &m.thicknessTexture, &m.displacementTexture, &m.diffuseTransmissionTexture,
                                   &m.diffuseTransmissionColorTexture, &m.sheenColorTexture,
-                                  &m.sheenRoughnessTexture, &m.anisotropyTexture}) {
+                                  &m.sheenRoughnessTexture, &m.anisotropyTexture, &m.clearcoatTexture,
+                                  &m.clearcoatRoughnessTexture, &m.clearcoatNormalTexture}) {
             if (b->texture == texture) {
                 b->texture = {};
                 touched = true;
@@ -2146,6 +2345,61 @@ std::vector<FogVolumeHandle> GpuScene::fogVolumes() const {
     return out;
 }
 
+// -- Reflection probes ----------------------------------------------------------------------
+
+Expected<ReflectionProbeHandle> GpuScene::addReflectionProbe(const ReflectionProbeDesc& probe) {
+    Impl& s = *impl_;
+    if (s.probePool.size() >= s.config.maxReflectionProbes) {
+        return makeError(ErrorCode::OutOfMemory, "GpuScene: reflection probe limit reached");
+    }
+    const ReflectionProbeHandle h = s.probePool.add(Impl::ProbeRecord{.desc = probe});
+    s.queueProbe(h);
+    return h;
+}
+
+bool GpuScene::updateReflectionProbe(ReflectionProbeHandle handle, const ReflectionProbeDesc& probe) {
+    Impl& s = *impl_;
+    Impl::ProbeRecord* p = s.probePool.get(handle);
+    if (!p) return false;
+    const bool recapture = p->desc.transform != probe.transform || p->desc.captureOffset != probe.captureOffset ||
+                           p->desc.captureDistance != probe.captureDistance;
+    p->desc = probe;
+    if (recapture) s.queueProbe(handle);
+    return true;
+}
+
+const ReflectionProbeDesc* GpuScene::reflectionProbe(ReflectionProbeHandle handle) const {
+    const Impl::ProbeRecord* p = impl_->probePool.get(handle);
+    return p ? &p->desc : nullptr;
+}
+
+void GpuScene::removeReflectionProbe(ReflectionProbeHandle handle) {
+    Impl& s = *impl_;
+    Impl::ProbeRecord* p = s.probePool.get(handle);
+    if (!p) return;
+    s.destroyProbeMaps(*p); // deferred: in-flight frames may still read it
+    std::erase(s.probeQueue, handle);
+    s.probePool.remove(handle);
+}
+
+std::vector<ReflectionProbeHandle> GpuScene::reflectionProbes() const {
+    std::vector<ReflectionProbeHandle> out;
+    impl_->probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { out.push_back(h); });
+    return out;
+}
+
+void GpuScene::captureReflectionProbe(ReflectionProbeHandle handle) { impl_->queueProbe(handle); }
+
+void GpuScene::captureReflectionProbes() {
+    Impl& s = *impl_;
+    s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { s.queueProbe(h); });
+}
+
+bool GpuScene::reflectionProbeReady(ReflectionProbeHandle handle) const {
+    const Impl::ProbeRecord* p = impl_->probePool.get(handle);
+    return p && p->ready;
+}
+
 // -- Models -------------------------------------------------------------------------------
 
 Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
@@ -2181,6 +2435,9 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mark(m.sheenColorTexture, true);
         mark(m.sheenRoughnessTexture, false);
         mark(m.anisotropyTexture, false);
+        mark(m.clearcoatTexture, false);
+        mark(m.clearcoatRoughnessTexture, false);
+        mark(m.clearcoatNormalTexture, false);
     }
 
     // Upload each (image, color space) pair once.
@@ -2250,6 +2507,12 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.anisotropyStrength = m.anisotropyStrength;
         mat.anisotropyRotation = m.anisotropyRotation;
         mat.anisotropyTexture = binding(m.anisotropyTexture, false);
+        mat.clearcoat = m.clearcoatFactor;
+        mat.clearcoatTexture = binding(m.clearcoatTexture, false);
+        mat.clearcoatRoughness = m.clearcoatRoughnessFactor;
+        mat.clearcoatRoughnessTexture = binding(m.clearcoatRoughnessTexture, false);
+        mat.clearcoatNormalTexture = binding(m.clearcoatNormalTexture, false);
+        mat.clearcoatNormalScale = m.clearcoatNormalScale;
         mat.hair = m.hair;
         mat.hairShift = m.hairShift;
         mat.hairScatter = m.hairScatter;
@@ -2641,11 +2904,6 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         });
         if (points.size() > s.config.maxPointShadows) points.resize(s.config.maxPointShadows);
         const u32 res = s.config.pointShadowResolution;
-        // Cube face order and orientation as Vulkan samples them (+X, -X, +Y, -Y, +Z, -Z).
-        // The projection keeps +Y up in NDC (no flip): with these up vectors the faces
-        // then land in the texel layout cube sampling expects.
-        static const glm::vec3 kFaceDir[6] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
-        static const glm::vec3 kFaceUp[6] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
         for (u32 k = 0; k < points.size(); ++k) {
             gpu::Light& l = lights[points[k]];
             const f32 zNear = std::max(0.02f, l.range * 0.002f);
@@ -2656,7 +2914,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (!img) break;
             const u32 firstView = static_cast<u32>(views.size());
             for (u32 f = 0; f < 6; ++f) {
-                const glm::mat4 vp = proj * glm::lookAt(l.position, l.position + kFaceDir[f], kFaceUp[f]);
+                const glm::mat4 vp = proj * glm::lookAt(l.position, l.position + kCubeFaceDir[f], kCubeFaceUp[f]);
                 views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow, glm::vec4(l.position, 1.f),
                                          2.f / static_cast<f32>(res)));
             }
@@ -2779,6 +3037,85 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     }
     const bool causticsOn = causticLight >= 0;
 
+    // -- Reflection probes: this frame's captures (queued probes, up to capturesPerFrame),
+    // each six face views and an orthographic sun shadow view of its own around the capture
+    // point; the lights that reach them join the light list after the camera's.
+    const u32 cameraLightCount = static_cast<u32>(lights.size());
+    struct ProbeCapture {
+        ReflectionProbeHandle handle;
+        glm::vec3 position{0.f};
+        glm::mat4 proj{1.f};
+        u32 firstView = 0;
+        bool hasShadow = false;
+        gpu::Shadow shadow{};
+    };
+    std::vector<ProbeCapture> probeCaptures;
+    const ReflectionProbeSettings& ps = view.probes;
+    if (ps.enabled) {
+        const u32 budget = std::min(ps.capturesPerFrame, Impl::kMaxProbeCaptures);
+        while (probeCaptures.size() < budget && !s.probeQueue.empty() && s.ensureProbeImages()) {
+            const ReflectionProbeHandle h = s.probeQueue.front();
+            s.probeQueue.pop_front();
+            Impl::ProbeRecord* p = s.probePool.get(h);
+            if (!p) continue;
+            p->queued = false;
+            if (!s.ensureProbeMaps(*p)) continue;
+            // Blended from this frame on: the capture is filtered before the scene is drawn.
+            p->ready = true;
+            p->capturePre = pre;
+            ProbeCapture c;
+            c.handle = h;
+            c.position = glm::vec3(p->desc.transform[3]) + p->desc.captureOffset;
+            const f32 distance = std::max(p->desc.captureDistance, 1.f);
+            c.proj = perspectiveReverseZ(glm::radians(90.f), 1.f, 0.05f, distance);
+            c.proj[1][1] = -c.proj[1][1];
+            probeCaptures.push_back(c);
+        }
+    }
+    if (!probeCaptures.empty()) {
+        std::vector<char> included(s.lightPool.slotCount(), 0);
+        for (LightHandle h : lightHandles) included[h.index] = 1;
+        s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
+            if (l.type == LightType::Directional || included[h.index] || lights.size() >= lightCap) return;
+            const gpu::Light gl = toGpuLight(l, pre);
+            const Sphere b = lightBounds(gl);
+            for (const ProbeCapture& c : probeCaptures) {
+                if (glm::length(glm::vec3(b) - c.position) <= b.w + std::max(s.probePool.get(c.handle)->desc.captureDistance, 1.f)) {
+                    lights.push_back(gl);
+                    lightHandles.push_back(h);
+                    return;
+                }
+            }
+        });
+        const u32 res = s.probeResolution();
+        const u32 shadowRes = std::max(s.config.reflectionProbeShadowResolution, 16u);
+        for (usize k = 0; k < probeCaptures.size(); ++k) {
+            ProbeCapture& c = probeCaptures[k];
+            c.firstView = static_cast<u32>(views.size());
+            for (u32 f = 0; f < 6; ++f) {
+                const glm::mat4 vp = c.proj * glm::lookAt(c.position, c.position + kCubeFaceDir[f], kCubeFaceUp[f]);
+                views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewProbe, glm::vec4(c.position, 1.f),
+                                         2.f / static_cast<f32>(res)));
+            }
+            if (sunShadowLight < 0) continue;
+            const Image* img = s.shadowMap(s.probeShadowMaps, static_cast<u32>(k), shadowRes, "probe sun shadow");
+            if (!img) continue;
+            // A box around the capture's reach, along the sun.
+            const f32 radius = std::max(s.probePool.get(c.handle)->desc.captureDistance, 1.f);
+            const glm::vec3 dir = lights[sunShadowLight].direction;
+            const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
+            const glm::vec3 lc(lightRot * glm::vec4(c.position, 1.f));
+            const glm::mat4 proj = orthographicReverseZ(lc.x - radius, lc.x + radius, lc.y - radius, lc.y + radius,
+                                                        -lc.z - radius, -lc.z + radius);
+            const glm::mat4 vp = proj * lightRot;
+            const f32 texel = 2.f * radius / static_cast<f32>(shadowRes);
+            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow | gpu::kViewNoNear, glm::vec4(-dir, 0.f), texel));
+            c.shadow = {vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f};
+            c.hasShadow = true;
+            shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: probe sun shadow"});
+        }
+    }
+
     const u32 drawCount = static_cast<u32>(s.draws.size());
     const u32 viewCount = static_cast<u32>(views.size());
     for (u32 v = 0; v < viewCount; ++v) {
@@ -2791,7 +3128,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     }
     s.lastShadowMaps = static_cast<u32>(shadowPasses.size());
     s.lastPointShadowMaps = pointShadowMaps;
-    s.lastVisibleLights = static_cast<u32>(lights.size());
+    s.lastVisibleLights = cameraLightCount;
 
     auto upload = [&](Buffer& dst, const void* src, usize bytes) {
         if (bytes) std::memcpy(dst.mapped, src, bytes);
@@ -2850,7 +3187,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.clusterCounts = s.clusterCounts.address;
     g.drawCount = drawCount;
     g.viewCount = viewCount;
-    g.lightCount = static_cast<u32>(lights.size());
+    g.lightCount = cameraLightCount; // the clusters' lights; captures add theirs after
     g.directionalCount = directionalCount;
     g.cascadeCount = cascadeCount;
     g.sunShadowLight = sunShadowLight;
@@ -2899,6 +3236,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             }
         }
         refilterEnvironment = !s.env.valid || s.env.key != key;
+        // The probes captured this sky's light: capture them again with the new one.
+        if (refilterEnvironment && s.env.valid && view.probes.recaptureOnSkyChange) {
+            s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { s.queueProbe(h); });
+        }
         s.env.key = key;
         s.env.valid = true;
     }
@@ -2912,6 +3253,51 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.sheenLut = s.sheenLut.sampledIndex;
     g.time = view.time;
     s.lastEnvironmentLighting = environmentOn;
+
+    // -- Reflection probes to blend: captured ones whose volume reaches into the view, by
+    // priority, then smaller volumes first (the first takes its weight, the next what is
+    // left). They replace the environment, so they need it on.
+    s.lastVisibleProbes = 0;
+    if (view.probes.enabled && environmentOn && s.probeImages.sh.valid()) {
+        struct Candidate {
+            i32 priority;
+            f32 volume;
+            gpu::Probe probe;
+        };
+        std::vector<Candidate> candidates;
+        const f32 probeLod = static_cast<f32>(s.probeMipCount() - 1);
+        s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord& p) {
+            if (!p.ready) return;
+            const glm::mat4& t = p.desc.transform;
+            const glm::vec3 axes(glm::length(glm::vec3(t[0])), glm::length(glm::vec3(t[1])), glm::length(glm::vec3(t[2])));
+            if (glm::any(glm::lessThanEqual(axes, glm::vec3(1e-6f)))) return;
+            const f32 blend = std::max(p.desc.blendDistance, 0.f);
+            if (!sphereInFrustum(cameraPlanes, Sphere(glm::vec3(t[3]), glm::length(axes) + blend))) return;
+            const glm::mat4 inv = glm::inverse(t);
+            gpu::Probe gp{};
+            for (int r = 0; r < 3; ++r) gp.worldToLocal[r] = glm::vec4(inv[0][r], inv[1][r], inv[2][r], inv[3][r]);
+            gp.extent = glm::vec4(axes, blend);
+            gp.capture = glm::vec4(glm::vec3(t[3]) + p.desc.captureOffset,
+                                   std::max(p.desc.intensity, 0.f) * pre / std::max(p.capturePre, 1e-30f));
+            gp.cube = p.specular.sampledIndex;
+            gp.flags = (p.desc.shape == ReflectionProbeShape::Ellipsoid ? gpu::kProbeSphere : 0u) |
+                       (p.desc.parallax ? gpu::kProbeParallax : 0u);
+            gp.lodScale = probeLod;
+            gp.sh = h.index;
+            candidates.push_back({p.desc.priority, axes.x * axes.y * axes.z, gp});
+        });
+        std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return a.priority != b.priority ? a.priority > b.priority : a.volume < b.volume;
+        });
+        if (candidates.size() > s.config.maxReflectionProbes) candidates.resize(s.config.maxReflectionProbes);
+        auto* out = static_cast<gpu::Probe*>(fb.probes.mapped);
+        for (usize i = 0; i < candidates.size(); ++i) out[i] = candidates[i].probe;
+        vmaFlushAllocation(s.device.allocator(), fb.probes.allocation, 0, VK_WHOLE_SIZE);
+        s.lastVisibleProbes = static_cast<u32>(candidates.size());
+    }
+    g.probes = fb.probes.address;
+    g.probeSH = s.probeImages.sh.valid() ? s.probeImages.sh.address : 0;
+    g.probeCount = s.lastVisibleProbes;
 
     // -- Volumetric fog.
     const VolumetricFogSettings& fs = view.fog;
@@ -3015,6 +3401,67 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         std::memcpy(fb.ocean.mapped, &ocean, sizeof(ocean));
         vmaFlushAllocation(s.device.allocator(), fb.ocean.allocation, 0, VK_WHOLE_SIZE);
         g.ocean = fb.ocean.address;
+    }
+
+    // -- Reflection probe captures: the camera's globals seen from the capture point, with
+    // one light cluster that every pixel reads (the local lights nearest the capture
+    // point that reach it), its own sun shadow in place of the cascades, the sky's
+    // ambient light (no probes), and no fog or caustics.
+    const u64 probeStride = s.probeGlobalsStride();
+    if (!probeCaptures.empty()) {
+        const f32 res = static_cast<f32>(s.probeResolution());
+        for (usize k = 0; k < probeCaptures.size(); ++k) {
+            const ProbeCapture& c = probeCaptures[k];
+            const u64 offset = k * probeStride;
+            gpu::SceneGlobals cg = g;
+            cg.view = glm::translate(glm::mat4(1.f), -c.position);
+            cg.proj = c.proj;
+            cg.viewProj = cg.viewProjNoJitter = cg.prevViewProj = views[c.firstView].viewProj;
+            cg.invViewProj = glm::inverse(cg.viewProj);
+            cg.cameraPosition = glm::vec4(c.position, 1.f);
+            // viewport.zw and the slice scale and bias at 0: every fragment is in cluster 0.
+            cg.viewport = glm::vec4(res, res, 0.f, 0.f);
+            cg.clusterParams = glm::vec4(1.f, 2.f, 0.f, 0.f);
+            cg.projParams = glm::vec4(c.proj[0][0], c.proj[1][1], 0.f, 0.f);
+            cg.cascadeSplits = glm::vec4(1e30f);
+            cg.flags = 0;
+            cg.debugView = 0;
+            cg.lightCount = static_cast<u32>(lights.size());
+            cg.fog = fb.probeGlobals.address + Impl::kMaxProbeCaptures * probeStride;
+            cg.causticLight = -1;
+            cg.probes = 0;
+            cg.probeCount = 0;
+            cg.shadows = fb.probeGlobals.address + offset + s.probeShadowsOffset();
+            cg.clusterCounts = fb.probeGlobals.address + offset + s.probeClusterOffset();
+            cg.clusterLights = cg.clusterCounts + sizeof(u32);
+            const f32 reach = std::max(s.probePool.get(c.handle)->desc.captureDistance, 1.f);
+            std::vector<std::pair<f32, u32>> near;
+            for (u32 i = directionalCount; i < lights.size(); ++i) {
+                const Sphere b = lightBounds(lights[i]);
+                const f32 d = glm::length(glm::vec3(b) - c.position);
+                if (d <= b.w + reach) near.emplace_back(d, i);
+            }
+            std::sort(near.begin(), near.end());
+            if (near.size() > gpu::kClusterMaxLights) near.resize(gpu::kClusterMaxLights);
+            std::vector<gpu::Shadow> captureShadows = shadows;
+            if (c.hasShadow && !captureShadows.empty()) {
+                captureShadows[0] = c.shadow; // the sun's light owns entry 0 (the first cascade)
+                cg.cascadeCount = 1;
+            } else {
+                cg.cascadeCount = 0;
+                cg.sunShadowLight = -1;
+            }
+            auto* base = static_cast<u8*>(fb.probeGlobals.mapped) + offset;
+            std::memcpy(base, &cg, sizeof(cg));
+            if (!captureShadows.empty()) {
+                std::memcpy(base + s.probeShadowsOffset(), captureShadows.data(),
+                            captureShadows.size() * sizeof(gpu::Shadow));
+            }
+            auto* cluster = reinterpret_cast<u32*>(base + s.probeClusterOffset());
+            cluster[0] = static_cast<u32>(near.size());
+            for (usize i = 0; i < near.size(); ++i) cluster[1 + i] = near[i].second;
+        }
+        vmaFlushAllocation(s.device.allocator(), fb.probeGlobals.allocation, 0, VK_WHOLE_SIZE);
     }
 
     std::memcpy(fb.globals.mapped, &g, sizeof(g));
@@ -3236,12 +3683,14 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // Indirect-count draws of one view's buckets [first, last). `background` is the
     // sampled index of the refraction background, or kNoIndex.
     auto drawBuckets = [=](PassContext& ctx, u32 viewIndex, u32 first, u32 last, auto&& pipelineFor,
-                           u32 background = gpu::kNoIndex, u32 layer = 0, u32 backgroundDepth = gpu::kNoIndex) {
+                           u32 background = gpu::kNoIndex, u32 layer = 0, u32 backgroundDepth = gpu::kNoIndex,
+                           u64 globals = 0) {
         for (u32 bucket = first; bucket < last; ++bucket) {
             const u32 size = bucketOffset[bucket + 1] - bucketOffset[bucket];
             if (size == 0) continue;
             ctx.bindPipeline(pipelineFor(bucket));
             gpu::ScenePush push = basePush;
+            if (globals != 0) push.globals = globals;
             push.bucket = bucket;
             push.view = viewIndex;
             push.background = background;
@@ -3279,6 +3728,173 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 }
             });
     }
+
+    // Reflection probe captures, after the shadow maps they read: the six faces in one
+    // layered pass, then filtered like the sky (passes/environment.slang) into the probe's
+    // cube and SH slot, before anything shades with them.
+    if (!probeCaptures.empty()) {
+        const GraphImage probeColor = graph.importImage("reflection probe capture", s.probeImages.capture);
+        const GraphImage probeDepth = graph.importImage("reflection probe capture depth", s.probeImages.depth);
+        const u32 res = s.probeResolution();
+        f32 probePanoramaLod = 0.f;
+        if (g.skyMode == gpu::kSkyTexture && skyTex) {
+            probePanoramaLod = std::max(0.f, std::log2(static_cast<f32>(skyTex->image.extent.width) / (4.f * res)));
+        }
+        for (usize k = 0; k < probeCaptures.size(); ++k) {
+            const ProbeCapture& c = probeCaptures[k];
+            const Impl::ProbeRecord* rec = s.probePool.get(c.handle);
+            const u64 captureGlobals = fb.probeGlobals.address + k * probeStride;
+            const u32 firstView = c.firstView;
+            const auto psos = s.meshPsos.probePso;
+            const std::array<PipelineHandle, 4> probePsos{psos[0], psos[1], psos[2], psos[3]};
+            graph.addGraphicsPass(
+                "scene: probe capture",
+                [&](PassBuilder& b) {
+                    b.color(probeColor, LoadOp::Clear, glm::vec4(0.f));
+                    b.depth(probeDepth, LoadOp::Clear, 0.f, true);
+                    b.buffer(commands, BufferAccess::Indirect);
+                    b.buffer(counts, BufferAccess::Indirect);
+                    for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
+                },
+                [=](PassContext& ctx) {
+                    if (drawCount == 0) return;
+                    vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                    for (u32 f = 0; f < 6; ++f) {
+                        drawBuckets(ctx, firstView + f, 0, 4, [&](u32 bucket) { return probePsos[bucket]; },
+                                    gpu::kNoIndex, f, gpu::kNoIndex, captureGlobals);
+                    }
+                });
+
+            struct ProbeWork {
+                VkImage source, specular;
+                u32 sourceMips, specularMips, res, samples, shLevel;
+                BindlessIndex capture, depth, sourceSampled;
+                std::vector<BindlessIndex> sourceStorage, specularStorage;
+                f32 panoramaLod;
+                PipelineHandle copy, downsample, prefilter, sh;
+                u64 globals, shAddress;
+            };
+            auto w = std::make_shared<ProbeWork>();
+            w->source = s.probeImages.source.image;
+            w->specular = rec->specular.image;
+            w->sourceMips = s.probeImages.source.mipLevels;
+            w->specularMips = rec->specular.mipLevels;
+            w->res = res;
+            w->samples = std::max(s.config.environmentSamples, 1u);
+            w->shLevel = 0;
+            while ((w->res >> w->shLevel) > 32 && w->shLevel + 1 < w->sourceMips) ++w->shLevel;
+            w->capture = s.probeImages.capture.sampledIndex;
+            w->depth = s.probeImages.depth.sampledIndex;
+            w->sourceSampled = s.probeImages.source.sampledIndex;
+            for (const ImageView& v : s.probeImages.sourceMips) w->sourceStorage.push_back(v.index);
+            for (const ImageView& v : rec->specularMips) w->specularStorage.push_back(v.index);
+            w->panoramaLod = probePanoramaLod;
+            w->copy = s.probeCopyPso;
+            w->downsample = s.envDownsamplePso;
+            w->prefilter = s.envPrefilterPso;
+            w->sh = s.envShPso;
+            w->globals = fb.globals.address;
+            w->shAddress = s.probeImages.sh.address + u64(c.handle.index) * 9 * sizeof(glm::vec4);
+            graph.addComputePass(
+                "scene: probe filter",
+                [&](PassBuilder& b) {
+                    b.sampled(probeColor, ShaderStages::Compute);
+                    b.sampled(probeDepth, ShaderStages::Compute);
+                },
+                [w](PassContext& ctx) {
+                    // The source and the probe's cube live outside the graph: this pass
+                    // orders its own work, like the environment's.
+                    const ProbeWork& e = *w;
+                    VkCommandBuffer cmd = ctx.cmd();
+                    constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    constexpr VkPipelineStageFlags2 kReaders = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | kCompute;
+                    constexpr VkAccessFlags2 kWrite = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    constexpr VkAccessFlags2 kRead = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                    constexpr VkAccessFlags2 kSampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    auto barrier = [cmd](VkImage image, u32 baseMip, u32 mips, VkImageLayout from, VkImageLayout to,
+                                         VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                                         VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+                        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                        b.srcStageMask = srcStage;
+                        b.srcAccessMask = srcAccess;
+                        b.dstStageMask = dstStage;
+                        b.dstAccessMask = dstAccess;
+                        b.oldLayout = from;
+                        b.newLayout = to;
+                        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b.image = image;
+                        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, mips, 0, 6};
+                        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                        di.imageMemoryBarrierCount = 1;
+                        di.pImageMemoryBarriers = &b;
+                        vkCmdPipelineBarrier2(cmd, &di);
+                    };
+                    gpu::EnvironmentPush push{};
+                    push.globals = e.globals;
+                    push.sh = e.shAddress;
+
+                    // The capture (and the sky where nothing was drawn) into mip 0, then the chain.
+                    barrier(e.source, 0, e.sourceMips, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kCompute, 0,
+                            kCompute, kWrite | kRead);
+                    ctx.bindPipeline(e.copy);
+                    push.source = e.capture;
+                    push.depth = e.depth;
+                    push.target = e.sourceStorage[0];
+                    push.size = e.res;
+                    push.lod = e.panoramaLod;
+                    ctx.pushConstants(push);
+                    ctx.dispatchFor(e.res, e.res, 6, 8, 8, 1);
+                    ctx.bindPipeline(e.downsample);
+                    for (u32 m = 1; m < e.sourceMips; ++m) {
+                        barrier(e.source, m - 1, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kCompute, kWrite,
+                                kCompute, kRead);
+                        push.source = e.sourceStorage[m - 1];
+                        push.target = e.sourceStorage[m];
+                        push.size = std::max(e.res >> m, 1u);
+                        ctx.pushConstants(push);
+                        ctx.dispatchFor(push.size, push.size, 6, 8, 8, 1);
+                    }
+                    barrier(e.source, 0, e.sourceMips, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            kCompute, kWrite, kCompute, kSampled);
+
+                    // The reflections, one roughness step per mip, and the SH irradiance.
+                    // Earlier frames may still read the cube: wait for their shaders.
+                    barrier(e.specular, 0, e.specularMips, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kReaders,
+                            0, kCompute, kWrite);
+                    ctx.bindPipeline(e.prefilter);
+                    push.source = e.sourceSampled;
+                    push.sourceSize = e.res;
+                    push.sampleCount = e.samples;
+                    push.lod = 0.f;
+                    for (u32 m = 0; m < e.specularMips; ++m) {
+                        push.target = e.specularStorage[m];
+                        push.size = std::max(e.res >> m, 1u);
+                        push.roughness =
+                            e.specularMips > 1 ? static_cast<f32>(m) / static_cast<f32>(e.specularMips - 1) : 0.f;
+                        ctx.pushConstants(push);
+                        ctx.dispatchFor(push.size, push.size, 6, 8, 8, 1);
+                    }
+                    ctx.bindPipeline(e.sh);
+                    push.size = std::max(e.res >> e.shLevel, 1u);
+                    push.lod = static_cast<f32>(e.shLevel);
+                    ctx.pushConstants(push);
+                    ctx.dispatch(1);
+                    barrier(e.specular, 0, e.specularMips, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kCompute, kWrite, kReaders, kSampled);
+                    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    mb.srcStageMask = kCompute;
+                    mb.srcAccessMask = kWrite;
+                    mb.dstStageMask = kReaders;
+                    mb.dstAccessMask = kRead;
+                    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    di.memoryBarrierCount = 1;
+                    di.pMemoryBarriers = &mb;
+                    vkCmdPipelineBarrier2(cmd, &di);
+                });
+        }
+        s.probeCaptures += static_cast<u32>(probeCaptures.size());
+    }
+    s.lastProbeCaptures = static_cast<u32>(probeCaptures.size());
 
     // Caustics: the light's depth maps, its view of the transmissive surfaces, then the
     // photons and their resolve.
@@ -3896,10 +4512,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     s.lastLightSources = 0;
     if (view.debugView == SceneDebugView::Lit) {
         u32 sources = 0;
-        for (usize i = directionalCount; i < lights.size(); ++i) {
+        for (usize i = directionalCount; i < cameraLightCount; ++i) {
             if (lights[i].sourceRadius > 0.f) ++sources;
         }
-        const u32 localCount = static_cast<u32>(lights.size()) - directionalCount;
+        const u32 localCount = cameraLightCount - directionalCount;
         if (sources > 0) {
             s.lastLightSources = sources;
             const gpu::LightSourcePush lp{fb.globals.address, directionalCount, 1.f, 30000.f, 0u};
@@ -4057,6 +4673,13 @@ GpuSceneStats GpuScene::stats() const {
     st.reflectionsLastFrame = s.reflectionsLastFrame;
     st.reflectionSize = s.reflectionSize;
     st.reflectionLevels = s.reflectionLevels;
+    st.reflectionProbes = s.probePool.size();
+    s.probePool.forEach([&](ReflectionProbeHandle, const Impl::ProbeRecord& p) {
+        if (p.ready) ++st.readyReflectionProbes;
+    });
+    st.visibleReflectionProbes = s.lastVisibleProbes;
+    st.probeCapturesLastFrame = s.lastProbeCaptures;
+    st.probeCaptures = s.probeCaptures;
     st.verticesUsed = s.vertexRanges.used();
     st.vertexCapacity = s.vertexRanges.capacity();
     st.indicesUsed = s.indexRanges.used();

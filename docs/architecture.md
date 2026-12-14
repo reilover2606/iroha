@@ -1028,6 +1028,28 @@ about joints or blend shapes.
   the lookups inside the sheen branches never read a missing descriptor in inactive
   lanes.
 
+## Clear coat (M28)
+
+- **Layering.** The extension's model: `coated = base · (1 − clearcoat · F(N_c · V)) +
+  clearcoat · coat`, with the Fresnel term of the coat (F0 = 0.04) toward the eye. It is a
+  per-fragment constant (`prepareClearcoat`, like the sheen's albedo), so it also scales
+  what is added outside the lighting functions: emission, the refracted background, and
+  (through the diffuse light) the subsurface share. The coat lobe itself uses the Fresnel
+  term at the half vector for lights and the split-sum table for the environment.
+- **No new tables.** The coat is a GGX dielectric, so the split-sum BRDF table already
+  serves it (`F0 · A + B`); the hemispheric ambient uses `envBRDFApprox`.
+- **Normals.** The coat's normal is the geometric one (after the back-face flip) or its own
+  map in the same tangent frame, never the base's normal map: a varnish fills the base's
+  bumps. Its lobe is evaluated before the base's `N·L` test, since it can face a light the
+  base does not.
+- **Screen-space reflections.** The targets hold one normal, roughness and reflectance per
+  pixel, so a pixel traces the lobe that reflects more of the ambient light (usually the coat
+  over rough paint, the base for a thin coat over polished metal). Each lobe's ambient
+  term is `reflectance × ambientReflection(normal, roughness)`, so the swap stays exact
+  whichever lobe wins; the other keeps the environment.
+- **Material size.** `GpuMaterial` grows by 32 bytes to 304 (three packed textures, weight,
+  roughness, normal scale, two pads).
+
 ## Hair and anisotropy (M24)
 
 - **Anisotropic GGX.** Burley's anisotropic distribution and Heitz's height-correlated
@@ -1173,6 +1195,48 @@ about joints or blend shapes.
   compilation and the folders hot reload watches. `RendererConfig::shaderSourceDirs` now
   registers its folders even with hot reload off, so engines built with runtime Slang
   can compile a module that has no SPIR-V.
+
+## Reflection probes (M27)
+
+```
+ addPasses
+   plan captures      ≤ capturesPerFrame probes from the queue (added, moved, asked, sky refiltered)
+   views              per capture: 6 face views (kViewProbe: opaque and masked only) + ortho sun view
+   lights             camera's lights + local lights reaching any capture sphere (appended)
+   scene: probe sun shadow   one cascade around the capture sphere
+   scene: probe capture      layered draw into an RGBA16F cube, capture SceneGlobals
+   scene: probe filter       csProbeCopy (+ sky) → csDownsample → csPrefilter → csSH
+   blend list         ready probes in the frustum, priority then volume → SceneGlobals.probes
+ lighting.slang
+   ambientRadiance / ambientIrradiance   probes in order, then the sky with the weight left
+```
+
+- **Captures reuse the mesh shader.** `vsProbe` / `psProbe` are entries of
+  `passes/mesh.slang`, so a capture shades exactly like the camera (and an application's
+  surface shader applies). A capture gets its own `SceneGlobals` block: the face
+  projection, the probe's shadow array (its sun shadow in slot 0, one cascade), no probes,
+  no fog, and a light list of a single cluster (`viewport.zw = 0` and a 1-slice
+  `clusterParams` put every fragment in cluster 0). The cluster holds the nearest 128
+  lights reaching the capture sphere. A uniform loop over all lights was tried first, but
+  a second light loop in `evaluateLights` crashed the software rasterizer's JIT in CI.
+- **Face views in the cull pass.** Each face is an ordinary view with `kViewProbe` (skip
+  blended and transmissive), so its draws are frustum-culled per face and drawn with
+  `drawBuckets`, the same as a point shadow's six faces.
+- **Filtering.** The capture is filtered with the sky's own compute shaders
+  (`csDownsample`, `csPrefilter`, `csSH`); only `csProbeCopy` is new: it puts the sky
+  behind the captured geometry (depth 0) and clamps to the FP16 range. The probe's cubes,
+  SH and capture images live outside the graph, with their own barriers.
+- **Exposure.** Captures are pre-exposed like the frame. The probe keeps the pre-exposure
+  it was captured at; the shader scales by `current / captured`, so a probe captured
+  while auto exposure adapted still matches later frames.
+- **Blending.** Weight 1 inside the volume, fading outward over the blend distance, so a
+  volume fitted to a room's walls covers the walls themselves. Probes accumulate in
+  priority order: each takes `weight × remaining`, the sky gets what is left. Screen-space
+  reflections swap out `ambientReflection`, which now includes the probes, so they fall
+  back to the probes before the sky.
+- **Parallax.** The reflected ray's exit from the volume (box slabs or the unit sphere in
+  local space) gives the lookup direction from the capture point. Diffuse light (SH) is not
+  parallax-corrected: it varies slowly.
 
 ## Threading
 

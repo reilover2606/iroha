@@ -25,6 +25,10 @@ public static const uint VIEW_SHADOW = 1u << 0;  // shadow view: skips blended d
 public static const uint VIEW_NO_CULL = 1u << 1; // frustum culling off
 public static const uint VIEW_NO_NEAR = 1u << 2; // ignore the near plane (depth-clamped cascades)
 public static const uint VIEW_CAUSTIC = 1u << 3; // caustic view: skips blended draws, keeps transmissive ones
+public static const uint VIEW_PROBE = 1u << 4;   // reflection probe face: skips blended and transmissive draws
+
+public static const uint PROBE_SPHERE = 1u << 0;   // GpuProbe.flags: the unit sphere (else the cube [-1, 1]^3)
+public static const uint PROBE_PARALLAX = 1u << 1; // reflections parallax-corrected against the volume
 
 public static const uint CAUSTICS_ENABLED = 1u << 0;    // GpuCaustics.flags
 public static const uint CAUSTICS_VOLUMETRIC = 1u << 1;
@@ -121,6 +125,14 @@ public struct GpuMaterial {
     public uint customTextures[4];     // packed, NO_TEXTURE = none
     public uint pad0;
     public float4 customParams[2];
+    public uint clearcoatTexture;          // packed, R channel
+    public uint clearcoatRoughnessTexture; // packed, G channel
+    public uint clearcoatNormalTexture;    // packed, tangent space
+    public float clearcoat;                // KHR_materials_clearcoat weight (0 = no coat)
+    public float clearcoatRoughness;       // perceptual
+    public float clearcoatNormalScale;
+    public uint pad1;
+    public uint pad2;
 };
 
 public struct GpuDraw {
@@ -320,6 +332,22 @@ public struct SceneGlobals {
     public uint ambientMode;       // AMBIENT_*
     public uint sheenLut;          // sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
     public float time;             // SceneView::time (seconds), for custom shaders
+    public GpuProbe* probes;       // local reflection probes in blending order (first takes its weight first)
+    public float4* probeSH;        // 9 SH coefficients per probe slot (GpuProbe.sh), like environmentSH
+    public uint probeCount;
+    public uint pad0;
+};
+
+/// A local reflection probe: a prefiltered cube captured in the scene, applied inside a
+/// box or sphere and parallax-corrected against it.
+public struct GpuProbe {
+    public float4 worldToLocal[3]; // rows: world to the unit volume
+    public float4 extent;          // half lengths of the volume's axes (m), blend distance outside it (m)
+    public float4 capture;         // capture position, radiance scale
+    public uint cube;              // sampled cube, roughness = mip / lodScale
+    public uint flags;             // PROBE_*
+    public float lodScale;
+    public uint sh;                // slot in SceneGlobals.probeSH
 };
 
 /// Mean radiance of the ambient light over the sphere (what isotropic fog scatters).

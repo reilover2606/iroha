@@ -21,6 +21,7 @@ struct TransformDirty {};
 struct MeshDirty {};
 struct LightDirty {};
 struct FogDirty {};
+struct ProbeDirty {};
 
 const std::string kEmptyName;
 
@@ -119,6 +120,9 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_construct<FogVolume>().connect<&Scene::onFogChanged>(*this);
     registry_.on_update<FogVolume>().connect<&Scene::onFogChanged>(*this);
     registry_.on_destroy<FogVolume>().connect<&Scene::onFogDestroyed>(*this);
+    registry_.on_construct<ReflectionProbe>().connect<&Scene::onProbeChanged>(*this);
+    registry_.on_update<ReflectionProbe>().connect<&Scene::onProbeChanged>(*this);
+    registry_.on_destroy<ReflectionProbe>().connect<&Scene::onProbeDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -134,7 +138,11 @@ Scene::~Scene() {
     for (auto [e, f] : registry_.view<FogVolume>().each()) {
         if (f.handle.valid()) gpu_.removeFogVolume(f.handle);
     }
+    for (auto [e, p] : registry_.view<ReflectionProbe>().each()) {
+        if (p.handle.valid()) gpu_.removeReflectionProbe(p.handle);
+    }
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
+    registry_.on_destroy<ReflectionProbe>().disconnect<&Scene::onProbeDestroyed>(*this);
     registry_.on_destroy<MeshRenderer>().disconnect<&Scene::onMeshDestroyed>(*this);
     registry_.on_destroy<Light>().disconnect<&Scene::onLightDestroyed>(*this);
     registry_.on_destroy<Camera>().disconnect<&Scene::onCameraDestroyed>(*this);
@@ -146,6 +154,13 @@ void Scene::onTransformChanged(entt::registry& r, Entity e) { r.emplace_or_repla
 void Scene::onMeshChanged(entt::registry& r, Entity e) { r.emplace_or_replace<MeshDirty>(e); }
 void Scene::onLightChanged(entt::registry& r, Entity e) { r.emplace_or_replace<LightDirty>(e); }
 void Scene::onFogChanged(entt::registry& r, Entity e) { r.emplace_or_replace<FogDirty>(e); }
+
+void Scene::onProbeChanged(entt::registry& r, Entity e) { r.emplace_or_replace<ProbeDirty>(e); }
+
+void Scene::onProbeDestroyed(entt::registry& r, Entity e) {
+    const ReflectionProbe& p = r.get<ReflectionProbe>(e);
+    if (p.handle.valid()) gpu_.removeReflectionProbe(p.handle);
+}
 
 void Scene::onFogDestroyed(entt::registry& r, Entity e) {
     const FogVolume& f = r.get<FogVolume>(e);
@@ -384,6 +399,32 @@ Entity Scene::createFogVolume(std::string_view name, const FogVolume& volume, co
     return e;
 }
 
+void Scene::setReflectionProbe(Entity entity, const ReflectionProbe& probe) {
+    if (!valid(entity)) return;
+    if (registry_.all_of<ReflectionProbe>(entity)) {
+        registry_.patch<ReflectionProbe>(entity, [&](ReflectionProbe& p) {
+            const ReflectionProbeHandle handle = p.handle;
+            p = probe;
+            p.handle = handle;
+        });
+    } else {
+        ReflectionProbe p = probe;
+        p.handle = {};
+        registry_.emplace<ReflectionProbe>(entity, p);
+    }
+}
+
+void Scene::removeReflectionProbe(Entity entity) {
+    if (valid(entity)) registry_.remove<ReflectionProbe>(entity);
+}
+
+Entity Scene::createReflectionProbe(std::string_view name, const ReflectionProbe& probe, const Transform& transform,
+                                    Entity parent) {
+    const Entity e = createEntity(name, parent, transform);
+    setReflectionProbe(e, probe);
+    return e;
+}
+
 // -- Cameras ---------------------------------------------------------------------------------
 
 Entity Scene::createCamera(std::string_view name, const Camera& camera, const Transform& transform, Entity parent) {
@@ -516,6 +557,7 @@ void Scene::refreshWorld(Entity e, const glm::mat4& parentWorld) {
     }
     if (registry_.all_of<Light>(e)) registry_.emplace_or_replace<LightDirty>(e);
     if (registry_.all_of<FogVolume>(e)) registry_.emplace_or_replace<FogDirty>(e);
+    if (registry_.all_of<ReflectionProbe>(e)) registry_.emplace_or_replace<ProbeDirty>(e);
     for (Entity child : registry_.get<Hierarchy>(e).children) refreshWorld(child, world);
 }
 
@@ -589,6 +631,30 @@ void Scene::syncFogVolume(Entity e) {
     f.handle = handle ? *handle : FogVolumeHandle{};
 }
 
+void Scene::syncReflectionProbe(Entity e) {
+    if (!registry_.all_of<ReflectionProbe>(e)) return;
+    ReflectionProbe& p = registry_.get<ReflectionProbe>(e);
+    if (!p.visible) {
+        if (p.handle.valid()) gpu_.removeReflectionProbe(p.handle);
+        p.handle = {};
+        return;
+    }
+    // Size 1 at scale 1: the unit shapes span [-1, 1], so halve them.
+    const glm::mat4 world = registry_.get<WorldTransform>(e).matrix * glm::scale(glm::mat4(1.f), glm::vec3(0.5f));
+    const ReflectionProbeDesc desc{.shape = p.shape,
+                                   .transform = world,
+                                   .captureOffset = p.captureOffset,
+                                   .blendDistance = p.blendDistance,
+                                   .intensity = p.intensity,
+                                   .captureDistance = p.captureDistance,
+                                   .priority = p.priority,
+                                   .parallax = p.parallax};
+    if (p.handle.valid() && gpu_.updateReflectionProbe(p.handle, desc)) return;
+    auto handle = gpu_.addReflectionProbe(desc);
+    if (!handle) log::warn("Scene: reflection probe '{}': {}", name(e), handle.error().message);
+    p.handle = handle ? *handle : ReflectionProbeHandle{};
+}
+
 void Scene::update() {
     // 1. Transforms: recompute each dirty subtree once, from its topmost dirty entity.
     std::vector<Entity> dirtyRoots;
@@ -618,6 +684,9 @@ void Scene::update() {
     pending.assign(registry_.view<FogDirty>().begin(), registry_.view<FogDirty>().end());
     for (Entity e : pending) syncFogVolume(e);
     registry_.clear<FogDirty>();
+    pending.assign(registry_.view<ProbeDirty>().begin(), registry_.view<ProbeDirty>().end());
+    for (Entity e : pending) syncReflectionProbe(e);
+    registry_.clear<ProbeDirty>();
 
     // 3. Skinned meshes follow their joints; morphed meshes take their weights.
     poseSkins();
@@ -634,6 +703,7 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     v.transparency = settings.transparency;
     v.subsurface = settings.subsurface;
     v.reflections = settings.reflections;
+    v.probes = settings.probes;
     v.caustics = settings.caustics;
     v.sunShafts = settings.sunShafts;
     v.wind = settings.wind;

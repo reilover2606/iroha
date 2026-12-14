@@ -7,9 +7,13 @@
 //                 importance sampling of the source mips (Krivanek and Colbert 2008)
 //   csSH          L2 spherical harmonics of the irradiance / pi (one workgroup)
 //   csBrdfLut     split-sum scale and bias of the specular BRDF by (NoV, roughness)
+//   csProbeCopy   a reflection probe's capture (rendered cube, pre-exposed) into mip 0 of
+//                 the source cube, with the sky where nothing was drawn
 //
 // GpuScene runs these when the sky changes; shading scales the maps by the sky intensity
-// and pre-exposure (SceneGlobals::environment.x).
+// and pre-exposure (SceneGlobals::environment.x). Reflection probes run csProbeCopy,
+// csDownsample, csPrefilter and csSH on each capture; their maps stay pre-exposed (by the
+// exposure of the capture's frame, which GpuProbe.capture.w undoes).
 
 import iroha.common;
 import iroha.bindless;
@@ -27,7 +31,7 @@ struct EnvironmentPush {
     float roughness;
     float lod;
     uint sampleCount;
-    uint pad;
+    uint depth;
 };
 
 [[vk::push_constant]] ConstantBuffer<EnvironmentPush> gPush;
@@ -74,6 +78,20 @@ void csCapture(uint3 id: SV_DispatchThreadID) {
     float3 dir = normalize(texelDirection(id, gPush.size));
     float3 c = skyBackground(g, dir, gPush.lod) / max(g.skyZenith.w, 1e-20);
     storeImage2DArray(gPush.target, id, float4(min(c, float3(65000.0)), 1.0));
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csProbeCopy(uint3 id: SV_DispatchThreadID) {
+    if (any(id.xy >= gPush.size)) return;
+    SceneGlobals* g = gPush.globals;
+    float3 dir = normalize(texelDirection(id, gPush.size));
+    // Texel centers, read with the nearest sampler: the capture's own texels.
+    float depth = sampleTextureCubeLevel(gPush.depth, SAMPLER_NEAREST_CLAMP, dir, 0.0).r;
+    float3 c = depth > 0.0 ? sampleTextureCubeLevel(gPush.source, SAMPLER_NEAREST_CLAMP, dir, 0.0).rgb
+                           : skyBackground(g, dir, gPush.lod);
+    if (any(isnan(c))) c = float3(0.0);
+    storeImage2DArray(gPush.target, id, float4(clamp(c, float3(0.0), float3(65000.0)), 1.0));
 }
 
 [shader("compute")]

@@ -946,13 +946,16 @@ class Game : public iroha::Application {
 | `causticVolumeGrid` | (128, 128, 32) | Caustic light in the air, for the fog: texels across and down the caustic map and depth layers along the sun. A 3D `RGBA16F` image of this size plus a photon buffer (12 bytes per texel). |
 | `environmentResolution` | 256 | Face size of the image-based lighting cube maps: the sky capture (full mip chain) and the prefiltered reflections (one mip per roughness step down to 4 texels, at most 8). Both `RGBA16F`, about 8.5 MiB at the default with the 128² BRDF table, created the first time image-based lighting runs. |
 | `environmentSamples` | 64 | GGX samples per texel when prefiltering the reflections (filtered importance sampling, so few are needed). |
+| `reflectionProbeResolution` | 128 | Face size of each [reflection probe](#reflection-probes)'s prefiltered cube (`RGBA16F`, one mip per roughness step down to 4 texels, about 0.4 MiB at the default). Up to 4 sets of capture images (color, depth and source mips, about 1 MiB each at the default) are created as captures need them. |
+| `maxReflectionProbes` | 64 | Reflection probes in the scene, which is also the most blended in a frame. |
+| `reflectionProbeShadowResolution` | 1024 | Size of the sun shadow map each probe capture renders (one per capture of a frame, at most 4). |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
 
 ### Handles
 
-`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle`, `ModelHandle`, `LightHandle` and `FogVolumeHandle` are
+`MeshHandle`, `TextureHandle`, `MaterialHandle`, `InstanceHandle`, `ModelHandle`, `LightHandle`, `FogVolumeHandle` and `ReflectionProbeHandle` are
 `Handle<Tag>{index, generation}`. A default-constructed handle is invalid (`valid()`).
 Destroying an object bumps its slot's generation, so a stale handle is detected: getters
 return `nullptr` or `std::nullopt`, setters and destroys do nothing, and `updateMaterial`
@@ -985,6 +988,8 @@ returns false.
 | `instanceBounds(instance)` | The object-space bounding sphere the instance is culled with: the mesh's, or for a skinned or morphed instance its current pose's and weights'. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
 | `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
+| `addReflectionProbe(ReflectionProbeDesc)` / `updateReflectionProbe(handle, desc)` / `reflectionProbe(handle)` / `removeReflectionProbe(handle)` / `reflectionProbes()` | Local reflection probes, edited by value. `addReflectionProbe` fails when `maxReflectionProbes` are in the scene. See [Reflection probes](#reflection-probes). |
+| `captureReflectionProbe(handle)`, `captureReflectionProbes()`, `reflectionProbeReady(handle)` | Capture one probe or all of them again in coming frames; whether a probe has been captured at least once. |
 | `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). A texture whose format the GPU cannot sample (e.g. a pre-compressed ASTC KTX2 on a desktop GPU) is skipped with a warning. Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Skinned meshes are posed once by their joints' default-scene transforms, and morphed meshes take their node's weights (else the mesh's defaults). Returns the instances; call it as often as you like. Lights and cameras are not created, and poses do not follow anything afterwards: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
@@ -1065,13 +1070,14 @@ Per-frame input to `addPasses`:
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
 | `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
+| `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
 | `wind` | `Wind{speed (m/s, 5), direction (degrees, 0)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
@@ -1338,10 +1344,102 @@ environment)` to `color`.
 Limits: only what is on screen and in front can be reflected (no backs of objects, nothing
 behind the camera); reflections of reflections and of transparent surfaces drawn later
 are missing (the color copy is taken before them). Anisotropic, hair, transmissive,
-blended and ocean surfaces keep the environment. The reflected color carries the fog
+blended and ocean surfaces keep the environment. A pixel reflects along one lobe: on a
+[clear-coated](#clear-coat) surface, the coat's (its normal and roughness) where it reflects
+more than the base, else the base's. The reflected color carries the fog
 between the camera and what is hit, not between the surface and what is hit. Needs a GPU
 with 6 color attachments (desktop GPUs have 8); with fewer, reflections stay off (logged
 once).
+
+### Reflection probes
+
+Local reflection probes stand in for the sky where the sky is the wrong answer: inside
+rooms, courtyards, tunnels, under bridges. Each one is a cube map of the scene captured
+at a point and filtered like the sky's (a GGX-prefiltered cube, one mip per roughness
+step, plus L2 spherical harmonics for the diffuse light). Inside its volume it replaces
+the sky's reflections and diffuse ambient light; screen-space reflections, where they
+find something on screen, replace it in turn.
+
+```cpp
+iroha::ReflectionProbeDesc room;
+room.transform = glm::translate(glm::mat4(1.f), {0.f, 1.5f, 0.f})
+               * glm::scale(glm::mat4(1.f), {3.f, 1.5f, 3.f}); // a 6 x 3 x 6 m room (cube [-1, 1]^3)
+room.blendDistance = 0.25f;   // fade out over 25 cm beyond the walls
+room.priority = 1;            // over the larger probe outside
+auto probe = gpu->addReflectionProbe(room);   // captured in a coming frame
+// ... after moving furniture or changing the lights:
+gpu->captureReflectionProbe(*probe);
+```
+
+`ReflectionProbeDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `shape` | `Box` | `Box` (the cube [-1, 1]³ of `transform`) or `Ellipsoid` (its unit sphere). |
+| `transform` | identity | Unit shape to world: position, rotation and half-size (scale) of the volume. |
+| `captureOffset` | 0 | Where the cube is captured from, relative to the volume's center (meters, world axes). Keep it inside the volume, away from surfaces. |
+| `blendDistance` | 0.5 | The weight is 1 inside the volume and falls to 0 over this distance outside it (meters; 0 = hard edge). Fit the volume to a room's walls, floor and ceiling: they are then fully inside, and the blend spills a little past them. |
+| `intensity` | 1 | Scales the probe's light. |
+| `captureDistance` | 100 | Far plane of the capture (meters; the sky shows beyond it), the radius its sun shadow covers, and the radius in which lights are gathered for it. |
+| `priority` | 0 | Higher priorities blend first; at equal priority, smaller volumes first. |
+| `parallax` | true | Parallax-correct reflections against the volume (below). Off: read the cube along the reflected direction, as if the surroundings were infinitely far. |
+
+**Blending.** Each frame the ready probes whose volumes (grown by `blendDistance`) are in
+the camera's frustum are sorted by priority, then volume, and the first
+`maxReflectionProbes` go to the shaders. At a surface the first probe takes its weight,
+the next ones a share of what is left, and the sky the rest, for reflections and diffuse
+light alike. A small high-priority probe inside a large one (a room inside a courtyard)
+therefore wins where both cover a point.
+
+**Parallax correction.** The volume is also the stand-in for the surroundings: a
+reflected ray is followed from the surface to where it leaves the volume (box slabs or
+the sphere, in the volume's local space), and the cube is read toward that point from the
+capture point. When the volume matches the walls, reflections of the walls line up with
+them wherever the camera stands. Objects inside the room (not on its walls) are drawn at
+the wall behind them, as seen from the capture point, so their reflections shift as the
+camera moves.
+
+**Captures.** A probe is captured when added, when its transform, capture offset or
+capture distance changes, on `captureReflectionProbe(s)`, and (with
+`recaptureOnSkyChange`) when the sky's environment maps are refiltered. Up to
+`capturesPerFrame` (at most 4) are captured per frame, oldest request first. A capture:
+
+1. renders the sun's shadow for it (one orthographic cascade around the capture point,
+   `reflectionProbeShadowResolution`²);
+2. draws the opaque and masked buckets into six cube faces (`reflectionProbeResolution`²,
+   `RGBA16F`, culled per face), shaded by the mesh shader (the application's surface
+   shader too) with the sun and its shadow, the point and spot lights reaching the capture
+   sphere (the nearest 128, with the shadow maps the camera's frame has), emissive light
+   and the sky's image-based ambient light, but no probes (one bounce), no fog, caustics,
+   subsurface diffusion or screen-space reflections;
+3. fills the background with the sky (without the sun disk), and filters the cube into
+   the probe's prefiltered cube and SH as the sky's maps are (`environmentSamples` per
+   texel).
+
+Blended and transmissive surfaces are not captured, and neither are the light sources'
+visible disks. A probe stores its light at its capture frame's pre-exposure and is
+rescaled as exposure changes. A probe is used from the frame of its first capture.
+
+`ReflectionProbeSettings` (`SceneView::probes`, `Scene::settings.probes`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | Use and capture probes. Off: the sky lights everything, as before probes. |
+| `capturesPerFrame` | 1 | Captures per frame (0 to 4). 0 pauses captures; probes already captured keep lighting. |
+| `recaptureOnSkyChange` | true | Capture every probe again when the sky's environment maps are refiltered (colors, mode or panorama). Light changes do not recapture: call `captureReflectionProbes()`. |
+
+Probes apply when the ambient light is image-based (`AmbientMode::Environment` with a
+sky); with hemispheric ambient they are ignored (and not counted visible). The ocean keeps
+the sky. Stats: `reflectionProbes`, `readyReflectionProbes` (captured at least once),
+`visibleReflectionProbes` (blended last frame), `probeCapturesLastFrame` and
+`probeCaptures` (since creation). The `ReflectionProbes` debug view shows what a mirror
+at each surface would see of them.
+
+Limitations: a capture is a single point of view, so what is near the capture point and
+not on the volume's walls reflects from the wrong place (above); probes do not see each
+other (one bounce); objects that move after a capture keep their old place in it until
+it is captured again; light leaks through thin walls where a volume's blend spills past
+them (keep `blendDistance` short there).
 
 ### Sheen (cloth)
 
@@ -1375,6 +1473,41 @@ Sheen works on every material but unlit and ocean ones, blended and transmissive
 included, and on subsurface materials (the base's scattered light is dimmed first).
 Velvet: a dark base color with a bright `sheenColor` and `sheenRoughness` around 0.8.
 Satin: `sheenRoughness` around 0.3 over a smoother base.
+
+### Clear coat
+
+A clear, thin dielectric layer over the whole material: car paint (a sharp coat over rough
+metallic flakes), lacquered wood, varnish, polished stone, a wet surface. `Material::clearcoat
+> 0` (`KHR_materials_clearcoat`) adds it:
+
+- **The lobe** is GGX with the coat's own roughness and normal, a dielectric of ior 1.5
+  (F0 = 0.04, `kClearcoatF0`), times `clearcoat`: a second highlight and a second reflection
+  of the environment over the base's.
+- **Energy:** everything under the coat (diffuse, specular, sheen, diffuse transmission,
+  the refracted background of transmissive materials, subsurface light and emission) keeps
+  `1 − clearcoat · F(N_coat · V)` of its light, the extension's layering, so a coat reflects
+  more and lets less through at grazing angles.
+- **Normal:** `clearcoatNormalTexture` in the mesh's tangent frame; without it the coat
+  follows the geometry, not the base's normal map, so a smooth varnish over a bumpy material
+  has sharp reflections over a bumpy base. The coat catches light from its own normal, even
+  where the base's faces away.
+- **Lights and environment:** every light adds the lobe; the image-based environment (and
+  reflection probes) adds the prefiltered radiance at the coat's roughness along its normal,
+  times its split-sum albedo, with its own specular occlusion; the hemispheric ambient light
+  does the same with its sky and ground colors. Screen-space reflections follow the coat
+  where it reflects more than the base (see [Screen-space reflections](#screen-space-reflections)).
+
+`Material` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `clearcoat`, `clearcoatTexture` (R) | 0 | Weight of the coat, 0..1. 0 = no coat (the material shades as before). |
+| `clearcoatRoughness`, `clearcoatRoughnessTexture` (G) | 0 | Perceptual roughness of the coat, clamped to 0.045..1 like the base's. |
+| `clearcoatNormalTexture`, `clearcoatNormalScale` | none, 1 | Tangent-space normal map of the coat (orange peel, brush strokes in varnish); the scale multiplies its x and y. |
+
+The coat works on every material but unlit, hair and ocean ones, blended and transmissive
+included. The `Clearcoat` debug view shows its lobe alone. A surface shader can set the
+coat's fields in `customSurface` (`clearcoat`, `clearcoatRoughness`, `clearcoatNormal`).
 
 ### Anisotropy and hair
 
@@ -1545,9 +1678,12 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: environment` | Compute, when the sky changed (and on first use): capture the sky into the cube map, downsample its mips, prefilter the reflection mips, project the SH irradiance, and (once) compute the BRDF table. The pass records its own barriers on these persistent maps and leaves them readable by every later fragment and compute shader. |
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
 | `scene: skinning` | Compute, when skinned or morphed instances changed pose or weights this frame or last frame: one dispatch per instance (64 threads per group, one thread per vertex) blends its morph targets, applies its joints, and writes the posed vertices and last frame's positions into its own ranges of the vertex buffer. The pass orders its writes against earlier frames' readers and makes them visible to every later stage itself (the ranges live outside the graph). |
-| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones. Skipped when there are no instances. |
+| `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones; then, per probe captured this frame, six face views (opaque and masked only) and its sun shadow view. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
+| `scene: probe sun shadow` | Graphics, one per probe captured this frame, with a sun: depth of the opaque and masked buckets from the sun, an orthographic box around the capture sphere. |
+| `scene: probe capture` | Graphics, one per probe captured this frame: the opaque and masked buckets of its six face views into a cleared `RGBA16F` cube and `D32` depth cube (layered, each face's draws from its own view), lit by the capture's own globals (one light cluster, its sun shadow). |
+| `scene: probe filter` | Compute, after each capture: copy the capture, with the sky where nothing was drawn, into a mipmapped source cube, downsample it, GGX-prefilter it into the probe's cube and project its SH, with its own barriers (the probe's images live outside the graph). |
 | `scene: caustic depth` | Graphics, with caustics: depth of the opaque and masked buckets from the caustic light (no bias, depth clamped). |
 | `scene: caustic depth copy` | Transfer: copy that depth into the front-face and back-face depth maps. |
 | `scene: caustic emitters` | Graphics: the transmission buckets' front faces (all faces when double-sided) over the opaque depth into three targets: normal and thickness, transmitted color, draw id. |
@@ -1585,8 +1721,8 @@ meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `hairDraws`
 (draw records with hair materials), `strandDraws` (draw records of strand meshes),
 `reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
-(their trace resolution) and `reflectionLevels` (the depth pyramid's levels, the depth
-buffer included).
+(their trace resolution), `reflectionLevels` (the depth pyramid's levels, the depth
+buffer included), and the reflection probe counts (see [Reflection probes](#reflection-probes)).
 
 The velocity target holds, per pixel, the UV-space motion since the last frame (current
 UV minus previous UV, without jitter). Opaque and masked draws and the sky write it
@@ -1613,7 +1749,8 @@ levels, not every frame.
 `iroha/scene/scene.hpp`, `iroha/scene/components.hpp`. `Scene` is an
 [EnTT](https://github.com/skypjack/entt) registry with a transform hierarchy, kept in
 sync with a `GpuScene`: meshes become GPU instances, lights become GPU lights, fog
-volumes become GPU fog volumes, and the active camera gives the `SceneView`.
+volumes become GPU fog volumes, reflection probes become GPU reflection probes, and the
+active camera gives the `SceneView`.
 
 ```cpp
 class Game : public iroha::Application {
@@ -1680,6 +1817,7 @@ the first four components below to every entity.
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows`, `sourceRadius` (0 = no visible bulb) | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
 | `FogVolume` | `shape` (`Box`, `Ellipsoid`), `density` (0.5 /m), `albedo` (1), `emission` (0 cd/m² per m), `edgeFade` (0.25), `visible` | A `FogVolumeDesc` of size 1 m at the entity's world transform, so the entity's scale is its size in meters. `handle` is managed: the `GpuScene` fog volume, valid after `update()` while `visible`. |
+| `ReflectionProbe` | `shape` (`Box`, `Ellipsoid`), `captureOffset` (0, meters, world axes), `blendDistance` (0.5), `intensity` (1), `captureDistance` (100), `priority` (0), `parallax` (true), `visible` | A `ReflectionProbeDesc` of size 1 m at the entity's world transform, so the entity's scale is the volume's size in meters. Captured again when the entity (or a parent) moves or the capture fields change; other edits (intensity, blend, priority) do not recapture. `handle` is managed: the `GpuScene` probe, valid after `update()` while `visible`; pass it to `GpuScene::captureReflectionProbe` after changing the scene around it. |
 | `Camera` | `projection` (`Perspective`, `Orthographic`), `fovY` (60°), `orthoHeight` (10), `zNear` (0.05), `zFar` (0 = infinite), `aspect` (0 = the target's); exposure: `aperture` (f-stop, 16), `shutterSpeed` (seconds, 1/125), `iso` (100); lens: `sensorHeight` (0.024 m), `focusDistance` (10 m) | Looks down the entity's -Z axis. `projectionMatrix(aspect)` gives the reverse-Z projection. `ev100()` gives the exposure value (`Scene::view` puts it in `SceneView::ev100`). `focalLength()` and `setFocalLength(meters)` convert between `fovY` and a lens focal length on `sensorHeight`. `lens()` gives the `CameraLens` for depth of field (aperture, focal length, focus distance) and motion blur (shutter speed); an orthographic camera's lens has no depth of field. |
 
 Change engine components through the Scene (setters, or `scene.patch<T>(entity, fn)`), so
@@ -1691,7 +1829,7 @@ components can live in the same registry (`scene.registry()`).
 | Method | Notes |
 |---|---|
 | `createEntity(name, parent, transform)` | All arguments optional. |
-| `destroyEntity(e)` | Destroys the entity and all of its descendants, with their GPU instances, lights and fog volumes. |
+| `destroyEntity(e)` | Destroys the entity and all of its descendants, with their GPU instances, lights, fog volumes and reflection probes. |
 | `valid(e)`, `find(name)`, `name(e)`, `setName(e, name)`, `entityCount()` | `find` returns the first entity created with that name, or `kNullEntity`. |
 | `setParent(child, parent, keepWorldTransform = true)` | `kNullEntity` makes it a root. Returns false (and changes nothing) if `parent` is the child or one of its descendants. |
 | `parent(e)`, `children(e)`, `roots()` | `roots()` is in creation order. |
@@ -1704,12 +1842,13 @@ components can live in the same registry (`scene.registry()`).
 | `setMorphWeights(e, weights)` | Add or replace the entity's `MorphWeights`. Removing the component leaves the instance at its last weights. |
 | `setLight(e, Light)`, `removeLight(e)`, `createLight(name, Light, transform, parent)` | Add, change or remove a light. |
 | `setFogVolume(e, FogVolume)`, `removeFogVolume(e)`, `createFogVolume(name, FogVolume, transform, parent)` | Add, change or remove a fog volume. |
+| `setReflectionProbe(e, ReflectionProbe)`, `removeReflectionProbe(e)`, `createReflectionProbe(name, ReflectionProbe, transform, parent)` | Add, change or remove a reflection probe. |
 | `createCamera(name, Camera, transform, parent)` | The first camera created becomes the active one. |
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). Returns the root. |
-| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights and fog volumes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
+| `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, caustics, sunShafts, wind}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -2259,7 +2398,8 @@ and its pre-exposed radiance).
 
 `SurfaceData` (`iroha/pbr.slang`) holds what the engine's lighting reads: `albedo`,
 `metallic`, `roughness`, `occlusion`, `normal` (renormalized after the hook), `emissive`,
-`f0`, `transmission`, diffuse transmission, sheen, anisotropy and hair terms.
+`f0`, `transmission`, diffuse transmission, sheen, anisotropy, hair and clear coat terms
+(`clearcoat`, `clearcoatRoughness`, `clearcoatNormal`, all renormalized or clamped after the hook).
 
 Behaviour:
 
@@ -2269,7 +2409,8 @@ Behaviour:
   it returns the error and the current pipelines stay. `""` returns to `passes/mesh`.
   `surfaceShader()` names the module in use.
 - The hooks run in every color pass of the meshes (opaque, masked, blended,
-  transmissive, OIT), and in the debug views that show the surface (base color, normals,
+  transmissive, OIT, and reflection probe captures, whose `vsProbe` / `psProbe` /
+  `psProbeMasked` entries come from `passes/mesh.slang` too), and in the debug views that show the surface (base color, normals,
   roughness...). Depth-only passes (shadow maps, caustic depth) use the engine's shaders:
   alpha testing and shadows keep using the base color's alpha and the mesh.
 - One module serves all of an application's custom materials: branch on `c.shader`.
@@ -2364,15 +2505,18 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M27 and M28):** local reflection probes (parallax-corrected cube maps captured
-  in the scene, which screen-space reflections will fall back to before the sky), and
-  clear coat (`KHR_materials_clearcoat`).
+- **Next:** none chosen yet; the candidates are below.
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
   between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
   with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
 - **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
+  for clear coat, absorption in a tinted coat and the coat's refraction of the base (its
+  lobes seen through the coat), and `KHR_materials_iridescence` (thin-film colors);
+  for reflection probes, probes that see each other (several bounces), probes placed and
+  fitted automatically, captures spread over frames (a face at a time), real-time probes
+  that follow a moving object, and probes for the ocean;
   for hair, deep opacity maps (soft self-shadowing through the volume of
   hair), strand simulation (gravity, wind, collisions), level of detail for strands, and
   order-independent transparency for thin strands; an anisotropic prefiltered environment

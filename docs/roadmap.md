@@ -31,8 +31,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M24** | Hair shading: strands drawn as camera-facing ribbons or cards, an anisotropic sheen along the strand tangent (two shifted highlights, primary white and secondary tinted, in the manner of Marschner and Kajiya-Kay), a scattering term for light through hair, and anisotropic GGX for brushed metal (`KHR_materials_anisotropy`) | done |
 | **M25** | Screen-space reflections: hierarchical depth ray marching at reduced resolution, roughness-aware filtering, temporal accumulation, blended with the image-based environment where rays miss | done |
 | **M26** | Custom shaders: applications plug in their own Slang shaders without forking the engine: custom material shading (a user surface function run by the scene's mesh passes, with its own parameters and textures), custom full-screen and compute passes inserted at documented points of the frame (after the opaque scene, before and after tonemapping), shader search paths for the app's own modules, and hot reload of the app's shaders like the engine's | done |
-| **M27** | Local reflection probes: cube maps captured in the scene, prefiltered like the sky, placed as boxes or spheres with parallax correction and blending between overlapping probes; the fallback under screen-space reflections | next |
-| **M28** | Clear coat: a second specular layer with its own roughness and normal over the base material, for car paint, lacquer, polished stone and wet surfaces (`KHR_materials_clearcoat`) | planned |
+| **M27** | Local reflection probes: cube maps captured in the scene, prefiltered like the sky, placed as boxes or spheres with parallax correction and blending between overlapping probes; the fallback under screen-space reflections | done |
+| **M28** | Clear coat: a second specular layer with its own roughness and normal over the base material, for car paint, lacquer, polished stone and wet surfaces (`KHR_materials_clearcoat`) | done |
 
 ## Later
 

@@ -34,6 +34,10 @@ Contents:
   - anisotropy (KHR_materials_anisotropy): a brushed steel plate with circular brushing (a
     direction texture: RG tangential, B strength) and a gold sphere brushed along its
     tangents
+  - clear coat (KHR_materials_clearcoat): a car paint sphere (a sharp coat over rough red
+    metallic paint), a blue sphere whose coat has an orange-peel normal map, and a tiled
+    plate (the ground's bumpy normal map under a flat coat) whose coat weight (R) and
+    roughness (G) come from one banded texture
   - hair cards: crossed, alpha-masked quads with a strand texture and a hair material
     (material extras "iroha_hair"; the strands run along v: anisotropyRotation = pi / 2)
   - KHR_lights_punctual point light and a perspective camera (parsed, used from M3)
@@ -91,7 +95,7 @@ class GltfBuilder:
             "extensionsUsed": ["KHR_lights_punctual", "KHR_materials_emissive_strength",
                                "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume",
                                "KHR_materials_dispersion", "KHR_materials_diffuse_transmission",
-                               "KHR_materials_sheen", "KHR_materials_anisotropy"],
+                               "KHR_materials_sheen", "KHR_materials_anisotropy", "KHR_materials_clearcoat"],
             "buffers": [], "bufferViews": [], "accessors": [], "images": [], "samplers": [],
             "textures": [], "materials": [], "meshes": [], "nodes": [], "scenes": [], "cameras": [],
             "extensions": {"KHR_lights_punctual": {"lights": []}},
@@ -437,6 +441,30 @@ def brushed_direction_image(n=128):
     return Image.fromarray((img * 255 + 0.5).astype(np.uint8), "RGB")
 
 
+def coat_mask_image(n=128, bands=4):
+    """Clear coat weight in R (full / half, bands along u) and roughness in G (0.05 / 0.35,
+    bands along v): four combinations."""
+    y, x = np.mgrid[0:n, 0:n]
+    weight = np.where((x // (n // bands)) % 2 == 0, 255, 128).astype(np.uint8)
+    rough = np.where((y // (n // bands)) % 2 == 0, 13, 89).astype(np.uint8)
+    return Image.fromarray(np.dstack([weight, rough, np.zeros_like(rough)]), "RGB")
+
+
+def orange_peel_normal_image(n=256):
+    """A tileable orange-peel normal map: low-passed noise (seeded) as a height field."""
+    rng = np.random.default_rng(28)
+    noise = rng.standard_normal((n, n))
+    f = np.fft.fftfreq(n)
+    k2 = f[:, None] ** 2 + f[None, :] ** 2
+    height = np.real(np.fft.ifft2(np.fft.fft2(noise) * np.exp(-k2 / (2 * 0.03 ** 2))))
+    height /= np.abs(height).max()
+    gx = (np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)) * 0.5 * 6.0
+    gy = (np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)) * 0.5 * 6.0
+    nrm = np.dstack([-gx, gy, np.ones_like(gx)])
+    nrm /= np.linalg.norm(nrm, axis=2, keepdims=True)
+    return Image.fromarray(((nrm * 0.5 + 0.5) * 255 + 0.5).astype(np.uint8), "RGB")
+
+
 def hair_card_image(w=64, h=256):
     """Hair strands along v: dark roots to lighter tips (sRGB), alpha in thin wavy lines
     that thin out toward the tips."""
@@ -780,6 +808,33 @@ def main():
     nodes.append(g.node(name="brushed plate", mesh=plate, translation=[3.0, 0.02, 5.0]))
     gold = g.mesh("brushed sphere", [g.primitive(sphere(0.35), gold_mat)])
     nodes.append(g.node(name="brushed sphere", mesh=gold, translation=[4.2, 0.35, 5.0]))
+
+    # Clear coat: a sharp coat over rough metallic paint, a coat with its own normal map
+    # (orange peel), and a flat coat over a bumpy base whose weight and roughness come
+    # from one banded texture.
+    paint_mat = g.material(name="car paint", pbrMetallicRoughness={"baseColorFactor": [0.55, 0.02, 0.03, 1.0],
+                           "metallicFactor": 0.6, "roughnessFactor": 0.5},
+                           extensions={"KHR_materials_clearcoat": {"clearcoatFactor": 1.0,
+                                                                   "clearcoatRoughnessFactor": 0.04}})
+    peel = g.texture(g.image(orange_peel_normal_image(), "orange peel normal"), repeat)
+    peel_mat = g.material(name="orange peel", pbrMetallicRoughness={"baseColorFactor": [0.03, 0.12, 0.45, 1.0],
+                          "metallicFactor": 0.0, "roughnessFactor": 0.6},
+                          extensions={"KHR_materials_clearcoat": {
+                              "clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.05,
+                              "clearcoatNormalTexture": {"index": peel, "scale": 0.6}}})
+    coat_mask = g.texture(g.image(coat_mask_image(), "coat mask"), repeat)
+    lacquer_mat = g.material(name="lacquered tiles", pbrMetallicRoughness={
+        "baseColorFactor": [0.42, 0.22, 0.1, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.8},
+        normalTexture={"index": ground_n, "scale": 1.0},
+        extensions={"KHR_materials_clearcoat": {
+            "clearcoatFactor": 1.0, "clearcoatTexture": {"index": coat_mask},
+            "clearcoatRoughnessFactor": 1.0, "clearcoatRoughnessTexture": {"index": coat_mask}}})
+    paint = g.mesh("car paint", [g.primitive(sphere(0.35), paint_mat)])
+    nodes.append(g.node(name="car paint", mesh=paint, translation=[5.3, 0.35, 5.0]))
+    peel_ball = g.mesh("orange peel", [g.primitive(sphere(0.35), peel_mat)])
+    nodes.append(g.node(name="orange peel", mesh=peel_ball, translation=[6.2, 0.35, 5.0]))
+    lacquer = g.mesh("lacquered tiles", [g.primitive(plane(0.9, 1), lacquer_mat)])
+    nodes.append(g.node(name="lacquered tiles", mesh=lacquer, translation=[5.75, 0.02, 6.1]))
 
     # Hair cards: three crossed quads with a hair material from the material's extras.
     hair_tex = g.texture(g.image(hair_card_image(), "hair card"), clamp)

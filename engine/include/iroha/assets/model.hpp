@@ -145,6 +145,12 @@ struct MaterialData {
     f32 anisotropyStrength = 0.f;             ///< KHR_materials_anisotropy
     f32 anisotropyRotation = 0.f;             ///< radians
     TextureRef anisotropyTexture;             ///< linear: RG direction, B strength
+    f32 clearcoatFactor = 0.f;                ///< KHR_materials_clearcoat
+    TextureRef clearcoatTexture;              ///< linear, R channel
+    f32 clearcoatRoughnessFactor = 0.f;
+    TextureRef clearcoatRoughnessTexture;     ///< linear, G channel
+    TextureRef clearcoatNormalTexture;        ///< linear, tangent space
+    f32 clearcoatNormalScale = 1.f;
     /// Hair (GpuScene's Material::hair): glTF has no hair extension; the loader reads it
     /// from the material's extras, `"iroha_hair": {"shift": .., "scatter": .., "specular": ..}`
     /// (each optional), as Blender writes custom properties.
