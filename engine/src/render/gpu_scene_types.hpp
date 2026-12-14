@@ -30,6 +30,11 @@ inline constexpr u32 kViewShadow = 1u << 0;  ///< no blended draws, no non-caste
 inline constexpr u32 kViewNoCull = 1u << 1;  ///< frustum culling off
 inline constexpr u32 kViewNoNear = 1u << 2;  ///< ignore the near plane (depth-clamped shadow cascades)
 inline constexpr u32 kViewCaustic = 1u << 3; ///< caustic view: no blended draws, transmissive draws kept
+inline constexpr u32 kViewProbe = 1u << 4;   ///< reflection probe face: no blended or transmissive draws
+
+// Probe::flags
+inline constexpr u32 kProbeSphere = 1u << 0;   ///< the unit sphere of the transform (else the cube [-1, 1]^3)
+inline constexpr u32 kProbeParallax = 1u << 1; ///< reflections are parallax-corrected against the volume
 
 // Caustics::flags
 inline constexpr u32 kCausticsEnabled = 1u << 0;
@@ -321,8 +326,24 @@ struct SceneGlobals {
     u32 ambientMode;    ///< kAmbient*
     u32 sheenLut;       ///< sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
     f32 time;           ///< SceneView::time (seconds)
+    u64 probes;         ///< Probe x probeCount, in blending order
+    u64 probeSH;        ///< vec4 x 9 per probe slot: L2 SH of each probe's irradiance / pi
+    u32 probeCount;
+    u32 pad0;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 24);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32);
+
+/// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
+struct Probe {
+    glm::vec4 worldToLocal[3]; ///< rows of the world to unit-volume transform
+    glm::vec4 extent;          ///< half lengths of the volume's axes (m), blend distance outside it (m)
+    glm::vec4 capture;         ///< capture position, radiance scale (intensity x pre-exposure ratio)
+    u32 cube;                  ///< sampled cube: the prefiltered capture
+    u32 flags;                 ///< kProbe*
+    f32 lodScale;              ///< last mip of the cube (roughness 1)
+    u32 sh;                    ///< slot in SceneGlobals::probeSH
+};
+static_assert(sizeof(Probe) == 96);
 
 /// Push constants of the environment passes (passes/environment.slang).
 struct EnvironmentPush {
@@ -335,7 +356,7 @@ struct EnvironmentPush {
     f32 roughness;     ///< prefilter
     f32 lod;           ///< capture: panorama level; SH: source level read
     u32 sampleCount;   ///< prefilter
-    u32 pad;
+    u32 depth;         ///< probe copy: sampled depth cube of the capture
 };
 static_assert(sizeof(EnvironmentPush) == 48);
 

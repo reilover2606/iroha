@@ -73,9 +73,8 @@ float2 velocityOf(MeshVaryings i) {
     return (curr - prev) * 0.5; // NDC -> UV (both flip y the same way)
 }
 
-[shader("vertex")]
-MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
-    SceneGlobals* g = gPush.globals;
+/// A vertex of draw `drawIndex` seen through `viewProj` from `eye` (GpuView.eye).
+MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4 viewProj, float4 eye) {
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     // Displacement maps move the vertex now; velocity follows the object's motion only.
@@ -87,10 +86,10 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     if (isStrand(draw)) {
         float pixel = 2.0 / max(g.viewport.y * abs(g.projParams.y), 1e-6);
         float2 minWidth = (g.flags & SCENE_ORTHOGRAPHIC) != 0 ? float2(0.0, pixel) : float2(pixel, 0.0);
-        strand = strandOffset(draw, v, o.worldPos, g.views[0].eye, minWidth, o.normal);
+        strand = strandOffset(draw, v, o.worldPos, eye, minWidth, o.normal);
         o.worldPos += strand;
     }
-    o.position = mul(g.viewProj, float4(o.worldPos, 1.0));
+    o.position = mul(viewProj, float4(o.worldPos, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
     // The ocean's mesh follows the camera, but the water it shows stays in place.
     // Skinned draws keep last frame's posed positions in a range of their own.
@@ -101,6 +100,29 @@ MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstance
     // Strands keep a positive tangent sign (w is the ribbon's side).
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), isStrand(draw) ? 1.0 : v.tangent.w);
     o.drawIndex = drawIndex;
+    return o;
+}
+
+[shader("vertex")]
+MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
+    SceneGlobals* g = gPush.globals;
+    return meshVertex(g, vertexId, drawIndex, g.viewProj, g.views[0].eye);
+}
+
+/// Reflection probe captures: the six faces of a cube in one layered pass, view
+/// gPush.view drawn into layer gPush.layer.
+struct ProbeVaryings {
+    MeshVaryings mesh;
+    uint layer : SV_RenderTargetArrayIndex;
+};
+
+[shader("vertex")]
+ProbeVaryings vsProbe(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
+    SceneGlobals* g = gPush.globals;
+    GpuView view = g.views[gPush.view];
+    ProbeVaryings o;
+    o.mesh = meshVertex(g, vertexId, drawIndex, view.viewProj, view.eye);
+    o.layer = gPush.layer;
     return o;
 }
 
@@ -448,7 +470,14 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         color = s.albedo;
     } else {
         prepareSheen(s, V);
-        Lighting ambient = evaluateAmbientLight(g, s, V, ocean);
+        if (g.debugView == 20) {
+            // What a mirror reflects from the probes and the environment.
+            float3 mirror = g.ambientMode == AMBIENT_ENVIRONMENT
+                                ? ambientRadiance(g, i.worldPos, reflect(-V, N), 0.0, g.probeCount > 0)
+                                : float3(0.0);
+            return shaded(float4(mirror, 1.0));
+        }
+        Lighting ambient = evaluateAmbientLight(g, s, i.worldPos, V, ocean);
         if (g.debugView == 15)
             return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted + ambient.sheen, 1.0));
         Lighting direct = evaluateLights(g, s, i.worldPos, geometricNormal, V, i.position.xy, viewDepth, thin);
@@ -538,6 +567,22 @@ OitOutput psOit(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
     o.accum = float4(min(c.rgb, float3(1000.0)) * a * w, a);
     o.weight = float4(a * w);
     return o;
+}
+
+/// Reflection probe captures: radiance only (pre-exposed), clamped below the FP16 limit.
+float4 probeColor(MeshVaryings i, bool frontFace, bool masked) {
+    float3 c = shade(i, frontFace, masked).rgb;
+    return float4(clamp(c, float3(0.0), float3(65000.0)), 1.0);
+}
+
+[shader("fragment")]
+float4 psProbe(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
+    return probeColor(i, frontFace, false);
+}
+
+[shader("fragment")]
+float4 psProbeMasked(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
+    return probeColor(i, frontFace, true);
 }
 
 [shader("fragment")]

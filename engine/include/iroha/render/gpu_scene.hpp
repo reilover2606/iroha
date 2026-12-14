@@ -87,6 +87,7 @@ using InstanceHandle = Handle<struct InstanceTag>;
 using ModelHandle = Handle<struct ModelTag>;
 using LightHandle = Handle<struct LightTag>;
 using FogVolumeHandle = Handle<struct FogVolumeTag>;
+using ReflectionProbeHandle = Handle<struct ReflectionProbeTag>;
 
 /// @brief A texture plus the bindless sampler it is read with.
 struct TextureBinding {
@@ -382,6 +383,7 @@ enum class SceneDebugView : u32 {
     Sheen,          ///< the sheen lobe alone (direct and ambient light)
     Direction,      ///< the anisotropy (and hair strand) direction, as a color: xyz * 0.5 + 0.5
     Reflections,    ///< screen-space reflections alone (what they see, times their confidence)
+    ReflectionProbes, ///< what a mirror would reflect of the reflection probes and the environment (black without image-based ambient)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -505,6 +507,58 @@ struct ReflectionSettings {
     f32 feedback = 0.85f;       ///< weight of the earlier frames (0..0.98)
 };
 
+enum class ReflectionProbeShape : u8 {
+    Box,    ///< the cube [-1, 1]^3 of ReflectionProbeDesc::transform
+    Ellipsoid, ///< the unit sphere of ReflectionProbeDesc::transform
+};
+
+/// @brief A local reflection probe: the scene around a point captured into a cube map,
+/// prefiltered like the sky, that replaces the sky's reflections and diffuse ambient
+/// light inside its volume (a room, a courtyard, a tunnel).
+///
+/// The volume is also the stand-in for the surroundings in parallax correction: a
+/// reflected ray is followed to where it leaves the volume and the cube is read toward
+/// that point from the capture point, so reflections line up with the walls when the
+/// volume matches them. Overlapping probes blend: the first in priority order takes its
+/// weight, the next ones what is left, and the sky the rest. Probes apply when the
+/// ambient light is image-based (AmbientMode::Environment), and are the fallback of
+/// screen-space reflections where those miss.
+struct ReflectionProbeDesc {
+    ReflectionProbeShape shape = ReflectionProbeShape::Box;
+    /// Unit shape to world: the volume is the cube [-1, 1]^3 or unit sphere mapped by it.
+    glm::mat4 transform{1.f};
+    /// Where the cube is captured from, relative to the volume's center (meters, world
+    /// axes). Keep it inside the volume, away from surfaces.
+    glm::vec3 captureOffset{0.f};
+    /// The weight is 1 inside the volume and falls to 0 over this distance outside it
+    /// (meters; 0 = a hard edge). Fit the volume to the room: its walls, floor and
+    /// ceiling are then fully inside, and the blend spills a little past them.
+    f32 blendDistance = 0.5f;
+    f32 intensity = 1.f;          ///< scales the probe's light
+    /// Far plane of the capture (meters): the sky shows beyond it. Also the radius around
+    /// the capture point that the capture's sun shadow covers and in which lights are
+    /// gathered.
+    f32 captureDistance = 100.f;
+    /// Higher priorities blend first; at equal priority, smaller volumes first.
+    i32 priority = 0;
+    bool parallax = true;         ///< parallax-correct the reflections against the volume
+};
+
+/// @brief Reflection probes in a view. Captures render the scene from each probe that
+/// needs one (added, moved or asked to recapture): six faces with the opaque and masked
+/// geometry lit by the lights (a sun shadow of their own, the spot and point shadows the
+/// camera has) and the sky's ambient light, then filtered like the sky. Blended and
+/// transmissive surfaces are not captured.
+struct ReflectionProbeSettings {
+    bool enabled = true;
+    /// Captures per frame (0..4): a scene's probes are captured over several frames.
+    u32 capturesPerFrame = 1;
+    /// Capture every probe again when the sky's environment maps are refiltered (its
+    /// colors or texture changed). Light changes do not recapture: call
+    /// GpuScene::captureReflectionProbes.
+    bool recaptureOnSkyChange = true;
+};
+
 /// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
 /// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
 struct CameraLens {
@@ -533,6 +587,7 @@ struct SceneView {
     TransparencySettings transparency;
     SubsurfaceSettings subsurface;
     ReflectionSettings reflections;
+    ReflectionProbeSettings probes;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
@@ -599,6 +654,11 @@ struct GpuSceneConfig {
     u32 environmentResolution = 256;
     /// GGX samples per texel when prefiltering the reflections.
     u32 environmentSamples = 64;
+    /// Face size of each reflection probe's cube (RGBA16F, one mip per roughness step
+    /// down to 4 texels; about 0.5 MB at 128).
+    u32 reflectionProbeResolution = 128;
+    u32 maxReflectionProbes = 64;            ///< probes in the scene, and blended per frame
+    u32 reflectionProbeShadowResolution = 1024; ///< the sun shadow map of each capture
 };
 
 struct GpuSceneStats {
@@ -637,6 +697,11 @@ struct GpuSceneStats {
     bool reflectionsLastFrame = false; ///< the last frame traced screen-space reflections
     glm::uvec2 reflectionSize{0};      ///< their trace resolution
     u32 reflectionLevels = 0;          ///< depth pyramid levels they marched (the depth buffer included)
+    u32 reflectionProbes = 0;          ///< all reflection probes
+    u32 readyReflectionProbes = 0;     ///< of which captured at least once
+    u32 visibleReflectionProbes = 0;   ///< probes blended last frame (ready, in the view)
+    u32 probeCapturesLastFrame = 0;    ///< probes captured last frame
+    u32 probeCaptures = 0;             ///< probe captures since creation
 };
 
 /// @brief A morph target of a mesh, as GpuScene keeps it.
@@ -794,6 +859,24 @@ public:
     [[nodiscard]] const FogVolumeDesc* fogVolume(FogVolumeHandle handle) const;
     void removeFogVolume(FogVolumeHandle handle);
     [[nodiscard]] std::vector<FogVolumeHandle> fogVolumes() const;
+
+    // -- Reflection probes ------------------------------------------------------------
+    /// @brief Add a probe; it is captured in a coming frame (SceneView::probes).
+    /// Fails when GpuSceneConfig::maxReflectionProbes are in the scene.
+    [[nodiscard]] Expected<ReflectionProbeHandle> addReflectionProbe(const ReflectionProbeDesc& probe);
+    /// @brief Change a probe. It is captured again when its capture changes (transform,
+    /// capture offset or distance); blending and intensity apply at once.
+    /// @return false if the handle is stale
+    bool updateReflectionProbe(ReflectionProbeHandle handle, const ReflectionProbeDesc& probe);
+    [[nodiscard]] const ReflectionProbeDesc* reflectionProbe(ReflectionProbeHandle handle) const;
+    void removeReflectionProbe(ReflectionProbeHandle handle);
+    [[nodiscard]] std::vector<ReflectionProbeHandle> reflectionProbes() const;
+    /// @brief Capture the probe again in a coming frame (after the scene or lights changed).
+    void captureReflectionProbe(ReflectionProbeHandle handle);
+    /// @brief Capture every probe again, over the coming frames.
+    void captureReflectionProbes();
+    /// @brief The probe has been captured at least once (it lights the scene).
+    [[nodiscard]] bool reflectionProbeReady(ReflectionProbeHandle handle) const;
 
     // -- Models ---------------------------------------------------------------------
     /// @brief Upload every mesh, texture and material of a loaded model (blocking).

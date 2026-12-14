@@ -3,9 +3,9 @@
 /// @file components.hpp
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
 /// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin,
-/// MorphWeights, Light and FogVolume in sync with the GpuScene.
+/// MorphWeights, Light, FogVolume and ReflectionProbe in sync with the GpuScene.
 ///
-/// Edit Transform, MeshRenderer, Light, FogVolume and Camera through Scene's setters or
+/// Edit Transform, MeshRenderer, Light, FogVolume, ReflectionProbe and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
 /// reference from `registry().get<T>()` bypasses change tracking.
 
@@ -120,6 +120,24 @@ struct FogVolume {
 
     // Managed by Scene.
     FogVolumeHandle handle;
+};
+
+/// @brief A local reflection probe (see ReflectionProbeDesc): a box or ellipsoid of size
+/// 1 m at the entity's world transform, so the entity's scale is the volume's size in
+/// meters. Captured from the volume's center plus `captureOffset`; captured again when the
+/// entity moves (or through GpuScene::captureReflectionProbe with `handle`).
+struct ReflectionProbe {
+    ReflectionProbeShape shape = ReflectionProbeShape::Box;
+    glm::vec3 captureOffset{0.f}; ///< meters, world axes
+    f32 blendDistance = 0.5f;     ///< meters outside the volume over which the weight fades
+    f32 intensity = 1.f;
+    f32 captureDistance = 100.f;  ///< meters: far plane, sun shadow and light reach of the capture
+    i32 priority = 0;             ///< higher first; equal: smaller first
+    bool parallax = true;
+    bool visible = true;          ///< false: removed from the GpuScene
+
+    // Managed by Scene.
+    ReflectionProbeHandle handle;
 };
 
 enum class Projection : u8 { Perspective, Orthographic };

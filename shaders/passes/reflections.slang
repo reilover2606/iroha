@@ -308,6 +308,6 @@ float4 psComposite(float4 position: SV_Position) : SV_Target0 {
     }
     float4 reflected = total > 1e-4 ? sum / total : nearest;
     if (debug) return float4(reflected.rgb, 1.0);
-    float3 environment = ambientReflection(g, N, viewDirection(g, P), w.a);
+    float3 environment = ambientReflection(g, P, N, viewDirection(g, P), w.a);
     return float4(w.rgb * (reflected.rgb - reflected.a * environment), 0.0);
 }

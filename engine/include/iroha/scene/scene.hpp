@@ -45,6 +45,7 @@ struct SceneSettings {
     TransparencySettings transparency;
     SubsurfaceSettings subsurface;
     ReflectionSettings reflections;
+    ReflectionProbeSettings probes;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
@@ -123,6 +124,12 @@ public:
     /// @brief Add or replace the entity's FogVolume.
     void setFogVolume(Entity entity, const FogVolume& volume);
     void removeFogVolume(Entity entity);
+    /// @brief Add or replace the entity's ReflectionProbe.
+    void setReflectionProbe(Entity entity, const ReflectionProbe& probe);
+    void removeReflectionProbe(Entity entity);
+    /// @brief New entity with a ReflectionProbe; the transform's scale is its size in meters.
+    Entity createReflectionProbe(std::string_view name, const ReflectionProbe& probe, const Transform& transform = {},
+                                 Entity parent = kNullEntity);
     /// @brief New entity with a FogVolume; the transform's scale is its size in meters.
     Entity createFogVolume(std::string_view name, const FogVolume& volume, const Transform& transform = {},
                            Entity parent = kNullEntity);
@@ -165,12 +172,15 @@ private:
     void onLightDestroyed(entt::registry& r, Entity e);
     void onFogChanged(entt::registry& r, Entity e);
     void onFogDestroyed(entt::registry& r, Entity e);
+    void onProbeChanged(entt::registry& r, Entity e);
+    void onProbeDestroyed(entt::registry& r, Entity e);
     void onCameraCreated(entt::registry& r, Entity e);
     void onCameraDestroyed(entt::registry& r, Entity e);
     void refreshWorld(Entity e, const glm::mat4& parentWorld);
     void syncMesh(Entity e);
     void syncLight(Entity e);
     void syncFogVolume(Entity e);
+    void syncReflectionProbe(Entity e);
     void poseSkins();
     void applyMorphWeights();
 
