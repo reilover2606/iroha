@@ -2197,7 +2197,8 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M26 and M27):** local reflection probes (parallax-corrected cube maps captured
+- **Next (M26 to M28):** custom shaders (applications' own Slang material shading and full-screen or compute passes at
+  documented points of the frame, with search paths and hot reload), local reflection probes (parallax-corrected cube maps captured
   in the scene, which screen-space reflections will fall back to before the sky), and
   clear coat (`KHR_materials_clearcoat`).
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
