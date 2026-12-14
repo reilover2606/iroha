@@ -1126,6 +1126,54 @@ about joints or blend shapes.
   and pixel coordinates are clamped before loads, including after the composite's
   discard.
 
+## Custom shaders (M26)
+
+```
+ application
+   surface shader (game/surface.slang)    #define IROHA_CUSTOM_SURFACE / _COLOR
+     import iroha.custom;                  CustomSurface, customTexture, customSunLight
+     customSurface(...) / customColor(...)
+     #include "passes/mesh.slang"          the engine's entry points, with the hooks compiled in
+   GpuScene::setSurfaceShader(module)      every mesh draw pipeline rebuilt from it
+   Material::customShader / Params / Textures
+   Renderer::passHooks().add(point, fn)    AfterOpaque | BeforeTonemap | AfterTonemap
+   PipelineManager::addSearchPath / addSourcePath
+```
+
+- **Why an include, not a separate entry point.** The mesh pass carries most of the
+  engine's shading: the material fetch, normal mapping, the anisotropy frame, lighting,
+  fog, refraction and seven output variants (subsurface and reflection targets, OIT).
+  An application module that includes it with its hook functions defined gets every one
+  of those entry points for free, compiled with the hooks inlined; the engine's own
+  `passes/mesh.spv` is compiled without them, so it pays nothing. Slang resolves global
+  declarations in any order, so the hooks can come before the include and the engine's
+  `import`s after them.
+- **One module, many shaders.** The scene draws from fixed buckets culled on the GPU; a
+  pipeline per custom shader would multiply them. Instead the surface shader replaces the
+  mesh module for every draw, and `Material::customShader` (0 = none, the hooks are
+  skipped) picks a branch inside it. A material's id, two `vec4`s and four textures sit
+  in `GpuMaterial` (now 272 bytes).
+- **Where the hooks run.** `customSurface` after the engine fills `SurfaceData` (so the
+  material's textures and the ocean, hair and anisotropy rules have applied) and before
+  the debug views; `customColor` after lighting and before emission, fog and refraction.
+  Depth-only pipelines keep the engine's shaders, so alpha cutouts and shadows follow the
+  material, not the hooks.
+- **Swapping pipelines.** `setSurfaceShader` builds the whole new set before touching the
+  current one; on any failure it destroys what it built and returns the error. The old
+  set goes to the deletion queue, so frames in flight finish with it.
+- **Pass hooks.** A registry on the renderer, so `GpuScene` and `PostProcess` share one
+  API. A hook gets the frame's graph and images and adds ordinary graph passes; the graph
+  orders and synchronizes them like the engine's. `AfterOpaque` runs before the
+  refraction background is copied, so reflections and transparency see its work.
+  `BeforeTonemap` gets a copy, because the image there can be the TAA history, which
+  would accumulate the hooks' work frame after frame. `copyColor` uses the renderer's blit
+  (a sampled full-screen draw), because imported images do not all allow transfers.
+- **Search paths.** SPIR-V is looked up in the engine's shader folder, then in each search
+  path; sources in each source path, which are also the import folders for runtime
+  compilation and the folders hot reload watches. `RendererConfig::shaderSourceDirs` now
+  registers its folders even with hot reload off, so engines built with runtime Slang
+  can compile a module that has no SPIR-V.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

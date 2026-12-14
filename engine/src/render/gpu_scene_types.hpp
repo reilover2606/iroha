@@ -113,9 +113,12 @@ struct Material {
     f32 hairShift;             ///< cuticle tilt (radians)
     f32 hairScatter;           ///< multiple scattering (diffuse) amount
     f32 hairSpecular;          ///< primary highlight (R lobe) scale
-    u32 pad0, pad1;
+    u32 customShader;          ///< Material::customShader (0 = none)
+    u32 customTextures[4];     ///< packed, NO_TEXTURE = none
+    u32 pad0;
+    glm::vec4 customParams[2];
 };
-static_assert(sizeof(Material) == 224);
+static_assert(sizeof(Material) == 272);
 
 struct Draw {
     glm::vec4 model[3];
@@ -317,7 +320,7 @@ struct SceneGlobals {
     u32 brdfLut;        ///< sampled 2D: split-sum scale and bias
     u32 ambientMode;    ///< kAmbient*
     u32 sheenLut;       ///< sampled 2D: Charlie sheen directional albedo by (NoV, sheen roughness)
-    u32 pad0;
+    f32 time;           ///< SceneView::time (seconds)
 };
 static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 14 + 4 * 12 + 4 * 10 + 24);
 

@@ -206,6 +206,14 @@ struct Material {
     f32 hairShift = 0.035f;   ///< tilt of the fiber's cuticle scales (radians): how far the highlights shift
     f32 hairScatter = 0.5f;   ///< light scattered between strands (the diffuse term), 0..1
     f32 hairSpecular = 1.f;   ///< scale of the primary highlight
+    /// Custom shading (GpuScene::setSurfaceShader): which of the application's surface
+    /// functions shades this material, 0 = none (the engine's shading alone). The
+    /// application's module receives the id with the parameters and textures below, and
+    /// may change the surface before lighting and the color after it. Ignored while no
+    /// surface shader is set.
+    u32 customShader = 0;
+    std::array<glm::vec4, 2> customParams{}; ///< free for the custom shader
+    std::array<TextureBinding, 4> customTextures{}; ///< free for the custom shader (sampled as given)
 };
 
 /// @brief Strands for GpuScene::createStrandMesh: polylines from root to tip.
@@ -532,6 +540,9 @@ struct SceneView {
     /// sky, when on, covers every pixel that geometry does not.
     std::optional<glm::vec4> clearColor = glm::vec4(0.f, 0.f, 0.f, 1.f);
     bool clearDepth = true;
+    /// Seconds, for shaders that animate (custom surface shaders read it as
+    /// SceneGlobals.time). The engine does not advance it: set it each frame.
+    f32 time = 0.f;
 
     /// Exposure value of the camera at ISO 100 (Camera::ev100). Used by PostProcess in
     /// manual exposure mode; GpuScene ignores it.
@@ -802,6 +813,18 @@ public:
     /// this every frame). cascadeCount 0 turns them off.
     void setOceanWaves(const OceanWaves& waves);
     [[nodiscard]] const OceanWaves& oceanWaves() const;
+
+    // -- Custom shading ---------------------------------------------------------------
+    /// @brief Draw the scene's meshes with an application's surface shader: a Slang
+    /// module that defines customSurface and/or customColor and includes passes/mesh.slang
+    /// (see shaders/iroha/custom.slang). Its hooks shade the materials whose
+    /// Material::customShader is not 0; the others look as before. Every draw pipeline is
+    /// rebuilt from the module; on failure (missing module or entry point, compile error)
+    /// the current ones stay and the error is returned. An empty name returns to the
+    /// engine's passes/mesh. Hot reload recompiles the module like any other.
+    [[nodiscard]] Expected<void> setSurfaceShader(std::string_view module);
+    /// @brief The module the meshes are drawn with ("passes/mesh" unless set).
+    [[nodiscard]] const std::string& surfaceShader() const;
 
     // -- Rendering ------------------------------------------------------------------
     /// @brief Add the scene passes to this frame's graph: reset counters, cull, assign

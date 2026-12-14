@@ -40,6 +40,7 @@ struct PipelineManager::Impl {
 
     bool hotReload = false;
     std::vector<fs::path> sourceDirs;
+    std::vector<fs::path> searchDirs; ///< extra folders of compiled modules (addSearchPath)
     std::unordered_map<std::string, fs::file_time_type> watched;
     f64 lastPoll = 0.0;
 
@@ -54,6 +55,19 @@ struct PipelineManager::Impl {
             if (fs::exists(p, ec)) return p;
         }
         return {};
+    }
+
+    /// The engine's shader folder first, then the search paths; the engine's path when
+    /// none has the module.
+    fs::path findSpirv(const std::string& module) const {
+        const fs::path engine = paths::shaderPath(module + ".spv");
+        std::error_code ec;
+        if (fs::exists(engine, ec)) return engine;
+        for (const auto& dir : searchDirs) {
+            fs::path p = dir / (module + ".spv");
+            if (fs::exists(p, ec)) return p;
+        }
+        return engine;
     }
 
 #if IROHA_HAS_SLANG_RUNTIME
@@ -74,7 +88,7 @@ struct PipelineManager::Impl {
 
         Module m;
         m.source = findSource(name);
-        const fs::path spvPath = paths::shaderPath(name + ".spv");
+        const fs::path spvPath = findSpirv(name);
         auto bytes = paths::readBinaryFile(spvPath);
         if (bytes) {
             m.spirv = std::move(*bytes);
@@ -386,11 +400,7 @@ bool PipelineManager::hotReloadSupported() {
 }
 
 void PipelineManager::setHotReload(bool enabled, std::vector<fs::path> sourceDirs) {
-    impl_->sourceDirs.clear();
-    for (auto& d : sourceDirs) {
-        std::error_code ec;
-        if (fs::is_directory(d, ec)) impl_->sourceDirs.push_back(fs::absolute(d));
-    }
+    for (auto& d : sourceDirs) addSourcePath(d);
     impl_->hotReload = enabled && hotReloadSupported() && !impl_->sourceDirs.empty();
     impl_->watched.clear();
     if (impl_->hotReload) {
@@ -402,6 +412,36 @@ void PipelineManager::setHotReload(bool enabled, std::vector<fs::path> sourceDir
 }
 
 bool PipelineManager::hotReloadEnabled() const { return impl_->hotReload; }
+
+namespace {
+bool addDirectory(std::vector<fs::path>& dirs, const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    fs::path abs = fs::absolute(dir, ec).lexically_normal();
+    if (std::find(dirs.begin(), dirs.end(), abs) == dirs.end()) dirs.push_back(std::move(abs));
+    return true;
+}
+} // namespace
+
+bool PipelineManager::addSearchPath(const fs::path& dir) { return addDirectory(impl_->searchDirs, dir); }
+
+bool PipelineManager::addSourcePath(const fs::path& dir) {
+    const size_t before = impl_->sourceDirs.size();
+    if (!addDirectory(impl_->sourceDirs, dir)) return false;
+    // Watch the new folder from now on (its current files are not changes).
+    if (impl_->hotReload && impl_->sourceDirs.size() != before) impl_->scanSources();
+    return true;
+}
+
+const std::vector<fs::path>& PipelineManager::searchPaths() const { return impl_->searchDirs; }
+const std::vector<fs::path>& PipelineManager::sourcePaths() const { return impl_->sourceDirs; }
+
+fs::path PipelineManager::findModule(std::string_view module) const {
+    const std::string name(module);
+    std::error_code ec;
+    if (fs::path spv = impl_->findSpirv(name); fs::exists(spv, ec)) return spv;
+    return impl_->findSource(name);
+}
 
 void PipelineManager::poll() {
     if (!impl_->hotReload) return;

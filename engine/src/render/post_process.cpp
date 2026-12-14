@@ -722,6 +722,16 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
         const f32 fraction = std::min(shutter / std::max(s.deltaTime, 1.f / 1000.f), 4.f);
         resolved = addMotionBlur(s, frame, resolved, depth, velocity, size, fraction, p22, p32);
     }
+    // -- Application passes before tonemapping (Renderer::passHooks), on a copy: the image
+    // here may be the TAA history, which must not take them in.
+    if (PassHooks& hooks = frame.renderer.passHooks(); lit && !hooks.empty(PassHookPoint::BeforeTonemap)) {
+        PassHookContext hc{frame, view, PassHookPoint::BeforeTonemap, resolved, depth, velocity, size,
+                           graph.desc(resolved).format, display};
+        hc.color = hc.copyColor("post: hook input");
+        hooks.run(hc);
+        resolved = hc.color;
+    }
+
     GraphImage bloom{};
     u32 bloomLevels = 0;
     if (lit && ps.bloom.enabled && ps.bloom.intensity > 0.f) {
@@ -973,6 +983,12 @@ void PostProcess::addPasses(FrameContext& frame, const SceneView& view, GraphIma
                 ctx.pushConstants(p);
                 ctx.dispatchFor(size.x, size.y);
             });
+    }
+
+    // -- Application passes after tonemapping (Renderer::passHooks), on the output.
+    if (PassHooks& hooks = frame.renderer.passHooks(); !hooks.empty(PassHookPoint::AfterTonemap)) {
+        PassHookContext hc{frame, view, PassHookPoint::AfterTonemap, output, depth, velocity, size, od.format, display};
+        hooks.run(hc);
     }
 
     // -- Readback (read in prepare() once this slot comes around again).

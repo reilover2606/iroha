@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#28-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#29-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -31,8 +31,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [24. Shallow water](#24-shallow-water)
 - [25. Ocean and wind](#25-ocean-and-wind)
 - [26. Skinning and morph targets](#26-skinning-and-morph-targets)
-- [27. Build hooks (CMake)](#27-build-hooks-cmake)
-- [28. Planned hooks](#28-planned-hooks)
+- [27. Custom shaders: surface shaders and pass hooks](#27-custom-shaders-surface-shaders-and-pass-hooks)
+- [28. Build hooks (CMake)](#28-build-hooks-cmake)
+- [29. Planned hooks](#29-planned-hooks)
 
 ---
 
@@ -533,12 +534,24 @@ A **module** is a path relative to the shader folder, without extension:
 `"game/scene"` loads `paths::shaderDir()/game/scene.spv`, produced by
 `iroha_add_shaders` from `<BASE_DIR>/game/scene.slang`.
 
+**Shader search paths**
+
+| Call | Meaning |
+|---|---|
+| `addSearchPath(dir)` → `bool` | Also look for `<module>.spv` in `dir`, after the engine's shader folder and the paths added before (for an `iroha_add_shaders` `OUTPUT_DIR` of your own, or shaders shipped beside a plugin). `false` if `dir` is not a folder. Modules already loaded keep their code. |
+| `addSourcePath(dir)` → `bool` | Also look for `<module>.slang` in `dir`, and use `dir` for `import` and `#include`. Watched by hot reload. Without SPIR-V for a module, engines built with runtime Slang (`IROHA_SHADER_HOT_RELOAD`) compile its source from the first source path that has it. |
+| `searchPaths()`, `sourcePaths()` | The folders, absolute. |
+| `findModule(module)` → path | The file a module loads from: its SPIR-V, else its source, else empty. |
+
+`RendererConfig::shaderSearchPaths` and `RendererConfig::shaderSourceDirs` add them at
+startup (the source folders whether or not hot reload is on).
+
 **Hot reload hooks**
 
 | Call | Meaning |
 |---|---|
 | `PipelineManager::hotReloadSupported()` | `true` if built with `IROHA_SHADER_HOT_RELOAD` (default ON). |
-| `setHotReload(enabled, sourceDirs)` | Usually configured through `RendererConfig`. |
+| `setHotReload(enabled, sourceDirs)` | Usually configured through `RendererConfig`. Adds `sourceDirs` to the source paths; every source path is watched. |
 | `hotReloadEnabled()` | |
 | `addReloadListener(fn)` → id / `removeReloadListener(id)` | `fn(const ShaderReloadEvent&)` runs on the main thread after every reload attempt, inside `beginFrame`. |
 | `reloadAll()` | Recompile every loaded module now (the sandbox binds it to F5). |
@@ -976,6 +989,7 @@ returns false.
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Skinned meshes are posed once by their joints' default-scene transforms, and morphed meshes take their node's weights (else the mesh's defaults). Returns the instances; call it as often as you like. Lights and cameras are not created, and poses do not follow anything afterwards: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
+| `setSurfaceShader(module)` → `Expected<void>` / `surfaceShader()` | Draw every mesh with an application's surface shader (a module that includes `passes/mesh.slang`, see [Custom shaders](#27-custom-shaders-surface-shaders-and-pass-hooks)); `""` returns to `passes/mesh`. On failure the current pipelines stay. |
 | `addPasses(frame, SceneView, color, depth, velocity)` | Adds the scene passes to this frame's graph (see below). `velocity` receives per-pixel motion for TAA and motion blur. |
 | `addPasses(frame, SceneView, color, depth)` | The same with a transient velocity target, for when nothing reads it. |
 | `stats()` | `GpuSceneStats`: counts, geometry and texture memory, `compressedTextures` (block-compressed ones), and `visibleDraws` per bucket (from the GPU, two frames late). The 8 buckets, in order: opaque, masked, blend, transmission, each single- then double-sided (`GpuScene::kBucketCount`). |
@@ -1062,6 +1076,7 @@ Per-frame input to `addPasses`:
 | `wind` | `Wind{speed (m/s, 5), direction (degrees, 0)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
+| `time` | Seconds, for shaders that animate: custom surface shaders read it (`CustomSurface::time`, `SceneGlobals.time`). Not advanced by the engine: set it every frame (0 by default; `Scene::view` leaves it 0). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
 | `lens` | `CameraLens{focalLength (m, 0.05), aperture (f-number, 16; 0 = pinhole), focusDistance (m, 10), sensorHeight (m, 0.024), shutterSpeed (s, 1/125)}`: depth of field and motion blur in `PostProcess`. `Scene::view` fills it from `Camera::lens()`; `GpuScene` ignores it. |
 | `preExposure` | Factor applied to all radiance written to `color` (1 = absolute cd/m²). `PostProcess::prepare` sets it. |
@@ -1544,6 +1559,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
 | `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
+| app passes (`PassHookPoint::AfterOpaque`) | Whatever the application's hooks add (see [Custom shaders](#27-custom-shaders-surface-shaders-and-pass-hooks)), on `color` in place, with `depth` and `velocity`. Reflections, the refraction background and transparency see their result. |
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
 | `scene: depth pyramid` | Compute, with screen-space reflections, one pass per level: the largest (closest, reverse-Z) depth of each 2 × 2 of the level above (`depth` for the first), into transient `R32F` images, down to 1 × 1 or 11 levels. |
 | `scene: reflection trace` | Compute, at the trace resolution: one ray per pixel through the pyramid; premultiplied reflected radiance and confidence into a transient `RGBA16F` image. |
@@ -1845,6 +1861,7 @@ Passes:
 | `post: flare downsample` × 4 | Compute: quarter resolution (4 × 4 box average, energy kept), then three halvings with the bloom's 13-tap filter (no Karis average, so the sun keeps its energy). |
 | `post: flare ghosts` | Compute, quarter resolution: eight ghosts, each a copy of the image scaled through the center (most of them mirrored), tinted by its coating, divided by its scale squared (each carries a fixed share of the light), and read from the blurred copy whose blur matches its defocus size; red and blue scaled slightly apart. Plus the halo: each pixel reads the image `haloRadius` closer to the center. Sources fade toward the image corners. |
 | `post: flare blur` × 2 | Compute, quarter resolution: separable 13-tap Gaussian, horizontal then vertical. |
+| app passes (`PassHookPoint::BeforeTonemap`) | Lit view only: the application's hooks, on a copy of the image the effects above produced (so the TAA history keeps none of it). Bloom, flare, spikes, exposure and tonemapping read their result. |
 | `post: histogram` | Compute: 256-bin histogram of log2 luminance (shared-memory atomics, then global). |
 | `post: exposure` | Compute, one group: percentile-filtered average, target EV100, exponential adaptation (auto) or the camera EV100 (manual). Writes the exposure into a GPU buffer. |
 | `post: spike downsample` | Compute, half resolution: 2 × 2 box average (one bilinear tap), clamped to 65 000. |
@@ -1854,6 +1871,7 @@ Passes:
 | `post: oklab` | Compute, Oklab grading only: the tonemap pass writes into an FP16 image instead (no dither), so stretching it does not show 8-bit steps; this pass decodes to display-linear light, converts to Oklab and LCh, applies lightness, contrast, chroma, vibrance, hue and tints, gamut-maps or clips, encodes for the display and adds the anti-banding dither. |
 | `post: fxaa` | Compute, FXAA only. |
 | `post: quantize` | Compute, color quantization only, last: decodes the display values to display-linear light, clamps to paper white, sRGB-encodes, adds the dither threshold (Bayer, computed from the pixel coordinates, or the 64 × 64 void-and-cluster map, generated on the CPU the first time it is needed, about 0.1 s), rounds to levels or searches the palette (all colors, in Oklab or sRGB; the palette is written into a per-frame-slot buffer with its Oklab values), and encodes back. |
+| app passes (`PassHookPoint::AfterTonemap`) | Every view, last: the application's hooks, on `output` in place (encoded for the display). |
 | `post: readback` | Transfer: copy the exposure state and histogram to a host buffer for `stats()`. |
 
 How it fits together: the exposure the tonemap applies is computed on the GPU in the same
@@ -2169,7 +2187,154 @@ offsets are stored densely (36 bytes per target and vertex, even where a target 
 vertex alone) and every target is visited per vertex. Animation clips (glTF
 `animations`) are not played yet: drive the joints and weights yourself.
 
-## 27. Build hooks (CMake)
+## 27. Custom shaders: surface shaders and pass hooks
+
+Applications plug in their own Slang shaders in three ways, none of which needs an
+engine change:
+
+1. **Their own pipelines**, built with `PipelineManager` from their modules (section 14),
+   for passes they add to the graph themselves.
+2. **A surface shader** that shades their materials inside the scene's mesh passes, with
+   the engine's lighting, shadows, fog, transparency, subsurface scattering and
+   reflections around it.
+3. **Pass hooks**: callbacks that `GpuScene::addPasses` and `PostProcess::addPasses` run at
+   fixed points of the frame, where the application adds compute or full-screen passes
+   on the frame's images.
+
+### Surface shaders
+
+A surface shader is a module that defines one or both hook functions, says which with a
+define, and includes the engine's mesh pass (`iroha/custom.slang` has the types):
+
+```slang
+// game/surface.slang
+#define IROHA_CUSTOM_SURFACE   // call customSurface
+#define IROHA_CUSTOM_COLOR     // call customColor
+import iroha.custom;
+
+// Before lighting: change the surface the engine filled in from the material.
+void customSurface(inout SurfaceData s, CustomSurface c) {
+    if (c.shader != 1) return;
+    float stripe = step(0.5, frac(c.worldPos.y * c.params[0].a - c.time));
+    s.albedo = lerp(s.albedo, c.params[0].rgb, stripe);
+    s.emissive += c.params[0].rgb * stripe * c.params[1].x;
+}
+
+// After lighting, before emission and fog: change the lit color (pre-exposed radiance).
+float3 customColor(float3 color, SurfaceData s, CustomSurface c) {
+    if (c.shader != 2) return color;
+    float3 toLight, radiance;
+    if (!customSunLight(c, toLight, radiance)) return color;
+    float band = floor(saturate(dot(s.normal, toLight)) * 3.0 + 0.5) / 3.0;
+    return s.albedo * radiance * band / 3.14159265;
+}
+
+#include "passes/mesh.slang"
+```
+
+```cpp
+// Compile it at build time (iroha_add_shaders) or keep its folder in the source paths.
+if (auto ok = gpu->setSurfaceShader("game/surface"); !ok) log::error("{}", ok.error().message);
+
+Material m = *gpu->material(handle);
+m.customShader = 1;                                  // which of the module's shaders
+m.customParams[0] = {0.2f, 0.9f, 1.f, 5.f};          // free for the shader
+m.customTextures[0] = {texture};                     // free for the shader
+gpu->updateMaterial(handle, m);
+```
+
+| `Material` field | Default | Meaning |
+|---|---|---|
+| `customShader` | 0 | Which of the application's shaders shades the material (`CustomSurface::shader`). 0: the engine's shading alone, and the hooks are not called. Ignored while no surface shader is set. |
+| `customParams` | 0 | Two `vec4`s for the shader (`CustomSurface::params`). |
+| `customTextures` | none | Four `TextureBinding`s for the shader (`CustomSurface::textures`, packed; sample them with `customTexture(c, slot, uv, fallback)`). |
+
+`CustomSurface` (what the hooks get besides the surface): `shader`, `params[2]`,
+`textures[4]`, `uv`, `worldPos`, `geometricNormal` (facing the viewer on back faces of
+double-sided materials), `toEye` (unit, toward the camera), `pixel` (render target
+pixel), `frontFace`, `drawIndex`, `materialIndex`, `time` (`SceneView::time`) and
+`globals` (the frame's `SceneGlobals`: camera, lights, shadows, ...). Helpers:
+`customTexture` and `customSunLight` (the first directional light's direction toward it
+and its pre-exposed radiance).
+
+`SurfaceData` (`iroha/pbr.slang`) holds what the engine's lighting reads: `albedo`,
+`metallic`, `roughness`, `occlusion`, `normal` (renormalized after the hook), `emissive`,
+`f0`, `transmission`, diffuse transmission, sheen, anisotropy and hair terms.
+
+Behaviour:
+
+- `GpuScene::setSurfaceShader(module)` rebuilds every mesh draw pipeline (each bucket,
+  the subsurface and reflection target variants, OIT) from the module; the vertex
+  shader and entry points are the engine's. On failure (no such module, a compile error)
+  it returns the error and the current pipelines stay. `""` returns to `passes/mesh`.
+  `surfaceShader()` names the module in use.
+- The hooks run in every color pass of the meshes (opaque, masked, blended,
+  transmissive, OIT), and in the debug views that show the surface (base color, normals,
+  roughness...). Depth-only passes (shadow maps, caustic depth) use the engine's shaders:
+  alpha testing and shadows keep using the base color's alpha and the mesh.
+- One module serves all of an application's custom materials: branch on `c.shader`.
+- Hot reload recompiles the module when it, or any engine shader it includes or imports,
+  changes (it is a module like any other).
+- `passes/mesh.slang` changes with the engine; a surface shader depends only on
+  `iroha/custom.slang`, `SurfaceData` and the two function signatures.
+
+### Pass hooks
+
+`iroha/render/pass_hooks.hpp`, reached through `Renderer::passHooks()`:
+
+```cpp
+// A compute pass that darkens edges, after the opaque scene.
+hookId_ = renderer()->passHooks().add(iroha::PassHookPoint::AfterOpaque, [pso](iroha::PassHookContext& c) {
+    c.frame.graph.addComputePass("game: outline",
+        [&](iroha::PassBuilder& b) {
+            b.storageReadWrite(c.color, iroha::ShaderStages::Compute);
+            b.sampled(c.depth, iroha::ShaderStages::Compute);
+        },
+        [pso, color = c.color, depth = c.depth, size = c.size](iroha::PassContext& ctx) {
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(OutlinePush{ctx.storageIndex(color), ctx.sampledIndex(depth), size});
+            ctx.dispatchFor(size.x, size.y);
+        });
+});
+...
+renderer()->passHooks().remove(hookId_);
+```
+
+| `PassHookPoint` | Run by | `color` |
+|---|---|---|
+| `AfterOpaque` | `GpuScene::addPasses`: after opaque and masked geometry, the sky and subsurface scattering; before screen-space reflections, the refraction background, transparency, light sources and sun shafts (which all see the result). | The scene's HDR target (pre-exposed radiance, `GpuSceneConfig::colorFormat`). |
+| `BeforeTonemap` | `PostProcess::addPasses`, lit view only: after depth of field, TAA and motion blur; before bloom, lens flare, spikes, the histogram and tonemapping. | A copy of the image at that point (RGBA16F, pre-exposed), so the TAA history keeps none of the hooks' work. |
+| `AfterTonemap` | `PostProcess::addPasses`, every view: after tonemapping, Oklab grading, FXAA and quantization. | The post output, encoded for `display` (sRGB in SDR, PQ in HDR10, linear scRGB). |
+
+| `PassHooks` call | Meaning |
+|---|---|
+| `add(point, hook)` → id | `hook(PassHookContext&)` runs every frame at `point`, in the order hooks were added. |
+| `remove(id)`, `clear()` | |
+| `empty(point)`, `count(point)` | |
+| `run(context)` | Run the hooks of `context.point` (`GpuScene` and `PostProcess` call it). |
+
+| `PassHookContext` member | Meaning |
+|---|---|
+| `frame`, `view` | The frame (its `graph`, `renderer`, `frameIndex`, ...) and the `SceneView` being drawn. |
+| `point` | Which point runs. |
+| `color` | The image to change, in place: `storageReadWrite` in a compute pass, or a color attachment with `LoadOp::Load` in a graphics pass. |
+| `depth`, `velocity` | The scene's depth (reverse-Z; read it) and motion (UV units). |
+| `size`, `colorFormat` | Of `color`. |
+| `display` | How `AfterTonemap`'s `color` is encoded. |
+| `copyColor(name)` → `GraphImage` | Add a pass that copies `color` into a new image (`Renderer::addBlitPass`), to sample while writing `color` (blurs, distortions). |
+
+Hooks run while the graph is built, on the main thread; what they capture must outlive
+them (remove them before it goes away). A hook that adds nothing costs nothing.
+
+### Sandbox
+
+`--custom-shaders` (or *Custom shaders* in the GUI) turns on
+`apps/sandbox/shaders/sandbox/surface.slang` (toon bands on the pyramid, glowing stripes
+that scroll on the painted blocks) and three hook passes of
+`sandbox/hooks.slang`: depth outlines after the opaque scene, chromatic fringes before
+tonemapping (reading `copyColor`), and a vignette after it.
+
+## 28. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -2186,19 +2351,20 @@ Cache options: `IROHA_BUILD_SANDBOX`, `IROHA_WARNINGS_AS_ERRORS`, `IROHA_SHADER_
 `IROHA_SLANG_VERSION`, `IROHA_SLANG_DOWNLOAD`, `IROHA_SHADER_OUTPUT_DIR`.
 
 To hot-reload your own shaders, add their source folder to
-`RendererConfig::shaderSourceDirs`. The sandbox passes its folder through a compile
+`RendererConfig::shaderSourceDirs` (or `PipelineManager::addSourcePath`). SPIR-V written to
+another folder than the engine's (`OUTPUT_DIR`) is found through
+`RendererConfig::shaderSearchPaths` (or `PipelineManager::addSearchPath`). The sandbox passes its folder through a compile
 definition:
 
 ```cmake
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 28. Planned hooks
+## 29. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M26 to M28):** custom shaders (applications' own Slang material shading and full-screen or compute passes at
-  documented points of the frame, with search paths and hot reload), local reflection probes (parallax-corrected cube maps captured
+- **Next (M27 and M28):** local reflection probes (parallax-corrected cube maps captured
   in the scene, which screen-space reflections will fall back to before the sky), and
   clear coat (`KHR_materials_clearcoat`).
 - **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
@@ -2218,8 +2384,9 @@ Planned (see [roadmap.md](roadmap.md)):
   for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
-  specs or OS settings), custom render-pass registration between the scene's passes (today, add
-  passes before or after `addPasses`), caustics from more than
+  specs or OS settings), more pass hook points (before the shadow maps, after
+  transparency) and custom vertex shading for surface shaders (displacement and wind in the
+  application's own code), caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
   files), shallow water that objects push (two-way coupling), foam and spray on
   shallow water, and a level of detail for large shallow water domains; for the ocean,

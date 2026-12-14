@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace iroha {
@@ -118,11 +119,31 @@ public:
     [[nodiscard]] VkPipeline pipeline(PipelineHandle handle) const;
     [[nodiscard]] VkPipelineBindPoint bindPoint(PipelineHandle handle) const;
 
+    // -- Shader search paths -----------------------------------------------------
+    // A module name is a path without extension, e.g. "passes/mesh" or "game/water". Its
+    // SPIR-V is `<module>.spv` in the engine's shader folder (paths::shaderDir, where
+    // iroha_add_shaders writes by default), else in the first search path that has it.
+    // Without SPIR-V, engines built with runtime Slang compile `<module>.slang` from the
+    // first source path that has it, with every source path (and the engine's shader
+    // sources, in development builds) as import and #include folders.
+
+    /// @brief Also look for compiled modules in `dir` (after the engine's folder and the
+    /// paths added before). Modules already loaded keep their code. False if `dir` is not
+    /// a folder.
+    bool addSearchPath(const std::filesystem::path& dir);
+    /// @brief Also look for module sources in `dir`, and import from it; watched by hot
+    /// reload. False if `dir` is not a folder.
+    bool addSourcePath(const std::filesystem::path& dir);
+    [[nodiscard]] const std::vector<std::filesystem::path>& searchPaths() const;
+    [[nodiscard]] const std::vector<std::filesystem::path>& sourcePaths() const;
+    /// @brief The file a module loads from: its SPIR-V, else its source, else empty.
+    [[nodiscard]] std::filesystem::path findModule(std::string_view module) const;
+
     // -- Hot reload ------------------------------------------------------------
     /// @brief True if the engine was built with runtime Slang (IROHA_SHADER_HOT_RELOAD).
     [[nodiscard]] static bool hotReloadSupported();
-    /// @brief Enable watching. `sourceDirs` are searched for `<module>.slang` and used
-    /// as import paths.
+    /// @brief Enable watching. `sourceDirs` are added to the source paths
+    /// (addSourcePath); every source path is watched.
     void setHotReload(bool enabled, std::vector<std::filesystem::path> sourceDirs);
     [[nodiscard]] bool hotReloadEnabled() const;
     /// @brief Check for changed sources (rate limited to every ~0.25 s). Called by the

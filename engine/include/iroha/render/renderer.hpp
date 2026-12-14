@@ -24,6 +24,7 @@
 #include "iroha/core/types.hpp"
 #include "iroha/render/device.hpp"
 #include "iroha/render/display.hpp"
+#include "iroha/render/pass_hooks.hpp"
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/render_graph.hpp"
 #include "iroha/render/swapchain.hpp"
@@ -58,6 +59,10 @@ struct RendererConfig {
     /// Extra folders of application .slang sources to watch and import from.
     /// The engine's own shader folder is always included in development builds.
     std::vector<std::filesystem::path> shaderSourceDirs;
+    /// Extra folders searched for compiled modules (`<module>.spv`) after the engine's
+    /// shader folder (PipelineManager::addSearchPath), e.g. an iroha_add_shaders
+    /// OUTPUT_DIR of the application's own.
+    std::vector<std::filesystem::path> shaderSearchPaths;
 };
 
 /// @brief Passed to Application::onRender.
@@ -95,6 +100,9 @@ public:
 
     [[nodiscard]] Device& device() { return *device_; }
     [[nodiscard]] PipelineManager& pipelines() { return *pipelines_; }
+    /// @brief Application passes at fixed points of the frame (pass_hooks.hpp), run by
+    /// GpuScene::addPasses and PostProcess::addPasses.
+    [[nodiscard]] PassHooks& passHooks() { return passHooks_; }
     [[nodiscard]] Swapchain& swapchain() { return *swapchain_; }
     [[nodiscard]] const RendererStats& stats() const { return stats_; }
 
@@ -158,6 +166,7 @@ private:
     std::unique_ptr<Device> device_;
     std::unique_ptr<Swapchain> swapchain_;
     std::unique_ptr<PipelineManager> pipelines_;
+    PassHooks passHooks_;
     std::unique_ptr<RenderGraph> graph_;
     std::unique_ptr<GuiLayer> gui_;
     FrameSlot slots_[kFramesInFlight];

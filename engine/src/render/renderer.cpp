@@ -41,6 +41,10 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
     hdr10Storage_ = (a2b10.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 
     pipelines_ = std::make_unique<PipelineManager>(*device_);
+    for (const auto& dir : config.shaderSearchPaths) {
+        if (!pipelines_->addSearchPath(dir)) log::warn("Shader search path '{}' is not a folder", dir.string());
+    }
+    for (const auto& dir : config.shaderSourceDirs) pipelines_->addSourcePath(dir);
     if (config.shaderHotReload) {
         std::vector<std::filesystem::path> dirs = config.shaderSourceDirs;
 #ifdef IROHA_ENGINE_SHADER_SOURCE_DIR
