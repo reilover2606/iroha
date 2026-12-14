@@ -1079,10 +1079,10 @@ Per-frame input to `addPasses`:
 | `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
 | `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
-| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed). See [Ocean and wind](#25-ocean-and-wind). |
+| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0), gustStrength (0.4), gustSize (m, 20)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it and [vegetation](#wind-on-vegetation) sways with it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed, gust strength). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
-| `time` | Seconds, for shaders that animate: custom surface shaders read it (`CustomSurface::time`, `SceneGlobals.time`). Not advanced by the engine: set it every frame (0 by default; `Scene::view` leaves it 0). |
+| `time` | Seconds, for shaders that animate: vegetation's sway and gusts, and custom surface shaders (`CustomSurface::time`, `SceneGlobals.time`). Not advanced by the engine: set it every frame (0 by default; `Scene::view` leaves it 0, and vegetation then holds still, bent by the wind). |
 | `ev100` | Exposure value of the camera (14.97: sunny 16). `Scene::view` fills it from `Camera`. Read by `PostProcess` in manual exposure mode; `GpuScene` ignores it. |
 | `lens` | `CameraLens{focalLength (m, 0.05), aperture (f-number, 16; 0 = pinhole), focusDistance (m, 10), sensorHeight (m, 0.024), shutterSpeed (s, 1/125)}`: depth of field and motion blur in `PostProcess`. `Scene::view` fills it from `Camera::lens()`; `GpuScene` ignores it. |
 | `preExposure` | Factor applied to all radiance written to `color` (1 = absolute cd/m²). `PostProcess::prepare` sets it. |
@@ -1508,6 +1508,59 @@ metallic flakes), lacquered wood, varnish, polished stone, a wet surface. `Mater
 The coat works on every material but unlit, hair and ocean ones, blended and transmissive
 included. The `Clearcoat` debug view shows its lobe alone. A surface shader can set the
 coat's fields in `customSurface` (`clearcoat`, `clearcoatRoughness`, `clearcoatNormal`).
+
+### Wind on vegetation
+
+Grass, shrubs and trees sway with the global wind (`SceneView::wind`) when their material
+sets `windBend` or `windFlutter`. The offset is computed in the vertex shaders of every
+pass that places the mesh (camera, shadow maps, caustics, reflection probe captures), so
+shadows sway too, and motion vectors include it (from last frame's wind and time), so TAA
+and motion blur follow it.
+
+```cpp
+iroha::Material grass{.name = "grass", .baseColorFactor = {0.16f, 0.36f, 0.06f, 1.f}, .doubleSided = true,
+                      .windBend = 0.35f, .windFlutter = 0.01f, .windFrequency = 1.6f, .windHeight = 0.5f};
+view.time = float(time().elapsed);   // sway needs time (Scene::view leaves it 0)
+view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
+```
+
+- **Bend.** The mesh bends over its root, the object's origin, with +Y up: a vertex at
+  `windHeight` above it leans downwind by `windBend` × `windHeight` at 10 m/s. The push
+  grows with the square of the speed (like drag), up to 3 times that; lower vertices lean
+  less (by the square of their relative height) and higher ones more (up to 1.25 times
+  `windHeight`). Vertices move on an arc around a point under them, so leaning tops sink
+  instead of stretching.
+- **Sway.** The lean oscillates around its mean at `windFrequency` (two sines), with a
+  phase taken from the instance's position, so neighbouring plants are out of step.
+- **Gusts.** The push varies by `gustStrength` (0 = steady, 1 = from calm to twice the
+  mean) in bands `gustSize` meters apart that travel downwind at the wind's speed, so
+  waves run across a field of grass.
+- **Flutter.** Leaves and blade tips move along their normal by `windFlutter` (mesh units
+  at 10 m/s, linear in the speed, times the gusts) at 8 × `windFrequency`, out of step
+  along the mesh.
+- **One plant, several materials.** Parts of a plant (trunk and canopy) that share
+  `windBend`, `windFrequency`, `windHeight` and the instance transform bend together;
+  only the leaves need `windFlutter`.
+- **Culling** widens the mesh's bounds by the largest offset the wind can produce.
+
+`Material` fields:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `windBend` | 0 | Lean of the top (fraction of `windHeight`) at 10 m/s. 0 = no bend. Grass 0.2 to 0.5, shrubs 0.1, trees 0.03 to 0.08. |
+| `windFlutter` | 0 | Flutter amplitude (mesh units) at 10 m/s. 0 = none. Leaves 0.01 to 0.05. |
+| `windFrequency` | 1 | Sway frequency, Hz: about 0.3 for trees, 1 for shrubs, 2 for grass. Flutter runs 8 times faster. |
+| `windHeight` | 0 | Height above the root (mesh units) at which the lean is `windBend`; 0 = the top of the mesh's bounds. Set it per plant type for a mesh of many plants (a field of grass: the blade height), so every blade bends by its own height. |
+
+glTF has no wind extension: the loader reads these from the material's extras,
+`"iroha_wind": {"bend": .., "flutter": .., "frequency": .., "height": ..}` (each optional),
+as Blender writes custom properties. Materials without them do not sway, at the cost of
+one material read per vertex.
+
+Limits: normals are not bent (lighting follows the rest pose, which reads well for leaning
+of a few tens of degrees); the bend is a single arc over the root, without branches
+bending on their own; gusts are the same for every plant at a point, so vegetation does not
+shelter what is downwind of it.
 
 ### Anisotropy and hair
 
@@ -2160,7 +2213,12 @@ yet: add or remove water with `addWater` and sources.
 `speed` in m/s, `direction` in degrees, the way it blows toward (0 = +X, 90 = +Z).
 `vector()` is the unit direction in the xz plane. Set it on `Scene::settings.wind` (or
 `SceneView::wind`); `GpuScene` uploads it every frame as `SceneGlobals.wind` = (x, z of the
-direction, speed, 0), for any shader. The ocean follows it today; vegetation will later.
+direction, speed, gust strength), for any shader. The ocean follows it (without gusts), and
+vegetation sways with it, gusts included (see [Wind on vegetation](#wind-on-vegetation)):
+`gustStrength` (0.4) is how much the push varies (0 = steady, 1 = from calm to twice the
+mean), `gustSize` (20 m) the distance between gusts, which travel downwind at the wind's
+speed. `SceneGlobals.gustSize` holds the latter, and `prevWind` / `prevTime` last frame's
+wind and time (for motion vectors).
 
 ### Ocean
 
@@ -2505,13 +2563,14 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** none chosen yet; the candidates are below.
-- **After those:** glTF animation playback (joint, node and morph-weight clips, with blending
-  between clips), sparse morph targets (only the vertices a target moves), vegetation that bends
-  with the global wind (`SceneView::wind`), and wind on shallow water (ripples and drift).
+- **Next (M30 to M32):** wind on shallow water (ripples and drift with `SceneView::wind`),
+  sparse morph targets (only the vertices a target moves), and glTF animation playback
+  (joint, node and morph-weight clips, with blending between clips).
 - **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
+  for vegetation, bent normals, branches that bend on their own (a hierarchy of bends, from
+  vertex colors), and wind that plants shelter;
   for clear coat, absorption in a tinted coat and the coat's refraction of the base (its
   lobes seen through the coat), and `KHR_materials_iridescence` (thin-film colors);
   for reflection probes, probes that see each other (several bounces), probes placed and

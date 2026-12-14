@@ -379,6 +379,8 @@ struct GpuScene::Impl {
     bool reflectionsAvailable = true; ///< enough color attachments for the reflection targets
     u64 skinnedVerticesLastFrame = 0;
     std::optional<glm::mat4> prevViewProj;        ///< last frame's unjittered camera viewProj
+    std::optional<glm::vec4> prevWind;            ///< last frame's SceneGlobals::wind (vegetation's velocity)
+    f32 prevTime = 0.f;                           ///< last frame's SceneView::time
     u64 drawsVersion = 1;
     u64 materialsVersion = 1;
 
@@ -1699,6 +1701,10 @@ struct GpuScene::Impl {
         g.clearcoatRoughnessTexture = resolveTexture(m.clearcoatRoughnessTexture);
         g.clearcoatNormalTexture = resolveTexture(m.clearcoatNormalTexture);
         g.clearcoatNormalScale = m.clearcoatNormalScale;
+        g.windBend = std::max(m.windBend, 0.f);
+        g.windFlutter = std::max(m.windFlutter, 0.f);
+        g.windFrequency = std::max(m.windFrequency, 0.f);
+        g.windHeight = std::max(m.windHeight, 0.f);
         g.pad1 = 0;
         g.pad2 = 0;
         if (m.hair && !m.unlit && !m.oceanSurface) {
@@ -2517,6 +2523,10 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         mat.hairShift = m.hairShift;
         mat.hairScatter = m.hairScatter;
         mat.hairSpecular = m.hairSpecular;
+        mat.windBend = m.windBend;
+        mat.windFlutter = m.windFlutter;
+        mat.windFrequency = m.windFrequency;
+        mat.windHeight = m.windHeight;
         auto h = createMaterial(mat);
         if (!h) return fail(h.error());
         info.materials.push_back(*h);
@@ -2743,6 +2753,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         // A cut: no instance moved since "last frame". (Draws uploaded above keep their
         // previous transforms for this one frame; TAA resets its history anyway.)
         s.prevViewProj.reset();
+        s.prevWind.reset();
     }
 
     const glm::mat4 viewProj = view.proj * view.view;
@@ -3376,7 +3387,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // -- Wind and ocean.
     {
         const glm::vec2 w = view.wind.vector();
-        g.wind = glm::vec4(w.x, w.y, std::max(view.wind.speed, 0.f), 0.f);
+        g.wind = glm::vec4(w.x, w.y, std::max(view.wind.speed, 0.f), std::clamp(view.wind.gustStrength, 0.f, 1.f));
+        g.gustSize = std::max(view.wind.gustSize, 0.1f);
+        // Last frame's wind and time, for the motion vectors of swaying vegetation.
+        g.prevWind = s.prevWind.value_or(g.wind);
+        g.prevTime = s.prevWind ? s.prevTime : view.time;
+        s.prevWind = g.wind;
+        s.prevTime = view.time;
         const OceanWaves& ow = s.oceanWaves;
         gpu::Ocean ocean{};
         ocean.cascadeCount = std::min(ow.cascadeCount, gpu::kOceanMaxCascades);

@@ -77,7 +77,8 @@ float2 velocityOf(MeshVaryings i) {
 MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4 viewProj, float4 eye) {
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
-    // Displacement maps move the vertex now; velocity follows the object's motion only.
+    // Displacement maps move the vertex now; velocity follows the object's motion and the
+    // wind's (vegetation), not the map's.
     MeshVaryings o;
     o.worldPos = displacedWorldPosition(g, draw, v, o.uv);
     o.normal = transformNormal(draw, v.normal);
@@ -95,7 +96,7 @@ MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4
     // Skinned draws keep last frame's posed positions in a range of their own.
     Vertex pv = v;
     if (draw.prevBaseVertex != draw.baseVertex) pv.position = g.vertices[draw.prevBaseVertex + vertexId].position;
-    float3 prev = isOcean(g, draw) ? o.worldPos : transformPointPrev(draw, displacedPosition(g, draw, pv)) + strand;
+    float3 prev = isOcean(g, draw) ? o.worldPos : previousWorldPosition(g, draw, pv) + strand;
     o.prevClip = mul(g.prevViewProj, float4(prev, 1.0));
     // Strands keep a positive tangent sign (w is the ribbon's side).
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), isStrand(draw) ? 1.0 : v.tangent.w);
