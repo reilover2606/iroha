@@ -26,6 +26,7 @@ add_library(iroha STATIC
     src/render/shallow_water.cpp
     src/render/render_graph.cpp
     src/render/renderer.cpp
+    src/render/screenshot.cpp
     src/render/swapchain.cpp
     src/render/vma_impl.cpp
     src/render/vulkan_utils.cpp

@@ -1036,18 +1036,35 @@ about joints or blend shapes.
   last frame's wind and time (`SceneGlobals.prevWind`, `prevTime`, kept by `GpuScene`
   between frames and reset on a cut) for the motion vectors.
 - **No vertex data.** Bend weights come from the height above the object's origin
-  (normalized by `windHeight`), phases from positions: the root for the sway (whole plants
-  stay coherent), the rest position for flutter, world xz for gusts. No vertex colors, so
-  any mesh can sway; the price is that a branch cannot bend on its own.
+  (normalized by `windHeight`), phases from the root (whole plants stay coherent) or, with
+  `windGroup`, from the stem's index (`SV_VertexID / windGroup`: the vertex shaders pass
+  the index within the mesh down to `windOffset`), gusts from world xz. No vertex colors,
+  so any mesh can sway; the price is that stems must be runs of consecutive vertices and a
+  branch cannot bend on its own.
+- **Flexible stems.** One shared phase per mesh made a field of blades move in unison,
+  stiff as paper. Each stem now has its own phase, pace and stiffness; the fundamental's
+  phase lags with height (the top follows the base), a second mode
+  (`h² (h − 0.65) / 0.35`, a node two thirds up) at 3.1 × the pace whips the tip, and a
+  smaller sway across the wind makes the tip trace an ellipse.
 - **Arc, not shear.** The horizontal lean is clamped below the vertex's height and the
   vertex sinks to stay on a circle around the point beneath it, so strong wind folds grass
   over instead of stretching it.
-- **Gusts** are two sines along the wind (one skewed across it) moving at the wind's
-  speed, evaluated per vertex at its world xz, so they read as bands crossing a field.
+- **Gusts** (`windField`) are fronts across the wind (two sines) in wind-aligned
+  coordinates that move with the air (frozen turbulence), warped by a gradient-noise field
+  that drifts at about a third of the speed, so fronts bend, curl and keep changing shape
+  rather than marching in straight lines. A second noise makes their strength patchy, a
+  large, slow one scales the warp per area (`turbulence` × 0.25 to 1.75), and the warp's
+  other component turns the local direction. Evaluated per vertex at its world xz, so a
+  long object samples one smooth field and stays coherent. Gradient noise rather than
+  value noise: value noise showed grid-aligned blocks in the field.
+- **Detail by distance.** The finer gust octave, the second mode, the cross sway and
+  flutter fade out between 0.75 and 1 × `Wind::detailDistance` from the camera
+  (`SceneGlobals.windEye`, which probe captures keep, so a probe sees the same sway) and
+  are skipped beyond, by a branch per vertex.
 - **Culling.** `windBound` (the largest lean plus flutter) widens the draw's bounds in the
   cull pass, like `displacementBound`.
-- **Material size.** `GpuMaterial` grows to 320 bytes (four floats and two pads; it stays a
-  multiple of 16, the stride Slang uses for the material pointer).
+- **Material size.** `GpuMaterial` grows to 320 bytes (four floats, `windGroup` and a pad; it
+  stays a multiple of 16, the stride Slang uses for the material pointer).
 
 ## Clear coat (M28)
 
@@ -1258,6 +1275,25 @@ about joints or blend shapes.
 - **Parallax.** The reflected ray's exit from the volume (box slabs or the unit sphere in
   local space) gives the lookup direction from the capture point. Diffuse light (SH) is not
   parallax-corrected: it varies slowly.
+
+## Screenshots
+
+- **Where.** The backbuffer at the end of `endFrame`, after the application's passes and
+  before the debug UI composite: the one point that is post-processed for whatever the app
+  does (its own overlays included) and never has ImGui in it, without the app having to
+  say which of its images is final. The swapchain asks for `TRANSFER_SRC` usage when the
+  surface allows it.
+- **A copy, then the CPU.** `vkCmdCopyImageToBuffer` of just the region into a
+  host-visible buffer, then the texels are converted on a worker thread: SDR formats are
+  sRGB-encoded bytes already (swizzled), HDR10 is PQ-decoded and converted from BT.2020,
+  scRGB rescaled from 80 nits, both relative to paper white (the inverse of the post
+  output's `encodeDisplay`) and clipped there. A compute pass would need sampled or storage
+  usage on the swapchain, which surfaces offer less reliably than transfer.
+- **Delivery.** The callback runs on the main thread (from `beginFrame`, in request order)
+  so applications need no locking; `Application` flushes before `onShutdown`, so
+  `--capture` of a run's last frame works.
+- **Files.** PNG through `stb_image_write` (streamed into an `std::ofstream`, which takes
+  any path on Windows) or a binary PPM; the sandbox's `--capture` uses the same API.
 
 ## Threading
 

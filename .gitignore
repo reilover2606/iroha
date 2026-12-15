@@ -16,3 +16,6 @@ compile_commands.json
 imgui.ini
 iroha_imgui.ini
 *.ppm
+
+# Sandbox screenshots (F12)
+/screenshots/

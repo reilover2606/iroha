@@ -511,7 +511,7 @@ struct Extras {
     std::vector<Hair> hair; ///< per glTF material
     struct Wind {
         bool present = false;
-        f32 bend = 0.f, flutter = 0.f, frequency = 1.f, height = 0.f;
+        f32 bend = 0.f, flutter = 0.f, frequency = 1.f, height = 0.f, group = 0.f;
     };
     std::vector<Wind> wind; ///< per glTF material
 };
@@ -544,6 +544,7 @@ void readExtras(simdjson::dom::object* extras, std::size_t index, fg::Category c
             number(wind, "flutter", w.flutter);
             number(wind, "frequency", w.frequency);
             number(wind, "height", w.height);
+            number(wind, "group", w.group);
         }
         return;
     }
@@ -726,6 +727,7 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         mat.windFlutter = w.flutter;
         mat.windFrequency = w.frequency;
         mat.windHeight = w.height;
+        mat.windGroup = static_cast<u32>(std::clamp(w.group, 0.f, 65536.f));
     }
 
     // Meshes: one MeshData per triangle primitive.

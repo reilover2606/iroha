@@ -550,7 +550,7 @@ def main():
                           alphaMode="MASK", alphaCutoff=0.5, doubleSided=True,
                           extensions={"KHR_materials_diffuse_transmission": {
                               "diffuseTransmissionFactor": 0.45, "diffuseTransmissionColorFactor": [0.75, 1.0, 0.3]}},
-                          extras={"iroha_wind": {"bend": 0.15, "flutter": 0.03, "frequency": 1.2}})
+                          extras={"iroha_wind": {"bend": 0.15, "flutter": 0.03, "frequency": 1.2, "group": 4}})
     glass_mats = [g.material(name=f"glass {i}", pbrMetallicRoughness={"baseColorFactor": c, "metallicFactor": 0.0,
                              "roughnessFactor": 0.05}, alphaMode="BLEND", doubleSided=True)
                   for i, c in enumerate([[0.2, 0.6, 1.0, 0.35], [1.0, 0.3, 0.3, 0.35], [0.3, 1.0, 0.4, 0.35]])]

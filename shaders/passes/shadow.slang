@@ -9,8 +9,8 @@ import iroha.scene;
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
 /// The vertex in world space; strand ribbons turn toward the light (the view's eye).
-float3 shadowWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v) {
-    float3 p = displacedWorldPosition(g, draw, v);
+float3 shadowWorldPosition(SceneGlobals* g, GpuDraw draw, Vertex v, uint vertexId) {
+    float3 p = displacedWorldPosition(g, draw, v, vertexId);
     if (isStrand(draw)) {
         float3 n;
         // At least a texel wide, so thin strands do not fall between texels.
@@ -26,7 +26,7 @@ float4 vsShadow(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLoca
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
-    return mul(g.views[gPush.view].viewProj, float4(shadowWorldPosition(g, draw, v), 1.0));
+    return mul(g.views[gPush.view].viewProj, float4(shadowWorldPosition(g, draw, v, vertexId), 1.0));
 }
 
 struct LayeredVaryings {
@@ -55,7 +55,7 @@ MaskedVaryings vsShadowMasked(uint vertexId: SV_VertexID, uint drawIndex: SV_Sta
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     MaskedVaryings o;
     o.uv = v.uv;
-    o.position = mul(g.views[gPush.view].viewProj, float4(shadowWorldPosition(g, draw, v), 1.0));
+    o.position = mul(g.views[gPush.view].viewProj, float4(shadowWorldPosition(g, draw, v, vertexId), 1.0));
     o.drawIndex = drawIndex;
     return o;
 }

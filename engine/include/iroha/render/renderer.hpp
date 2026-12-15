@@ -9,10 +9,11 @@
 ///      timeline), run the deletion queue up to that point, poll shader hot reload,
 ///      acquire a swapchain image, and reset the render graph.
 ///   2. Application::onRender(FrameContext&): the app adds passes to the graph.
-///   3. endFrame(): clear the backbuffer if no pass wrote it, draw the debug UI into an
-///      RGBA8 layer and composite it onto the backbuffer (encoded for the display mode),
-///      execute the graph into the slot's command buffer, submit (signalling the frame
-///      timeline), and present.
+///   3. endFrame(): clear the backbuffer if no pass wrote it, copy what screenshots ask
+///      for out of it (requestScreenshot), draw the debug UI into an RGBA8 layer and
+///      composite it onto the backbuffer (encoded for the display mode), execute the graph
+///      into the slot's command buffer, submit (signalling the frame timeline), and
+///      present. Screenshots are delivered from a later beginFrame, once read back.
 ///
 /// Display output (display.hpp): RendererConfig::displayMode asks for SDR, HDR10 or
 /// scRGB; displayMode() is what the swapchain got (SDR when the display has no HDR).
@@ -27,12 +28,15 @@
 #include "iroha/render/pass_hooks.hpp"
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/render_graph.hpp"
+#include "iroha/render/screenshot.hpp"
 #include "iroha/render/swapchain.hpp"
 
 #include <glm/vec2.hpp>
 
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <optional>
 #include <vector>
 
 union SDL_Event;
@@ -137,6 +141,21 @@ public:
     /// In SDR this is a plain blit.
     void addSdrBlitPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target);
 
+    /// @brief Capture the screen (screenshot.hpp): the backbuffer of the frame being
+    /// recorded (or of the next one, between frames) as the application left it, after
+    /// post-processing and anything it drew there, before the debug UI is composited.
+    /// `request.region` picks a rectangle; nullopt = the whole screen. The pixels are read
+    /// back without stalling; encoding and the file are done on a worker thread, and
+    /// `onComplete` runs on the main thread a few frames later (from beginFrame).
+    /// Refused: a path that is not .png or .ppm, no path and no onComplete, an empty
+    /// region, or a swapchain that cannot be copied from (no TRANSFER_SRC usage).
+    [[nodiscard]] Expected<void> requestScreenshot(ScreenshotRequest request);
+    /// @brief Screenshots requested or in flight.
+    [[nodiscard]] usize pendingScreenshots() const { return screenshotRequests_.size() + screenshots_.size(); }
+    /// @brief Wait for the GPU and every screenshot in flight, and deliver them. Requests
+    /// not yet recorded into a frame stay queued. Application calls it before onShutdown.
+    void flushScreenshots();
+
     // -- Engine internal (called by Application) ----------------------------------
     bool beginFrame();
     [[nodiscard]] FrameContext frameContext();
@@ -154,6 +173,22 @@ private:
     enum class BlitKind : u8 { Copy, SdrEncode, SdrEncodePremultiplied };
     Expected<PipelineHandle> blitPipeline(VkFormat format, BlitKind kind);
     void addSdrPass(RenderGraph& graph, std::string_view name, GraphImage source, GraphImage target, BlitKind kind);
+    void recordScreenshots();
+    void pollScreenshots(bool wait);
+
+    struct PendingScreenshot {
+        ScreenshotRequest request;
+        std::optional<Error> failure; ///< refused when recorded: delivered as is
+        Buffer readback;
+        glm::uvec2 offset{0, 0};
+        glm::uvec2 extent{0, 0};
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        DisplayMode mode = DisplayMode::Sdr;
+        f32 paperWhiteNits = 200.f;
+        u64 frameIndex = 0;
+        u64 timelineValue = 0; ///< frame timeline value after which the copy is done
+        std::future<Expected<Screenshot>> encoding;
+    };
 
     struct FrameSlot {
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -177,6 +212,8 @@ private:
         PipelineHandle handle;
     };
     std::vector<BlitPipeline> blitPipelines_;
+    std::vector<ScreenshotRequest> screenshotRequests_; ///< waiting for endFrame
+    std::vector<PendingScreenshot> screenshots_;        ///< recorded, in request order
     DisplayMode requestedDisplayMode_ = DisplayMode::Sdr;
     DisplaySettings displaySettings_;
     bool hdr10Storage_ = false; ///< A2B10G10R10 UNORM supports storage writes

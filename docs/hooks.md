@@ -111,15 +111,18 @@ Each iteration of the main loop runs these steps in this order:
 7. `onLateUpdate(delta)`
 8. `onGui()`, between `ImGui::NewFrame()` and `ImGui::Render()` (debug UI enabled only).
 9. `Renderer::beginFrame()`: wait for this frame slot's previous GPU work, run the
-   deletion queue, poll shader hot reload, acquire a swapchain image. If no image is
+   deletion queue, poll shader hot reload, deliver finished screenshots (their
+   `onComplete` callbacks run here), acquire a swapchain image. If no image is
    available (minimized, out of date), steps 10 and 11 are skipped.
 10. `onRender(frame)`: the app adds render-graph passes.
-11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, add the debug UI
-    pass, execute the graph, submit, present.
+11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, copy what
+    requested screenshots need out of it, add the debug UI pass, execute the graph,
+    submit, present.
 12. `frameIndex` increments. If `maxFrames` is reached, the app quits.
 
-At shutdown: `Device::waitIdle()`, then `onShutdown()`, then the renderer and the
-window are destroyed.
+At shutdown: `Device::waitIdle()`, `Renderer::flushScreenshots()` (screenshots of the last
+frames are written and their callbacks run), then `onShutdown()`, then the renderer and
+the window are destroyed.
 
 ## 3. ApplicationConfig
 
@@ -362,11 +365,61 @@ Application drives it; you reach it through `renderer()` and the `FrameContext`.
 | `setDisplaySettings(DisplaySettings)` / `displaySettings()` | Paper white and peak brightness (also sent as HDR metadata). The peak is raised to at least paper white. |
 | `displayOutput()` | `{displayMode(), displaySettings()}`, the same as `FrameContext::display`. |
 | `displayTargetFormat(DisplayMode)` | A storage-capable format for an image holding values encoded for the mode: `R8G8B8A8_UNORM` (SDR), `A2B10G10R10_UNORM_PACK32` (HDR10; `R16G16B16A16_SFLOAT` if the GPU cannot store to it), `R16G16B16A16_SFLOAT` (scRGB). |
+| `requestScreenshot(ScreenshotRequest)` | Capture the screen after post-processing, without the debug UI: the whole screen or a region, to a PNG or PPM file and/or to memory. See [Screenshots](#screenshots). |
+| `pendingScreenshots()` / `flushScreenshots()` | Screenshots requested or in flight; wait for the GPU and deliver them all now. |
 | `stats()` | `RendererStats`: CPU record time, passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
 
 Window resizes are handled for you: the swapchain is recreated whenever the framebuffer
 size changes, or the presentation engine reports it out of date. Size your render
 targets from `frame.extent` each frame and transient images follow automatically.
+
+### Screenshots
+
+`iroha/render/screenshot.hpp`. `Renderer::requestScreenshot` captures the frame as it is
+presented: the backbuffer after everything the application drew into it in `onRender`
+(the scene, post-processing, its own overlays), copied out in `endFrame` just before the
+debug UI is composited, so ImGui windows are never in it. Call it any time: a request
+made during a frame (in `onUpdate`, `onGui` or `onRender`) captures that frame, one made
+between frames the next.
+
+```cpp
+// The whole screen to a file; the outcome is logged.
+renderer()->requestScreenshot({.path = "screenshots/shot.png"});
+
+// A 640 x 360 rectangle from (100, 50), in memory.
+renderer()->requestScreenshot({
+    .region = iroha::ScreenshotRegion{{100, 50}, {640, 360}},
+    .onComplete = [](const iroha::Expected<iroha::Screenshot>& shot) {
+        if (shot) upload(shot->pixels, shot->extent);   // RGBA8 sRGB, top row first
+    }});
+```
+
+`ScreenshotRequest`:
+
+| Field | Meaning |
+|---|---|
+| `path` | File to write: `.png` (RGB, no alpha) or `.ppm` (binary P6), by extension, any case. Missing folders are created. Empty = memory only. |
+| `region` | `ScreenshotRegion{offset, size}` in pixels from the screen's top-left corner; `nullopt` (the default) = the whole screen. Clipped to the screen when the frame is captured; a region entirely off screen fails. |
+| `onComplete` | `void(const Expected<Screenshot>&)`, run on the main thread from a later `beginFrame` (or `flushScreenshots`) with the screenshot or the reason it failed. Without it, success and failure are logged. |
+
+`Screenshot`: `offset` and `extent` (the clipped region), `pixels` (RGBA8, sRGB-encoded,
+rows top to bottom, alpha 255), `source` (the display mode the frame was encoded for),
+`frameIndex` (the frame it shows) and `path` (the file written, if any).
+
+- **Refused at once** (`requestScreenshot` returns an error): a path that is not `.png`
+  or `.ppm`, no path and no `onComplete`, a region of zero width or height, or a
+  swapchain whose images cannot be copied from (the surface does not offer
+  `TRANSFER_SRC` usage, which the swapchain otherwise always asks for).
+- **No stall.** The region is copied into a host-visible buffer inside the frame's
+  graph; once the frame timeline passes that frame (usually two frames later), a worker
+  thread converts the texels and writes the file, and the callback runs at the next
+  `beginFrame` after that. Several requests in one frame share the frame and are
+  delivered in request order.
+- **HDR displays.** HDR10 (PQ, BT.2020) and scRGB frames are decoded and mapped to SDR,
+  paper white (`DisplaySettings::paperWhiteNits`) as white; brighter highlights clip, as
+  on an SDR display.
+- **What is captured** is exactly what reaches the display minus the UI: with the
+  sandbox's false color view or HDR preview on, that view.
 
 ### Display output (SDR, HDR10, scRGB)
 
@@ -1079,7 +1132,7 @@ Per-frame input to `addPasses`:
 | `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
 | `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
-| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0), gustStrength (0.4), gustSize (m, 20)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it and [vegetation](#wind-on-vegetation) sways with it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed, gust strength). See [Ocean and wind](#25-ocean-and-wind). |
+| `wind` | `Wind{speed (m/s, 5), direction (degrees, 0), gustStrength (0.4), gustSize (m, 20), turbulence (0.5), detailDistance (m, 40)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it and [vegetation](#wind-on-vegetation) sways with it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed, gust strength). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
 | `clearDepth` | Clear depth to 0 first (default true). |
 | `time` | Seconds, for shaders that animate: vegetation's sway and gusts, and custom surface shaders (`CustomSurface::time`, `SceneGlobals.time`). Not advanced by the engine: set it every frame (0 by default; `Scene::view` leaves it 0, and vegetation then holds still, bent by the wind). |
@@ -1519,9 +1572,10 @@ and motion blur follow it.
 
 ```cpp
 iroha::Material grass{.name = "grass", .baseColorFactor = {0.16f, 0.36f, 0.06f, 1.f}, .doubleSided = true,
-                      .windBend = 0.35f, .windFlutter = 0.01f, .windFrequency = 1.6f, .windHeight = 0.5f};
+                      .windBend = 0.35f, .windFlutter = 0.01f, .windFrequency = 1.6f, .windHeight = 0.5f,
+                      .windGroup = 7};    // each blade: 7 consecutive vertices
 view.time = float(time().elapsed);   // sway needs time (Scene::view leaves it 0)
-view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
+view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f, .turbulence = 0.6f};
 ```
 
 - **Bend.** The mesh bends over its root, the object's origin, with +Y up: a vertex at
@@ -1530,17 +1584,35 @@ view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
   less (by the square of their relative height) and higher ones more (up to 1.25 times
   `windHeight`). Vertices move on an arc around a point under them, so leaning tops sink
   instead of stretching.
-- **Sway.** The lean oscillates around its mean at `windFrequency` (two sines), with a
-  phase taken from the instance's position, so neighbouring plants are out of step.
-- **Gusts.** The push varies by `gustStrength` (0 = steady, 1 = from calm to twice the
-  mean) in bands `gustSize` meters apart that travel downwind at the wind's speed, so
-  waves run across a field of grass.
+- **Stems.** `windGroup` splits a mesh into stems of that many consecutive vertices (a
+  blade of grass, a leaf card), each swaying on its own: its own phase, a pace of 0.8 to
+  1.25 × `windFrequency` and a stiffness of 0.8 to 1.2. With 0 (the default) the whole
+  mesh is one stem, its phase taken from the instance's position, so neighbouring plants
+  are out of step but pieces of one plant (trunk and canopy) stay together.
+- **Sway.** The lean oscillates around its mean at the stem's pace, with the top lagging
+  behind the base, so a stem curves as it swings back instead of tilting like a board. A
+  second, faster mode with a node about two thirds up whips the tip, and the stem also
+  sways a little across the wind (more with `turbulence`).
+- **Gusts.** The push varies by `gustStrength` (0 = steady, 1 = from calm to about twice
+  the mean) in fronts `gustSize` meters apart that drift downwind at the wind's speed, so
+  waves run across a field of grass. They behave like a fluid by `turbulence`: the fronts
+  are laid out in coordinates warped by a noise field that drifts more slowly than the
+  air, so they bend, curl and break and keep changing shape; their strength is patchy;
+  how turbulent the air is varies from area to area (a large, slow field); and the wind's
+  direction wanders with the eddies (up to about 30° at full turbulence). At 0 the fronts
+  are only a little uneven.
+- **Detail near the camera.** Within `Wind::detailDistance` (40 m) of the camera,
+  vegetation gets the stems' second mode, the sway across the wind, flutter and a finer
+  octave of gusts; they fade out over the last quarter of the distance and are skipped
+  beyond it, which saves most of the per-vertex sway work on distant vegetation (the gust
+  fronts and the main sway stay). 0 = full detail everywhere. The distance is measured
+  from the camera even in reflection probe captures (`SceneGlobals.windEye`).
 - **Flutter.** Leaves and blade tips move along their normal by `windFlutter` (mesh units
-  at 10 m/s, linear in the speed, times the gusts) at 8 × `windFrequency`, out of step
-  along the mesh.
+  at 10 m/s, linear in the speed, times the gusts) at 8 × the stem's pace, out of step
+  between stems (or, without stems, along the mesh).
 - **One plant, several materials.** Parts of a plant (trunk and canopy) that share
-  `windBend`, `windFrequency`, `windHeight` and the instance transform bend together;
-  only the leaves need `windFlutter`.
+  `windBend`, `windFrequency`, `windHeight`, `windGroup` = 0 and the instance transform
+  bend together; only the leaves need `windFlutter`.
 - **Culling** widens the mesh's bounds by the largest offset the wind can produce.
 
 `Material` fields:
@@ -1551,16 +1623,24 @@ view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f};
 | `windFlutter` | 0 | Flutter amplitude (mesh units) at 10 m/s. 0 = none. Leaves 0.01 to 0.05. |
 | `windFrequency` | 1 | Sway frequency, Hz: about 0.3 for trees, 1 for shrubs, 2 for grass. Flutter runs 8 times faster. |
 | `windHeight` | 0 | Height above the root (mesh units) at which the lean is `windBend`; 0 = the top of the mesh's bounds. Set it per plant type for a mesh of many plants (a field of grass: the blade height), so every blade bends by its own height. |
+| `windGroup` | 0 | Vertices per stem: runs of this many consecutive vertices (by index in the mesh's vertex buffer) sway independently. 0 = one stem (whole plants; keep 0 on the parts of one plant). Gusts still move neighbouring stems together. |
 
 glTF has no wind extension: the loader reads these from the material's extras,
-`"iroha_wind": {"bend": .., "flutter": .., "frequency": .., "height": ..}` (each optional),
+`"iroha_wind": {"bend": .., "flutter": .., "frequency": .., "height": .., "group": ..}` (each optional),
 as Blender writes custom properties. Materials without them do not sway, at the cost of
 one material read per vertex.
 
+Cost: a swaying vertex evaluates the gust field (five 2D gradient noises, six within the
+detail distance) and a few sines, in every pass that draws it, twice in the camera pass
+(this frame and last, for motion vectors). Stems need no vertex data: the vertex shaders
+pass `SV_VertexID` (the index within the mesh) to `displacedWorldPosition`.
+
 Limits: normals are not bent (lighting follows the rest pose, which reads well for leaning
-of a few tens of degrees); the bend is a single arc over the root, without branches
-bending on their own; gusts are the same for every plant at a point, so vegetation does not
-shelter what is downwind of it.
+of a few tens of degrees); stems are runs of consecutive vertices, so a mesh whose blades
+are not stored that way (or are welded together) needs `windGroup` = 0; branches of one
+plant do not bend on their own; the gust field is analytic (noise carried by the wind, not
+a fluid simulation), the same for every plant at a point, so vegetation does not shelter
+what is downwind of it.
 
 ### Anisotropy and hair
 
@@ -2215,10 +2295,13 @@ yet: add or remove water with `addWater` and sources.
 `SceneView::wind`); `GpuScene` uploads it every frame as `SceneGlobals.wind` = (x, z of the
 direction, speed, gust strength), for any shader. The ocean follows it (without gusts), and
 vegetation sways with it, gusts included (see [Wind on vegetation](#wind-on-vegetation)):
-`gustStrength` (0.4) is how much the push varies (0 = steady, 1 = from calm to twice the
-mean), `gustSize` (20 m) the distance between gusts, which travel downwind at the wind's
-speed. `SceneGlobals.gustSize` holds the latter, and `prevWind` / `prevTime` last frame's
-wind and time (for motion vectors).
+`gustStrength` (0.4) is how much the push varies (0 = steady, 1 = from calm to about twice
+the mean), `gustSize` (20 m) the distance between gust fronts, which drift downwind at the
+wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
+`detailDistance` (40 m) how far from the camera vegetation sways in full detail.
+`SceneGlobals` holds them as `gustSize`, `windTurbulence`, `windDetailDistance` and
+`windEye` (the camera's position, which probe captures keep), and `prevWind` / `prevTime`
+last frame's wind and time (for motion vectors).
 
 ### Ocean
 
@@ -2571,6 +2654,8 @@ Planned (see [roadmap.md](roadmap.md)):
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
   for vegetation, bent normals, branches that bend on their own (a hierarchy of bends, from
   vertex colors), and wind that plants shelter;
+  for screenshots, HDR files (OpenEXR, or PNG with PQ) and captures larger than the
+  screen (tiled);
   for clear coat, absorption in a tinted coat and the coat's refraction of the base (its
   lobes seen through the coat), and `KHR_materials_iridescence` (thin-film colors);
   for reflection probes, probes that see each other (several bounces), probes placed and

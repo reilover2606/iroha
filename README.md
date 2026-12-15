@@ -26,7 +26,7 @@ and rooms reflect themselves: local reflection probes captured in the scene, par
 against their box or ellipsoid and blended by priority, under screen-space reflections (M27),
 and materials can wear a clear coat: a second GGX layer with its own roughness and normal over
 car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and grass and trees
-sway with the global wind, gusts traveling across them, in every pass and in the motion vectors (M29).
+sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -45,10 +45,11 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Subsurface scattering (Burley diffusion profiles, screen space) and diffuse transmission (`KHR_materials_diffuse_transmission`), thin or thick
 - Cloth sheen (`KHR_materials_sheen`): Charlie distribution with energy compensation, lit by lights and the environment
 - Screen-space reflections: Hi-Z ray marching at half resolution, roughness-aware cone filtering, temporal accumulation, falling back to the image-based environment
-- Wind on vegetation: bend over the root on an arc, sway, traveling gusts and leaf flutter in every pass (shadows included), with motion vectors
+- Wind on vegetation: bend over the root on an arc, per-stem flexible sway (lagging tops, a whipping second mode, cross-wind sway), fluid-like gust fronts that curl and break, leaf flutter, full detail near the camera only, in every pass (shadows included), with motion vectors
 - Clear coat (`KHR_materials_clearcoat`): a second specular layer with its own roughness and normal map, energy-conserving over the base, emission and transmission
 - Local reflection probes: box or ellipsoid volumes captured in the scene into prefiltered cube maps and SH, parallax-corrected, blended by priority, recaptured when moved or when the sky changes
 - Hair: strand meshes drawn as camera-facing ribbons, Marschner-style R, TT and TRT lobes with multiple scattering; anisotropic GGX (`KHR_materials_anisotropy`)
+- Screenshots after post-processing and without the debug UI: the whole screen or a region, to PNG, PPM or memory, read back without stalling (HDR displays mapped to SDR)
 - Custom shaders: application surface shaders (per-material id, parameters and textures) inside the scene's passes, and pass hooks after the opaque scene and around tonemapping
 - Froxel volumetric fog
 - Weighted blended order-independent transparency with refraction

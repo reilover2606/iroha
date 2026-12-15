@@ -160,7 +160,10 @@ int Application::run() {
     }
 
     // Let onShutdown destroy GPU resources without worrying about frames in flight.
-    if (renderer_) renderer_->device().waitIdle();
+    if (renderer_) {
+        renderer_->device().waitIdle();
+        renderer_->flushScreenshots(); // deliver screenshots of the last frames
+    }
     onShutdown();
 
     if (renderer_ && config_.failOnValidationErrors) {
