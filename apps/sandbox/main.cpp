@@ -37,6 +37,8 @@
 //   F                       frame everything
 //   Esc                     quit
 //   F11                     toggle fullscreen
+//   F12                     screenshot to screenshots/ (the whole screen; a region from
+//                           the GUI's Display panel)
 //   P                       pause / resume simulation time
 //   F5                      recompile every shader now
 //   drop a .gltf / .glb     load it (decoded on a worker thread)
@@ -52,8 +54,10 @@
 //   --frames N      quit after N frames (smoke tests / CI)
 //   --strict        exit with code 3 if the Vulkan validation layer reported errors
 //   --no-gui        disable the Dear ImGui debug UI
-//   --capture F     read back the tonemapped image of frame 30 (or the last frame of a
-//                   shorter --frames run) and write it to F as a binary PPM
+//   --capture F     screenshot frame 30 (or the last frame of a shorter --frames run) to
+//                   F, a .png or .ppm (Renderer::requestScreenshot: after post-processing,
+//                   without the debug UI)
+//   --capture-region X,Y,W,H  capture only that rectangle (pixels from the top left)
 //   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 21)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
@@ -152,6 +156,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <future>
@@ -267,6 +272,7 @@ struct SandboxOptions {
     std::filesystem::path sky;
     glm::vec2 sun{50.f, 50.f};
     std::filesystem::path capturePath;
+    std::optional<ScreenshotRegion> captureRegion;
     u32 debugView = 0;
     bool culling = true;
     bool shadows = true;
@@ -597,6 +603,7 @@ protected:
         events().on<KeyEvent>([this](const KeyEvent& k) {
             if (!k.pressed || k.repeat) return;
             if (k.key == Key::F11) window().setFullscreen(!window().isFullscreen());
+            if (k.key == Key::F12) takeScreenshot(false);
             if (k.key == Key::P) togglePause();
             if (k.key == Key::F5) renderer()->pipelines().reloadAll();
             if (k.key == Key::F) frameAll();
@@ -703,10 +710,10 @@ protected:
         if (preview) out.mode = hdrPreview_;
         const bool encodedHdr = out.mode != DisplayMode::Sdr;
         const bool falseColor = falseColor_ && view.debugView == SceneDebugView::Lit;
-        const bool capture = !options_.capturePath.empty() && !captureRecorded_ && f.frameIndex == captureFrame();
-        // ldr: the sRGB-encoded SDR image (post output in SDR, the preview, false color,
-        // captures). Not needed when an HDR display shows the post output directly.
-        const bool needLdr = !encodedHdr || preview || falseColor || capture;
+        if (!options_.capturePath.empty() && !captureRequested_ && f.frameIndex == captureFrame()) requestCapture();
+        // ldr: the sRGB-encoded SDR image (post output in SDR, the preview, false color).
+        // Not needed when an HDR display shows the post output directly.
+        const bool needLdr = !encodedHdr || preview || falseColor;
         const GraphImage ldr =
             needLdr ? g.createImage("ldr", {.format = kLdrFormat, .width = w, .height = h}) : GraphImage{};
         const GraphImage display =
@@ -725,7 +732,7 @@ protected:
         gpu_->addPasses(f, view, hdr, depth, velocity);
         post_->addPasses(f, view, hdr, depth, velocity, display, out);
 
-        if (encodedHdr && (preview || capture) && !falseColor) {
+        if (encodedHdr && preview && !falseColor) {
             const HdrPreviewParams params{0,
                                           0,
                                           static_cast<u32>(out.mode),
@@ -766,7 +773,6 @@ protected:
                 });
         }
 
-        if (capture) addCapturePass(f, ldr);
         if (f.display.mode == DisplayMode::Sdr) f.renderer.addBlitPass(g, "present", ldr, f.backbuffer);
         else if (falseColor) f.renderer.addSdrBlitPass(g, "present", ldr, f.backbuffer);
         else f.renderer.addBlitPass(g, "present", display, f.backbuffer);
@@ -775,8 +781,6 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         // run() waits for the GPU before onShutdown, so the readback is complete.
-        if (captureRecorded_) writeCapture(r.device());
-        if (capture_.valid()) r.device().destroyBuffer(capture_);
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(falseColorPso_);
@@ -2474,6 +2478,8 @@ private:
             break;
         default: break;
         }
+        if (selfTestFrame_ == 36) requestTestScreenshots();
+        if (selfTestFrame_ == 39) checkTestScreenshots();
         // Keep the async load from racing the frame limit.
         while (selfTestFrame_ == 6 && !pending_.empty()) {
             pending_.front().wait();
@@ -2541,6 +2547,17 @@ private:
                 ImGui::TextDisabled("SDR view of the HDR signal; lower to see above paper white");
             }
         }
+        ImGui::SeparatorText("screenshot (after post-processing, without this UI)");
+        if (ImGui::Button("whole screen (F12)")) takeScreenshot(false);
+        ImGui::SameLine();
+        if (ImGui::Button("region")) takeScreenshot(true);
+        int rect[4] = {static_cast<int>(screenshotRegion_.offset.x), static_cast<int>(screenshotRegion_.offset.y),
+                       static_cast<int>(screenshotRegion_.size.x), static_cast<int>(screenshotRegion_.size.y)};
+        if (ImGui::InputInt4("x, y, width, height", rect)) {
+            screenshotRegion_ = {{static_cast<u32>(std::max(rect[0], 0)), static_cast<u32>(std::max(rect[1], 0))},
+                                 {static_cast<u32>(std::max(rect[2], 1)), static_cast<u32>(std::max(rect[3], 1))}};
+        }
+        if (!lastScreenshot_.empty()) ImGui::TextDisabled("last: %s", lastScreenshot_.c_str());
     }
 
     void guiView() {
@@ -3398,72 +3415,126 @@ private:
         return std::min<u64>(30, last);
     }
 
-    // Copies `ldr` into a host-visible buffer inside the frame's render graph.
-    void addCapturePass(FrameContext& f, GraphImage ldr) {
-        Device& device = f.renderer.device();
-        auto buffer = device.createBuffer({.size = u64(f.extent.x) * f.extent.y * 4,
-                                           .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                           .memory = MemoryUsage::GpuToCpu,
-                                           .debugName = "sandbox capture"});
-        if (!buffer) {
-            log::error("Capture buffer: {}", buffer.error().message);
-            return;
-        }
-        capture_ = *buffer;
-        captureExtent_ = f.extent;
-        captureRecorded_ = true;
-
-        const GraphBuffer target = f.graph.importBuffer("capture", capture_);
-        const glm::uvec2 extent = f.extent;
-        f.graph.addTransferPass(
-            "capture",
-            [&](PassBuilder& b) {
-                b.transferSrc(ldr);
-                b.buffer(target, BufferAccess::TransferDst);
-            },
-            [ldr, target, extent](PassContext& ctx) {
-                VkBufferImageCopy region{};
-                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageExtent = {extent.x, extent.y, 1};
-                vkCmdCopyImageToBuffer(ctx.cmd(), ctx.image(ldr).image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                       ctx.buffer(target).buffer, 1, &region);
-                // Make the copy visible to the host once the frame's timeline value is reached.
-                VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-                toHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-                toHost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-                toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-                dep.memoryBarrierCount = 1;
-                dep.pMemoryBarriers = &toHost;
-                vkCmdPipelineBarrier2(ctx.cmd(), &dep);
-            });
+    /// Self-test: screenshots of one frame (whole, a region, a region clipped by the
+    /// screen's corner, one off screen, one to a file), and requests to refuse.
+    void requestTestScreenshots() {
+        Renderer& r = *renderer();
+        const VkExtent2D e = r.swapchain().extent();
+        testShotScreen_ = {e.width, e.height};
+        check(!r.requestScreenshot({.path = "shot.jpg"}), "a screenshot to an unsupported file type refused");
+        check(!r.requestScreenshot({}), "a screenshot with no file and no callback refused");
+        check(!r.requestScreenshot({.path = "shot.png", .region = ScreenshotRegion{{0, 0}, {0, 8}}}),
+              "an empty screenshot region refused");
+        auto keep = [](std::optional<Expected<Screenshot>>& slot) {
+            slot.reset();
+            return [&slot](const Expected<Screenshot>& shot) { slot = shot; };
+        };
+        testShotFile_ = std::filesystem::temp_directory_path() / "iroha_self_test" / "shot.PNG";
+        std::error_code ec;
+        std::filesystem::remove(testShotFile_, ec);
+        const glm::uvec2 corner = glm::max(testShotScreen_, glm::uvec2(32)) - glm::uvec2(32);
+        const bool requested =
+            r.requestScreenshot({.onComplete = keep(testShots_[0])}) &&
+            r.requestScreenshot({.region = ScreenshotRegion{{10, 20}, {64, 48}}, .onComplete = keep(testShots_[1])}) &&
+            r.requestScreenshot({.region = ScreenshotRegion{corner, {100, 100}}, .onComplete = keep(testShots_[2])}) &&
+            r.requestScreenshot(
+                {.region = ScreenshotRegion{{testShotScreen_.x + 8, 0}, {8, 8}}, .onComplete = keep(testShots_[3])}) &&
+            r.requestScreenshot({.path = testShotFile_,
+                                 .region = ScreenshotRegion{{0, 0}, {40, 30}},
+                                 .onComplete = keep(testShots_[4])});
+        check(requested && r.pendingScreenshots() == 5, "screenshots requested");
     }
 
-    void writeCapture(Device& device) {
-        vmaInvalidateAllocation(device.allocator(), capture_.allocation, 0, VK_WHOLE_SIZE);
-        std::FILE* file = std::fopen(options_.capturePath.string().c_str(), "wb");
-        if (!file) {
-            log::error("Cannot write '{}'", options_.capturePath.string());
+    void checkTestScreenshots() {
+        Renderer& r = *renderer();
+        r.flushScreenshots();
+        check(r.pendingScreenshots() == 0, "screenshots delivered");
+        for (const auto& s : testShots_) {
+            if (!check(s.has_value(), "every screenshot reports back")) return;
+        }
+        const Expected<Screenshot>& full = *testShots_[0];
+        if (!check(full.has_value() && full->extent == testShotScreen_ &&
+                       full->pixels.size() == usize(testShotScreen_.x) * testShotScreen_.y * 4,
+                   "a whole-screen screenshot")) {
             return;
         }
-        std::fprintf(file, "P6\n%u %u\n255\n", captureExtent_.x, captureExtent_.y);
-        const auto* rgba = static_cast<const u8*>(capture_.mapped);
-        std::vector<u8> row(usize(captureExtent_.x) * 3);
-        for (u32 y = 0; y < captureExtent_.y; ++y) {
-            for (u32 x = 0; x < captureExtent_.x; ++x) {
-                const u8* p = rgba + (usize(y) * captureExtent_.x + x) * 4;
-                row[x * 3 + 0] = p[0];
-                row[x * 3 + 1] = p[1];
-                row[x * 3 + 2] = p[2];
+        // The same frame's pixels, wherever the region is.
+        auto matches = [&](const Screenshot& part) {
+            if (part.frameIndex != full->frameIndex || part.pixels.size() != usize(part.extent.x) * part.extent.y * 4)
+                return false;
+            for (u32 y = 0; y < part.extent.y; ++y) {
+                const u8* a = part.pixels.data() + usize(y) * part.extent.x * 4;
+                const u8* b = full->pixels.data() +
+                              ((usize(part.offset.y) + y) * testShotScreen_.x + part.offset.x) * 4;
+                if (std::memcmp(a, b, usize(part.extent.x) * 4) != 0) return false;
             }
-            std::fwrite(row.data(), 1, row.size(), file);
+            return true;
+        };
+        bool varied = false;
+        for (usize i = 4; i < full->pixels.size() && !varied; i += 4) varied = full->pixels[i] != full->pixels[0];
+        check(varied && full->pixels[3] == 255, "the screenshot shows the frame (opaque, not one color)");
+        const Expected<Screenshot>& region = *testShots_[1];
+        check(region && region->offset == glm::uvec2(10, 20) && region->extent == glm::uvec2(64, 48) &&
+                  matches(*region),
+              "a region screenshot is that part of the screen");
+        const Expected<Screenshot>& clipped = *testShots_[2];
+        check(clipped && clipped->extent == glm::min(testShotScreen_, glm::uvec2(32)) && matches(*clipped),
+              "a region past the screen's corner is clipped");
+        check(!*testShots_[3], "a region off the screen fails");
+        const Expected<Screenshot>& file = *testShots_[4];
+        std::error_code ec;
+        check(file && file->path == testShotFile_ && std::filesystem::file_size(testShotFile_, ec) > 8 && !ec &&
+                  matches(*file),
+              "a screenshot written to a new folder");
+        std::filesystem::remove_all(testShotFile_.parent_path(), ec);
+        log::info("Screenshot self-test: {} x {} screen of frame {}, regions {} x {} and {} x {} (clipped), file {}",
+                  full->extent.x, full->extent.y, full->frameIndex, region ? region->extent.x : 0u,
+                  region ? region->extent.y : 0u, clipped ? clipped->extent.x : 0u, clipped ? clipped->extent.y : 0u,
+                  file ? "written" : "missing");
+        for (auto& s : testShots_) s.reset();
+    }
+
+    /// --capture: a screenshot of this frame (the engine's, after post-processing and
+    /// without the debug UI), logged with the scene's stats once written.
+    void requestCapture() {
+        captureRequested_ = true;
+        auto requested = renderer()->requestScreenshot(
+            {.path = options_.capturePath,
+             .region = options_.captureRegion,
+             .onComplete = [this](const Expected<Screenshot>& shot) {
+                 if (!shot) {
+                     log::error("Capture failed: {}", shot.error().message);
+                     return;
+                 }
+                 const GpuSceneStats st = gpu_->stats();
+                 log::info("Captured frame {} to '{}' ({} x {} at {}, {}; {} of {} draws visible, {} of {} lights "
+                           "in view, {} shadow maps)",
+                           shot->frameIndex, shot->path.string(), shot->extent.x, shot->extent.y, shot->offset.x,
+                           shot->offset.y, st.totalVisibleDraws, st.drawRecords, st.visibleLights, st.lights,
+                           st.shadowMaps);
+             }});
+        if (!requested) log::error("Capture refused: {}", requested.error().message);
+    }
+
+    /// F12 and the Display panel: a PNG in screenshots/ named by the time, of the whole
+    /// screen or of the panel's region.
+    void takeScreenshot(bool region) {
+        const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        const std::filesystem::path path =
+            std::filesystem::path("screenshots") /
+            std::format("iroha-{:%Y%m%d-%H%M%S}-{}.png", now, renderer()->stats().framesRendered);
+        ScreenshotRequest request{.path = path};
+        if (region) request.region = screenshotRegion_;
+        request.onComplete = [this](const Expected<Screenshot>& shot) {
+            lastScreenshot_ = shot ? std::format("{} ({} x {})", shot->path.string(), shot->extent.x, shot->extent.y)
+                                   : "failed: " + shot.error().message;
+            if (shot) log::info("Screenshot written to '{}'", shot->path.string());
+            else log::error("Screenshot failed: {}", shot.error().message);
+        };
+        if (auto requested = renderer()->requestScreenshot(std::move(request)); !requested) {
+            lastScreenshot_ = "refused: " + requested.error().message;
+            log::error("Screenshot refused: {}", requested.error().message);
         }
-        std::fclose(file);
-        const GpuSceneStats st = gpu_->stats();
-        log::info("Captured frame {} to '{}' ({} of {} draws visible, {} of {} lights in view, {} shadow maps)",
-                  captureFrame(), options_.capturePath.string(), st.totalVisibleDraws, st.drawRecords,
-                  st.visibleLights, st.lights, st.shadowMaps);
     }
 
     void togglePause() {
@@ -3552,9 +3623,12 @@ private:
     bool testKtxSky_ = false;
     Entity testCamera_ = kNullEntity;
 
-    Buffer capture_;
-    glm::uvec2 captureExtent_{0, 0};
-    bool captureRecorded_ = false;
+    bool captureRequested_ = false;
+    std::optional<Expected<Screenshot>> testShots_[5];
+    glm::uvec2 testShotScreen_{0, 0};
+    std::filesystem::path testShotFile_;
+    ScreenshotRegion screenshotRegion_{{0, 0}, {640, 360}};
+    std::string lastScreenshot_;
 
     std::unique_ptr<PostProcess> post_;
     // Shallow water pond (--shallow-water, the GUI or the self-test).
@@ -3653,6 +3727,22 @@ int main(int argc, char** argv) {
             config.failOnValidationErrors = true;
         } else if (arg == "--capture" && i + 1 < argc) {
             options.capturePath = argv[++i];
+        } else if (arg == "--capture-region" && i + 1 < argc) {
+            std::string_view v = argv[++i];
+            u32 values[4]{};
+            bool ok = true;
+            for (u32 k = 0; k < 4; ++k) {
+                const usize comma = v.find(',');
+                const std::string_view part = v.substr(0, comma);
+                ok &= std::from_chars(part.data(), part.data() + part.size(), values[k]).ec == std::errc{};
+                if (comma == std::string_view::npos) {
+                    ok &= k == 3;
+                    break;
+                }
+                v.remove_prefix(comma + 1);
+            }
+            if (ok) options.captureRegion = ScreenshotRegion{{values[0], values[1]}, {values[2], values[3]}};
+            else log::warn("--capture-region wants X,Y,W,H in pixels");
         } else if (arg == "--no-gui") {
             config.renderer.enableGui = false;
         } else if (arg == "--auto-exposure") {

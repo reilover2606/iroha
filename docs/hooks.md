@@ -111,15 +111,18 @@ Each iteration of the main loop runs these steps in this order:
 7. `onLateUpdate(delta)`
 8. `onGui()`, between `ImGui::NewFrame()` and `ImGui::Render()` (debug UI enabled only).
 9. `Renderer::beginFrame()`: wait for this frame slot's previous GPU work, run the
-   deletion queue, poll shader hot reload, acquire a swapchain image. If no image is
+   deletion queue, poll shader hot reload, deliver finished screenshots (their
+   `onComplete` callbacks run here), acquire a swapchain image. If no image is
    available (minimized, out of date), steps 10 and 11 are skipped.
 10. `onRender(frame)`: the app adds render-graph passes.
-11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, add the debug UI
-    pass, execute the graph, submit, present.
+11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, copy what
+    requested screenshots need out of it, add the debug UI pass, execute the graph,
+    submit, present.
 12. `frameIndex` increments. If `maxFrames` is reached, the app quits.
 
-At shutdown: `Device::waitIdle()`, then `onShutdown()`, then the renderer and the
-window are destroyed.
+At shutdown: `Device::waitIdle()`, `Renderer::flushScreenshots()` (screenshots of the last
+frames are written and their callbacks run), then `onShutdown()`, then the renderer and
+the window are destroyed.
 
 ## 3. ApplicationConfig
 
@@ -362,11 +365,61 @@ Application drives it; you reach it through `renderer()` and the `FrameContext`.
 | `setDisplaySettings(DisplaySettings)` / `displaySettings()` | Paper white and peak brightness (also sent as HDR metadata). The peak is raised to at least paper white. |
 | `displayOutput()` | `{displayMode(), displaySettings()}`, the same as `FrameContext::display`. |
 | `displayTargetFormat(DisplayMode)` | A storage-capable format for an image holding values encoded for the mode: `R8G8B8A8_UNORM` (SDR), `A2B10G10R10_UNORM_PACK32` (HDR10; `R16G16B16A16_SFLOAT` if the GPU cannot store to it), `R16G16B16A16_SFLOAT` (scRGB). |
+| `requestScreenshot(ScreenshotRequest)` | Capture the screen after post-processing, without the debug UI: the whole screen or a region, to a PNG or PPM file and/or to memory. See [Screenshots](#screenshots). |
+| `pendingScreenshots()` / `flushScreenshots()` | Screenshots requested or in flight; wait for the GPU and deliver them all now. |
 | `stats()` | `RendererStats`: CPU record time, passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
 
 Window resizes are handled for you: the swapchain is recreated whenever the framebuffer
 size changes, or the presentation engine reports it out of date. Size your render
 targets from `frame.extent` each frame and transient images follow automatically.
+
+### Screenshots
+
+`iroha/render/screenshot.hpp`. `Renderer::requestScreenshot` captures the frame as it is
+presented: the backbuffer after everything the application drew into it in `onRender`
+(the scene, post-processing, its own overlays), copied out in `endFrame` just before the
+debug UI is composited, so ImGui windows are never in it. Call it any time: a request
+made during a frame (in `onUpdate`, `onGui` or `onRender`) captures that frame, one made
+between frames the next.
+
+```cpp
+// The whole screen to a file; the outcome is logged.
+renderer()->requestScreenshot({.path = "screenshots/shot.png"});
+
+// A 640 x 360 rectangle from (100, 50), in memory.
+renderer()->requestScreenshot({
+    .region = iroha::ScreenshotRegion{{100, 50}, {640, 360}},
+    .onComplete = [](const iroha::Expected<iroha::Screenshot>& shot) {
+        if (shot) upload(shot->pixels, shot->extent);   // RGBA8 sRGB, top row first
+    }});
+```
+
+`ScreenshotRequest`:
+
+| Field | Meaning |
+|---|---|
+| `path` | File to write: `.png` (RGB, no alpha) or `.ppm` (binary P6), by extension, any case. Missing folders are created. Empty = memory only. |
+| `region` | `ScreenshotRegion{offset, size}` in pixels from the screen's top-left corner; `nullopt` (the default) = the whole screen. Clipped to the screen when the frame is captured; a region entirely off screen fails. |
+| `onComplete` | `void(const Expected<Screenshot>&)`, run on the main thread from a later `beginFrame` (or `flushScreenshots`) with the screenshot or the reason it failed. Without it, success and failure are logged. |
+
+`Screenshot`: `offset` and `extent` (the clipped region), `pixels` (RGBA8, sRGB-encoded,
+rows top to bottom, alpha 255), `source` (the display mode the frame was encoded for),
+`frameIndex` (the frame it shows) and `path` (the file written, if any).
+
+- **Refused at once** (`requestScreenshot` returns an error): a path that is not `.png`
+  or `.ppm`, no path and no `onComplete`, a region of zero width or height, or a
+  swapchain whose images cannot be copied from (the surface does not offer
+  `TRANSFER_SRC` usage, which the swapchain otherwise always asks for).
+- **No stall.** The region is copied into a host-visible buffer inside the frame's
+  graph; once the frame timeline passes that frame (usually two frames later), a worker
+  thread converts the texels and writes the file, and the callback runs at the next
+  `beginFrame` after that. Several requests in one frame share the frame and are
+  delivered in request order.
+- **HDR displays.** HDR10 (PQ, BT.2020) and scRGB frames are decoded and mapped to SDR,
+  paper white (`DisplaySettings::paperWhiteNits`) as white; brighter highlights clip, as
+  on an SDR display.
+- **What is captured** is exactly what reaches the display minus the UI: with the
+  sandbox's false color view or HDR preview on, that view.
 
 ### Display output (SDR, HDR10, scRGB)
 
@@ -2601,6 +2654,8 @@ Planned (see [roadmap.md](roadmap.md)):
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
   for vegetation, bent normals, branches that bend on their own (a hierarchy of bends, from
   vertex colors), and wind that plants shelter;
+  for screenshots, HDR files (OpenEXR, or PNG with PQ) and captures larger than the
+  screen (tiled);
   for clear coat, absorption in a tinted coat and the coat's refraction of the base (its
   lobes seen through the coat), and `KHR_materials_iridescence` (thin-film colors);
   for reflection probes, probes that see each other (several bounces), probes placed and

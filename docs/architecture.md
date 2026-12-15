@@ -1276,6 +1276,25 @@ about joints or blend shapes.
   local space) gives the lookup direction from the capture point. Diffuse light (SH) is not
   parallax-corrected: it varies slowly.
 
+## Screenshots
+
+- **Where.** The backbuffer at the end of `endFrame`, after the application's passes and
+  before the debug UI composite: the one point that is post-processed for whatever the app
+  does (its own overlays included) and never has ImGui in it, without the app having to
+  say which of its images is final. The swapchain asks for `TRANSFER_SRC` usage when the
+  surface allows it.
+- **A copy, then the CPU.** `vkCmdCopyImageToBuffer` of just the region into a
+  host-visible buffer, then the texels are converted on a worker thread: SDR formats are
+  sRGB-encoded bytes already (swizzled), HDR10 is PQ-decoded and converted from BT.2020,
+  scRGB rescaled from 80 nits, both relative to paper white (the inverse of the post
+  output's `encodeDisplay`) and clipped there. A compute pass would need sampled or storage
+  usage on the swapchain, which surfaces offer less reliably than transfer.
+- **Delivery.** The callback runs on the main thread (from `beginFrame`, in request order)
+  so applications need no locking; `Application` flushes before `onShutdown`, so
+  `--capture` of a run's last frame works.
+- **Files.** PNG through `stb_image_write` (streamed into an `std::ofstream`, which takes
+  any path on Windows) or a binary PPM; the sandbox's `--capture` uses the same API.
+
 ## Threading
 
 Rendering is single-threaded: record, submit and present happen on the main thread.

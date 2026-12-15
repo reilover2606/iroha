@@ -1,11 +1,19 @@
 #include "iroha/render/renderer.hpp"
 
 #include "gui_layer.hpp"
+#include "screenshot_io.hpp"
 #include "iroha/core/log.hpp"
 #include "iroha/core/time.hpp"
 #include "iroha/platform/window.hpp"
 
+#include <glm/common.hpp>
+#include <glm/ext/vector_uint2_sized.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <format>
 
 namespace iroha {
 
@@ -107,6 +115,13 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
 Renderer::~Renderer() {
     if (!device_) return;
     device_->waitIdle();
+    // Finish files in flight; callbacks are not run (Application delivers them with
+    // flushScreenshots before onShutdown, while the application still exists).
+    for (PendingScreenshot& s : screenshots_) {
+        if (s.encoding.valid()) s.encoding.wait();
+        if (s.readback.valid()) device_->destroyBuffer(s.readback);
+    }
+    screenshots_.clear();
     gui_.reset();
     for (const BlitPipeline& b : blitPipelines_) pipelines_->destroy(b.handle);
     if (graph_) graph_->releaseAll();
@@ -185,6 +200,7 @@ bool Renderer::beginFrame() {
     device_->waitFrameValue(slot.timelineValue);
     device_->collectGarbage();
     pipelines_->poll();
+    pollScreenshots(false);
 
     auto index = swapchain_->acquire(slot.imageAcquired);
     if (!index) {
@@ -223,6 +239,8 @@ void Renderer::endFrame() {
             "clear backbuffer", [bb](PassBuilder& b) { b.color(bb, LoadOp::Clear, {0.02f, 0.02f, 0.025f, 1.f}); },
             nullptr);
     }
+    // After everything the application drew, before the debug UI.
+    recordScreenshots();
     if (gui_ && gui_->hasDrawData()) {
         // ImGui blends sRGB-encoded colors; drawn onto transparent black, the layer holds
         // premultiplied color and coverage, which composites onto any encoding.
@@ -373,6 +391,158 @@ void Renderer::guiBeginFrame() {
 }
 void Renderer::guiEndFrame() {
     if (gui_) gui_->endFrame();
+}
+
+// -- Screenshots ------------------------------------------------------------------------
+
+Expected<void> Renderer::requestScreenshot(ScreenshotRequest request) {
+    if (request.path.empty() && !request.onComplete) {
+        return makeError(ErrorCode::InvalidArgument, "Screenshot: no file and no callback to deliver it to");
+    }
+    if (!request.path.empty() && !detail::screenshotFileSupported(request.path)) {
+        return makeError(ErrorCode::InvalidArgument, "Screenshot: '{}' is not a .png or .ppm file",
+                         request.path.string());
+    }
+    if (request.region && (request.region->size.x == 0 || request.region->size.y == 0)) {
+        return makeError(ErrorCode::InvalidArgument, "Screenshot: empty region ({} x {})", request.region->size.x,
+                         request.region->size.y);
+    }
+    if ((swapchain_->usage() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) {
+        return makeError(ErrorCode::Unsupported, "Screenshot: the swapchain's images cannot be copied from");
+    }
+    screenshotRequests_.push_back(std::move(request));
+    return {};
+}
+
+void Renderer::recordScreenshots() {
+    if (screenshotRequests_.empty()) return;
+    const VkExtent2D ext = swapchain_->extent();
+    const glm::u64vec2 screen{ext.width, ext.height};
+    const VkFormat format = swapchain_->format();
+    const u32 texel = detail::screenshotTexelSize(format);
+    for (ScreenshotRequest& request : screenshotRequests_) {
+        PendingScreenshot& s = screenshots_.emplace_back();
+        s.request = std::move(request);
+        s.frameIndex = frameIndex_;
+        s.format = format;
+        s.mode = displayMode();
+        s.paperWhiteNits = displaySettings_.paperWhiteNits;
+        // The region, clipped to the screen (in 64 bits: offset + size may overflow).
+        glm::u64vec2 lo{0, 0};
+        glm::u64vec2 hi = screen;
+        if (s.request.region) {
+            lo = glm::min(glm::u64vec2(s.request.region->offset), screen);
+            hi = glm::min(glm::u64vec2(s.request.region->offset) + glm::u64vec2(s.request.region->size), screen);
+        }
+        if (texel == 0) {
+            s.failure = Error{ErrorCode::Unsupported,
+                              std::format("Screenshot: backbuffer format {} cannot be read", static_cast<int>(format))};
+            continue;
+        }
+        if (hi.x <= lo.x || hi.y <= lo.y) {
+            s.failure = Error{ErrorCode::InvalidArgument,
+                              std::format("Screenshot: the region is off the {} x {} screen", screen.x, screen.y)};
+            continue;
+        }
+        s.offset = glm::uvec2(lo);
+        s.extent = glm::uvec2(hi - lo);
+        auto buffer = device_->createBuffer({.size = u64(s.extent.x) * s.extent.y * texel,
+                                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                             .memory = MemoryUsage::GpuToCpu,
+                                             .debugName = "screenshot"});
+        if (!buffer) {
+            s.failure = buffer.error();
+            continue;
+        }
+        s.readback = *buffer;
+        s.timelineValue = device_->currentFrameValue();
+
+        const GraphImage source = backbuffer_;
+        const GraphBuffer target = graph_->importBuffer("screenshot", s.readback);
+        const glm::uvec2 offset = s.offset;
+        const glm::uvec2 extent = s.extent;
+        graph_->addTransferPass(
+            "screenshot",
+            [&](PassBuilder& b) {
+                b.transferSrc(source);
+                b.buffer(target, BufferAccess::TransferDst);
+            },
+            [source, target, offset, extent](PassContext& ctx) {
+                VkBufferImageCopy region{};
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageOffset = {static_cast<i32>(offset.x), static_cast<i32>(offset.y), 0};
+                region.imageExtent = {extent.x, extent.y, 1};
+                vkCmdCopyImageToBuffer(ctx.cmd(), ctx.image(source).image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       ctx.buffer(target).buffer, 1, &region);
+                // Visible to the host once the frame's timeline value is reached.
+                VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                toHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                toHost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &toHost;
+                vkCmdPipelineBarrier2(ctx.cmd(), &dep);
+            });
+    }
+    screenshotRequests_.clear();
+}
+
+void Renderer::pollScreenshots(bool wait) {
+    if (screenshots_.empty()) return;
+    const u64 completed = device_->completedFrameValue();
+    // Start encoding what the GPU has finished (a worker thread converts the texels and
+    // writes the file), then deliver finished ones in request order.
+    for (PendingScreenshot& s : screenshots_) {
+        if (s.failure || s.encoding.valid() || s.timelineValue > completed) continue;
+        vmaInvalidateAllocation(device_->allocator(), s.readback.allocation, 0, VK_WHOLE_SIZE);
+        Screenshot shot;
+        shot.offset = s.offset;
+        shot.extent = s.extent;
+        shot.source = s.mode;
+        shot.frameIndex = s.frameIndex;
+        shot.path = s.request.path;
+        s.encoding = std::async(std::launch::async, [shot = std::move(shot), texels = s.readback.mapped,
+                                                     format = s.format, paperWhite = s.paperWhiteNits]() mutable
+                                -> Expected<Screenshot> {
+            shot.pixels = detail::encodeScreenshot(texels, shot.extent, format, shot.source, paperWhite);
+            if (!shot.path.empty()) {
+                if (auto written = detail::writeScreenshot(shot.path, shot.extent, shot.pixels); !written) {
+                    return Unexpected(written.error());
+                }
+            }
+            return shot;
+        });
+    }
+    while (!screenshots_.empty()) {
+        PendingScreenshot& s = screenshots_.front();
+        Expected<Screenshot> result = Unexpected(Error{});
+        if (s.failure) {
+            result = Unexpected(*s.failure);
+        } else {
+            if (!s.encoding.valid()) break; // the GPU is not done with it
+            if (!wait && s.encoding.wait_for(std::chrono::seconds(0)) != std::future_status::ready) break;
+            result = s.encoding.get();
+        }
+        if (s.readback.valid()) device_->destroyBuffer(s.readback);
+        ScreenshotRequest request = std::move(s.request);
+        screenshots_.erase(screenshots_.begin());
+        if (request.onComplete) {
+            request.onComplete(result);
+        } else if (result) {
+            log::info("Screenshot: {} x {} pixels of frame {} written to '{}'", result->extent.x, result->extent.y,
+                      result->frameIndex, result->path.string());
+        } else {
+            log::error("{}", result.error().message);
+        }
+    }
+}
+
+void Renderer::flushScreenshots() {
+    if (screenshots_.empty()) return;
+    device_->waitIdle();
+    pollScreenshots(true);
 }
 
 } // namespace iroha

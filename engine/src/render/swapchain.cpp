@@ -130,12 +130,18 @@ Expected<void> Swapchain::recreate(u32 width, u32 height, PresentMode mode, Disp
     const VkSurfaceFormatKHR desired =
         surfaceFmt.value_or(VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR});
 
+    // Copies from the images (screenshots) where the surface allows them.
+    VkSurfaceCapabilitiesKHR caps{};
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device_.physicalDevice(), device_.surface(), &caps);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
     vkb::SwapchainBuilder builder(device_.physicalDevice(), device_.handle(), device_.surface(),
                                   device_.graphicsQueueFamily(), device_.graphicsQueueFamily());
     builder.set_desired_format(desired)
         .add_fallback_format({VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR})
         .set_desired_extent(width, height)
-        .set_image_usage_flags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+        .set_image_usage_flags(usage)
         .set_desired_min_image_count(3)
         .set_old_swapchain(swapchain_);
 
