@@ -58,6 +58,8 @@
 //                   F, a .png or .ppm (Renderer::requestScreenshot: after post-processing,
 //                   without the debug UI)
 //   --capture-region X,Y,W,H  capture only that rectangle (pixels from the top left)
+//   --gui-max-textures N   textures the debug UI can show at once (default 1024)
+//   --world-offset X,Y,Z   move the scene and camera far from the origin (precision checks)
 //   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 21)
 //   --no-cull       start with GPU frustum culling off
 //   --no-shadows    start with shadows off
@@ -327,6 +329,7 @@ struct SandboxOptions {
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
+    glm::vec3 worldOffset{0.f};             // --world-offset: everything moved by this
     DisplayMode display = DisplayMode::Sdr;
     std::optional<f32> paperWhite;
     std::optional<f32> peak;
@@ -592,6 +595,8 @@ protected:
             }
         }
 
+        if (options_.worldOffset != glm::vec3(0.f)) offsetWorld(options_.worldOffset);
+
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
         reloadListener_ = r.pipelines().addReloadListener([this](const ShaderReloadEvent& e) {
             lastReload_ = e.success ? std::format("{} module(s), {} pipeline(s) rebuilt", e.modules.size(),
@@ -788,6 +793,7 @@ protected:
         setCustomShaders(false);
         for (PipelineHandle p : {outlinePso_, fringePso_, vignettePso_}) r.pipelines().destroy(p);
         r.device().destroyImage(testDirt_);
+        r.device().destroyImage(testGuiImage_);
         post_.reset();
         testOpenWater_.reset();
         if (water_ && water_->stats().valid) {
@@ -2480,6 +2486,8 @@ private:
         }
         if (selfTestFrame_ == 36) requestTestScreenshots();
         if (selfTestFrame_ == 39) checkTestScreenshots();
+        if (selfTestFrame_ == 36) fillTestGuiTextures();
+        if (selfTestFrame_ == 39) checkTestGuiTextures();
         // Keep the async load from racing the frame limit.
         while (selfTestFrame_ == 6 && !pending_.empty()) {
             pending_.front().wait();
@@ -2506,6 +2514,7 @@ private:
         }
         guiDisplay();
         if (ImGui::CollapsingHeader("Renderer")) {
+            ImGui::Text("GUI textures: %u of %u", r.guiTextureCount(), r.guiTextureCapacity());
             ImGui::Text("%u passes, %u barriers, %u transient images (%.1f MiB)", stats.passes, stats.barriers,
                         stats.transientImages, static_cast<f64>(stats.transientBytes) / (1024.0 * 1024.0));
             const BindlessCapacity cap = r.device().bindless().capacity();
@@ -3415,6 +3424,69 @@ private:
         return std::min<u64>(30, last);
     }
 
+    /// --world-offset: move every root entity and the camera, to check precision far from
+    /// the world origin (shadows, sky). Content that is not an entity (water, ocean) stays.
+    void offsetWorld(const glm::vec3& offset) {
+        for (Entity e : scene_->roots()) {
+            if (e == editorCamera_) continue;
+            Transform t = scene_->transform(e);
+            t.position += offset;
+            scene_->setTransform(e, t);
+        }
+        fly_.setFromTransform(glm::translate(glm::mat4(1.f), offset) * fly_.worldMatrix());
+        scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+        log::info("World offset ({:.1f}, {:.1f}, {:.1f})", offset.x, offset.y, offset.z);
+    }
+
+    /// Self-test: GUI textures up to RendererConfig::guiMaxTextures, then one refused;
+    /// removed slots come back once the GPU is done with them.
+    void fillTestGuiTextures() {
+        Renderer& r = *renderer();
+        if (!r.guiEnabled()) {
+            auto refused = r.addGuiTexture(VkImageView(VK_NULL_HANDLE));
+            check(!refused && refused.error().code == ErrorCode::Unsupported && r.guiTextureCapacity() == 0,
+                  "GUI textures refused without the debug UI");
+            return;
+        }
+        auto img = r.device().createImage({.width = 4, .height = 4, .debugName = "test GUI texture"});
+        if (!check(img.has_value(), "GUI test image")) return;
+        testGuiImage_ = *img;
+        std::array<u8, 64> pixels{};
+        for (u32 i = 0; i < 64; ++i) pixels[i] = u8(i * 4);
+        check(r.device().uploadImage(testGuiImage_, pixels.data(), pixels.size()).has_value(), "GUI test image upload");
+        check(!r.addGuiTexture(VkImageView(VK_NULL_HANDLE)), "a GUI texture without a view refused");
+        testGuiBaseline_ = r.guiTextureCount();
+        const u32 capacity = r.guiTextureCapacity();
+        std::vector<GuiTextureId> ids;
+        bool added = true;
+        while (r.guiTextureCount() < capacity && added) {
+            auto id = r.addGuiTexture(testGuiImage_);
+            added = id.has_value();
+            if (added) ids.push_back(*id);
+            else log::error("GUI texture {} refused: {}", ids.size(), id.error().message);
+        }
+        std::sort(ids.begin(), ids.end());
+        check(added && ids.size() == capacity - testGuiBaseline_ &&
+                  std::adjacent_find(ids.begin(), ids.end()) == ids.end(),
+              "GUI textures up to the limit, each its own id");
+        auto over = r.addGuiTexture(testGuiImage_);
+        check(!over && over.error().code == ErrorCode::OutOfMemory, "a GUI texture past the limit refused");
+        if (!over) log::info("GUI texture past the limit: {}", over.error().message);
+        for (GuiTextureId id : ids) r.removeGuiTexture(id);
+        check(r.guiTextureCount() == capacity, "removed GUI textures wait for the GPU");
+        log::info("GUI texture self-test: {} registered of {}", ids.size() + testGuiBaseline_, capacity);
+    }
+
+    void checkTestGuiTextures() {
+        Renderer& r = *renderer();
+        if (!testGuiImage_.image) return;
+        check(r.guiTextureCount() == testGuiBaseline_, "removed GUI textures freed after their frames");
+        auto again = r.addGuiTexture(testGuiImage_);
+        check(again.has_value(), "a freed GUI texture slot is reused");
+        if (again) r.removeGuiTexture(*again);
+        r.device().destroyImage(testGuiImage_);
+    }
+
     /// Self-test: screenshots of one frame (whole, a region, a region clipped by the
     /// screen's corner, one off screen, one to a file), and requests to refuse.
     void requestTestScreenshots() {
@@ -3584,6 +3656,8 @@ private:
     glm::vec2 testSunAngles_{0.f};
     std::vector<glm::vec3> palette_; // loaded palette (--palette or the test palette)
     Image testDirt_;
+    Image testGuiImage_;
+    u32 testGuiBaseline_ = 0;
     f64 testWaterVolume_ = 0.0;
     Entity testSkinned_ = kNullEntity;
     Entity testMorphed_ = kNullEntity;
@@ -3713,6 +3787,17 @@ int main(int argc, char** argv) {
                 rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
             }
             if (n == 6) options.view = v;
+        } else if (arg == "--world-offset" && i + 1 < argc) {
+            std::array<f32, 3> v{};
+            std::string_view rest = argv[++i];
+            usize n = 0;
+            while (n < 3 && !rest.empty()) {
+                const usize comma = rest.find(',');
+                std::from_chars(rest.data(), rest.data() + std::min(comma, rest.size()), v[n++]);
+                rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+            }
+            if (n == 3) options.worldOffset = {v[0], v[1], v[2]};
+            else log::warn("--world-offset wants X,Y,Z in metres");
         } else if (arg == "--debug-view" && i + 1 < argc) {
             parseNumber(argv[++i], options.debugView);
         } else if (arg == "--self-test") {
@@ -3745,6 +3830,10 @@ int main(int argc, char** argv) {
             else log::warn("--capture-region wants X,Y,W,H in pixels");
         } else if (arg == "--no-gui") {
             config.renderer.enableGui = false;
+        } else if (arg == "--gui-max-textures" && i + 1 < argc) {
+            f32 v = 0.f;
+            parseNumber(argv[++i], v);
+            config.renderer.guiMaxTextures = static_cast<u32>(std::max(v, 1.f));
         } else if (arg == "--auto-exposure") {
             options.autoExposure = true;
         } else if (arg == "--false-color") {

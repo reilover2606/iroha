@@ -73,8 +73,9 @@ float2 velocityOf(MeshVaryings i) {
     return (curr - prev) * 0.5; // NDC -> UV (both flip y the same way)
 }
 
-/// A vertex of draw `drawIndex` seen through `viewProj` from `eye` (GpuView.eye).
-MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4 viewProj, float4 eye) {
+/// A vertex of draw `drawIndex` seen through `viewProj` (applied to world position -
+/// `origin`, as GpuView.origin) from `eye` (GpuView.eye).
+MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4 viewProj, float3 origin, float4 eye) {
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     // Displacement maps move the vertex now; velocity follows the object's motion and the
@@ -90,7 +91,7 @@ MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4
         strand = strandOffset(draw, v, o.worldPos, eye, minWidth, o.normal);
         o.worldPos += strand;
     }
-    o.position = mul(viewProj, float4(o.worldPos, 1.0));
+    o.position = mul(viewProj, float4(o.worldPos - origin, 1.0));
     o.currClip = mul(g.viewProjNoJitter, float4(o.worldPos, 1.0));
     // The ocean's mesh follows the camera, but the water it shows stays in place.
     // Skinned draws keep last frame's posed positions in a range of their own.
@@ -107,7 +108,7 @@ MeshVaryings meshVertex(SceneGlobals* g, uint vertexId, uint drawIndex, float4x4
 [shader("vertex")]
 MeshVaryings vsMesh(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLocation) {
     SceneGlobals* g = gPush.globals;
-    return meshVertex(g, vertexId, drawIndex, g.viewProj, g.views[0].eye);
+    return meshVertex(g, vertexId, drawIndex, g.viewProj, float3(0.0), g.views[0].eye);
 }
 
 /// Reflection probe captures: the six faces of a cube in one layered pass, view
@@ -122,7 +123,7 @@ ProbeVaryings vsProbe(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstan
     SceneGlobals* g = gPush.globals;
     GpuView view = g.views[gPush.view];
     ProbeVaryings o;
-    o.mesh = meshVertex(g, vertexId, drawIndex, view.viewProj, view.eye);
+    o.mesh = meshVertex(g, vertexId, drawIndex, view.viewProj, view.origin.xyz, view.eye);
     o.layer = gPush.layer;
     return o;
 }
@@ -192,7 +193,7 @@ float oceanSunShadow(SceneGlobals* g, float3 worldPos, float viewDepth) {
     uint c = cascadeIndex(g, viewDepth);
     uint last = g.cascadeCount - 1;
     GpuShadow s = g.shadows[min(c, last)];
-    float4 clip = mul(s.viewProj, float4(worldPos, 1.0));
+    float4 clip = shadowClip(s, worldPos);
     float3 p = clip.xyz / max(abs(clip.w), 1e-6);
     float2 uv = p.xy * 0.5 + 0.5;
     bool inside = c <= last && clip.w > 0.0 && all(uv >= 0.0) && all(uv <= 1.0) && p.z >= 0.0;

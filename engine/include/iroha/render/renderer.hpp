@@ -47,6 +47,9 @@ class Window;
 class Renderer;
 class GuiLayer;
 
+/// @brief A texture registered for the debug UI (Renderer::addGuiTexture): an ImTextureID.
+using GuiTextureId = u64;
+
 struct RendererConfig {
     DeviceConfig device;
     PresentMode presentMode = PresentMode::Fifo;
@@ -55,6 +58,8 @@ struct RendererConfig {
     DisplaySettings display;
     /// Dear ImGui debug UI (Application::onGui).
     bool enableGui = true;
+    /// Textures the debug UI can show at once (addGuiTexture); one descriptor each.
+    u32 guiMaxTextures = 1024;
 #ifdef NDEBUG
     bool shaderHotReload = false;
 #else
@@ -155,6 +160,26 @@ public:
     /// @brief Wait for the GPU and every screenshot in flight, and deliver them. Requests
     /// not yet recorded into a frame stay queued. Application calls it before onShutdown.
     void flushScreenshots();
+
+    /// @brief Register an image for the debug UI: pass the id to ImGui::Image (it is an
+    /// ImTextureID). `view` must stay alive until removeGuiTexture, and the image must be
+    /// in `layout` whenever the UI is drawn (uploaded images are in SHADER_READ_ONLY_OPTIMAL).
+    /// Refused (with a message) when the debug UI is off, `view` is null, or
+    /// RendererConfig::guiMaxTextures textures are registered: an id is never handed out
+    /// that would draw another texture.
+    [[nodiscard]] Expected<GuiTextureId> addGuiTexture(VkImageView view,
+                                                       VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    /// @brief addGuiTexture for an image's default view (all mips and layers).
+    [[nodiscard]] Expected<GuiTextureId> addGuiTexture(const Image& image,
+                                                       VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    /// @brief Unregister; the slot is reused once the GPU is done with the frames that
+    /// drew it (it counts towards guiMaxTextures until then). Unknown ids are ignored with
+    /// a warning.
+    void removeGuiTexture(GuiTextureId id);
+    /// @brief Registered textures, removed ones the GPU still uses included.
+    [[nodiscard]] u32 guiTextureCount() const;
+    /// @brief RendererConfig::guiMaxTextures (0 when the debug UI is off).
+    [[nodiscard]] u32 guiTextureCapacity() const;
 
     // -- Engine internal (called by Application) ----------------------------------
     bool beginFrame();

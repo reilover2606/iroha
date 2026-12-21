@@ -26,7 +26,7 @@ float4 vsShadow(uint vertexId: SV_VertexID, uint drawIndex: SV_StartInstanceLoca
     SceneGlobals* g = gPush.globals;
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
-    return mul(g.views[gPush.view].viewProj, float4(shadowWorldPosition(g, draw, v, vertexId), 1.0));
+    return viewClip(g.views[gPush.view], shadowWorldPosition(g, draw, v, vertexId));
 }
 
 struct LayeredVaryings {
@@ -55,7 +55,7 @@ MaskedVaryings vsShadowMasked(uint vertexId: SV_VertexID, uint drawIndex: SV_Sta
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     MaskedVaryings o;
     o.uv = v.uv;
-    o.position = mul(g.views[gPush.view].viewProj, float4(shadowWorldPosition(g, draw, v, vertexId), 1.0));
+    o.position = viewClip(g.views[gPush.view], shadowWorldPosition(g, draw, v, vertexId));
     o.drawIndex = drawIndex;
     return o;
 }

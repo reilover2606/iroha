@@ -216,6 +216,21 @@ Each layer may depend only on the layers below it.
   in a rotation-only light space and snapped to whole texels, so the map does not
   shimmer as the camera moves or turns. Receivers pick the cascade by view depth and
   fade out over the end of the last one.
+- **Shadow anchors (precision far from the origin).** The texel grid stays fixed in the
+  world (a grid that followed the camera would slide under the scene and shimmer), but
+  the numbers that place it are kept small. The cascade is fit from camera-relative
+  frustum corners, its center snapped in double precision, and its matrix maps
+  `world position − origin`, the origin being the camera position rounded to 16 m
+  (`GpuShadow::origin`, `GpuView::origin`; shaders call `shadowClip` and `viewClip`).
+  Applied to world positions directly, a matrix 50 km from the origin holds terms in the
+  thousands that cancel in float: depths in the map moved by up to 4 mm each time the
+  cascade moved (flicker at shadow edges), and a fit from absolute frustum corners could
+  step its radius by 1/16 m, rescaling the whole cascade. The xy snap itself was exact
+  (with power-of-two resolutions, the matrix moves in steps float holds exactly). The
+  rounding keeps the origin exact in float and the matrix bit-identical while the fit
+  is unchanged. Spot maps are anchored at the
+  light's rounded position, probe captures' sun maps at the capture's; cube maps need no
+  anchor (they are looked up by direction from the light).
 - **Spot shadows.** The nearest casting spot lights in view (up to `maxSpotShadows`)
   get a perspective shadow map with a field of view a little wider than the outer cone
   and a far plane at the light's range.
@@ -1294,6 +1309,28 @@ about joints or blend shapes.
   `--capture` of a run's last frame works.
 - **Files.** PNG through `stb_image_write` (streamed into an `std::ofstream`, which takes
   any path on Windows) or a binary PPM; the sandbox's `--capture` uses the same API.
+
+## Precision far from the world origin
+
+Positions are 32-bit floats in world space, so precision falls with distance from the
+origin (a float's step is 4 mm at 50 km, 3 cm at 300 km). Where it showed:
+
+- **Sun shadows** are anchored near the camera (see *Shadow anchors* above).
+- **Sky and sun.** The sky pass finds each pixel's ray from two points it unprojects:
+  the near plane and reverse-Z depth 1e-4 (10 000 times as far). With the second point at
+  twice the near distance, both carried rounding errors of the camera position's size a
+  few centimetres apart, and 360 km out the sun smeared into a band and the sky turned
+  blocky. Sun shafts use the same two points. The CPU inverts the view and
+  view-projection matrices in double, as a float inverse of a matrix with a large
+  translation gets its rotation part wrong by about a milliradian.
+- **The sandbox camera** builds its orientation from its direction alone (not
+  `lookAt(position, position + forward)`, which rounds the direction).
+- **Not yet camera-relative.** The main pass still transforms world positions with a
+  world-space view-projection: 60 km out, edges move by a pixel in places, and the fog
+  and mirror-like reflections show artifacts (a bright band in the fog toward the
+  horizon, streaks in sharp reflections). Camera-relative rendering (world positions
+  minus the camera's, in double on the CPU) would fix these. `--world-offset X,Y,Z` in
+  the sandbox moves the scene and camera to check.
 
 ## Threading
 

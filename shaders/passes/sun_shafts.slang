@@ -83,8 +83,11 @@ float4 psComposite(Varyings i) : SV_Target0 {
     SunShaftPush pc = gPush;
     SceneGlobals* g = pc.globals;
     GpuLight sun = g.lights[g.sunLight];
-    float4 p = mul(g.invViewProj, float4(i.uv * 2.0 - 1.0, 1.0, 1.0));
-    float3 dir = normalize(p.xyz / p.w - g.cameraPosition.xyz);
+    // The view ray through two far-apart points (near plane, reverse-Z depth 1e-4), as in
+    // the sky pass: precise far from the origin.
+    float4 a = mul(g.invViewProj, float4(i.uv * 2.0 - 1.0, 1.0, 1.0));
+    float4 b = mul(g.invViewProj, float4(i.uv * 2.0 - 1.0, 1e-4, 1.0));
+    float3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
     float phase = henyeyGreenstein(dot(dir, -sun.direction), pc.anisotropy);
     float lit = sampleTexture2DLevel(pc.source, SAMPLER_LINEAR_CLAMP, i.uv, 0.0).r;
     return float4(sun.color * (pc.intensity * phase * lit * pc.fade), 0.0);

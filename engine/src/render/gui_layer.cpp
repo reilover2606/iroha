@@ -12,14 +12,25 @@
 namespace iroha {
 
 namespace {
+// The backend reports results only through this callback; addTexture reads the last one.
+VkResult gLastResult = VK_SUCCESS;
+bool gQuiet = false;
 void checkVk(VkResult r) {
-    if (r != VK_SUCCESS) log::error("Dear ImGui Vulkan backend: {}", toString(r));
+    gLastResult = r;
+    if (r != VK_SUCCESS && !gQuiet) log::error("Dear ImGui Vulkan backend: {}", toString(r));
 }
+// Sampled-image descriptors kept for ImGui's own font atlas textures, beyond maxTextures.
+// VkDescriptorSet is a pointer or a 64-bit integer depending on the platform (as ImGui casts it).
+u64 toId(VkDescriptorSet set) { return (u64)set; }
+VkDescriptorSet toSet(u64 id) { return (VkDescriptorSet)id; }
+constexpr u32 kAtlasDescriptors = 2 * IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
 } // namespace
 
 Expected<std::unique_ptr<GuiLayer>> GuiLayer::create(Device& device, Window& window, VkFormat colorFormat,
-                                                     u32 imageCount) {
+                                                     u32 imageCount, u32 maxTextures) {
     std::unique_ptr<GuiLayer> gui(new GuiLayer());
+    gui->device_ = &device;
+    gui->maxTextures_ = maxTextures;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -46,7 +57,8 @@ Expected<std::unique_ptr<GuiLayer>> GuiLayer::create(Device& device, Window& win
     info.Device = device.handle();
     info.QueueFamily = device.graphicsQueueFamily();
     info.Queue = device.graphicsQueue();
-    info.DescriptorPoolSize = 64; // backend-owned pool for ImGui textures
+    // Backend-owned pool: application textures (addTexture) plus ImGui's font atlases.
+    info.DescriptorPoolSize = maxTextures + kAtlasDescriptors;
     info.MinImageCount = 2;
     // The backend rotates per-frame vertex buffers by ImageCount; it must exceed the
     // number of frames in flight.
@@ -68,6 +80,9 @@ Expected<std::unique_ptr<GuiLayer>> GuiLayer::create(Device& device, Window& win
 
 GuiLayer::~GuiLayer() {
     if (frameOpen_) ImGui::EndFrame();
+    // The GPU is idle (Renderer waits); the pool and its sets go with the backend.
+    for (const Removed& r : removed_) ImGui_ImplVulkan_RemoveTexture(r.set);
+    for (u64 id : textures_) ImGui_ImplVulkan_RemoveTexture(toSet(id));
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
@@ -110,6 +125,41 @@ void GuiLayer::endFrame() {
 bool GuiLayer::hasDrawData() const {
     const ImDrawData* dd = ImGui::GetDrawData();
     return rendered_ && dd && dd->Valid;
+}
+
+Expected<u64> GuiLayer::addTexture(VkImageView view, VkImageLayout layout) {
+    if (view == VK_NULL_HANDLE) return makeError(ErrorCode::InvalidArgument, "GUI texture: no image view");
+    if (textureCount() >= maxTextures_) {
+        return makeError(ErrorCode::OutOfMemory,
+                         "GUI texture: all {} slots are in use ({} removed, waiting for the GPU); raise "
+                         "RendererConfig::guiMaxTextures or remove textures",
+                         maxTextures_, removed_.size());
+    }
+    gLastResult = VK_SUCCESS;
+    gQuiet = true;
+    const VkDescriptorSet set = ImGui_ImplVulkan_AddTexture(view, layout);
+    gQuiet = false;
+    if (gLastResult != VK_SUCCESS || set == VK_NULL_HANDLE) {
+        return makeError(ErrorCode::VulkanError, "GUI texture: descriptor set allocation failed ({})",
+                         toString(gLastResult));
+    }
+    const u64 id = toId(set);
+    textures_.insert(id);
+    return id;
+}
+
+bool GuiLayer::removeTexture(u64 id) {
+    if (textures_.erase(id) == 0) return false;
+    removed_.push_back({toSet(id), device_->currentFrameValue()});
+    return true;
+}
+
+void GuiLayer::collect(u64 completedFrameValue) {
+    std::erase_if(removed_, [&](const Removed& r) {
+        if (r.frameValue > completedFrameValue) return false;
+        ImGui_ImplVulkan_RemoveTexture(r.set);
+        return true;
+    });
 }
 
 void GuiLayer::record(VkCommandBuffer cmd) {
