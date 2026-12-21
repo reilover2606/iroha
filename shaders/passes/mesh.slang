@@ -17,7 +17,10 @@
 // Entry points:
 //   vsMesh          vertex shader for every bucket
 //   psOpaque        opaque materials, and blended ones without OIT (they output alpha)
-//   psMasked        alpha-tested materials (discard below alphaCutoff)
+//   psMasked        alpha-tested materials (discard below alphaCutoff): probe captures and
+//                   custom pipelines; the scene pass draws masked buckets after
+//                   psMaskedDepth (the depth prepass) with psOpaque at depth EQUAL
+//   psMaskedDepth   masked depth prepass: the alpha test only, depth writes
 //   psTransmission  transmissive materials (alpha-tested if their alpha mode is mask)
 //   psOit           blended materials, weighted blended OIT: target 0 sums weighted
 //                   premultiplied colors (rgb) and multiplies the revealage (a),
@@ -284,6 +287,17 @@ Shaded shaded(float4 color, float3 subsurface = float3(0.0)) {
     return r;
 }
 
+/// The material's base color at `uv` (factor times texture), as the alpha test sees it.
+float4 materialBaseColor(GpuMaterial m, float2 uv) {
+    return m.baseColorFactor * sampleOr(m.baseColorTexture, uv, float4(1.0));
+}
+
+/// Alpha mask: the fragment is cut away. The masked depth prepass and every discarding
+/// entry point use this one test.
+bool alphaTestFails(GpuMaterial m, float4 baseColor) {
+    return baseColor.a < m.alphaCutoff;
+}
+
 /// `scatter`: the pass has subsurface targets, so subsurface materials keep the
 /// scattering share of their diffuse light apart (else it stays in the color, unspread).
 Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
@@ -291,8 +305,8 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     GpuDraw draw = g.draws[i.drawIndex];
     GpuMaterial m = g.materials[materialIndex(draw)];
 
-    float4 baseColor = m.baseColorFactor * sampleOr(m.baseColorTexture, i.uv, float4(1.0));
-    if (masked && baseColor.a < m.alphaCutoff) discard;
+    float4 baseColor = materialBaseColor(m, i.uv);
+    if (masked && alphaTestFails(m, baseColor)) discard;
 
     float4 mr = sampleOr(m.metallicRoughnessTexture, i.uv, float4(1.0));
     SurfaceData s;
@@ -623,6 +637,16 @@ float4 psProbe(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
 [shader("fragment")]
 float4 psProbeMasked(MeshVaryings i, bool frontFace: SV_IsFrontFace) : SV_Target0 {
     return probeColor(i, frontFace, true);
+}
+
+/// Masked depth prepass: the alpha test alone, writing depth only. Drawn with vsMesh
+/// from the same module as the shading pipelines, whose masked buckets then test depth
+/// EQUAL without discard (SV_Position is Invariant, so both passes get the same depth).
+[shader("fragment")]
+void psMaskedDepth(MeshVaryings i) {
+    SceneGlobals* g = gPush.globals;
+    GpuMaterial m = g.materials[materialIndex(g.draws[i.drawIndex])];
+    if (alphaTestFails(m, materialBaseColor(m, i.uv))) discard;
 }
 
 [shader("fragment")]

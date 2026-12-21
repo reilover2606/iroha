@@ -116,7 +116,9 @@ Each layer may depend only on the layers below it.
   it links the same `iroha_slang_compiler` library as `iroha_shaderc`, so runtime and build
   output use the same options, except that runtime compiles add debug info for
   RenderDoc. Because of that, the first reload rebuilds every pipeline whose module it
-  recompiles.
+  recompiles. The compiler decorates every `BuiltIn Position` output `Invariant` (Slang
+  has no syntax for it), so a vertex shader gives the same positions in every pipeline
+  it is part of, whatever the fragment shader: the masked depth prepass relies on it.
 - **Debug UI.** Dear ImGui's SDL3 and Vulkan backends (dynamic rendering, volk), drawn
   into an RGBA8 layer and composited onto the backbuffer in the last graph passes.
 
@@ -189,6 +191,7 @@ Each layer may depend only on the layers below it.
    upload views, lights, shadows,                                 <= 128 lights each
    globals                               scene: sun shadow cascade x N   depth only,
                                          scene: spot shadow x M          indirect-count
+                                         scene: masked depth   alpha test, depth only
                                          scene: draw   opaque, masked, sky, blended
                                          scene: stats readback
 ```
@@ -205,6 +208,20 @@ Each layer may depend only on the layers below it.
   are tight. Shadow views skip blended buckets and instances that do not cast shadows.
   Cascade views ignore their near plane: with depth clamping, casters between the light
   and the cascade still land in the map.
+- **Masked depth prepass.** Alpha-masked surfaces cannot get early depth rejection in a
+  pass that discards and writes depth: the depth test waits for the fragment shader, so
+  every hidden layer of hair cards or foliage is fully lit (clustered lights, 3 × 3
+  shadow taps). With `SceneView::maskedDepthPrepass` (default on), `scene: masked depth`
+  draws the two masked buckets first with `vsMesh` and `psMaskedDepth` (the alpha test,
+  no color), then `scene: draw` shades them with the opaque fragment shaders at depth
+  `EQUAL`, writes off, no discard: only the nearest surviving layer is shaded, and the
+  opaque buckets drawn in between are rejected behind masked surfaces too. Both
+  pipelines come from the same module (an application's surface shader included) with
+  the same vertex shader, and `SV_Position` is `Invariant`, so wind, skinning, strands
+  and TAA jitter land on the same depth in both passes. Coverage is decided by the
+  prepass alone (`alphaTestFails`, the test every discarding entry point uses). Two
+  coplanar masked layers at exactly the same depth could both be shaded, the later one
+  winning. Probe captures and shadow maps keep their single discarding pass.
 - **Clusters.** 16 × 9 tiles in screen space times 24 exponential depth slices between
   `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
   outside the camera frustum and puts directional lights first; the cluster pass tests

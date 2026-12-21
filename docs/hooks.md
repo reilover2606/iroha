@@ -1147,6 +1147,7 @@ Per-frame input to `addPasses`:
 | `view`, `proj` | World-to-view and projection (`perspectiveReverseZ` or `orthographicReverseZ`, without off-center terms). |
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
+| `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (`scene: masked depth`, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
 | `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). |
 | `environment` | `SceneEnvironment`, below. |
@@ -1851,7 +1852,8 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: caustic resolve` | Compute: sums to the caustic map (`RGBA16F`), and to the caustic volume (3D `RGBA16F`) when it is used. |
 | `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps, the caustic volume and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
+| `scene: masked depth` | Graphics into `depth` only, on frames with alpha-masked draws and `SceneView::maskedDepthPrepass` (default): the masked and masked double-sided buckets with `vsMesh` and `psMaskedDepth` (the alpha test), depth writes on. Clears `depth` in place of `scene: draw` when it runs. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). After the masked prepass, the masked buckets are shaded at depth `EQUAL` with writes off and no discard (only their visible layer is lit); without it, with discard and depth writes. On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
 | app passes (`PassHookPoint::AfterOpaque`) | Whatever the application's hooks add (see [Custom shaders](#27-custom-shaders-surface-shaders-and-pass-hooks)), on `color` in place, with `depth` and `velocity`. Reflections, the refraction background and transparency see their result. |
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
@@ -1876,7 +1878,7 @@ lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMap
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `subsurfaceDraws` (draw records with subsurface
-materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `hairDraws`
+materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `maskedPrepassLastFrame` (the last frame ran the masked depth prepass), `hairDraws`
 (draw records with hair materials), `strandDraws` (draw records of strand meshes),
 `reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
 (their trace resolution), `reflectionLevels` (the depth pyramid's levels, the depth
@@ -2536,6 +2538,11 @@ float3 customColor(float3 color, SurfaceData s, CustomSurface c) {
 
 #include "passes/mesh.slang"
 ```
+
+The hooks cannot change which pixels an alpha-masked material covers: the alpha test
+(base color alpha against `alphaCutoff`) runs before them, and with the masked depth
+prepass (`SceneView::maskedDepthPrepass`) it runs only in `psMaskedDepth`, which the
+engine takes from the same module (the included `passes/mesh.slang`).
 
 ```cpp
 // Compile it at build time (iroha_add_shaders) or keep its folder in the source paths.
