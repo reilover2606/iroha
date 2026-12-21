@@ -170,8 +170,11 @@ struct View {
     u32 countBase;
     u32 flags;
     f32 texelSize; ///< shadow and caustic views: a texel's world size (w = 1 eyes: at unit distance)
+    /// viewProj maps (world position - origin.xyz), so that it holds small numbers far from
+    /// the world origin (shadow views: anchored near the camera or light). w unused.
+    glm::vec4 origin;
 };
-static_assert(sizeof(View) == 192);
+static_assert(sizeof(View) == 208);
 
 struct Light {
     glm::vec3 position;
@@ -188,15 +191,19 @@ struct Light {
 static_assert(sizeof(Light) == 64);
 
 struct Shadow {
-    /// World to clip space. kShadowCube: column 0 holds (a, b, near, far), the depth stored
-    /// for a point at distance m along a face's axis being a + b / m.
+    /// (World position - origin.xyz) to clip space. kShadowCube: column 0 holds
+    /// (a, b, near, far), the depth stored for a point at distance m along a face's axis
+    /// being a + b / m.
     glm::mat4 viewProj;
     u32 texture;     ///< bindless sampled index of the depth map (a cube for kShadowCube)
     f32 texelScale;  ///< world size of a texel (orthographic) or per unit of distance (perspective, cube)
     u32 kind;        ///< kShadow*
     f32 pad;
+    /// The map's anchor near the camera (sun) or light (spot), keeping viewProj's numbers
+    /// small and precise far from the world origin. w unused; zero for kShadowCube.
+    glm::vec4 origin;
 };
-static_assert(sizeof(Shadow) == 80);
+static_assert(sizeof(Shadow) == 96);
 
 struct FogVolume {
     glm::vec4 worldToLocal[3]; ///< rows: world to the unit shape ([-1, 1]^3 or the unit sphere)

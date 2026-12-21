@@ -171,6 +171,7 @@ public struct GpuView {
     public uint countBase;        // first of its COUNT_STRIDE counters in SceneGlobals.counts
     public uint flags;            // VIEW_*
     public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
+    public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin
 };
 
 public struct GpuLight {
@@ -187,14 +188,28 @@ public struct GpuLight {
 };
 
 public struct GpuShadow {
-    // World to the shadow map's clip space. SHADOW_CUBE: column 0 holds (a, b, near, far),
-    // the depth stored for a point at distance m along a face's axis being a + b / m.
+    // (World position - origin.xyz) to the shadow map's clip space: use shadowClip.
+    // SHADOW_CUBE: column 0 holds (a, b, near, far), the depth stored for a point at
+    // distance m along a face's axis being a + b / m.
     public float4x4 viewProj;
     public uint texture;          // bindless sampled index of the depth map (cube for SHADOW_CUBE)
     public float texelScale;      // world size of a texel (ortho) or per unit distance (perspective, cube)
     public uint kind;             // SHADOW_*
     public float pad;
+    public float4 origin;         // the map's anchor near the camera or light (xyz)
 };
+
+/// A world position in a shadow map's clip space. Subtracting the anchor first keeps the
+/// numbers small: far from the world origin, mul(viewProj, worldPos) would cancel large
+/// terms and the shadow would shimmer as the camera moves.
+public float4 shadowClip(GpuShadow s, float3 worldPos) {
+    return mul(s.viewProj, float4(worldPos - s.origin.xyz, 1.0));
+}
+
+/// A world position in a view's clip space (see shadowClip).
+public float4 viewClip(GpuView v, float3 worldPos) {
+    return mul(v.viewProj, float4(worldPos - v.origin.xyz, 1.0));
+}
 
 /// A local fog volume (GpuScene::addFogVolume).
 public struct GpuFogVolume {

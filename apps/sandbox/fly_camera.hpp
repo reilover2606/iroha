@@ -25,12 +25,24 @@ public:
         return {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
     }
     [[nodiscard]] glm::vec3 right() const { return glm::normalize(glm::cross(forward(), glm::vec3(0, 1, 0))); }
-    [[nodiscard]] glm::mat4 view() const { return glm::lookAt(position, position + forward(), glm::vec3(0, 1, 0)); }
+    // The orientation is built from the direction alone: lookAt(position, position +
+    // forward) would round the direction far from the world origin (by about a
+    // milliradian at 300 km).
+    [[nodiscard]] glm::mat4 view() const {
+        glm::mat4 v = glm::lookAt(glm::vec3(0.f), forward(), glm::vec3(0, 1, 0));
+        v[3] = glm::vec4(-(glm::mat3(v) * position), 1.f);
+        return v;
+    }
     /// Camera-to-world matrix (looking down its local -Z).
-    [[nodiscard]] glm::mat4 worldMatrix() const { return glm::inverse(view()); }
+    [[nodiscard]] glm::mat4 worldMatrix() const {
+        glm::mat4 w(glm::transpose(glm::mat3(glm::lookAt(glm::vec3(0.f), forward(), glm::vec3(0, 1, 0)))));
+        w[3] = glm::vec4(position, 1.f);
+        return w;
+    }
 
-    void lookAt(const glm::vec3& target) {
-        const glm::vec3 d = glm::normalize(target - position);
+    void lookAt(const glm::vec3& target) { lookAlong(target - position); }
+    void lookAlong(const glm::vec3& direction) {
+        const glm::vec3 d = glm::normalize(direction);
         pitch = std::asin(std::clamp(d.y, -1.f, 1.f));
         yaw = std::atan2(-d.x, -d.z);
     }
@@ -39,7 +51,7 @@ public:
     void setFromTransform(const glm::mat4& world) {
         position = glm::vec3(world[3]);
         const glm::vec3 z(world[2]);
-        if (glm::dot(z, z) > 1e-12f) lookAt(position - glm::normalize(z));
+        if (glm::dot(z, z) > 1e-12f) lookAlong(-z);
     }
 
     /// Place the camera so that `box` fills most of a view with vertical FOV `fovY`.

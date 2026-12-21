@@ -62,7 +62,7 @@ public uint clusterIndex(SceneGlobals* g, float2 pixel, float viewDepth) {
 /// Filtered shadow-map lookup: 1 = lit, 0 = shadowed. Uses a 3x3 grid of bilinear
 /// comparisons (a tent filter) scaled by `radius` texels.
 public float sampleShadow(SceneGlobals* g, GpuShadow s, float3 worldPos, float radius) {
-    float4 clip = mul(s.viewProj, float4(worldPos, 1.0));
+    float4 clip = shadowClip(s, worldPos);
     float3 p = clip.xyz / clip.w;
     float2 uv = p.xy * 0.5 + 0.5;
     if (any(uv < 0.0) || any(uv > 1.0) || p.z < 0.0) return 1.0;
@@ -162,7 +162,7 @@ public float localLightShadow(SceneGlobals* g, GpuLight light, float3 worldPos, 
 /// One bilinear comparison (no filter, no bias): shadows in participating media, where
 /// the many samples along a ray do the filtering. 1 = lit.
 public float shadowVisibility(SceneGlobals* g, GpuShadow s, float3 worldPos) {
-    float4 clip = mul(s.viewProj, float4(worldPos, 1.0));
+    float4 clip = shadowClip(s, worldPos);
     float3 p = clip.xyz / clip.w;
     float2 uv = p.xy * 0.5 + 0.5;
     if (clip.w <= 0.0 || any(uv < 0.0) || any(uv > 1.0) || p.z < 0.0) return 1.0;
@@ -205,17 +205,17 @@ public float sunShadowVolume(SceneGlobals* g, float3 worldPos, float viewDepth) 
 
 /// A sun cascade (orthographic: depth is linear along the light).
 public float orthoShadowThickness(GpuShadow s, float3 worldPos, float3 L) {
-    float4 c = mul(s.viewProj, float4(worldPos, 1.0));
+    float4 c = shadowClip(s, worldPos);
     float2 uv = c.xy * 0.5 + 0.5;
     if (any(uv < 0.0) || any(uv > 1.0) || c.z < 0.0) return -1.0;
     float occluder = gDepthTextures2D[NonUniformResourceIndex(s.texture)].SampleLevel(gSamplers[SAMPLER_NEAREST_CLAMP], uv, 0.0);
-    float perMeter = mul(s.viewProj, float4(worldPos + L, 1.0)).z - c.z; // reverse-Z: grows toward the light
+    float perMeter = shadowClip(s, worldPos + L).z - c.z; // reverse-Z: grows toward the light
     return max(occluder - c.z, 0.0) / max(perMeter, 1e-8);
 }
 
 /// A spot light's map (perspective: reverse-Z depth = A + B / w along a ray from the light).
 public float perspectiveShadowThickness(GpuShadow s, float3 worldPos, float3 lightPos) {
-    float4 c = mul(s.viewProj, float4(worldPos, 1.0));
+    float4 c = shadowClip(s, worldPos);
     if (c.w <= 1e-6) return -1.0;
     float3 p = c.xyz / c.w;
     float2 uv = p.xy * 0.5 + 0.5;
@@ -223,7 +223,7 @@ public float perspectiveShadowThickness(GpuShadow s, float3 worldPos, float3 lig
     float occluder = gDepthTextures2D[NonUniformResourceIndex(s.texture)].SampleLevel(gSamplers[SAMPLER_NEAREST_CLAMP], uv, 0.0);
     if (occluder <= 0.0) return 0.0; // nothing drawn there
     // A and B from a second point on the same ray, halfway to the light.
-    float4 h = mul(s.viewProj, float4(lerp(lightPos, worldPos, 0.5), 1.0));
+    float4 h = shadowClip(s, lerp(lightPos, worldPos, 0.5));
     float b = (p.z - h.z / h.w) / (1.0 / c.w - 1.0 / h.w);
     float a = p.z - b / c.w;
     float wOccluder = b / max(occluder - a, 1e-8);

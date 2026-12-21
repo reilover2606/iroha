@@ -105,7 +105,8 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
     if (config.enableGui) {
         // The UI is drawn into an RGBA8 layer and composited onto the backbuffer, which
         // works for every display mode (and mode changes) with one ImGui pipeline.
-        auto gui = GuiLayer::create(*device_, window, kGuiFormat, swapchain_->imageCount());
+        auto gui = GuiLayer::create(*device_, window, kGuiFormat, swapchain_->imageCount(),
+                                    std::max(config.guiMaxTextures, 1u));
         if (gui) gui_ = std::move(*gui);
         else log::warn("Debug UI disabled: {}", gui.error().message);
     }
@@ -199,6 +200,7 @@ bool Renderer::beginFrame() {
     // slots, the CPU runs at most one frame ahead of the GPU.
     device_->waitFrameValue(slot.timelineValue);
     device_->collectGarbage();
+    if (gui_) gui_->collect(device_->completedFrameValue());
     pipelines_->poll();
     pollScreenshots(false);
 
@@ -384,6 +386,22 @@ void Renderer::addBlitPass(RenderGraph& graph, std::string_view name, GraphImage
             ctx.drawFullscreen();
         });
 }
+
+Expected<GuiTextureId> Renderer::addGuiTexture(VkImageView view, VkImageLayout layout) {
+    if (!gui_) return makeError(ErrorCode::Unsupported, "GUI texture: the debug UI is off");
+    return gui_->addTexture(view, layout);
+}
+
+Expected<GuiTextureId> Renderer::addGuiTexture(const Image& image, VkImageLayout layout) {
+    return addGuiTexture(image.view, layout);
+}
+
+void Renderer::removeGuiTexture(GuiTextureId id) {
+    if (!gui_ || !gui_->removeTexture(id)) log::warn("removeGuiTexture: unknown GUI texture {:#x}", id);
+}
+
+u32 Renderer::guiTextureCount() const { return gui_ ? gui_->textureCount() : 0; }
+u32 Renderer::guiTextureCapacity() const { return gui_ ? gui_->maxTextures() : 0; }
 
 bool Renderer::guiProcessEvent(const SDL_Event& event) { return gui_ ? gui_->processEvent(event) : false; }
 void Renderer::guiBeginFrame() {

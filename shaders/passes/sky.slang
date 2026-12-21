@@ -31,10 +31,13 @@ struct SkyOutput {
 [shader("fragment")]
 SkyOutput psSky(SkyVaryings i) {
     SceneGlobals* g = gPush.globals;
-    // Two points along the pixel's ray (near plane and twice as far): works for
-    // perspective and orthographic cameras.
+    // Two points along the pixel's ray: the near plane and, with reverse-Z, depth 1e-4
+    // (10000 times as far away). Works for perspective and orthographic cameras. The far
+    // point must be far: far from the origin, both points carry float rounding errors of
+    // the camera position's size, and the direction between two close points then
+    // wobbles (the sun disc and sky smeared or jumping).
     float4 a = mul(g.invViewProj, float4(i.ndc, 1.0, 1.0));
-    float4 b = mul(g.invViewProj, float4(i.ndc, 0.5, 1.0));
+    float4 b = mul(g.invViewProj, float4(i.ndc, 1e-4, 1.0));
     float3 dir = normalize(b.xyz / b.w - a.xyz / a.w);
     SkyOutput o;
     float3 color = skyRadiance(g, dir);

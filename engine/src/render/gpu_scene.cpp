@@ -326,6 +326,41 @@ glm::vec3 upFor(const glm::vec3& dir) {
     return std::abs(dir.y) > 0.99f ? glm::vec3(1.f, 0.f, 0.f) : glm::vec3(0.f, 1.f, 0.f);
 }
 
+// -- Shadow anchors ---------------------------------------------------------------------
+// A shadow map's matrices map (world position - anchor), its anchor being a point near
+// the camera (sun cascades) or light (spot), rounded to kShadowAnchorStep metres. Far from
+// the world origin, a matrix applied to world positions directly holds large terms that
+// cancel in float: depths in the map then move by millimetres whenever the fit moves
+// (50 km out: up to 4 mm, flickering at shadow edges). The rounding keeps the anchor
+// exact in float and the matrices unchanged while the fit is unchanged.
+constexpr f64 kShadowAnchorStep = 16.0;
+
+glm::dvec3 shadowAnchor(const glm::dvec3& p) {
+    return glm::floor(p / kShadowAnchorStep + 0.5) * kShadowAnchorStep;
+}
+
+/// Matrices of an anchored shadow view.
+struct AnchoredViewProj {
+    glm::mat4 vp;     ///< (world - anchor) to clip space (GpuShadow / GpuView viewProj)
+    glm::mat4 cullVp; ///< world to clip space, for the culling planes
+    glm::vec4 origin; ///< the anchor (w = 0)
+};
+
+/// An orthographic view along `lightRot` (a rotation) covering light-space x and y in
+/// center.xy +- radius and depths -center.z +- radius, relative to `anchor`.
+AnchoredViewProj anchoredOrtho(const glm::mat4& lightRot, const glm::dvec3& center, f64 radius,
+                               const glm::dvec3& anchor) {
+    const glm::dvec3 c = center - glm::dmat3(glm::mat3(lightRot)) * anchor; // small: near the anchor
+    const glm::mat4 proj = orthographicReverseZ(
+        static_cast<f32>(c.x - radius), static_cast<f32>(c.x + radius), static_cast<f32>(c.y - radius),
+        static_cast<f32>(c.y + radius), static_cast<f32>(-c.z - radius), static_cast<f32>(-c.z + radius));
+    AnchoredViewProj r;
+    r.vp = proj * lightRot;
+    r.cullVp = glm::mat4(glm::dmat4(r.vp) * glm::translate(glm::dmat4(1.0), -anchor));
+    r.origin = glm::vec4(glm::vec3(anchor), 0.f);
+    return r;
+}
+
 /// View-space point at NDC (x, y) and view depth d (matches clusters.slang).
 glm::vec3 viewPoint(const glm::mat4& proj, glm::vec2 ndc, f32 d) {
     if (proj[3][3] == 1.f) return {(ndc.x - proj[3][0]) / proj[0][0], (ndc.y - proj[3][1]) / proj[1][1], -d};
@@ -2758,7 +2793,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     }
 
     const glm::mat4 viewProj = view.proj * view.view;
-    const glm::mat4 invView = glm::inverse(view.view);
+    // Inverses in double: far from the world origin, a float inverse of a matrix with a
+    // large translation gets its rotation part wrong by about a milliradian (the sky and
+    // sun drawn from invViewProj then sit pixels off).
+    const glm::mat4 invView(glm::inverse(glm::dmat4(view.view)));
     const glm::vec3 cameraPos(invView[3]);
     const bool ortho = view.proj[3][3] == 1.f;
     const auto cameraPlanes = frustumPlanes(viewProj);
@@ -2790,14 +2828,16 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // -- Views: the camera, then shadow views.
     // `eye`: where the view looks from (w = 1), or the direction toward it (w = 0,
     // orthographic); strand meshes turn their ribbons toward it.
+    // `origin`: viewProj maps (world position - origin), see shadowAnchor.
     auto makeView = [](const glm::mat4& vp, const std::array<glm::vec4, 6>& planes, u32 flags, const glm::vec4& eye,
-                       f32 texelSize = 0.f) {
+                       f32 texelSize = 0.f, const glm::vec4& origin = glm::vec4(0.f)) {
         gpu::View v{};
         v.viewProj = vp;
         for (int i = 0; i < 6; ++i) v.frustum[i] = planes[i];
         v.eye = eye;
         v.flags = flags;
         v.texelSize = texelSize;
+        v.origin = origin;
         return v;
     };
     const glm::vec4 cameraEye = ortho ? glm::vec4(glm::normalize(glm::vec3(invView[2])), 0.f) : glm::vec4(cameraPos, 1.f);
@@ -2829,7 +2869,12 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (sunShadowLight >= 0) {
         // Cascaded shadow maps fitted to slices of the camera frustum. Each cascade is a
         // bounding sphere (stable under camera rotation) whose center is snapped to the
-        // shadow-map texel grid (stable under camera translation).
+        // shadow-map texel grid (stable under camera translation). The grid is fixed in
+        // the world: one that moved with the camera would slide under the scene and
+        // shimmer. Far from the origin the fit is computed from camera-relative corners
+        // (from absolute ones, float rounding could step the radius, rescaling the whole
+        // cascade), the snap in double precision, and the matrices are anchored near
+        // the camera (shadowAnchor).
         const u32 n = std::clamp(sh.cascadeCount, 1u, kMaxCascades);
         const f32 zNear = std::max(view.zNear, 1e-3f);
         f32 zFar = view.zFar > 0.f ? std::min(sh.distance, view.zFar) : sh.distance;
@@ -2837,32 +2882,36 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const u32 res = s.config.sunShadowResolution;
         const glm::vec3 dir = lights[sunShadowLight].direction;
         const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
+        const glm::dmat3 lightRotD = glm::dmat3(glm::mat3(lightRot));
+        const glm::mat3 cameraRot(invView);
+        const glm::dvec3 cameraPosD(cameraPos);
+        const glm::dvec3 anchor = shadowAnchor(cameraPosD);
         f32 d0 = zNear;
         for (u32 c = 0; c < n; ++c) {
             const f32 t = static_cast<f32>(c + 1) / static_cast<f32>(n);
             const f32 d1 = sh.splitLambda * zNear * std::pow(zFar / zNear, t) +
                            (1.f - sh.splitLambda) * (zNear + (zFar - zNear) * t);
+            // Corners relative to the camera: small numbers wherever the camera is.
             glm::vec3 corners[8];
             glm::vec3 center(0.f);
             for (u32 k = 0; k < 8; ++k) {
                 const glm::vec2 ndc((k & 1) ? 1.f : -1.f, (k & 2) ? 1.f : -1.f);
-                corners[k] = glm::vec3(invView * glm::vec4(viewPoint(view.proj, ndc, (k & 4) ? d1 : d0), 1.f));
+                corners[k] = cameraRot * viewPoint(view.proj, ndc, (k & 4) ? d1 : d0);
                 center += corners[k] * 0.125f;
             }
             f32 radius = 0.f;
             for (const auto& p : corners) radius = std::max(radius, glm::length(p - center));
             radius = std::ceil(radius * 16.f) / 16.f;
             const f32 texel = 2.f * radius / static_cast<f32>(res);
-            glm::vec3 lc = glm::vec3(lightRot * glm::vec4(center, 1.f));
+            glm::dvec3 lc = lightRotD * (cameraPosD + glm::dvec3(center));
             lc.x = std::floor(lc.x / texel) * texel;
             lc.y = std::floor(lc.y / texel) * texel;
-            const glm::mat4 proj = orthographicReverseZ(lc.x - radius, lc.x + radius, lc.y - radius, lc.y + radius,
-                                                        -lc.z - radius, -lc.z + radius);
             const Image* img = s.shadowMap(s.cascadeMaps, c, res, "sun shadow cascade");
             if (!img) break;
-            const glm::mat4 vp = proj * lightRot;
-            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow | gpu::kViewNoNear, glm::vec4(-dir, 0.f), texel));
-            shadows.push_back({vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f});
+            const AnchoredViewProj a = anchoredOrtho(lightRot, lc, radius, anchor);
+            views.push_back(makeView(a.vp, frustumPlanes(a.cullVp), gpu::kViewShadow | gpu::kViewNoNear,
+                                     glm::vec4(-dir, 0.f), texel, a.origin));
+            shadows.push_back({a.vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f, a.origin});
             shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: sun shadow cascade"});
             splits[static_cast<int>(c)] = d1;
             ++cascadeCount;
@@ -2891,14 +2940,19 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             const f32 fov = std::min(2.f * std::clamp(desc->outerConeAngle, 0.01f, 1.5707f) + 0.1f, glm::radians(170.f));
             const f32 zNear = std::max(0.02f, l.range * 0.002f);
             const glm::mat4 proj = perspectiveReverseZ(fov, 1.f, zNear, l.range);
-            const glm::mat4 lightView = glm::lookAt(l.position, l.position + l.direction, upFor(l.direction));
+            // Anchored near the light (shadowAnchor).
+            const glm::dvec3 anchor = shadowAnchor(glm::dvec3(l.position));
+            const glm::vec3 local(glm::dvec3(l.position) - anchor);
+            const glm::mat4 lightView = glm::lookAt(local, local + l.direction, upFor(l.direction));
             const Image* img = s.shadowMap(s.spotMaps, k, res, "spot shadow");
             if (!img) break;
             const glm::mat4 vp = proj * lightView;
-            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow, glm::vec4(l.position, 1.f),
-                                     2.f * std::tan(fov * 0.5f) / static_cast<f32>(res)));
+            const glm::mat4 cullVp(glm::dmat4(vp) * glm::translate(glm::dmat4(1.0), -anchor));
+            const glm::vec4 origin(glm::vec3(anchor), 0.f);
+            views.push_back(makeView(vp, frustumPlanes(cullVp), gpu::kViewShadow, glm::vec4(l.position, 1.f),
+                                     2.f * std::tan(fov * 0.5f) / static_cast<f32>(res), origin));
             shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res),
-                               gpu::kShadowPerspective, 0.f});
+                               gpu::kShadowPerspective, 0.f, origin});
             shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: spot shadow"});
             l.shadow = static_cast<i32>(shadows.size() - 1);
         }
@@ -2933,7 +2987,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             // Depth stored for distance m along a face's axis: proj[2][2] * -m + proj[3][2], over m.
             glm::mat4 params(0.f);
             params[0] = glm::vec4(-proj[2][2], proj[3][2], zNear, zFar);
-            shadows.push_back({params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f});
+            shadows.push_back(
+                {params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f, glm::vec4(0.f)});
             shadowPasses.push_back({*img, firstView, 6, "scene: point shadow"});
             l.shadow = static_cast<i32>(shadows.size() - 1);
             ++pointShadowMaps;
@@ -3018,7 +3073,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             // About 16 photons per volume texel and layer.
             const u32 stride = std::max(1u, res / (4 * grid.x));
             caustics.viewProj = vp;
-            caustics.invViewProj = glm::inverse(vp);
+            caustics.invViewProj = glm::mat4(glm::inverse(glm::dmat4(vp)));
             caustics.lightDir = dir;
             caustics.intensity = std::max(cs.intensity, 0.f);
             caustics.volumeGrid = grid;
@@ -3116,13 +3171,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             const f32 radius = std::max(s.probePool.get(c.handle)->desc.captureDistance, 1.f);
             const glm::vec3 dir = lights[sunShadowLight].direction;
             const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
-            const glm::vec3 lc(lightRot * glm::vec4(c.position, 1.f));
-            const glm::mat4 proj = orthographicReverseZ(lc.x - radius, lc.x + radius, lc.y - radius, lc.y + radius,
-                                                        -lc.z - radius, -lc.z + radius);
-            const glm::mat4 vp = proj * lightRot;
+            const glm::dvec3 position(c.position);
+            const AnchoredViewProj a =
+                anchoredOrtho(lightRot, glm::dmat3(glm::mat3(lightRot)) * position, radius, shadowAnchor(position));
             const f32 texel = 2.f * radius / static_cast<f32>(shadowRes);
-            views.push_back(makeView(vp, frustumPlanes(vp), gpu::kViewShadow | gpu::kViewNoNear, glm::vec4(-dir, 0.f), texel));
-            c.shadow = {vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f};
+            views.push_back(makeView(a.vp, frustumPlanes(a.cullVp), gpu::kViewShadow | gpu::kViewNoNear,
+                                     glm::vec4(-dir, 0.f), texel, a.origin));
+            c.shadow = {a.vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f, a.origin};
             c.hasShadow = true;
             shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: probe sun shadow"});
         }
@@ -3162,7 +3217,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.viewProj = jitterMatrix * viewProj;
     g.view = view.view;
     g.proj = view.proj;
-    g.invViewProj = glm::inverse(g.viewProj);
+    g.invViewProj = glm::mat4(glm::inverse(glm::dmat4(g.viewProj)));
     g.viewProjNoJitter = viewProj;
     g.prevViewProj = s.prevViewProj.value_or(viewProj);
     s.prevViewProj = viewProj;
@@ -3438,7 +3493,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             cg.view = glm::translate(glm::mat4(1.f), -c.position);
             cg.proj = c.proj;
             cg.viewProj = cg.viewProjNoJitter = cg.prevViewProj = views[c.firstView].viewProj;
-            cg.invViewProj = glm::inverse(cg.viewProj);
+            cg.invViewProj = glm::mat4(glm::inverse(glm::dmat4(cg.viewProj)));
             cg.cameraPosition = glm::vec4(c.position, 1.f);
             // viewport.zw and the slice scale and bias at 0: every fragment is in cluster 0.
             cg.viewport = glm::vec4(res, res, 0.f, 0.f);

@@ -148,6 +148,7 @@ the window are destroyed.
 | `device.bindless` | `{16384, 4096, 256}` | Sampled images, storage images, samplers. Clamped to device limits. |
 | `presentMode` | `Fifo` | `Fifo` (vsync), `Mailbox`, `Immediate`. Falls back to `Fifo` if unsupported. |
 | `enableGui` | `true` | Dear ImGui debug UI. |
+| `guiMaxTextures` | `1024` | Textures the debug UI can show at once ([`addGuiTexture`](#textures-in-the-ui)). |
 | `shaderHotReload` | on in debug builds | Watch shader sources and rebuild pipelines on change. |
 | `shaderSourceDirs` | empty | Your `.slang` folders to watch (the engine's folder is added automatically in development builds). |
 
@@ -771,6 +772,30 @@ void onGui() override {
 - Window layout is saved to `iroha_imgui.ini` in the working directory.
 - ImGui's colors are sRGB-encoded and blended as such, so they appear as authored in
   every display mode.
+
+### Textures in the UI
+
+Register an image to get an id for `ImGui::Image` (a `GuiTextureId`, which is an
+`ImTextureID`):
+
+```cpp
+auto id = renderer.addGuiTexture(image);  // Expected<GuiTextureId>
+if (!id) log::warn("{}", id.error().message);
+...
+ImGui::Image(*id, ImVec2(128, 128));
+...
+renderer.removeGuiTexture(*id);           // before destroying the image
+```
+
+| Renderer member | Notes |
+|---|---|
+| `addGuiTexture(image or view, layout = SHADER_READ_ONLY_OPTIMAL)` → `Expected<GuiTextureId>` | One descriptor set (sampled image) from the UI's pool. The image must be in `layout` whenever the UI is drawn: uploaded images are (`uploadImage`); render-graph images are not, unless a pass leaves them so. Refused with a message when the UI is off (`Unsupported`), the view is null (`InvalidArgument`), all `RendererConfig::guiMaxTextures` slots are taken (`OutOfMemory`, naming the limit), or the allocation fails (`VulkanError`). An id that would draw another texture is never handed out. |
+| `removeGuiTexture(id)` | Frees the slot once the GPU is done with the frames that drew it (until then it still counts). Unknown ids are ignored with a warning. |
+| `guiTextureCount()`, `guiTextureCapacity()` | Slots in use (removed ones in flight included) and `guiMaxTextures` (0 with the UI off). |
+
+`RendererConfig::guiMaxTextures` (default 1024) sizes the pool; ImGui's own font atlas
+has descriptors of its own on top. Each slot is one small descriptor set, so raising it
+costs little.
 
 ## 19. Math helpers
 
