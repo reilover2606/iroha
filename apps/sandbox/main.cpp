@@ -62,6 +62,7 @@
 //   --world-offset X,Y,Z   move the scene and camera far from the origin (precision checks)
 //   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 21)
 //   --no-cull       start with GPU frustum culling off
+//   --no-masked-prepass  draw alpha-masked surfaces in one pass with discard (no depth prepass)
 //   --no-shadows    start with shadows off
 //   --paused        start with simulation time paused (deterministic captures)
 //   --self-test     exercise runtime paths: async model load and removal, re-instancing,
@@ -277,6 +278,7 @@ struct SandboxOptions {
     std::optional<ScreenshotRegion> captureRegion;
     u32 debugView = 0;
     bool culling = true;
+    bool maskedPrepass = true;
     bool shadows = true;
     bool paused = false;
     bool selfTest = false;
@@ -475,6 +477,7 @@ protected:
                       displayModeName(r.displayMode()));
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
+        maskedPrepass_ = options_.maskedPrepass;
         scene_->settings.shadows.enabled = options_.shadows;
         scene_->settings.fog.enabled = options_.fog;
         scene_->settings.fog.heightFalloff = 0.15f;
@@ -695,6 +698,7 @@ protected:
         SceneView view = scene_->view(static_cast<f32>(w) / static_cast<f32>(h));
         view.debugView = debugView_;
         view.frustumCulling = culling_;
+        view.maskedDepthPrepass = maskedPrepass_;
         if (freezeCulling_) {
             if (!frozenViewProj_) frozenViewProj_ = view.proj * view.view;
             view.cullViewProj = frozenViewProj_;
@@ -2487,6 +2491,16 @@ private:
         if (selfTestFrame_ == 36) requestTestScreenshots();
         if (selfTestFrame_ == 39) checkTestScreenshots();
         if (selfTestFrame_ == 36) fillTestGuiTextures();
+        // The masked depth prepass: on by default (the test scene has masked leaves and
+        // hair cards), then off for one frame.
+        if (selfTestFrame_ == 33) {
+            check(gpu_->stats().maskedPrepassLastFrame, "masked depth prepass ran");
+            maskedPrepass_ = false;
+        }
+        if (selfTestFrame_ == 34) {
+            check(!gpu_->stats().maskedPrepassLastFrame, "masked depth prepass skipped when off");
+            maskedPrepass_ = options_.maskedPrepass;
+        }
         if (selfTestFrame_ == 39) checkTestGuiTextures();
         // Keep the async load from racing the frame limit.
         while (selfTestFrame_ == 6 && !pending_.empty()) {
@@ -2576,6 +2590,7 @@ private:
             debugView_ = static_cast<SceneDebugView>(dv);
         }
         ImGui::Checkbox("frustum culling", &culling_);
+        ImGui::Checkbox("masked depth prepass", &maskedPrepass_);
         ImGui::SameLine();
         ImGui::Checkbox("freeze frustum", &freezeCulling_);
         ImGui::TextUnformatted("preset");
@@ -3134,6 +3149,7 @@ private:
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
         ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
+        ImGui::Text("masked depth prepass: %s", st.maskedPrepassLastFrame ? "ran" : "skipped");
         ImGui::Text("hair: %u draws, %u of strands", st.hairDraws, st.strandDraws);
         if (st.reflectionsLastFrame) {
             ImGui::Text("reflections: traced at %ux%u, %u pyramid levels", st.reflectionSize.x, st.reflectionSize.y,
@@ -3648,6 +3664,7 @@ private:
     SceneDebugView debugView_ = SceneDebugView::Lit;
     SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
+    bool maskedPrepass_ = true;
     bool freezeCulling_ = false;
     std::optional<glm::mat4> frozenViewProj_;
     usize selectedMaterial_ = 0;
@@ -3804,6 +3821,8 @@ int main(int argc, char** argv) {
             options.selfTest = true;
         } else if (arg == "--no-cull") {
             options.culling = false;
+        } else if (arg == "--no-masked-prepass") {
+            options.maskedPrepass = false;
         } else if (arg == "--paused") {
             options.paused = true;
         } else if (arg == "--no-shadows") {

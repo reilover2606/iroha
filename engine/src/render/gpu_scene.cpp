@@ -400,6 +400,7 @@ struct GpuScene::Impl {
     u32 hairDraws = 0;          ///< draw records with hair materials (updateBucketLayout)
     u32 strandDraws = 0;        ///< draw records of strand meshes (updateBucketLayout)
     bool subsurfaceLastFrame = false;
+    bool maskedPrepassLastFrame = false;
     // Screen-space reflections: the accumulated result (ping-pong with the previous
     // frame) at the trace resolution, created when reflections first run.
     Image reflectionHistory[2];
@@ -445,6 +446,11 @@ struct GpuScene::Impl {
         PipelineHandle subsurfaceReflectionDrawPso[4];
         PipelineHandle oitPso[2];
         PipelineHandle probePso[4]; ///< reflection probe captures (opaque and masked buckets, layered)
+        /// Masked depth prepass (buckets 2 and 3): vsMesh and psMaskedDepth, depth only.
+        PipelineHandle maskedDepthPso[2];
+        /// Masked buckets after the prepass: the opaque fragment shaders (no discard) at
+        /// depth EQUAL without writes; plain, subsurface, reflections, both.
+        PipelineHandle maskedEqualPso[4][2];
     };
     MeshPipelines meshPsos;
     std::string surfaceModule = "passes/mesh"; ///< setSurfaceShader
@@ -669,6 +675,18 @@ struct GpuScene::Impl {
             destroyMeshPipelines(out);
             return Unexpected(e);
         };
+        // Masked buckets drawn after the depth prepass: `desc` with the opaque fragment
+        // shader `fragment` (no discard), depth EQUAL and no depth writes.
+        auto maskedEqual = [&](GraphicsPipelineDesc desc, const char* fragment, u32 variant, u32 b) -> Expected<void> {
+            desc.fragment = {module, fragment};
+            desc.depthCompare = VK_COMPARE_OP_EQUAL;
+            desc.depthWrite = false;
+            desc.debugName += " (after prepass)";
+            auto pso = renderer.pipelines().createGraphics(desc);
+            if (!pso) return Unexpected(pso.error());
+            out.maskedEqualPso[variant][b - 2] = *pso;
+            return {};
+        };
         for (u32 b = 0; b < kBucketCount; ++b) {
             const u32 alpha = b < 6 ? b / 2 : 0; // transmissive buckets draw like opaque ones
             const bool doubleSided = (b % 2) != 0;
@@ -692,6 +710,18 @@ struct GpuScene::Impl {
             auto pso = pm.createGraphics(desc);
             if (!pso) return fail(pso.error());
             out.drawPso[b] = *pso;
+            if (alpha == 1) {
+                if (auto r = maskedEqual(desc, "psOpaque", 0, b); !r) return fail(r.error());
+                // The prepass: the same vertex shader, the alpha test, depth only.
+                GraphicsPipelineDesc depthDesc = desc;
+                depthDesc.fragment = {module, "psMaskedDepth"};
+                depthDesc.colorFormats.clear();
+                depthDesc.blend.clear();
+                depthDesc.debugName = doubleSided ? "scene masked depth 2-sided" : "scene masked depth";
+                auto dp = pm.createGraphics(depthDesc);
+                if (!dp) return fail(dp.error());
+                out.maskedDepthPso[b - 2] = *dp;
+            }
             if (b < 4) {
                 // Frames with subsurface materials: two more targets for passes/subsurface.
                 desc.fragment = {module, alpha == 1 ? "psMaskedSubsurface" : "psOpaqueSubsurface"};
@@ -705,6 +735,9 @@ struct GpuScene::Impl {
                 auto sss = pm.createGraphics(desc);
                 if (!sss) return fail(sss.error());
                 out.subsurfaceDrawPso[b] = *sss;
+                if (alpha == 1) {
+                    if (auto r = maskedEqual(desc, "psOpaqueSubsurface", 1, b); !r) return fail(r.error());
+                }
                 if (reflectionsAvailable) {
                     // Frames with screen-space reflections: two more targets for
                     // passes/reflections, after the subsurface ones if both run.
@@ -720,6 +753,9 @@ struct GpuScene::Impl {
                     auto refl = pm.createGraphics(desc);
                     if (!refl) return fail(refl.error());
                     out.reflectionDrawPso[b] = *refl;
+                    if (alpha == 1) {
+                        if (auto r = maskedEqual(desc, "psOpaqueReflections", 2, b); !r) return fail(r.error());
+                    }
                     desc.fragment = {module,
                                      alpha == 1 ? "psMaskedSubsurfaceReflections" : "psOpaqueSubsurfaceReflections"};
                     desc.colorFormats = {config.colorFormat,    config.velocityFormat,   kSubsurfaceScatterFormat,
@@ -733,6 +769,10 @@ struct GpuScene::Impl {
                     auto both = pm.createGraphics(desc);
                     if (!both) return fail(both.error());
                     out.subsurfaceReflectionDrawPso[b] = *both;
+                    if (alpha == 1) {
+                        if (auto r = maskedEqual(desc, "psOpaqueSubsurfaceReflections", 3, b); !r)
+                            return fail(r.error());
+                    }
                 }
             }
         }
@@ -790,6 +830,9 @@ struct GpuScene::Impl {
         for (auto& h : p.subsurfaceReflectionDrawPso) pm.destroy(h);
         for (auto& h : p.oitPso) pm.destroy(h);
         for (auto& h : p.probePso) pm.destroy(h);
+        for (auto& h : p.maskedDepthPso) pm.destroy(h);
+        for (auto& v : p.maskedEqualPso)
+            for (auto& h : v) pm.destroy(h);
         p = {};
     }
 
@@ -4184,6 +4227,14 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                                           : subsurfaceOn                ? s.meshPsos.subsurfaceDrawPso
                                                                         : nullptr;
     if (opaqueVariant) std::copy(opaqueVariant, opaqueVariant + 4, opaquePsos.begin());
+    // Masked buckets: a depth prepass (vertex shader and alpha test only), then shading
+    // at depth EQUAL without discard, so hidden layers are rejected before shading.
+    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && bucketOffset[4] > bucketOffset[2];
+    if (maskedPrepass) {
+        const u32 variant = subsurfaceOn && reflectionsOn ? 3 : reflectionsOn ? 2 : subsurfaceOn ? 1 : 0;
+        opaquePsos[2] = s.meshPsos.maskedEqualPso[variant][0];
+        opaquePsos[3] = s.meshPsos.maskedEqualPso[variant][1];
+    }
     const PipelineHandle skyPso = subsurfaceOn && reflectionsOn ? s.subsurfaceReflectionSkyPso
                                   : reflectionsOn               ? s.reflectionSkyPso
                                   : subsurfaceOn                ? s.subsurfaceSkyPso
@@ -4206,6 +4257,21 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             b.sampled(causticMap, ShaderStages::Fragment);
         }
     };
+    s.maskedPrepassLastFrame = maskedPrepass;
+    if (maskedPrepass) {
+        const std::array<PipelineHandle, 2> depthPsos{s.meshPsos.maskedDepthPso[0], s.meshPsos.maskedDepthPso[1]};
+        graph.addGraphicsPass(
+            "scene: masked depth",
+            [&](PassBuilder& b) {
+                b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
+                b.buffer(commands, BufferAccess::Indirect);
+                b.buffer(counts, BufferAccess::Indirect);
+            },
+            [=](PassContext& ctx) {
+                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                drawBuckets(ctx, 0, 2, 4, [&](u32 bucket) { return depthPsos[bucket - 2]; });
+            });
+    }
     graph.addGraphicsPass(
         "scene: draw",
         [&](PassBuilder& b) {
@@ -4223,14 +4289,15 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.color(reflectionNormal, LoadOp::Clear, glm::vec4(0.5f, 0.5f, 1.f, 0.f));
                 b.color(reflectionWeight, LoadOp::Clear, glm::vec4(0.f));
             }
-            b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
+            b.depth(depth, clearDepth && !maskedPrepass ? LoadOp::Clear : LoadOp::Load, 0.f, true);
             shadingReads(b);
         },
         [=](PassContext& ctx) {
             auto pipelineFor = [&](u32 bucket) { return opaquePsos[bucket]; };
             if (drawCount > 0) {
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 0, 4, pipelineFor); // opaque and masked (depth writes on)
+                // Opaque, then masked (with the prepass: depth EQUAL, writes off).
+                drawBuckets(ctx, 0, 0, 4, pipelineFor);
             }
             if (drawSky) {
                 ctx.bindPipeline(skyPso);
@@ -4746,6 +4813,7 @@ GpuSceneStats GpuScene::stats() const {
     st.hairDraws = s.hairDraws;
     st.strandDraws = s.strandDraws;
     st.subsurfaceLastFrame = s.subsurfaceLastFrame;
+    st.maskedPrepassLastFrame = s.maskedPrepassLastFrame;
     st.reflectionsLastFrame = s.reflectionsLastFrame;
     st.reflectionSize = s.reflectionSize;
     st.reflectionLevels = s.reflectionLevels;

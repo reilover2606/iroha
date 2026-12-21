@@ -2,6 +2,8 @@
 
 #include <slang.h>
 
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -35,6 +37,53 @@ void appendDiagnostics(std::string& out, slang::IBlob* diag) {
     if (diag && diag->getBufferSize() > 0) {
         out.append(static_cast<const char*>(diag->getBufferPointer()), diag->getBufferSize());
     }
+}
+
+// Decorate every BuiltIn Position output Invariant (Slang has no syntax for it). Passes
+// that draw the same geometry with different pipelines and test depth with EQUAL (the
+// masked depth prepass, then shading) need the same vertex shader to give bit-identical
+// positions in both: invariance is what Vulkan guarantees that with.
+void markPositionInvariant(std::vector<std::uint8_t>& bytes) {
+    constexpr std::uint32_t kOpDecorate = 71, kOpMemberDecorate = 72;
+    constexpr std::uint32_t kBuiltIn = 11, kPosition = 0, kInvariant = 18;
+    if (bytes.size() % 4 != 0 || bytes.size() < 20) return;
+    std::vector<std::uint32_t> in(bytes.size() / 4);
+    std::memcpy(in.data(), bytes.data(), bytes.size());
+    if (in[0] != 0x07230203u) return; // not SPIR-V (or the other byte order)
+    std::vector<std::uint32_t> out(in.begin(), in.begin() + 5);
+    out.reserve(in.size() + 8);
+    // Targets (id, member + 1 or 0) already Invariant, so none is decorated twice.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> invariant, position;
+    for (std::size_t i = 5; i < in.size();) {
+        const std::uint32_t count = in[i] >> 16, op = in[i] & 0xffffu;
+        if (count == 0 || i + count > in.size()) return; // malformed: leave it alone
+        if (op == kOpDecorate && count >= 3 && in[i + 2] == kInvariant) invariant.push_back({in[i + 1], 0});
+        if (op == kOpMemberDecorate && count >= 4 && in[i + 3] == kInvariant)
+            invariant.push_back({in[i + 1], in[i + 2] + 1});
+        if (op == kOpDecorate && count >= 4 && in[i + 2] == kBuiltIn && in[i + 3] == kPosition)
+            position.push_back({in[i + 1], 0});
+        if (op == kOpMemberDecorate && count >= 5 && in[i + 3] == kBuiltIn && in[i + 4] == kPosition)
+            position.push_back({in[i + 1], in[i + 2] + 1});
+        i += count;
+    }
+    if (position.empty()) return;
+    for (std::size_t i = 5; i < in.size();) {
+        const std::uint32_t count = in[i] >> 16, op = in[i] & 0xffffu;
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(i), in.begin() + static_cast<std::ptrdiff_t>(i + count));
+        const bool builtInPosition = (op == kOpDecorate && count >= 4 && in[i + 2] == kBuiltIn && in[i + 3] == kPosition) ||
+                                     (op == kOpMemberDecorate && count >= 5 && in[i + 3] == kBuiltIn && in[i + 4] == kPosition);
+        if (builtInPosition) {
+            const std::pair<std::uint32_t, std::uint32_t> target{in[i + 1], op == kOpDecorate ? 0 : in[i + 2] + 1};
+            if (std::find(invariant.begin(), invariant.end(), target) == invariant.end()) {
+                if (op == kOpDecorate) out.insert(out.end(), {(3u << 16) | kOpDecorate, target.first, kInvariant});
+                else out.insert(out.end(), {(4u << 16) | kOpMemberDecorate, target.first, target.second - 1, kInvariant});
+                invariant.push_back(target);
+            }
+        }
+        i += count;
+    }
+    bytes.resize(out.size() * 4);
+    std::memcpy(bytes.data(), out.data(), bytes.size());
 }
 
 slang::IGlobalSession* globalSession() {
@@ -172,6 +221,7 @@ CompileResult compile(const CompileOptions& opt) {
 
     const auto* bytes = static_cast<const std::uint8_t*>(code->getBufferPointer());
     result.spirv.assign(bytes, bytes + code->getBufferSize());
+    markPositionInvariant(result.spirv);
 
     const SlangInt32 depCount = module->getDependencyFileCount();
     for (SlangInt32 i = 0; i < depCount; ++i) {
