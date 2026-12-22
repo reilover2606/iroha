@@ -159,6 +159,11 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--probes` | Add a reflection probe room 9 m past the scene (red, green and blue walls, a polished floor, a mirror block and a rough gold one, lit by a lamp) with a box probe fitted to it and an ellipsoid probe over its open side, and start the camera looking into it. |
 | `--gi` | Ray-traced global illumination, if the GPU has ray queries (a warning otherwise). `--probes --gi` shows it in a room. |
 | `--gi-probes` | The same, with its probes drawn as spheres. |
+| `--gi-grids N`, `--gi-rays N` | Its grids (1 to 6) and rays per probe (32 to 512). |
+| `--hall` | Add a closed dark hall lit by twelve candles, with a figure pacing in it, and start the camera inside: the hard case for global illumination's steadiness. Use with `--preset night --gi`. |
+| `--hall-dark N` | Put the candles out at frame N. |
+| `--steadiness N` | Over the last N frames, measure how much 16 × 16 pixel patches of the image change, and log it at the end (with `--hall-dark`, also the mean light of each frame). Use with `--frames` and `--paused`. |
+| `--timings` | Log the GPU time of every pass at the end, averaged over the second half of the run (with `--frames`), and the rays traced. |
 | `--no-ray-tracing` | Do not use the GPU's ray queries even if it has them. |
 | `--size WxH` | Window size (default 1600x900). |
 | `--no-probes` | Start with reflection probes off (the sky lights everything). |

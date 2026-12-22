@@ -45,6 +45,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace iroha {
 
@@ -202,9 +203,23 @@ public:
     };
     [[nodiscard]] const Stats& stats() const { return stats_; }
 
+    /// @brief What the GPU spent on one pass (passes that share a name are added up).
+    struct PassTiming {
+        std::string name;
+        f64 ms = 0.0;     ///< of the latest frame read back
+        f64 meanMs = 0.0; ///< smoothed over about 30 frames
+    };
+    /// @brief GPU time per pass, in the order they ran, a few frames late. Each pass gets the
+    /// time from the end of the one before it to its own end, so overlapping work counts
+    /// once and the sum is the frame's GPU time. Empty without timestamp support or when off.
+    [[nodiscard]] const std::vector<PassTiming>& timings() const { return timings_; }
+    void setTimingsEnabled(bool on) { timingsOn_ = on; }
+    [[nodiscard]] bool timingsEnabled() const { return timingsOn_; }
+
     // -- Engine internal ---------------------------------------------------------
     GraphImage importSwapchainImage(VkImage image, VkImageView view, VkFormat format, VkExtent2D extent);
-    void execute(VkCommandBuffer cmd, PipelineManager& pipelines);
+    /// `slot`: which frame in flight this is; the GPU must have finished its last use.
+    void execute(VkCommandBuffer cmd, PipelineManager& pipelines, u32 slot);
     void reset();
     /// Destroy the transient pool now (device must be idle).
     void releaseAll();
@@ -215,6 +230,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     Stats stats_;
+    std::vector<PassTiming> timings_;
+    bool timingsOn_ = true;
 };
 
 [[nodiscard]] constexpr ShaderStages operator|(ShaderStages a, ShaderStages b) {

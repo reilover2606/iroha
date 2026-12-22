@@ -1393,10 +1393,13 @@ about joints or blend shapes.
  addPasses
    lights                  local lights near the grids (≤ maxLights, by brightness / distance²) join the list
    scene: acceleration structures   BLAS builds and refits, then the TLAS (only when something changed)
-   scene: gi trace         csTrace per updated cascade: 32 fixed + raysPerProbe turning rays per probe
-   scene: gi update        csIrradiance, csDistance (atlas tiles), csClassify (placement, age)
+   scene: gi trace         csTrace per updated cascade: raysPerProbe turning rays per probe, 32 fixed ones now and then
+   scene: gi update        csIrradiance (followLight), csDistance (atlas tiles), csClassify (placement, age)
  gi.slang
    giSample                finest grid that covers the point, 8 probes, blending into the next
+   giSamplePair            the same for two directions (normal and reflection) at once
+ fog.slang
+   csLightGrid             the grids' light at half the froxels' resolution, before csScatter
  lighting.slang
    ambientIrradiance       probe grids, then reflection probes, then the sky
    ambientRadiance         the sky's share dimmed by the sky visibility the grids hold (occludedSky)
@@ -1417,12 +1420,29 @@ about joints or blend shapes.
 - **Two views of the grids.** The rays read the light of earlier updates, before this frame's
   windows move, so the globals carry two `GpuGi` blocks: `gi[0]` for shading and the update,
   `gi[1]` for the rays. A third one, off, keeps the pointer valid when there is no global illumination.
-- **Exposure.** Light is stored pre-exposed. Each cascade remembers the exposure of its last
-  update; shading and the history blend scale by the ratio.
-- **Placement.** The 32 fixed rays never turn, so a probe's position does not jitter. More than
+- **Exposure.** Light is stored pre-exposed, in an exposure that each cascade keeps until the
+  frame's is 1.5 times away from it. Then every probe is updated, resting ones too, and
+  rescaled. (Rescaling at every update left out the probes that rested.)
+- **Steadiness.** `followLight` decides per probe how much an update counts. It keeps the mean
+  luminance of all rays over the last few updates, over as many as the irradiance holds, and
+  its variance (`GiStats`). A ray is capped at the luminance that would add twice the probe's
+  light to a texel; the light changed if the two means differ by more than the variance explains;
+  and if the noise would show (over 2 %), the update counts up to four times less. The first
+  version compared each texel's update with its history and followed a difference of over half at once:
+  in a dark room with candles, every ray that found a flame was such a difference, and
+  probes flashed up to 8 times brighter and faded over a dozen frames.
+- **Own rotation.** Each probe turns its rays its own way (a hash plus Roberts' R3 sequence).
+  With one rotation for all, neighbors erred alike and whole walls pulsed.
+- **Fading in.** A probe that begins anew (it entered the window, or came out of geometry that
+  moved past it) counts by its age for 8 updates, beside neighbors that know more.
+- **Blending cost.** The rays are unpacked, and their directions computed, once per probe
+  into group-shared memory; every texel of the tile then loops over that.
+- **Placement.** The 32 fixed rays never turn, so a probe's position does not jitter. They are traced
+  for the first 16 updates and every eighth after. More than
   a quarter of them hitting back faces means it is inside geometry: it moves out through the nearest one
   and starts over. Within 0.2 cells of a surface it moves away. It never moves more than 0.45 cells.
-  Probes with nothing near update every fourth turn.
+  Probes with nothing near and probes out of view update every fourth turn, those whose
+  light is steady every other one.
 - **Leaks.** The visibility test is Chebyshev's bound on the stored distances, raised to the sixth
   power, with the variance held between 0.02 and 0.0225 cells². The usual test (third power, free variance) let probes on
   top of a 20 cm roof light the walls below it: seen at a grazing angle the roof's
@@ -1431,6 +1451,32 @@ about joints or blend shapes.
 - **Half floats.** Ray results are packed with `PackHalf2x16`; Slang's `f32tof16` would require
   16-bit types from the GPU. The TLAS address is converted with inline SPIR-V, because Slang's constructor
   declares the ray tracing pipeline extension, which the engine does not enable.
+
+### What it costs
+
+Measured in the sandbox's `--hall` (a dark hall with twelve candles, 78 instances), and
+outdoors with 2496 instances. Rays are counted by the GPU (`GpuSceneStats::giRays`),
+without shadow rays. No GPU of that class was at hand, so the milliseconds are **estimates**
+for an RTX 4060 at 1080p, not measurements: 150 million rays a second with their shading (chosen to
+fit the 8 ms that going from 4 grids and 128 rays to 1 grid and 32 saved on such a card in a
+similar room), 1.3 shadow rays per lit ray, a third of the card's 15 TFLOPS and a quarter
+of its 236 Gtexel/s.
+
+| | 4 grids, default rays | | 1 grid, 32 rays | |
+|---|---|---|---|---|
+| | first version (128) | now (64) | first version | now |
+| Rays per frame, hall | 0.52 M | 0.23 M | 0.14 M | 0.07 M |
+| Rays and shading at hits | 7.0 ms | 3.1 ms | 1.5 ms | 0.9 ms |
+| Blending into the atlases | 1.0 ms | 0.1 ms | 0.1 ms | < 0.1 ms |
+| Lookups, 2.1 M pixels | 1.6 ms | 1.1 ms | 1.3 ms | 0.9 ms |
+| Lookups, fog on | 1.4 ms | 0.2 ms | 1.4 ms | 0.2 ms |
+| **Sum** | **11 ms** | **4.5 ms** | **4.3 ms** | **2 ms** |
+
+The sliders only ever moved the first two rows. Frame to frame, the largest step of
+a 16 x 16 pixel patch in the hall (`--steadiness`) fell from 63 % to under 4 % with 4 grids and 128
+rays, and from 87 % to under 4 % with 1 grid and 32. The picture's mean is within 2 % of
+one with 512 rays, and after the candles go out half the bounced light is gone in 9 frames.
+`--timings` logs what a real GPU takes.
 
 ## Screenshots
 

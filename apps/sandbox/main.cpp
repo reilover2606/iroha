@@ -137,6 +137,13 @@
 //   --gi            ray-traced global illumination (needs a GPU with ray queries; --probes has a
 //                   closed-in room to see it in)
 //   --gi-probes     the same, with its probes drawn as spheres
+//   --gi-grids N, --gi-rays N   probe grids (1..6) and rays per probe (32..512)
+//   --hall          a closed hall at night, lit by twelve candles, with a figure pacing in it: the
+//                   hard case for global illumination (use with --preset night --gi), and the camera inside
+//   --hall-dark N   put its candles out at frame N
+//   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
+//                   change from frame to frame, and log it (use with --paused and --frames)
+//   --timings       log the GPU time of every pass at the end
 //   --no-ray-tracing  do not use the GPU's ray queries even if it has them
 //   --vegetation    a meadow beyond the scene: grass and three trees swaying with the wind
 //                   (see --wind), and the camera looking at it
@@ -343,6 +350,11 @@ struct SandboxOptions {
     bool probesEnabled = true;
     bool gi = false;
     bool giProbes = false;
+    std::optional<u32> giGrids, giRays;
+    bool hall = false;
+    std::optional<u64> hallDark;
+    u32 steadiness = 0;
+    bool timings = false;
     bool rayTracing = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
@@ -505,6 +517,8 @@ protected:
         scene_->settings.probes.enabled = options_.probesEnabled;
         scene_->settings.globalIllumination.enabled = options_.gi;
         scene_->settings.globalIllumination.showProbes = options_.giProbes;
+        if (options_.giGrids) scene_->settings.globalIllumination.cascades = *options_.giGrids;
+        if (options_.giRays) scene_->settings.globalIllumination.raysPerProbe = *options_.giRays;
         if (options_.gi && !gpu_->globalIlluminationSupported())
             log::warn("--gi: this GPU has no ray queries (or --no-ray-tracing): the sky lights the scene alone");
         scene_->settings.caustics.enabled = options_.caustics;
@@ -580,6 +594,16 @@ protected:
                 // From outside the opening, looking in at the mirror block.
                 const glm::vec3 eye = probeRoomPosition_ + glm::vec3(-7.f, 1.6f, 1.2f);
                 const glm::vec3 target = probeRoomPosition_ + glm::vec3(0.5f, 0.9f, 0.f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
+        if (options_.hall) {
+            createHall();
+            if (!options_.view) {
+                const glm::vec3 eye = hallPosition_ + glm::vec3(-5.5f, 1.7f, 3.2f);
+                const glm::vec3 target = hallPosition_ + glm::vec3(1.5f, 1.4f, -1.f);
                 fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
                 scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
                 scene_->setActiveCamera(editorCamera_);
@@ -749,6 +773,12 @@ protected:
         const bool encodedHdr = out.mode != DisplayMode::Sdr;
         const bool falseColor = falseColor_ && view.debugView == SceneDebugView::Lit;
         if (!options_.capturePath.empty() && !captureRequested_ && f.frameIndex == captureFrame()) requestCapture();
+        measureSteadiness(f.frameIndex);
+        measureTimings(f.frameIndex);
+        if (options_.hallDark && f.frameIndex == *options_.hallDark) {
+            for (Entity e : candles_) scene_->destroyEntity(e);
+            candles_.clear();
+        }
         // ldr: the sRGB-encoded SDR image (post output in SDR, the preview, false color).
         // Not needed when an HDR display shows the post output directly.
         const bool needLdr = !encodedHdr || preview || falseColor;
@@ -820,6 +850,8 @@ protected:
 
     void onShutdown() override {
         Renderer& r = *renderer();
+        reportSteadiness();
+        if (options_.timings) reportTimings();
         // run() waits for the GPU before onShutdown, so the readback is complete.
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
@@ -1181,6 +1213,8 @@ private:
         for (const Drifter& d : drifters_) {
             if (scene_->valid(d.entity)) scene_->setPosition(d.entity, d.base + drift);
         }
+        if (figure_ != kNullEntity && scene_->valid(figure_))
+            scene_->setPosition(figure_, {-1.f + 0.5f * std::sin(0.9f * t), 0.95f, -0.6f});
         // The tentacle's joints: a wave running up the chain (GPU skinning re-poses it).
         if (sway_) {
             for (const Swayer& w : swayers_) {
@@ -1595,6 +1629,146 @@ private:
                                       Transform{.position = {-5.f, 2.f, 0.f}, .scale = {8.f, 5.f, 8.f}}, probeRoom_);
     }
 
+    /// --hall: a closed stone hall (14 x 5 x 10 m) with marble pillars, a wooden floor, a
+    /// table and twelve candles, each a small bright flame with a point light at it. Most of
+    /// what is seen is lit by bounces alone, from surfaces lit very unevenly.
+    void createHall() {
+        if (scene_->valid(hall_)) return;
+        const MeshHandle box = boxMesh();
+        if (!box.valid()) return;
+        Aabb bounds = sceneBounds();
+        if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+        hallPosition_ = glm::vec3(bounds.min.x - 14.f, bounds.min.y, bounds.center().z);
+        hall_ = scene_->createEntity("hall", kNullEntity, Transform{.position = hallPosition_});
+        auto material = [&](std::string name, glm::vec3 color, f32 roughness, glm::vec3 emissive = glm::vec3(0.f)) {
+            auto m = gpu_->createMaterial(Material{.name = std::move(name),
+                                                   .baseColorFactor = glm::vec4(color, 1.f),
+                                                   .metallicFactor = 0.f,
+                                                   .roughnessFactor = roughness,
+                                                   .emissiveFactor = emissive});
+            return m ? *m : MaterialHandle{};
+        };
+        auto part = [&](std::string_view name, glm::vec3 center, glm::vec3 size, MaterialHandle m) {
+            const Entity e = scene_->createEntity(name, hall_, Transform{.position = center, .scale = size});
+            scene_->setMesh(e, box, m);
+            return e;
+        };
+        const MaterialHandle stone = material("hall stone", {0.09f, 0.08f, 0.07f}, 0.85f);
+        const MaterialHandle marble = material("hall marble", glm::vec3(0.6f), 0.35f);
+        const MaterialHandle wood = material("hall wood", {0.09f, 0.045f, 0.025f}, 0.5f);
+        const MaterialHandle wax = material("wax", glm::vec3(0.85f, 0.8f, 0.7f), 0.6f);
+        const MaterialHandle flame = material("flame", glm::vec3(0.f), 1.f, {100.f, 45.f, 12.f});
+        part("hall floor", {0.f, -0.15f, 0.f}, {15.f, 0.4f, 11.f}, wood);
+        part("hall ceiling", {0.f, 5.15f, 0.f}, {15.f, 0.3f, 11.f}, stone);
+        part("hall wall -x", {-7.15f, 2.5f, 0.f}, {0.3f, 5.6f, 10.6f}, stone);
+        part("hall wall +x", {7.15f, 2.5f, 0.f}, {0.3f, 5.6f, 10.6f}, stone);
+        part("hall wall -z", {0.f, 2.5f, -5.15f}, {14.6f, 5.6f, 0.3f}, stone);
+        part("hall wall +z", {0.f, 2.5f, 5.15f}, {14.6f, 5.6f, 0.3f}, stone);
+        for (f32 x : {-3.f, 0.f, 3.f}) {
+            for (f32 z : {-2.2f, 2.2f}) part("pillar", {x, 2.5f, z}, {0.5f, 5.2f, 0.5f}, marble);
+        }
+        part("table", {1.5f, 0.8f, 0.f}, {2.2f, 0.08f, 0.9f}, wood);
+        for (f32 x : {0.6f, 2.4f}) part("table leg", {x, 0.4f, 0.f}, {0.1f, 0.8f, 0.7f}, wood);
+        figure_ = part("figure", {-1.f, 0.95f, -0.6f}, {0.45f, 1.8f, 0.3f}, marble);
+        const glm::vec3 candles[] = {{-3.f, 0.05f, -2.7f}, {0.6f, 0.05f, 2.8f},  {3.f, 0.05f, 1.6f},  {1.1f, 0.84f, 0.1f},
+                                     {2.1f, 0.84f, -0.2f}, {6.6f, 0.05f, -4.6f}, {-6.6f, 0.05f, -4.6f}, {6.7f, 0.05f, 4.6f},
+                                     {0.f, 0.05f, -4.7f},  {-6.7f, 0.05f, 0.f},  {4.6f, 0.05f, -2.2f}, {-1.4f, 0.05f, 4.7f}};
+        for (const glm::vec3& at : candles) {
+            part("candle", at + glm::vec3(0.f, 0.08f, 0.f), {0.05f, 0.16f, 0.05f}, wax);
+            const Entity flameEntity = part("flame", at + glm::vec3(0.f, 0.185f, 0.f), {0.02f, 0.06f, 0.02f}, flame);
+            const Entity light = scene_->createLight("candle light",
+                                Light{.type = LightType::Point, .color = {1.f, 0.5f, 0.18f}, .intensity = 2.f,
+                                      .castShadows = true, .sourceRadius = 0.f},
+                                Transform{.position = at + glm::vec3(0.f, 0.22f, 0.f)}, hall_);
+            candles_.push_back(flameEntity);
+            candles_.push_back(light);
+        }
+    }
+
+    // -- Steadiness (--steadiness) --------------------------------------------------------------
+
+    /// Keep the mean light of every 16 x 16 pixel patch of this frame; report after the last.
+    void measureSteadiness(u64 frameIndex) {
+        const u64 last = config().maxFrames;
+        if (options_.steadiness < 2 || last < options_.steadiness + 1 || frameIndex + options_.steadiness < last) return;
+        auto requested = renderer()->requestScreenshot({.onComplete = [this](const Expected<Screenshot>& shot) {
+            if (!shot) return;
+            constexpr u32 kPatch = 16;
+            const u32 nx = shot->extent.x / kPatch, ny = shot->extent.y / kPatch;
+            std::vector<f32> means(usize{nx} * ny, 0.f);
+            for (u32 y = 0; y < ny * kPatch; ++y) {
+                for (u32 x = 0; x < nx * kPatch; ++x) {
+                    const u8* p = shot->pixels.data() + (usize{y} * shot->extent.x + x) * 4;
+                    auto linear = [](u8 v) { return std::pow(static_cast<f32>(v) / 255.f, 2.2f); };
+                    means[usize{y / kPatch} * nx + x / kPatch] +=
+                        (0.2126f * linear(p[0]) + 0.7152f * linear(p[1]) + 0.0722f * linear(p[2])) / (kPatch * kPatch);
+                }
+            }
+            patches_.push_back(std::move(means));
+        }});
+        if (!requested) log::error("--steadiness: {}", requested.error().message);
+    }
+
+    void reportSteadiness() {
+        if (patches_.size() < 2) return;
+        std::vector<f32> deviations, steps;
+        const f32 n = static_cast<f32>(patches_.size());
+        for (usize i = 0; i < patches_[0].size(); ++i) {
+            f32 mean = 0.f, square = 0.f, step = 0.f;
+            for (usize k = 0; k < patches_.size(); ++k) {
+                const f32 v = patches_[k][i];
+                mean += v / n;
+                square += v * v / n;
+                if (k > 0) step = std::max(step, std::abs(v - patches_[k - 1][i]) / std::max(std::max(v, patches_[k - 1][i]), 1e-3f));
+            }
+            // Darker than about 3 of 255: a step of one looks like a flash and is not seen.
+            if (mean < 5e-4f) continue;
+            deviations.push_back(std::sqrt(std::max(square - mean * mean, 0.f)) / mean);
+            steps.push_back(step);
+        }
+        if (options_.hallDark) {
+            std::string course;
+            for (const auto& frame : patches_) {
+                f64 sum = 0.0;
+                for (f32 v : frame) sum += v;
+                course += std::format(" {:.2f}", 1000.0 * sum / static_cast<f64>(frame.size()));
+            }
+            log::info("Mean light per frame (x 0.001):{}", course);
+        }
+        if (deviations.empty()) return;
+        std::ranges::sort(deviations);
+        std::ranges::sort(steps);
+        auto at = [](const std::vector<f32>& v, f32 q) { return 100.f * v[static_cast<usize>(q * static_cast<f32>(v.size() - 1))]; };
+        log::info("Steadiness over {} frames, {} patches: deviation {:.2f} % median, {:.2f} % p95, {:.2f} % worst; "
+                  "largest frame to frame step {:.2f} % median, {:.2f} % p95, {:.2f} % worst",
+                  patches_.size(), deviations.size(), at(deviations, 0.5f), at(deviations, 0.95f), at(deviations, 1.f),
+                  at(steps, 0.5f), at(steps, 0.95f), at(steps, 1.f));
+    }
+
+    /// --timings: the GPU's time per pass, averaged over the second half of the run (the first
+    /// frames compile shaders and fill caches).
+    void measureTimings(u64 frameIndex) {
+        if (!options_.timings || frameIndex < config().maxFrames / 2) return;
+        ++timedFrames_;
+        for (const auto& t : renderer()->gpuTimings()) {
+            auto it = std::ranges::find(passTimes_, t.name, &std::pair<std::string, f64>::first);
+            if (it == passTimes_.end()) passTimes_.emplace_back(t.name, t.ms);
+            else it->second += t.ms;
+        }
+    }
+
+    void reportTimings() {
+        if (timedFrames_ == 0) return;
+        f64 total = 0.0;
+        for (const auto& [name, ms] : passTimes_) total += ms / timedFrames_;
+        const GpuSceneStats st = gpu_->stats();
+        if (st.globalIllumination)
+            log::info("Global illumination: {} of {} probes lit, {:.3f} M rays, {} lights, {} instances of {} meshes", st.giProbesLit,
+                      st.giProbesUpdated, static_cast<f64>(st.giRays) / 1e6, st.giLights, st.rayInstances, st.rayGeometries);
+        log::info("GPU time: {:.2f} ms over {} frames", total, timedFrames_);
+        for (const auto& [name, ms] : passTimes_) log::info("  {:8.3f} ms  {}", ms / timedFrames_, name);
+    }
+
     /// --vegetation: a meadow beyond the scene (-z), swaying with the global wind: a patch of
     /// grass (one mesh of tapered blades) on a dirt slab, and three trees whose trunk and
     /// canopy of leaf cards share their wind settings, so they bend together.
@@ -1903,6 +2077,9 @@ private:
             if (expected) {
                 check(st.rayInstances > 0 && st.rayGeometries > 0 && st.rayPending == 0, "global illumination: acceleration structures built");
                 check(st.giRaysPerProbe == 64 && st.giProbesUpdated > 0, "global illumination: two grids of probes updated");
+                // Two frames old: of the first frame that ran or none yet.
+                check(st.giProbesLit <= st.giProbesUpdated && st.giRays <= u64(st.giProbesUpdated) * st.giRaysPerProbe,
+                      "global illumination: counts of rays and probes");
             }
             gis.showProbes = true;
             gis.vegetation = true;
@@ -1914,12 +2091,21 @@ private:
             gis.cascades = 6;
             break;
         case 39:
-            if (expected) check(st.globalIllumination, "global illumination: runs after a change of its grids");
+            if (expected) {
+                check(st.globalIllumination, "global illumination: runs after a change of its grids");
+                check(st.giProbesLit > 0 && st.giRays > 0, "global illumination: probes were lit");
+            }
             log::info("Global illumination self-test: {} instances of {} meshes, {:.1f} MB, {} probes x {} rays", st.rayInstances,
                       st.rayGeometries, static_cast<f64>(st.rayBytes) / 1048576.0, st.giProbesUpdated, st.giRaysPerProbe);
             gis = testGi_;
             break;
         case 41:
+            if (renderer()->device().info().limits.timestampComputeAndGraphics) {
+                const auto& passes = renderer()->gpuTimings();
+                check(std::ranges::find(passes, "scene: draw", &RenderGraph::PassTiming::name) != passes.end() &&
+                          renderer()->stats().gpuMs > 0.0,
+                      "GPU timings: the passes are timed");
+            }
             if (!gis.enabled) check(!st.globalIllumination && st.rayBytes == 0, "global illumination: off again, memory freed");
             break;
         default: break;
@@ -2777,6 +2963,12 @@ private:
         ImGui::Text("%s (%s)", gpu.name.c_str(), deviceTypeName(gpu.type));
         ImGui::Text("%.0f fps  |  CPU record %.2f ms  |  %ux%u", fps_, stats.cpuRecordMs,
                     r.swapchain().extent().width, r.swapchain().extent().height);
+        if (stats.gpuMs > 0.0 && ImGui::TreeNode("gpu", "GPU %.2f ms", stats.gpuMs)) {
+            for (const auto& t : r.gpuTimings()) {
+                if (t.meanMs >= 0.01) ImGui::Text("%7.2f ms  %s", t.meanMs, t.name.c_str());
+            }
+            ImGui::TreePop();
+        }
         ImGui::PlotLines("frame ms", frameMs_.data(), static_cast<int>(frameMs_.size()),
                          static_cast<int>(frameMsCursor_), nullptr, 0.f, 50.f, ImVec2(0, 40));
         if (ImGui::BeginCombo("present", presentModeName(r.presentMode()))) {
@@ -3465,8 +3657,8 @@ private:
         ImGui::Text("reflection probes: %u (%u captured, %u blended), %u captures (%u last frame)", st.reflectionProbes,
                     st.readyReflectionProbes, st.visibleReflectionProbes, st.probeCaptures, st.probeCapturesLastFrame);
         if (st.globalIllumination) {
-            ImGui::Text("global illumination: %u probes x %u rays, %u lights", st.giProbesUpdated, st.giRaysPerProbe,
-                        st.giLights);
+            ImGui::Text("global illumination: %u of %u probes lit, %.2f M rays, %u lights", st.giProbesLit, st.giProbesUpdated,
+                        static_cast<f64>(st.giRays) / 1e6, st.giLights);
             ImGui::Text("ray tracing: %u instances of %u meshes (%u waiting), %.1f MB", st.rayInstances, st.rayGeometries,
                         st.rayPending, static_cast<f64>(st.rayBytes) / 1048576.0);
         }
@@ -4017,6 +4209,13 @@ private:
     u32 testProbeCaptures_ = 0;
     u32 testProbeCount_ = 0;
     ReflectionProbeSettings testProbeSettings_;
+    Entity hall_ = kNullEntity;
+    glm::vec3 hallPosition_{0.f};
+    std::vector<std::pair<std::string, f64>> passTimes_; ///< --timings: sums over timedFrames_
+    u32 timedFrames_ = 0;
+    Entity figure_ = kNullEntity; ///< paces up and down the hall
+    std::vector<Entity> candles_; ///< flames and lights of the hall
+    std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
     GlobalIlluminationSettings testGi_;
     MeshHandle boxMesh_;
     Entity probeRoom_ = kNullEntity;
@@ -4335,6 +4534,18 @@ int main(int argc, char** argv) {
         } else if (arg == "--gi-probes") {
             options.gi = true;
             options.giProbes = true;
+        } else if (arg == "--gi-grids" && i + 1 < argc) {
+            options.giGrids = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--gi-rays" && i + 1 < argc) {
+            options.giRays = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--hall") {
+            options.hall = true;
+        } else if (arg == "--hall-dark" && i + 1 < argc) {
+            options.hallDark = std::strtoull(argv[++i], nullptr, 10);
+        } else if (arg == "--steadiness" && i + 1 < argc) {
+            options.steadiness = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--timings") {
+            options.timings = true;
         } else if (arg == "--no-ray-tracing") {
             options.rayTracing = false;
         } else if (arg == "--no-probes") {

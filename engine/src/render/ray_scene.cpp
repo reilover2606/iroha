@@ -123,20 +123,26 @@ Expected<std::function<void(VkCommandBuffer)>> RayScene::update(u32 frameSlot, c
     const u64 alignment = device_.info().accelerationScratchAlignment;
     u64 scratchSize = 0;
     u64 budget = std::max<u64>(trianglesPerFrame, 1);
-    std::unordered_map<u64, bool> visited;
+    ++turn_;
     stats_.builds = 0;
     stats_.pending = 0;
 
     // -- Bottom level: geometries without a structure, and poses that changed.
-    std::vector<VkAccelerationStructureInstanceKHR> top;
-    top.reserve(instances.size());
+    // Runs over every object, every frame something is posed: no allocations, and one lookup
+    // for a run of objects that share a mesh.
+    if (topInstances_.size() < instances.size()) topInstances_.resize(instances.size());
+    VkAccelerationStructureInstanceKHR* const top = topInstances_.data();
+    u32 topCount = 0;
+    auto it = bottom_.end();
+    u64 key = 0;
     for (const Instance& in : instances) {
         const Geometry& g = in.geometry;
         if (g.indexCount < 3 || g.vertexCount == 0) continue;
-        auto it = bottom_.find(g.key);
-        const bool first = visited.emplace(g.key, true).second;
+        if (it == bottom_.end() || key != g.key) it = bottom_.find(g.key);
+        key = g.key;
         const u32 triangleCount = g.indexCount / 3;
         const bool missing = it == bottom_.end();
+        const bool first = missing || it->second.turn != turn_;
         if (first && (missing || (g.deforms && g.changed)) && (budget > 0 || !missing)) {
             Build b{};
             b.geometry = triangles(g);
@@ -177,31 +183,31 @@ Expected<std::function<void(VkCommandBuffer)>> RayScene::update(u32 frameSlot, c
             ++stats_.pending;
             continue;
         }
-        VkAccelerationStructureInstanceKHR out{};
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 4; ++c) out.transform.matrix[r][c] = in.transform[r][c];
-        }
+        it->second.turn = turn_;
+        VkAccelerationStructureInstanceKHR& out = top[topCount++];
+        static_assert(sizeof(out.transform) == sizeof(in.transform));
+        std::memcpy(&out.transform, &in.transform, sizeof(out.transform));
+        out.instanceShaderBindingTableRecordOffset = 0;
         out.instanceCustomIndex = in.id & 0x00FFFFFFu;
         out.mask = (kMaskVisible | (in.castsShadows ? kMaskShadow : 0u)) & 0xFFu;
         out.flags = (VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
                      (in.opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR)) &
                     0xFFu;
         out.accelerationStructureReference = it->second.address;
-        top.push_back(out);
     }
     stats_.geometries = static_cast<u32>(bottom_.size());
-    stats_.instances = static_cast<u32>(top.size());
+    stats_.instances = topCount;
 
     // -- Top level.
     if (instanceBuffers_.size() <= frameSlot) instanceBuffers_.resize(frameSlot + 1);
     Buffer& instanceBuffer = instanceBuffers_[frameSlot];
-    const u64 instanceBytes = std::max<u64>(top.size(), 1) * sizeof(VkAccelerationStructureInstanceKHR);
+    const u64 instanceBytes = std::max<u64>(topCount, 1) * sizeof(VkAccelerationStructureInstanceKHR);
     if (instanceBuffer.size < instanceBytes &&
         !ensureBuffer(instanceBuffer, instanceBytes * 3 / 2,
                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, MemoryUsage::CpuToGpu,
                       "scene tlas instances"))
         return makeError(ErrorCode::OutOfMemory, "acceleration structure instances");
-    if (!top.empty()) std::memcpy(instanceBuffer.mapped, top.data(), top.size() * sizeof(top[0]));
+    if (topCount > 0) std::memcpy(instanceBuffer.mapped, top, topCount * sizeof(top[0]));
     vmaFlushAllocation(device_.allocator(), instanceBuffer.allocation, 0, VK_WHOLE_SIZE);
 
     Build& t = work->top;
@@ -215,8 +221,8 @@ Expected<std::function<void(VkCommandBuffer)>> RayScene::update(u32 frameSlot, c
     t.info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     t.info.geometryCount = 1;
     t.info.pGeometries = &t.geometry;
-    t.range.primitiveCount = static_cast<u32>(top.size());
-    const u32 wanted = static_cast<u32>(std::max<usize>(top.size(), 1));
+    t.range.primitiveCount = topCount;
+    const u32 wanted = std::max(topCount, 1u);
     const u32 capacity = std::max(topCapacity_, wanted > topCapacity_ ? std::max(wanted * 3 / 2, 64u) : 0u);
     VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     vkGetAccelerationStructureBuildSizesKHR(device_.handle(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &t.info,

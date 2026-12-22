@@ -66,9 +66,23 @@ public struct GiLight {
     public float weight;      // how much of the grids' light applies here (0 outside them)
 };
 
-/// One cascade's light at `P` from the hemisphere around `dir`, for a surface facing `N` seen
-/// from direction `V` (both 0 = a point in the air); weight 0 where none of its probes know.
-GiLight giCascade(GpuGi* gi, uint c, float3 P, float3 N, float3 V, float3 dir) {
+/// The light from two directions at one point.
+public struct GiPair {
+    public GiLight first, second;
+};
+
+GiLight giNone() {
+    GiLight l;
+    l.irradiance = float3(0.0);
+    l.sky = 0.0;
+    l.weight = 0.0;
+    return l;
+}
+
+/// One cascade's light at `P` from the hemispheres around `dir` and, if `both`, `dir2` (which
+/// probes count, the costly part, is the same for both), for a surface facing `N` seen from
+/// direction `V` (both 0 = a point in the air); weight 0 where none of its probes know.
+GiPair giCascade(GpuGi* gi, uint c, float3 P, float3 N, float3 V, float3 dir, float3 dir2, bool both) {
     float spacing = gi.origin[c].w;
     int3 last = int3(gi.counts) - 1;
     // The test point stands off the surface, so that probes along it see it.
@@ -78,7 +92,7 @@ GiLight giCascade(GpuGi* gi, uint c, float3 P, float3 N, float3 V, float3 dir) {
     float3 t = saturate(rel - float3(base));
     bool surface = dot(N, N) > 0.0;
 
-    float4 sum = float4(0.0);
+    float4 sum = float4(0.0), sum2 = float4(0.0);
     float total = 0.0;
     for (uint i = 0; i < 8; ++i) {
         int3 corner = int3(int(i & 1u), int((i >> 1) & 1u), int(i >> 2));
@@ -118,27 +132,31 @@ GiLight giCascade(GpuGi* gi, uint c, float3 P, float3 N, float3 V, float3 dir) {
         float3 tri = lerp(1.0 - t, t, float3(corner));
         tri = max(tri, float3(0.02)); // a visible probe always outweighs hidden ones
         weight *= tri.x * tri.y * tri.z;
+        // One that has just begun knows little yet: it fades in beside those that know more.
+        weight *= min(float(probe.state & GI_PROBE_AGE), 8.0) * 0.125;
 
         sum += weight * sampleTexture2DLevel(gi.irradiance, SAMPLER_LINEAR_CLAMP,
                                              giAtlasUv(tile, dir, GI_IRRADIANCE_TEXELS, gi.irradianceTexel), 0.0);
+        if (both)
+            sum2 += weight * sampleTexture2DLevel(gi.irradiance, SAMPLER_LINEAR_CLAMP,
+                                                  giAtlasUv(tile, dir2, GI_IRRADIANCE_TEXELS, gi.irradianceTexel), 0.0);
         total += weight;
     }
-    GiLight r;
+    GiPair r;
     float norm = 1.0 / max(total, 1e-20);
-    r.irradiance = max(sum.rgb * norm, float3(0.0)) * gi.scale[c].x;
-    r.sky = saturate(sum.a * norm);
-    r.weight = total > 1e-20 ? 1.0 : 0.0;
+    r.first.irradiance = max(sum.rgb * norm, float3(0.0)) * gi.scale[c].x;
+    r.first.sky = saturate(sum.a * norm);
+    r.first.weight = total > 1e-20 ? 1.0 : 0.0;
+    r.second.irradiance = max(sum2.rgb * norm, float3(0.0)) * gi.scale[c].x;
+    r.second.sky = saturate(sum2.a * norm);
+    r.second.weight = r.first.weight;
     return r;
 }
 
-/// The grids' light at a point, from the finest cascade that covers it, blending into the
-/// next one over the last cell of each (see giCascade). Without gi.intensity.
-[noinline] // called from many places of the mesh shader, whose compile time it would add half to
-public GiLight giSample(GpuGi* gi, float3 P, float3 N, float3 V, float3 dir) {
-    GiLight sum;
-    sum.irradiance = float3(0.0);
-    sum.sky = 0.0;
-    sum.weight = 0.0;
+GiPair giCascades(GpuGi* gi, float3 P, float3 N, float3 V, float3 dir, float3 dir2, bool both) {
+    GiPair sum;
+    sum.first = giNone();
+    sum.second = giNone();
     float remaining = 1.0;
     for (uint c = 0; c < min(gi.cascadeCount, GI_MAX_CASCADES); ++c) {
         if (gi.cell[c].w == 0) continue;
@@ -146,13 +164,29 @@ public GiLight giSample(GpuGi* gi, float3 P, float3 N, float3 V, float3 dir) {
         float3 inside = min(rel, float3(gi.counts - 1) - rel);
         float w = remaining * saturate(min(inside.x, min(inside.y, inside.z)));
         if (w <= 0.0) continue;
-        GiLight l = giCascade(gi, c, P, N, V, dir);
-        w *= l.weight;
-        sum.irradiance += l.irradiance * w;
-        sum.sky += l.sky * w;
-        sum.weight += w;
+        GiPair l = giCascade(gi, c, P, N, V, dir, dir2, both);
+        w *= l.first.weight;
+        sum.first.irradiance += l.first.irradiance * w;
+        sum.first.sky += l.first.sky * w;
+        sum.second.irradiance += l.second.irradiance * w;
+        sum.second.sky += l.second.sky * w;
+        sum.first.weight += w;
         remaining -= w;
         if (remaining <= 1e-3) break;
     }
+    sum.second.weight = sum.first.weight;
     return sum;
+}
+
+/// The grids' light at a point, from the finest cascade that covers it, blending into the
+/// next one over the last cell of each (see giCascade). Without gi.intensity.
+[noinline] // called from many places of the mesh shader, whose compile time it would add half to
+public GiLight giSample(GpuGi* gi, float3 P, float3 N, float3 V, float3 dir) {
+    return giCascades(gi, P, N, V, dir, dir, false).first;
+}
+
+/// giSample for two directions at once, for much less than twice its cost.
+[noinline]
+public GiPair giSamplePair(GpuGi* gi, float3 P, float3 N, float3 V, float3 dir, float3 dir2) {
+    return giCascades(gi, P, N, V, dir, dir2, true);
 }

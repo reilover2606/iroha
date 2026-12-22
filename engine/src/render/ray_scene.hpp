@@ -73,6 +73,7 @@ private:
         Buffer buffer;
         u64 address = 0;
         u32 refits = 0;
+        u64 turn = 0; ///< the update that last met it
     };
     Expected<Structure> create(VkAccelerationStructureTypeKHR type, u64 size, const char* name);
     void destroy(Structure& s);
@@ -83,6 +84,8 @@ private:
     Structure top_;
     u32 topCapacity_ = 0;
     Buffer scratch_;
+    std::vector<VkAccelerationStructureInstanceKHR> topInstances_; ///< scratch of update
+    u64 turn_ = 0;
     std::vector<Buffer> instanceBuffers_; ///< per frame slot
     Stats stats_;
 };

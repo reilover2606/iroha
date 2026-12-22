@@ -240,7 +240,8 @@ struct Fog {
     u32 integratedOut;        ///< storage index: integrated fog
     u32 integrated;           ///< sampled index: integrated fog
     u32 volumeCount;
-    u32 pad0, pad1;
+    u32 lightGrid;            ///< sampled index: the probe grids' light, coarser (kNoIndex without them)
+    u32 lightGridOut;         ///< storage index
     u64 volumes;              ///< FogVolume array
     u64 pad2;
 };
@@ -308,26 +309,26 @@ struct GiProbe {
     u32 state;        ///< GI_PROBE_* and the age
 };
 static_assert(sizeof(GiProbe) == 16);
+inline constexpr u64 kGiStatsSize = 16; ///< GiStats in shaders/iroha/scene.slang
 
 /// Ray-traced global illumination; see GpuGi in shaders/iroha/scene.slang.
 struct Gi {
     glm::vec4 origin[kGiMaxCascades];
     glm::ivec4 cell[kGiMaxCascades];
     glm::ivec4 oldCell[kGiMaxCascades];
-    glm::vec4 rotation[kGiMaxCascades];
     glm::vec4 scale[kGiMaxCascades];
     glm::uvec4 turn[kGiMaxCascades];
     glm::uvec3 counts;
     u32 cascadeCount;
     u32 irradiance, distance, irradianceOut, distanceOut;
     glm::vec2 irradianceTexel, distanceTexel;
-    u64 probes, indices, lights, rays, tlas;
+    u64 probes, indices, lights, rays, stats, tlas;
     u32 rayCount, fixedRayCount, localLightCount, frame;
     f32 intensity, hysteresis, rayDistance, normalBias, viewBias, maxRadiance;
     u32 specularOcclusion;
     u32 pad;
 };
-static_assert(sizeof(Gi) == 96 * kGiMaxCascades + 16 * 3 + 40 + 48);
+static_assert(sizeof(Gi) == 80 * kGiMaxCascades + 16 * 3 + 48 + 48);
 
 /// Push constants of passes/gi.slang.
 struct GiPush {

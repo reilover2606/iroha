@@ -26,6 +26,7 @@ void GlobalIllumination::reset() {
     device_.destroyImage(irradiance_);
     device_.destroyImage(distance_);
     device_.destroyBuffer(probes_);
+    device_.destroyBuffer(stats_);
     device_.destroyBuffer(rays_);
     cleared_ = false;
     cascades_ = {};
@@ -95,6 +96,12 @@ bool GlobalIllumination::ensure() {
                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly, "gi probes"});
     if (!probes) return fail(probes.error());
     probes_ = *probes;
+    auto stats = device_.createBuffer({u64(probeCount()) * gpu::kGiMaxCascades * gpu::kGiStatsSize + kCountsBytes,
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       MemoryUsage::GpuOnly, "gi probe stats"});
+    if (!stats) return fail(stats.error());
+    stats_ = *stats;
     return true;
 }
 
@@ -150,6 +157,7 @@ void GlobalIllumination::prepare(const FrameInput& in, gpu::Gi out[2]) {
     g.indices = in.indices;
     g.lights = in.lights;
     g.rays = rays_.address;
+    g.stats = stats_.address;
     g.tlas = in.tlas;
     g.rayCount = rayCount_;
     g.fixedRayCount = kFixedRays;
@@ -173,24 +181,25 @@ void GlobalIllumination::prepare(const FrameInput& in, gpu::Gi out[2]) {
     for (u32 c = 0; c < cascadeCount; ++c) writeWindow(g, c);
     out[1] = g; // the grids as they are: what this frame's rays read
 
-    std::normal_distribution<f32> normal;
     for (usize k = 0; k < updates_.size(); ++k) {
         const u32 c = updates_[k];
         Cascade& cascade = cascades_[c];
         g.oldCell[c] = glm::ivec4(cascade.cell, cascade.valid ? 1 : 0);
-        g.scale[c].y = in.preExposure / std::max(cascade.preExposure, 1e-30f);
         const f64 step = static_cast<f64>(spacing) * static_cast<f64>(1u << c);
         cascade.cell = glm::ivec3(glm::floor(in.camera / step - 0.5 * glm::dvec3(counts_ - 1u) + 0.5));
-        cascade.preExposure = in.preExposure;
+        // The light stays in the pre-exposure it was stored in until this frame's is far from
+        // it: then every probe is updated, resting ones too, and rescaled.
+        const f32 before = cascade.preExposure;
+        const f32 drift = in.preExposure / std::max(before, 1e-30f);
+        const bool rescale = !cascade.valid || drift > 1.5f || drift < 1.f / 1.5f;
+        if (rescale) cascade.preExposure = in.preExposure;
         cascade.valid = true;
         ++cascade.turn;
-        const f32 previousScale = g.scale[c].y;
         writeWindow(g, c);
-        g.scale[c].y = previousScale;
+        g.scale[c].y = cascade.preExposure / std::max(before, 1e-30f);
+        g.scale[c].z = rescale ? 1.f : 0.f;
+        g.scale[c].w = cascade.preExposure / std::max(in.preExposure, 1e-30f);
         g.turn[c] = glm::uvec4(cascade.turn, static_cast<u32>(k) * probeCount() * (kFixedRays + rayCount_), 0, 0);
-        glm::vec4 q(normal(rng_), normal(rng_), normal(rng_), normal(rng_));
-        const f32 len = glm::length(q);
-        g.rotation[c] = len > 1e-3f ? q / len : glm::vec4(0.f, 0.f, 0.f, 1.f);
     }
     out[0] = g;
 }
@@ -201,7 +210,7 @@ bool GlobalIllumination::takeSettled() {
     return true;
 }
 
-void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals) {
+void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals, VkBuffer readback, u64 readbackOffset) {
     if (updates_.empty()) return;
     constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     constexpr VkPipelineStageFlags2 kReaders =
@@ -248,6 +257,8 @@ void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals) {
         }
     };
     const std::array<VkImage, 2> images{irradiance_.image, distance_.image};
+    const u64 countsOffset = u64(probeCount()) * gpu::kGiMaxCascades * gpu::kGiStatsSize;
+    const VkBuffer stats = stats_.buffer;
     const bool clear = !cleared_;
     cleared_ = true;
 
@@ -267,6 +278,11 @@ void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals) {
                                 VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kReaders,
                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             }
+            barrier.memory(kCompute | VK_PIPELINE_STAGE_2_COPY_BIT, kStorageWrite, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                           VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdFillBuffer(ctx.cmd(), stats, countsOffset, kCountsBytes, 0);
+            barrier.memory(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute,
+                           kStorageRead | kStorageWrite);
             // The rays buffer: the last frame's update has read it.
             barrier.memory(kCompute, kStorageWrite, kCompute, kStorageRead | kStorageWrite);
             ctx.bindPipeline(pso);
@@ -300,6 +316,11 @@ void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals) {
             barrier.memory(kCompute, kStorageWrite, kReaders, kStorageRead);
             barrier.layouts(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kCompute, kStorageWrite,
                             kReaders, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            barrier.memory(kCompute, kStorageWrite, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            const VkBufferCopy region{countsOffset, readbackOffset, kCountsBytes};
+            vkCmdCopyBuffer(ctx.cmd(), stats, readback, 1, &region);
+            barrier.memory(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                           VK_ACCESS_2_HOST_READ_BIT);
         });
 }
 
