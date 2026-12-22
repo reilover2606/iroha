@@ -63,6 +63,7 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
 
     graph_ = std::make_unique<RenderGraph>(*device_);
     graph_->setTimingsEnabled(config.gpuTimings);
+    graph_->setCountersEnabled(config.gpuCounters);
 
     for (u32 i = 0; i < kFramesInFlight; ++i) {
         auto& s = slots_[i];

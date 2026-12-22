@@ -133,11 +133,13 @@ struct RenderGraph::Impl {
     struct TimerSlot {
         VkQueryPool pool = VK_NULL_HANDLE;
         std::vector<std::string> names; ///< written by the last frame recorded in this slot
+        VkQueryPool counters = VK_NULL_HANDLE; ///< vertex and fragment shader runs, per pass index
+        std::vector<bool> counted;             ///< which of `names` have them
     };
     std::vector<TimerSlot> timers;
     u32 timestampBits = 0;
 
-    TimerSlot* beginTimings(VkCommandBuffer cmd, u32 slot) {
+    TimerSlot* beginTimings(VkCommandBuffer cmd, u32 slot, bool counters) {
         if (timestampBits == 0) return nullptr;
         if (timers.size() <= slot) timers.resize(slot + 1);
         TimerSlot& t = timers[slot];
@@ -151,7 +153,17 @@ struct RenderGraph::Impl {
                 return nullptr;
             }
         }
+        if (counters && !t.counters && device.info().pipelineStatistics) {
+            VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            ci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+            ci.queryCount = static_cast<u32>(kMaxTimedPasses);
+            ci.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                                    VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+            if (vkCreateQueryPool(device.handle(), &ci, nullptr, &t.counters) != VK_SUCCESS) t.counters = VK_NULL_HANDLE;
+        }
         t.names.clear();
+        t.counted.clear();
+        if (counters && t.counters) vkCmdResetQueryPool(cmd, t.counters, 0, static_cast<u32>(kMaxTimedPasses));
         vkCmdResetQueryPool(cmd, t.pool, 0, static_cast<u32>(kMaxTimedPasses) + 1);
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, t.pool, 0);
         return &t;
@@ -172,9 +184,16 @@ struct RenderGraph::Impl {
             const u64 passed = (ticks[i + 1] - ticks[i]) & mask;
             // A step back (possible where stages report out of order) counts as nothing.
             const f64 ms = passed > mask / 2 ? 0.0 : static_cast<f64>(passed) * toMs;
+            u64 runs[2] = {0, 0};
+            if (t.counted[i] &&
+                vkGetQueryPoolResults(device.handle(), t.counters, static_cast<u32>(i), 1, sizeof(runs), runs,
+                                      sizeof(runs), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+                runs[0] = runs[1] = 0;
             auto same = std::ranges::find(now, t.names[i], &PassTiming::name);
-            if (same == now.end()) now.push_back({t.names[i], ms, 0.0});
-            else same->ms += ms;
+            if (same == now.end()) same = now.insert(now.end(), {.name = t.names[i]});
+            same->ms += ms;
+            same->vertices += runs[0];
+            same->fragments += runs[1];
         }
         for (PassTiming& p : now) {
             const auto before = std::ranges::find(out, p.name, &PassTiming::name);
@@ -528,7 +547,10 @@ RenderGraph::~RenderGraph() { releaseAll(); }
 void RenderGraph::releaseAll() {
     for (auto& e : impl_->pool) impl_->device.destroyImage(e->image);
     impl_->pool.clear();
-    for (Impl::TimerSlot& t : impl_->timers) vkDestroyQueryPool(impl_->device.handle(), t.pool, nullptr);
+    for (Impl::TimerSlot& t : impl_->timers) {
+        vkDestroyQueryPool(impl_->device.handle(), t.pool, nullptr);
+        vkDestroyQueryPool(impl_->device.handle(), t.counters, nullptr);
+    }
     impl_->timers.clear();
 }
 
@@ -629,7 +651,7 @@ void RenderGraph::reset() {
 void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines, u32 slot) {
     auto& impl = *impl_;
     impl.readTimings(slot, timings_);
-    Impl::TimerSlot* timer = timingsOn_ ? impl.beginTimings(cmd, slot) : nullptr;
+    Impl::TimerSlot* timer = timingsOn_ ? impl.beginTimings(cmd, slot, countersOn_) : nullptr;
     if (!timingsOn_) timings_.clear();
     ++impl.frame;
     impl.barrierCount = 0;
@@ -680,6 +702,8 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines, u32 s
         PassContext ctx(*this, impl.device, pipelines, cmd);
 
         const bool rendering = pass.type == PassType::Graphics && (!pass.colors.empty() || pass.depth);
+        const bool counting =
+            rendering && countersOn_ && timer && timer->counters && timer->names.size() < kMaxTimedPasses;
         if (rendering) {
             std::vector<VkRenderingAttachmentInfo> colors;
             VkExtent2D extent{0, 0};
@@ -726,6 +750,7 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines, u32 s
             ri.colorAttachmentCount = static_cast<u32>(colors.size());
             ri.pColorAttachments = colors.data();
             ri.pDepthAttachment = pass.depth ? &depth : nullptr;
+            if (counting) vkCmdBeginQuery(cmd, timer->counters, static_cast<u32>(timer->names.size()), 0);
             vkCmdBeginRendering(cmd, &ri);
 
             const VkViewport vp{0.f, 0.f, static_cast<f32>(extent.width), static_cast<f32>(extent.height), 0.f, 1.f};
@@ -738,9 +763,11 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines, u32 s
         if (pass.execute) pass.execute(ctx);
 
         if (rendering) vkCmdEndRendering(cmd);
+        if (counting) vkCmdEndQuery(cmd, timer->counters, static_cast<u32>(timer->names.size()));
         impl.device.endLabel(cmd);
         if (timer && timer->names.size() < kMaxTimedPasses) {
             timer->names.push_back(pass.name);
+            timer->counted.push_back(counting);
             vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timer->pool,
                                  static_cast<u32>(timer->names.size()));
         }

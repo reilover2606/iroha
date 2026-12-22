@@ -143,8 +143,10 @@
 //   --hall-dark N   put its candles out at frame N
 //   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
 //                   change from frame to frame, and log it (use with --paused and --frames)
-//   --timings       log the GPU time of every pass at the end
+//   --no-opaque-prepass  shade opaque surfaces without the depth prepass
+//   --timings       log the GPU time of every pass at the end, and the shaders' runs
 //   --no-ray-tracing  do not use the GPU's ray queries even if it has them
+//   --field N       --vegetation with N x N patches of the grass: a stress test for overdraw
 //   --vegetation    a meadow beyond the scene: grass and three trees swaying with the wind
 //                   (see --wind), and the camera looking at it
 //   --custom-shaders  start with the app's custom shaders on (sandbox/surface on the pyramid and
@@ -297,6 +299,8 @@ struct SandboxOptions {
     u32 debugView = 0;
     bool culling = true;
     bool maskedPrepass = true;
+    bool opaquePrepass = true;
+    u32 field = 1;
     bool shadows = true;
     std::optional<f32> minCasterTexels;
     bool paused = false;
@@ -506,6 +510,7 @@ protected:
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
         maskedPrepass_ = options_.maskedPrepass;
+        opaquePrepass_ = options_.opaquePrepass;
         scene_->settings.shadows.enabled = options_.shadows;
         if (options_.minCasterTexels) scene_->settings.shadows.minCasterTexels = *options_.minCasterTexels;
         scene_->settings.fog.enabled = options_.fog;
@@ -752,6 +757,7 @@ protected:
         view.debugView = debugView_;
         view.frustumCulling = culling_;
         view.maskedDepthPrepass = maskedPrepass_;
+        view.opaqueDepthPrepass = opaquePrepass_;
         if (freezeCulling_) {
             if (!frozenViewProj_) frozenViewProj_ = view.proj * view.view;
             view.cullViewProj = frozenViewProj_;
@@ -1767,6 +1773,13 @@ private:
                       st.giProbesUpdated, static_cast<f64>(st.giRays) / 1e6, st.giLights, st.rayInstances, st.rayGeometries);
         log::info("GPU time: {:.2f} ms over {} frames", total, timedFrames_);
         for (const auto& [name, ms] : passTimes_) log::info("  {:8.3f} ms  {}", ms / timedFrames_, name);
+        // How often the shaders ran in the latest frame: fragments per pixel is the overdraw.
+        const VkExtent2D size = renderer()->swapchain().extent();
+        for (const auto& t : renderer()->gpuTimings())
+            if (t.name.starts_with("scene: ") && t.vertices > 0)
+                log::info("  {:8.3f} M vertices {:8.3f} M fragments ({:.2f} a pixel)  {}", static_cast<f64>(t.vertices) / 1e6,
+                          static_cast<f64>(t.fragments) / 1e6,
+                          static_cast<f64>(t.fragments) / (static_cast<f64>(size.width) * size.height), t.name);
     }
 
     /// --vegetation: a meadow beyond the scene (-z), swaying with the global wind: a patch of
@@ -1786,8 +1799,9 @@ private:
 
         auto dirt = gpu_->createMaterial(Material{.name = "dirt", .baseColorFactor = {0.16f, 0.11f, 0.07f, 1.f},
                                                   .metallicFactor = 0.f, .roughnessFactor = 0.95f});
+        const f32 fieldSize = static_cast<f32>(options_.field);
         const Entity slab = scene_->createEntity("meadow ground", meadow_,
-                                                 Transform{.position = {0.f, -0.05f, 0.f}, .scale = {12.f, 0.1f, 10.f}});
+                                                 Transform{.position = {0.f, -0.05f, -4.f * fieldSize + 4.f}, .scale = {10.f * fieldSize + 2.f, 0.1f, 8.f * fieldSize + 2.f}});
         scene_->setMesh(slab, box, dirt ? *dirt : MaterialHandle{});
 
         // Grass: tapered blades of three segments (7 vertices), leaning and turned at
@@ -1840,7 +1854,13 @@ private:
                                                    .windHeight = 0.5f,
                                                    .windGroup = 7}); // one stem per blade
         if (grassMesh && grass) {
-            scene_->setMesh(scene_->createEntity("grass", meadow_), *grassMesh, *grass);
+            // --field N: N x N patches of it, going away from the scene.
+            for (u32 k = 0; k < options_.field * options_.field; ++k) {
+                const f32 x = static_cast<f32>(k % options_.field) - 0.5f * static_cast<f32>(options_.field - 1);
+                const f32 z = -static_cast<f32>(k / options_.field);
+                const Transform at{.position = {x * 10.f, 0.f, z * 8.f}};
+                scene_->setMesh(scene_->createEntity("grass", meadow_, at), *grassMesh, *grass);
+            }
         }
 
         // Trees: a tapered trunk and a canopy of small leaf cards around its crown.
@@ -2940,10 +2960,13 @@ private:
         // hair cards), then off for one frame.
         if (selfTestFrame_ == 33) {
             check(gpu_->stats().maskedPrepassLastFrame, "masked depth prepass ran");
-            maskedPrepass_ = false;
+            check(gpu_->stats().opaquePrepassLastFrame, "opaque depth prepass ran");
+            maskedPrepass_ = opaquePrepass_ = false;
         }
         if (selfTestFrame_ == 34) {
             check(!gpu_->stats().maskedPrepassLastFrame, "masked depth prepass skipped when off");
+            check(!gpu_->stats().opaquePrepassLastFrame, "opaque depth prepass skipped when off");
+            opaquePrepass_ = options_.opaquePrepass;
             maskedPrepass_ = options_.maskedPrepass;
         }
         if (selfTestFrame_ == 39) checkTestGuiTextures();
@@ -3041,7 +3064,9 @@ private:
             debugView_ = static_cast<SceneDebugView>(dv);
         }
         ImGui::Checkbox("frustum culling", &culling_);
-        ImGui::Checkbox("masked depth prepass", &maskedPrepass_);
+        ImGui::Checkbox("opaque depth prepass", &opaquePrepass_);
+        ImGui::SameLine();
+        ImGui::Checkbox("masked", &maskedPrepass_);
         ImGui::SameLine();
         ImGui::Checkbox("freeze frustum", &freezeCulling_);
         ImGui::TextUnformatted("preset");
@@ -3646,7 +3671,8 @@ private:
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
         ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
-        ImGui::Text("masked depth prepass: %s", st.maskedPrepassLastFrame ? "ran" : "skipped");
+        ImGui::Text("depth prepass: opaque %s, masked %s", st.opaquePrepassLastFrame ? "ran" : "skipped",
+                    st.maskedPrepassLastFrame ? "ran" : "skipped");
         ImGui::Text("hair: %u draws, %u of strands", st.hairDraws, st.strandDraws);
         if (st.reflectionsLastFrame) {
             ImGui::Text("reflections: traced at %ux%u, %u pyramid levels", st.reflectionSize.x, st.reflectionSize.y,
@@ -4168,6 +4194,7 @@ private:
     SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
     bool maskedPrepass_ = true;
+    bool opaquePrepass_ = true;
     bool freezeCulling_ = false;
     std::optional<glm::mat4> frozenViewProj_;
     usize selectedMaterial_ = 0;
@@ -4348,6 +4375,8 @@ int main(int argc, char** argv) {
             options.culling = false;
         } else if (arg == "--no-masked-prepass") {
             options.maskedPrepass = false;
+        } else if (arg == "--no-opaque-prepass") {
+            options.opaquePrepass = false;
         } else if (arg == "--paused") {
             options.paused = true;
         } else if (arg == "--no-shadows") {
@@ -4529,6 +4558,10 @@ int main(int argc, char** argv) {
             options.probes = true;
         } else if (arg == "--vegetation") {
             options.vegetation = true;
+        } else if (arg == "--field" && i + 1 < argc) {
+            options.vegetation = true;
+            parseNumber(argv[++i], options.field);
+            options.field = std::clamp(options.field, 1u, 32u);
         } else if (arg == "--gi") {
             options.gi = true;
         } else if (arg == "--gi-probes") {
@@ -4546,6 +4579,7 @@ int main(int argc, char** argv) {
             options.steadiness = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--timings") {
             options.timings = true;
+            config.renderer.gpuCounters = true;
         } else if (arg == "--no-ray-tracing") {
             options.rayTracing = false;
         } else if (arg == "--no-probes") {

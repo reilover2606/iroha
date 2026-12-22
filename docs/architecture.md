@@ -118,7 +118,7 @@ Each layer may depend only on the layers below it.
   RenderDoc. Because of that, the first reload rebuilds every pipeline whose module it
   recompiles. The compiler decorates every `BuiltIn Position` output `Invariant` (Slang
   has no syntax for it), so a vertex shader gives the same positions in every pipeline
-  it is part of, whatever the fragment shader: the masked depth prepass relies on it.
+  it is part of, whatever the fragment shader: the depth prepass relies on it.
 - **Debug UI.** Dear ImGui's SDL3 and Vulkan backends (dynamic rendering, volk), drawn
   into an RGBA8 layer and composited onto the backbuffer in the last graph passes.
 
@@ -191,7 +191,7 @@ Each layer may depend only on the layers below it.
    upload views, lights, shadows,                                 <= 128 lights each
    globals                               scene: sun shadow cascade x N   depth only,
                                          scene: spot shadow x M          indirect-count
-                                         scene: masked depth   alpha test, depth only
+                                         scene: depth prepass  opaque, masked (alpha test)
                                          scene: draw   opaque, masked, sky, blended
                                          scene: stats readback
 ```
@@ -208,20 +208,25 @@ Each layer may depend only on the layers below it.
   are tight. Shadow views skip blended buckets and instances that do not cast shadows.
   Cascade views ignore their near plane: with depth clamping, casters between the light
   and the cascade still land in the map.
-- **Masked depth prepass.** Alpha-masked surfaces cannot get early depth rejection in a
-  pass that discards and writes depth: the depth test waits for the fragment shader, so
-  every hidden layer of hair cards or foliage is fully lit (clustered lights, 3 × 3
-  shadow taps). With `SceneView::maskedDepthPrepass` (default on), `scene: masked depth`
-  draws the two masked buckets first with `vsMesh` and `psMaskedDepth` (the alpha test,
-  no color), then `scene: draw` shades them with the opaque fragment shaders at depth
-  `EQUAL`, writes off, no discard: only the nearest surviving layer is shaded, and the
-  opaque buckets drawn in between are rejected behind masked surfaces too. Both
+- **Depth prepass.** `scene: depth prepass` draws the opaque buckets with `vsMesh` alone and
+  the masked ones with `psMaskedDepth` (the alpha test, no color); `scene: draw` then
+  shades them with the opaque fragment shaders at depth `EQUAL`, writes off, no discard. Only
+  the nearest surface of a pixel is lit, whatever the draw order. Shading is by far
+  the most expensive part of a pixel (clustered lights, 3 × 3 shadow taps, 8 probes of the
+  global illumination with 2 or 3 texture reads each), and draws are not sorted: in a
+  field of grass on an RTX 4060, `scene: draw` took 12 ms, and 24 ms with global illumination, for
+  blades that were mostly behind other blades. For masked surfaces it matters more still: a pass that
+  discards and writes depth cannot reject anything early, so every layer of hair cards
+  or foliage is lit. The price is a second run of the vertex shader. `SceneView::opaqueDepthPrepass`
+  and `maskedDepthPrepass` (both on by default) turn either half off. Both
   pipelines come from the same module (an application's surface shader included) with
   the same vertex shader, and `SV_Position` is `Invariant`, so wind, skinning, strands
   and TAA jitter land on the same depth in both passes. Coverage is decided by the
-  prepass alone (`alphaTestFails`, the test every discarding entry point uses). Two
-  coplanar masked layers at exactly the same depth could both be shaded, the later one
-  winning. Probe captures and shadow maps keep their single discarding pass.
+  prepass alone (`alphaTestFails`, the test every discarding entry point uses). Of
+  coplanar surfaces at exactly the same depth the later one wins, as without the prepass
+  (`GREATER_OR_EQUAL`), so the image is the same bit for bit. The GPU still shades whole 2 × 2
+  quads, so blades thinner than a pixel cost more than their pixels. Probe captures and
+  shadow maps keep their single pass.
 - **Clusters.** 16 × 9 tiles in screen space times 24 exponential depth slices between
   `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
   outside the camera frustum and puts directional lights first; the cluster pass tests
@@ -1021,7 +1026,7 @@ the coast takes over.
   window around the camera. A texel's address is its world position modulo the window, so
   moving the window rewrites only what enters it, and foam keeps its history.
 - **Dry basins** are cut out of the surface by a discard in `psTransmission` and the caustic
-  pass only, so the opaque entry points stay free of discards (see the masked depth prepass).
+  pass only, so the opaque entry points stay free of discards (see the depth prepass).
 
 ## Skinning (M20) and morph targets (M21)
 
@@ -1454,29 +1459,28 @@ about joints or blend shapes.
 
 ### What it costs
 
-Measured in the sandbox's `--hall` (a dark hall with twelve candles, 78 instances), and
-outdoors with 2496 instances. Rays are counted by the GPU (`GpuSceneStats::giRays`),
-without shadow rays. No GPU of that class was at hand, so the milliseconds are **estimates**
-for an RTX 4060 at 1080p, not measurements: 150 million rays a second with their shading (chosen to
-fit the 8 ms that going from 4 grids and 128 rays to 1 grid and 32 saved on such a card in a
-similar room), 1.3 shadow rays per lit ray, a third of the card's 15 TFLOPS and a quarter
-of its 236 Gtexel/s.
+Measured on an RTX 4060 in an application's world of 2500 instances (4 grids, 64 rays, 1 m
+spacing), before the opaque depth prepass:
 
-| | 4 grids, default rays | | 1 grid, 32 rays | |
-|---|---|---|---|---|
-| | first version (128) | now (64) | first version | now |
-| Rays per frame, hall | 0.52 M | 0.23 M | 0.14 M | 0.07 M |
-| Rays and shading at hits | 7.0 ms | 3.1 ms | 1.5 ms | 0.9 ms |
-| Blending into the atlases | 1.0 ms | 0.1 ms | 0.1 ms | < 0.1 ms |
-| Lookups, 2.1 M pixels | 1.6 ms | 1.1 ms | 1.3 ms | 0.9 ms |
-| Lookups, fog on | 1.4 ms | 0.2 ms | 1.4 ms | 0.2 ms |
-| **Sum** | **11 ms** | **4.5 ms** | **4.3 ms** | **2 ms** |
+| GPU time | Room with candles | Field of grass |
+|---|---|---|
+| `scene: gi trace` | 0.56 ms | 0.60 to 0.69 ms |
+| `scene: gi update` | 0.33 ms | 0.32 to 0.37 ms |
+| `scene: acceleration structures` | 0.46 ms | 0.37 to 0.43 ms |
+| `scene: fog light grid` | 0.14 ms | 0.12 to 0.14 ms |
+| `scene: draw`, without and with | 9.3 → 13.6 ms | 12.3 → 23.9 ms |
 
-The sliders only ever moved the first two rows. Frame to frame, the largest step of
-a 16 x 16 pixel patch in the hall (`--steadiness`) fell from 63 % to under 4 % with 4 grids and 128
-rays, and from 87 % to under 4 % with 1 grid and 32. The picture's mean is within 2 % of
-one with 512 rays, and after the candles go out half the bounced light is gone in 9 frames.
-`--timings` logs what a real GPU takes.
+The rays cost little; the lookups in `scene: draw` cost most, and they multiply with the
+surfaces shaded per pixel. Hence the depth prepass, and for vegetation (materials with wind) that
+lets light through, one lookup in place of two: probes do not see it, so the light in
+front of and behind a blade comes from the same probes.
+
+In the sandbox's `--hall` (a dark hall with twelve candles), the largest step of a 16 x 16
+pixel patch from frame to frame (`--steadiness`) fell from 63 % to under 4 % with 4 grids and 128
+rays against the first version, and from 87 % to under 4 % with 1 grid and 32. Rays per frame there
+(`GpuSceneStats::giRays`): 0.52 M in the first version, 0.23 M now. The picture's mean is
+within 2 % of one with 512 rays, and after the candles go out half the bounced light is gone in
+9 frames.
 
 ## Screenshots
 

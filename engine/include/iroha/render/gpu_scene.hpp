@@ -702,6 +702,11 @@ struct SceneView {
     f32 zNear = 0.05f;               ///< near plane distance used to build `proj` (light clusters, cascades)
     f32 zFar = 0.f;                  ///< far plane distance, 0 = infinite
     bool frustumCulling = true;
+    /// Opaque surfaces: a depth prepass (vertex shader only), then shading at depth EQUAL, so
+    /// each pixel is lit once however many surfaces overlap in it (grass, forests, rooms
+    /// behind walls). Off: one pass; saves the second run of the vertex shader where
+    /// little overlaps.
+    bool opaqueDepthPrepass = true;
     /// Alpha-masked surfaces: a depth prepass (vertex shader and alpha test), then shading
     /// at depth EQUAL without discard, so only the visible layer is lit. Off: one pass
     /// with discard and depth writes (hidden layers drawn front to back still get lit).
@@ -828,6 +833,7 @@ struct GpuSceneStats {
     u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
     u32 subsurfaceDraws = 0;     ///< draw records whose material scatters under the surface
     bool subsurfaceLastFrame = false; ///< the last frame ran the subsurface pass
+    bool opaquePrepassLastFrame = false; ///< the last frame ran the opaque depth prepass (SceneView::opaqueDepthPrepass)
     bool maskedPrepassLastFrame = false; ///< the last frame ran the masked depth prepass (SceneView::maskedDepthPrepass)
     u32 hairDraws = 0;           ///< draw records with hair materials
     u32 strandDraws = 0;         ///< draw records of strand meshes (createStrandMesh)
