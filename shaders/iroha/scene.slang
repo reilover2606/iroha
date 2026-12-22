@@ -176,7 +176,7 @@ public struct GpuView {
     public uint countBase;        // first of its COUNT_STRIDE counters in SceneGlobals.counts
     public uint flags;            // VIEW_*
     public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
-    public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin
+    public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin; w: shadow views skip draws fewer texels across
 };
 
 public struct GpuLight {
@@ -448,7 +448,7 @@ public struct ScenePush {
     public uint view;
     public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
     public uint layer;             // layered shadow passes: the cube face drawn
-    public uint backgroundDepth;   // sampled: the depth behind transmissive surfaces (ocean draws), NO_INDEX = none
+    public uint backgroundDepth;   // sampled: depth of the opaque scene behind refracting surfaces, NO_INDEX = none
     public uint pad;
 };
 

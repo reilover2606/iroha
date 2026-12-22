@@ -400,6 +400,10 @@ struct ShadowSettings {
     f32 normalBias = 1.f;      ///< receiver offset along the normal, in shadow-map texels
     f32 filterRadius = 1.f;    ///< PCF footprint in texels
     f32 cascadeFade = 0.1f;    ///< fraction of the last cascade over which shadows fade out
+    /// Skip casters whose bounding sphere is less than this many shadow-map texels across
+    /// (sun cascades, spot and point lights): they would leave a speck at most, and far
+    /// cascades are full of them. 0 = draw every caster.
+    f32 minCasterTexels = 2.f;
 };
 
 enum class SceneDebugView : u32 {

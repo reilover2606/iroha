@@ -171,7 +171,8 @@ struct View {
     u32 flags;
     f32 texelSize; ///< shadow and caustic views: a texel's world size (w = 1 eyes: at unit distance)
     /// viewProj maps (world position - origin.xyz), so that it holds small numbers far from
-    /// the world origin (shadow views: anchored near the camera or light). w unused.
+    /// the world origin (shadow views: anchored near the camera or light). w: shadow views
+    /// skip draws fewer texels across (ShadowSettings::minCasterTexels).
     glm::vec4 origin;
 };
 static_assert(sizeof(View) == 208);
@@ -437,7 +438,7 @@ struct ScenePush {
     u32 view;
     u32 background; ///< sampled index of the refraction background (mipmapped), kNoIndex = none
     u32 layer;      ///< layered shadow passes: the cube face drawn
-    u32 backgroundDepth = kNoIndex; ///< sampled depth behind transmissive surfaces (ocean draws), kNoIndex = none
+    u32 backgroundDepth = kNoIndex; ///< sampled depth of the opaque scene behind refracting surfaces, kNoIndex = none
     u32 pad = 0;
 };
 static_assert(sizeof(ScenePush) == 32);

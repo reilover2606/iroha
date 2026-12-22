@@ -251,6 +251,12 @@ Each layer may depend only on the layers below it.
 - **Spot shadows.** The nearest casting spot lights in view (up to `maxSpotShadows`)
   get a perspective shadow map with a field of view a little wider than the outer cone
   and a far plane at the light's range.
+- **Small casters.** The cull pass leaves out of a shadow view every draw whose bounding
+  sphere is narrower than `ShadowSettings::minCasterTexels` (2) of its texels: a texel's
+  world size for cascades, times the caster's nearest distance to the light for spot and
+  point lights. Each cascade judges for itself, so a pebble keeps its shadow in the first
+  one and stops costing a draw in the far ones, where its shadow would be a flickering
+  speck. The sphere already includes displacement and wind.
 - **Filtering and bias.** Shadow maps are reverse-Z `D32_SFLOAT`, sampled through a
   comparison sampler with a 3 × 3 tent of bilinear comparisons. Casters use slope-scaled
   depth bias; receivers move along their geometric normal by `normalBias` texels (scaled
@@ -433,6 +439,7 @@ Each layer may depend only on the layers below it.
  GPU, per frame (after scene: draw: opaque, masked, sky)
  ------------------------------------------------------------------------------------
  scene: refraction background  blit color -> transient copy, blit its mip chain down
+ scene: refraction depth       copy depth -> R32F
  scene: transmission           transmission buckets: depth written, refract the copy
  scene: oit accumulate         blend buckets -> RGBA16F (sum c·a·w | prod 1-a), R16F (sum a·w)
  scene: oit composite          full screen: average = rgb / w, coverage 1 - revealage
@@ -453,6 +460,20 @@ Each layer may depend only on the layers below it.
   shows, so that share is not fogged again. With refraction off (or in frames without
   transmissive draws) nothing is copied and the surface is shaded as an opaque
   dielectric.
+- **Nothing from in front.** The background is a picture of the screen, so the pixel the
+  refracted ray leads to may show something that stands between the camera and the
+  surface: a person on a beach would get a displaced, tinted copy of their back on the
+  water behind them. Light cannot do that. So the lookup first reads the opaque depth of
+  the texels it is about to sample and compares them with the plane through the shaded
+  point (the surface's own normal, without waves and normal maps, facing the viewer).
+  If one lies in front of the plane, the ray's bend is shortened (to 60 %, 36 %, 22 %)
+  until the lookup lands behind the surface, and at last dropped: straight through the
+  pixel the opaque scene is behind the surface, or the surface would have failed the depth
+  test. A plane and not a depth comparison, because the ground under water at grazing
+  angles can be nearer to the camera than the surface point and still be seen through it,
+  and because legs that stand in the water should refract while the body above it should
+  not. What is hidden behind the object cannot be recovered from the screen; its
+  surroundings stand in.
 - **Reflectance from ior.** Every dielectric now takes its normal-incidence reflectance
   from the material's ior, `((ior - 1) / (ior + 1))²`, instead of a fixed 4 %; with the
   default 1.5 nothing changes.

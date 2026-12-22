@@ -1198,6 +1198,7 @@ Per-frame input to `addPasses`:
 | `normalBias` | 1 | Receiver offset along the surface normal, in shadow-map texels. Raise it for acne, lower it for peter-panning. |
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
+| `minCasterTexels` | 2 | Casters whose bounding sphere is less than this many shadow-map texels across are left out of that map (each cascade, spot map and cube face judges by its own texel size; for spot and point lights at the caster's distance from the light). They would leave a speck at most, and the far cascades are full of them. `GpuSceneStats::shadowDraws` shows the saving. 0 = draw every caster; raise it in scenes full of small props. |
 
 ### Image-based lighting
 
@@ -1926,7 +1927,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: reflection trace` | Compute, at the trace resolution: one ray per pixel through the pyramid; premultiplied reflected radiance and confidence into a transient `RGBA16F` image. |
 | `scene: reflection temporal` | Compute, with `temporal`: blends the trace with last frame's result (reprojected by `velocity`, clamped to the 3 × 3 neighborhood) into a persistent `RGBA16F` image (two, alternating between frames). |
 | `scene: reflections` | Graphics, full-screen triangle over `color`, additive (opaque in the `Reflections` debug view): gathers the result around each reflecting pixel and swaps it for the environment's share of the ambient specular term. |
-| `scene: refraction depth` | Compute, when transmissive draws exist and ocean waves are set: copy `depth` (the opaque scene) into a transient `R32F` image, for the ocean's water depth under each pixel. |
+| `scene: refraction depth` | Compute, when surfaces refract the background (or transmissive draws exist and ocean waves are set): copy `depth` (the opaque scene) into a transient `R32F` image. Refracting surfaces use it to leave out what stands in front of them, the ocean also for its water depth under each pixel. |
 | `scene: transmission` | Graphics into `color` + `velocity` + `depth` (depth written), when transmissive draws exist: the transmission buckets, single- and double-sided, sampling the background copy (and the refraction depth). |
 | `scene: oit accumulate` | Graphics, with `orderIndependent` on and blended draws present: the blend buckets into two transient targets, `RGBA16F` (weighted premultiplied colors added in rgb, revealage = product of (1 - alpha) in a) and `R16F` (weights added), testing `depth` without writing it. Both targets use one blend state. |
 | `scene: oit composite` | Graphics, full-screen triangle over `color`: weighted average color with coverage 1 - revealage, straight alpha blending. |
