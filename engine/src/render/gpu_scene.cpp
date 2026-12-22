@@ -1,6 +1,8 @@
 #include "iroha/render/gpu_scene.hpp"
 
+#include "global_illumination.hpp"
 #include "gpu_scene_types.hpp"
+#include "ray_scene.hpp"
 #include "iroha/core/log.hpp"
 #include "iroha/render/device.hpp"
 #include "iroha/render/renderer.hpp"
@@ -211,6 +213,7 @@ struct InstanceRecord {
     Sphere skinnedSphere{0.f};             ///< object-space bounds of the current pose
     u32 skinFrames = 0; ///< frames left to skin: 2 after a change (the change, then prev = current)
     bool posed = false; ///< pose or weights changed since the last rendered frame
+    bool rayPosed = false; ///< the last frame's skinning pass posed it (its acceleration structure follows)
     bool drawnPose = false; ///< a skinning pass has run (until then there is no previous pose)
 
     static constexpr u64 kNoSkin = ~u64{0};
@@ -422,6 +425,7 @@ struct GpuScene::Impl {
 
     struct FrameBuffers {
         Buffer globals, draws, materials, readback, views, lights, shadows, fog, caustics, ocean;
+        Buffer gi;            ///< gpu::Gi x 3 (shading's, the rays', one that is off), then the rays' light list
         Buffer probes;        ///< gpu::Probe x maxReflectionProbes: the probes blended this frame
         Buffer probeGlobals;  ///< per capture: SceneGlobals and its shadows (probeGlobalsStride); then a Fog that is off
         Buffer skinPalette;       ///< joint matrices of the instances skinned this frame
@@ -512,6 +516,52 @@ struct GpuScene::Impl {
     bool lastSunShafts = false;
     u32 lastLightSources = 0;
 
+    // Ray-traced global illumination: the acceleration structures and the probe grids,
+    // created when it first runs, freed when it is turned off.
+    std::unique_ptr<RayScene> rayScene;
+    std::unique_ptr<GlobalIllumination> gi;
+    u64 rayDrawsVersion = 0, rayMaterialsVersion = 0; ///< tables the instances were gathered from
+    bool rayVegetation = false;
+    bool rayFailed = false;
+    bool rayPosesMissed = false; ///< poses may have changed while the structures did not follow
+    bool lastGi = false;
+    u32 lastGiLights = 0;
+
+    static u64 meshRayKey(MeshHandle h) { return (u64(h.generation) << 32) | u64(h.index) << 1; }
+    static u64 instanceRayKey(InstanceHandle h) { return (u64(h.generation) << 32) | u64(h.index) << 1 | 1u; }
+
+    /// Every drawn instance that blocks and bounces light: opaque and masked surfaces, but
+    /// not the ocean, strands (ribbons turned to the camera) or, unless asked, vegetation.
+    /// `posed`: this frame's skinning posed some; `all`: refit every posed instance.
+    [[nodiscard]] std::vector<RayScene::Instance> gatherRayInstances(bool vegetation, bool posed, bool all) const {
+        std::vector<RayScene::Instance> out;
+        out.reserve(draws.size());
+        for (usize i = 0; i < draws.size(); ++i) {
+            const gpu::Draw& d = draws[i];
+            const gpu::Material& m = gpuMaterials[d.material & gpu::kDrawMaterialMask];
+            if (m.alphaMode == static_cast<u32>(AlphaMode::Blend) || d.strandRootWidth > 0.f) continue;
+            if (m.flags & (gpu::kMaterialTransmissive | gpu::kMaterialOcean)) continue;
+            if (!vegetation && (m.windBend > 0.f || m.windFlutter > 0.f)) continue;
+            const InstanceRecord* inst = instances.get(drawOwners[i]);
+            const MeshRecord* mesh = inst ? meshes.get(inst->mesh) : nullptr;
+            if (!mesh) continue;
+            RayScene::Instance r;
+            r.geometry.key = inst->deformed() ? instanceRayKey(drawOwners[i]) : meshRayKey(inst->mesh);
+            r.geometry.vertices = vertexBuffer.address + u64(d.baseVertex) * sizeof(Vertex);
+            r.geometry.vertexCount = static_cast<u32>(mesh->vertexCount);
+            r.geometry.indices = indexBuffer.address + u64(d.firstIndex) * sizeof(u32);
+            r.geometry.indexCount = d.indexCount;
+            r.geometry.deforms = inst->deformed();
+            r.geometry.changed = inst->deformed() && (all || (posed && inst->rayPosed));
+            for (int k = 0; k < 3; ++k) r.transform[k] = d.model[k];
+            r.id = static_cast<u32>(i);
+            r.opaque = m.alphaMode != static_cast<u32>(AlphaMode::Mask);
+            r.castsShadows = (d.material & gpu::kDrawNoShadow) == 0;
+            out.push_back(r);
+        }
+        return out;
+    }
+
     // Caustics: the light's views, the photon sums and the results, created when caustics
     // first run.
     Buffer causticAccumMap, causticAccumVolume;
@@ -583,10 +633,13 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.fog);
             device.destroyBuffer(f.caustics);
             device.destroyBuffer(f.ocean);
+            device.destroyBuffer(f.gi);
             device.destroyBuffer(f.skinPalette);
             device.destroyBuffer(f.probes);
             device.destroyBuffer(f.probeGlobals);
         }
+        gi.reset();
+        rayScene.reset();
         probePool.forEach([&](ReflectionProbeHandle, ProbeRecord& p) { destroyProbeMaps(p); });
         destroyProbeImages();
         for (auto& img : probeShadowMaps) device.destroyImage(img);
@@ -868,10 +921,14 @@ struct GpuScene::Impl {
             auto pg = device.createBuffer({kMaxProbeCaptures * probeGlobalsStride() + sizeof(gpu::Fog),
                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
                                            "scene probe capture globals"});
-            if (!g || !d || !m || !rb || !v || !l || !sh || !fg || !ca || !oc || !pr || !pg) {
+            auto gb = device.createBuffer({3 * sizeof(gpu::Gi) + u64(std::max(1u, config.maxLights)) * sizeof(u32),
+                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
+                                           "scene global illumination"});
+            if (!gb || !g || !d || !m || !rb || !v || !l || !sh || !fg || !ca || !oc || !pr || !pg) {
                 return makeError(ErrorCode::OutOfMemory, "GpuScene: per-frame buffers");
             }
             frames[i].globals = *g;
+            frames[i].gi = *gb;
             frames[i].draws = *d;
             frames[i].materials = *m;
             frames[i].readback = *rb;
@@ -1513,13 +1570,19 @@ struct GpuScene::Impl {
         bucketMaterialsVersion = materialsVersion;
     }
 
+    /// Usage of the vertex and index buffers: acceleration structures build from them.
+    [[nodiscard]] VkBufferUsageFlags geometryUsage(bool isVertex) const {
+        return VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               (isVertex ? 0u : VkBufferUsageFlags(VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) |
+               (device.info().rayQuery
+                    ? VkBufferUsageFlags(VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
+                    : 0u);
+    }
+
     Expected<void> createGeometryBuffers(u64 vertexCapacity, u64 indexCapacity) {
-        auto vb = device.createBuffer({vertexCapacity * sizeof(Vertex),
-                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        auto vb = device.createBuffer({vertexCapacity * sizeof(Vertex), geometryUsage(true),
                                        MemoryUsage::GpuOnly, "scene vertices"});
-        auto ib = device.createBuffer({indexCapacity * sizeof(u32),
-                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        auto ib = device.createBuffer({indexCapacity * sizeof(u32), geometryUsage(false),
                                        MemoryUsage::GpuOnly, "scene indices"});
         if (!vb || !ib) return makeError(ErrorCode::OutOfMemory, "GpuScene: geometry buffers");
         vertexBuffer = *vb;
@@ -1565,10 +1628,7 @@ struct GpuScene::Impl {
 
         const u64 newCapacity = std::max(ranges.capacity() * 2, ranges.capacity() + count);
         Buffer& buf = isVertex ? vertexBuffer : indexBuffer;
-        const VkBufferUsageFlags usage =
-            isVertex ? (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
-                     : (VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        const VkBufferUsageFlags usage = geometryUsage(isVertex);
         const u64 elementSize = isVertex ? sizeof(Vertex) : sizeof(u32);
         if (auto g = growBuffer(buf, newCapacity * elementSize, usage, isVertex ? "scene vertices" : "scene indices");
             !g) {
@@ -1988,6 +2048,7 @@ void GpuScene::destroyMesh(MeshHandle mesh) {
     s.pendingFrees.push_back({value, false, rec->firstIndex, rec->indexCount});
     if (rec->skinSlots) s.pendingFrees.push_back({value, true, rec->firstSkinSlot, rec->skinSlots});
     if (rec->morphSlots) s.pendingFrees.push_back({value, true, rec->firstMorphSlot, rec->morphSlots});
+    if (s.rayScene) s.rayScene->remove(Impl::meshRayKey(mesh));
     s.meshes.remove(mesh);
 }
 
@@ -2375,6 +2436,7 @@ void GpuScene::removeInstance(InstanceHandle instance) {
             s.pendingFrees.push_back({s.device.currentFrameValue(), true, inst->skinnedVertex, mesh->vertexCount * 2});
         }
         std::erase(s.skinnedInstances, instance);
+        if (s.rayScene) s.rayScene->remove(Impl::instanceRayKey(instance));
     }
     s.instances.remove(instance);
 }
@@ -2798,7 +2860,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             for (InstanceHandle h : s.skinnedInstances) {
                 InstanceRecord* inst = s.instances.get(h);
                 const MeshRecord* mesh = inst ? s.meshes.get(inst->mesh) : nullptr;
+                if (inst) inst->rayPosed = false;
                 if (!inst || !mesh || inst->skinFrames == 0) continue;
+                inst->rayPosed = true;
                 gpu::SkinPush job{};
                 job.vertices = s.vertexBuffer.address;
                 job.skin = s.vertexBuffer.address + mesh->firstSkinSlot * sizeof(Vertex);
@@ -3226,6 +3290,87 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
     }
 
+    // -- Ray-traced global illumination: the acceleration structures follow the scene, and
+    // the lights nearest and brightest around the grids join the light list, whether in view
+    // or not.
+    const GlobalIlluminationSettings& gis = view.globalIllumination;
+    bool giOn = gis.enabled && s.device.info().rayQuery && !s.rayFailed && env.ambient == AmbientMode::Environment &&
+                (env.sky == SkyMode::Procedural || (env.sky == SkyMode::Texture && s.textures.get(env.skyTexture)));
+    std::function<void(VkCommandBuffer)> buildRayScene;
+    std::vector<u32> giLights; // gpu::Gi::lights
+    u32 giLocalLights = 0;
+    if (giOn) {
+        if (!s.rayScene) s.rayScene = std::make_unique<RayScene>(s.device);
+        if (!s.gi) s.gi = std::make_unique<GlobalIllumination>(s.renderer, s.config.giProbes, s.config.colorFormat);
+        giOn = s.gi->ensure();
+    }
+    if (giOn) {
+        const bool posed = !skinJobs.empty();
+        if (s.rayScene->address() == 0 || s.rayScene->pending() || posed || s.rayPosesMissed ||
+            s.rayDrawsVersion != s.drawsVersion || s.rayMaterialsVersion != s.materialsVersion || s.rayVegetation != gis.vegetation) {
+            auto work = s.rayScene->update(frame.frameSlot, s.gatherRayInstances(gis.vegetation, posed, s.rayPosesMissed),
+                                           s.config.rayTrianglesPerFrame);
+            if (work) {
+                buildRayScene = std::move(*work);
+                s.rayDrawsVersion = s.drawsVersion;
+                s.rayMaterialsVersion = s.materialsVersion;
+                s.rayVegetation = gis.vegetation;
+                s.rayPosesMissed = false;
+            } else {
+                log::error("GpuScene: global illumination turned off: {}", work.error().message);
+                s.rayFailed = true;
+                giOn = false;
+            }
+        }
+    }
+    if (giOn) {
+        auto casts = [&](LightHandle h) {
+            return sh.enabled && s.lightPool.get(h)->castShadows ? gpu::kGiLightCasts : 0u;
+        };
+        for (u32 i = 0; i < directionalCount; ++i) giLights.push_back(i | casts(lightHandles[i]));
+        // As far as the coarsest grid reaches.
+        const f32 reach = 0.5f * std::max(gis.spacing, 0.05f) *
+                          static_cast<f32>(1u << (std::clamp(gis.cascades, 1u, gpu::kGiMaxCascades) - 1)) *
+                          static_cast<f32>(std::max(s.gi->counts().x, s.gi->counts().z));
+        std::vector<u32> slot(s.lightPool.slotCount(), gpu::kNoIndex);
+        for (u32 i = 0; i < lights.size(); ++i) slot[lightHandles[i].index] = i;
+        struct Candidate {
+            f32 importance;
+            LightHandle handle;
+            gpu::Light light;
+        };
+        std::vector<Candidate> candidates;
+        s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
+            if (l.type == LightType::Directional) return;
+            const gpu::Light gl = toGpuLight(l, pre);
+            const f32 peak = std::max(gl.color.r, std::max(gl.color.g, gl.color.b));
+            const f32 d = glm::length(gl.position - cameraPos);
+            if (peak <= 0.f || d - gl.range > reach) return;
+            candidates.push_back({peak / std::max(d * d, 1.f), h, gl});
+        });
+        const usize count = std::min<usize>({candidates.size(), gis.maxLights, s.config.maxLights - directionalCount});
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(count), candidates.end(),
+                          [](const Candidate& a, const Candidate& b) { return a.importance > b.importance; });
+        for (usize i = 0; i < count; ++i) {
+            u32 index = slot[candidates[i].handle.index];
+            if (index == gpu::kNoIndex) {
+                if (lights.size() >= lightCap) continue;
+                index = static_cast<u32>(lights.size());
+                lights.push_back(candidates[i].light);
+                lightHandles.push_back(candidates[i].handle);
+            }
+            giLights.push_back(index | casts(candidates[i].handle));
+            ++giLocalLights;
+        }
+    } else if (!gis.enabled) {
+        s.gi.reset();
+        s.rayScene.reset();
+        s.rayFailed = false;
+    }
+    if (!giOn) s.rayPosesMissed = s.rayScene != nullptr;
+    s.lastGi = giOn;
+    s.lastGiLights = giLocalLights;
+
     const u32 drawCount = static_cast<u32>(s.draws.size());
     const u32 viewCount = static_cast<u32>(views.size());
     for (u32 v = 0; v < viewCount; ++v) {
@@ -3408,6 +3553,32 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.probes = fb.probes.address;
     g.probeSH = s.probeImages.sh.valid() ? s.probeImages.sh.address : 0;
     g.probeCount = s.lastVisibleProbes;
+
+    // -- Global illumination: what shading reads, what the rays read, and one that is off.
+    {
+        gpu::Gi blocks[3]{};
+        if (giOn) {
+            const u64 list = fb.gi.address + sizeof(blocks);
+            std::memcpy(static_cast<u8*>(fb.gi.mapped) + sizeof(blocks), giLights.data(), giLights.size() * sizeof(u32));
+            s.gi->prepare({.settings = gis,
+                           .camera = glm::dvec3(cameraPos),
+                           .preExposure = pre,
+                           .indices = s.indexBuffer.address,
+                           .lights = list,
+                           .localLights = giLocalLights,
+                           .tlas = s.rayScene->address(),
+                           .frame = static_cast<u32>(frame.frameIndex)},
+                          blocks);
+            // Reflection probes captured before the grids held light show rooms lit by the
+            // sky's ambient light: capture them again.
+            if (s.gi->takeSettled()) {
+                s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { s.queueProbe(h); });
+            }
+        }
+        std::memcpy(fb.gi.mapped, blocks, sizeof(blocks));
+        vmaFlushAllocation(s.device.allocator(), fb.gi.allocation, 0, VK_WHOLE_SIZE);
+        g.gi = fb.gi.address;
+    }
 
     // -- Volumetric fog.
     const VolumetricFogSettings& fs = view.fog;
@@ -3780,6 +3951,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
         });
     }
+
+    if (buildRayScene) {
+        // After the skinning, whose vertices it reads; orders its own work.
+        graph.addComputePass("scene: acceleration structures", [](PassBuilder&) {},
+                             [build = std::move(buildRayScene)](PassContext& ctx) { build(ctx.cmd()); });
+    }
+    if (giOn) s.gi->addPasses(graph, fb.globals.address);
 
     if (drawCount > 0) {
         const PipelineHandle cull = s.cullPso;
@@ -4661,6 +4839,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
+    if (giOn && gis.showProbes) s.gi->addDebugPass(graph, fb.globals.address, color, depth);
+
     // -- Light sources: the visible emitters of point and spot lights (light_sources.slang).
     s.lastLightSources = 0;
     if (view.debugView == SceneDebugView::Lit) {
@@ -4807,6 +4987,8 @@ void GpuScene::setOceanWaves(const OceanWaves& waves) { impl_->oceanWaves = wave
 
 const OceanWaves& GpuScene::oceanWaves() const { return impl_->oceanWaves; }
 
+bool GpuScene::globalIlluminationSupported() const { return impl_->device.info().rayQuery; }
+
 GpuSceneStats GpuScene::stats() const {
     const Impl& s = *impl_;
     GpuSceneStats st;
@@ -4834,6 +5016,19 @@ GpuSceneStats GpuScene::stats() const {
     st.visibleReflectionProbes = s.lastVisibleProbes;
     st.probeCapturesLastFrame = s.lastProbeCaptures;
     st.probeCaptures = s.probeCaptures;
+    st.globalIllumination = s.lastGi;
+    if (s.lastGi) {
+        st.giProbesUpdated = s.gi->updatedProbes();
+        st.giRaysPerProbe = s.gi->raysPerProbe();
+        st.giLights = s.lastGiLights;
+    }
+    if (s.rayScene) {
+        const RayScene::Stats& rs = s.rayScene->stats();
+        st.rayGeometries = rs.geometries;
+        st.rayInstances = rs.instances;
+        st.rayPending = rs.pending;
+        st.rayBytes = rs.bytes;
+    }
     st.verticesUsed = s.vertexRanges.used();
     st.vertexCapacity = s.vertexRanges.capacity();
     st.indicesUsed = s.indexRanges.used();

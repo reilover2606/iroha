@@ -425,6 +425,7 @@ enum class SceneDebugView : u32 {
     Reflections,    ///< screen-space reflections alone (what they see, times their confidence)
     ReflectionProbes, ///< what a mirror would reflect of the reflection probes and the environment (black without image-based ambient)
     Clearcoat,      ///< the clear coat lobe alone (direct and ambient light; black where there is none)
+    GlobalIllumination, ///< the light of the ray-traced probe grids alone, on white (black outside them)
 };
 
 /// @brief Caustics: sunlight focused by transmissive surfaces (water, glass), per frame.
@@ -635,6 +636,41 @@ struct ReflectionProbeSettings {
     bool recaptureOnSkyChange = true;
 };
 
+/// @brief Ray-traced global illumination: light bounced between surfaces, the sky's light
+/// blocked by them, and the light of emissive ones, all following moving objects and
+/// lights. Nested grids of probes around the camera trace rays into the scene every
+/// frame. They replace the sky's (and the reflection probes') diffuse ambient light on every
+/// surface and in the fog, and dim the sky's reflections where it is hidden.
+///
+/// Needs a GPU with ray queries (GpuScene::globalIlluminationSupported) and image-based
+/// ambient light (AmbientMode::Environment with a sky); without them it has no effect.
+/// Blended, transmissive, ocean and strand surfaces receive its light but do not block or
+/// bounce any.
+struct GlobalIlluminationSettings {
+    bool enabled = false;
+    f32 intensity = 1.f;       ///< scales the grids' light on surfaces and fog (bounces stay physical)
+    /// Distance between probes in the finest grid (meters); each further grid doubles it.
+    /// Rooms need at least two or three probes across, and walls thinner than about a quarter
+    /// of it let some light through at their edges. GpuSceneConfig::giProbes sets how
+    /// many there are, so the finest grid spans about giProbes x spacing.
+    f32 spacing = 1.f;
+    u32 cascades = 4;          ///< grids (1..6)
+    u32 cascadesPerFrame = 2;  ///< grids updated per frame: the finest, and the others in turn
+    u32 raysPerProbe = 128;    ///< per update (32..512, in steps of 32); more is steadier
+    /// Weight of earlier updates (0..0.995): higher is steadier and slower to follow changes.
+    /// Large changes are followed faster than that.
+    f32 hysteresis = 0.97f;
+    f32 rayDistance = 500.f;   ///< geometry beyond it is not seen (meters)
+    f32 normalBias = 0.2f;     ///< how far from the surface light is looked up, in probe spacings
+    f32 viewBias = 0.15f;      ///< the same, toward the camera
+    bool specularOcclusion = true; ///< dim the sky's reflections where geometry hides it
+    /// Materials that bend in the wind block and bounce light too, in their rest pose (dense
+    /// grass slows the rays down).
+    bool vegetation = false;
+    u32 maxLights = 64;        ///< point and spot lights that reach the rays' hits (most important first)
+    bool showProbes = false;   ///< draw the probes as spheres lit by what they hold (red: inside geometry)
+};
+
 /// @brief Physical lens and shutter of the view's camera, read by PostProcess for depth
 /// of field and motion blur (GpuScene ignores it). Camera::lens() fills it.
 struct CameraLens {
@@ -668,6 +704,7 @@ struct SceneView {
     SubsurfaceSettings subsurface;
     ReflectionSettings reflections;
     ReflectionProbeSettings probes;
+    GlobalIlluminationSettings globalIllumination;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
@@ -739,6 +776,12 @@ struct GpuSceneConfig {
     u32 reflectionProbeResolution = 128;
     u32 maxReflectionProbes = 64;            ///< probes in the scene, and blended per frame
     u32 reflectionProbeShadowResolution = 1024; ///< the sun shadow map of each capture
+    /// Probes of each global illumination grid (x, height, z; at least 4). Each probe takes
+    /// about 1.6 KB per grid, for 6 grids: 38 MB at the default. Created when it first runs.
+    glm::uvec3 giProbes{20, 10, 20};
+    /// Triangles whose acceleration structures are built per frame (at least one mesh):
+    /// spreads the work of loading a scene. Meshes not built yet block and bounce no light.
+    u32 rayTrianglesPerFrame = 2'000'000;
 };
 
 struct GpuSceneStats {
@@ -783,6 +826,14 @@ struct GpuSceneStats {
     u32 visibleReflectionProbes = 0;   ///< probes blended last frame (ready, in the view)
     u32 probeCapturesLastFrame = 0;    ///< probes captured last frame
     u32 probeCaptures = 0;             ///< probe captures since creation
+    bool globalIllumination = false;   ///< last frame used ray-traced global illumination
+    u32 giProbesUpdated = 0;           ///< probes updated last frame (those in the air rest three turns of four)
+    u32 giRaysPerProbe = 0;            ///< including the 32 that place it
+    u32 giLights = 0;                  ///< point and spot lights the rays' hits could pick from
+    u32 rayGeometries = 0;             ///< meshes and posed instances with an acceleration structure
+    u32 rayInstances = 0;              ///< instances rays can hit
+    u32 rayPending = 0;                ///< instances whose mesh waits for its build
+    u64 rayBytes = 0;                  ///< memory of the acceleration structures
 };
 
 /// @brief A morph target of a mesh, as GpuScene keeps it.
@@ -1001,6 +1052,9 @@ public:
                    GraphImage velocity);
     /// @brief addPasses with a transient velocity target, for when nothing needs velocity.
     void addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth);
+
+    /// @brief The GPU can run ray-traced global illumination (GpuInfo::rayQuery).
+    [[nodiscard]] bool globalIlluminationSupported() const;
 
     [[nodiscard]] GpuSceneStats stats() const;
 

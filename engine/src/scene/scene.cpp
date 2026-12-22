@@ -704,6 +704,7 @@ SceneView Scene::view(Entity camera, f32 aspect) const {
     v.subsurface = settings.subsurface;
     v.reflections = settings.reflections;
     v.probes = settings.probes;
+    v.globalIllumination = settings.globalIllumination;
     v.caustics = settings.caustics;
     v.sunShafts = settings.sunShafts;
     v.wind = settings.wind;

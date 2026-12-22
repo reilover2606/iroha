@@ -37,6 +37,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M30** | Wind on shallow water: the global wind drags the surface (drift) and raises ripples on the simulated water | next |
 | **M31** | Sparse morph targets: store and blend only the vertices each target moves | planned |
 | **M32** | glTF animation playback: joint, node and morph-weight clips, sampled and blended on the CPU, driving the scene's entities | planned |
+| **M33** | Ray-traced global illumination: acceleration structures of the scene, nested grids of light probes around the camera updated by ray queries (dynamic diffuse global illumination), many bounces, emissive surfaces, sky occlusion, lighting surfaces and fog; optional, for GPUs with ray queries | done |
 
 ## Later
 

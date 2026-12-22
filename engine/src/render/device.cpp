@@ -166,6 +166,20 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     info_.textureCompressionASTC = phys->enable_features_if_present(astc);
     info_.textureCompressionETC2 = phys->enable_features_if_present(etc2);
 
+    // Ray queries (ray-traced global illumination): optional, all or nothing.
+    if (config.rayTracing) {
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR as{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+        as.accelerationStructure = VK_TRUE;
+        VkPhysicalDeviceRayQueryFeaturesKHR rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+        rq.rayQuery = VK_TRUE;
+        info_.rayQuery = phys->enable_extensions_if_present(std::vector<const char*>{
+                             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+                             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME}) &&
+                         phys->enable_extension_features_if_present(as) &&
+                         phys->enable_extension_features_if_present(rq);
+    }
+
     // -- Logical device ----------------------------------------------------------
     vkb::DeviceBuilder db(*phys);
     auto dev = db.build();
@@ -195,9 +209,19 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     info_.swapchainColorSpace = swapchainColorSpace;
     info_.hdrMetadata = hdrMetadata && vkSetHdrMetadataEXT != nullptr;
 
-    log::info("GPU: {} ({}, Vulkan {}.{}.{}){}", info_.name, deviceTypeName(info_.type),
+    if (info_.rayQuery) {
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR as{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props2.pNext = &as;
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &props2);
+        info_.accelerationScratchAlignment = std::max(as.minAccelerationStructureScratchOffsetAlignment, 1u);
+    }
+
+    log::info("GPU: {} ({}, Vulkan {}.{}.{}){}{}", info_.name, deviceTypeName(info_.type),
               VK_API_VERSION_MAJOR(info_.apiVersion), VK_API_VERSION_MINOR(info_.apiVersion),
-              VK_API_VERSION_PATCH(info_.apiVersion), validation ? ", validation on" : "");
+              VK_API_VERSION_PATCH(info_.apiVersion), info_.rayQuery ? ", ray queries" : "",
+              validation ? ", validation on" : "");
 
     // -- Memory allocator ------------------------------------------------------------
     VmaVulkanFunctions vmaFns{};

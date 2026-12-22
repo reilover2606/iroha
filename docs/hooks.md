@@ -142,6 +142,7 @@ the window are destroyed.
 
 | Field | Default | Meaning |
 |---|---|---|
+| `device.rayTracing` | `true` | Use the GPU's ray queries if it has them ([global illumination](#global-illumination)). |
 | `device.validation` | on in debug builds | Enable `VK_LAYER_KHRONOS_validation` if installed (a warning is logged if not). |
 | `device.preferDiscreteGpu` | `true` | Rank discrete GPUs above integrated ones. |
 | `device.applicationName` | window title | Reported to the driver. |
@@ -1027,6 +1028,8 @@ class Game : public iroha::Application {
 | `reflectionProbeResolution` | 128 | Face size of each [reflection probe](#reflection-probes)'s prefiltered cube (`RGBA16F`, one mip per roughness step down to 4 texels, about 0.4 MiB at the default). Up to 4 sets of capture images (color, depth and source mips, about 1 MiB each at the default) are created as captures need them. |
 | `maxReflectionProbes` | 64 | Reflection probes in the scene, which is also the most blended in a frame. |
 | `reflectionProbeShadowResolution` | 1024 | Size of the sun shadow map each probe capture renders (one per capture of a frame, at most 4). |
+| `giProbes` | (20, 10, 20) | Probes of each [global illumination](#global-illumination) grid (x, height, z; at least 4). About 1.6 KB per probe and grid, for 6 grids (38 MB), created when it first runs. |
+| `rayTrianglesPerFrame` | 2000000 | Triangles whose acceleration structures are built per frame, at least one mesh. |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
@@ -1149,7 +1152,7 @@ Per-frame input to `addPasses`:
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (`scene: masked depth`, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
-| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). |
+| `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). `GlobalIllumination` is the light of the ray-traced probes alone. |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
@@ -1157,6 +1160,7 @@ Per-frame input to `addPasses`:
 | `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
 | `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
 | `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
+| `globalIllumination` | `GlobalIlluminationSettings`: see [Global illumination](#global-illumination). Off by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
 | `wind` | `Wind{speed (m/s, 5), direction (degrees, 0), gustStrength (0.4), gustSize (m, 20), turbulence (0.5), detailDistance (m, 40)}`: the global wind, blowing toward `direction` (0 = +X, 90 = +Z; `vector()` is the unit direction in xz). `Ocean` follows it and [vegetation](#wind-on-vegetation) sways with it; shaders read it as `SceneGlobals.wind` (x, z of the direction, speed, gust strength). See [Ocean and wind](#25-ocean-and-wind). |
 | `clearColor` | Clear the color target first (`std::nullopt` keeps its contents). The sky covers it unless `environment.sky` is `None`. |
@@ -1519,6 +1523,67 @@ not on the volume's walls reflects from the wrong place (above); probes do not s
 other (one bounce); objects that move after a capture keep their old place in it until
 it is captured again; light leaks through thin walls where a volume's blend spills past
 them (keep `blendDistance` short there).
+
+### Global illumination
+
+`GlobalIlluminationSettings` (`SceneView::globalIllumination`,
+`Scene::settings.globalIllumination`): light bounced between surfaces, the sky's light where
+geometry lets it in, and the light of emissive surfaces, all of it following moving
+objects, lights and sky with no baking. Off by default.
+
+```cpp
+if (gpu->globalIlluminationSupported()) {      // the GPU has ray queries
+    auto& gi = scene.settings.globalIllumination;
+    gi.enabled = true;
+    gi.spacing = 0.75f;                        // finest probes 75 cm apart
+}
+```
+
+Nested grids of probes surround the camera. Every frame some of them trace rays through
+the scene; each hit is lit by the directional lights and one point or spot light (picked by
+its brightness there), with shadow rays, and by the probes' own light of the last update, so
+light bounces once more with every update. A probe keeps the light arriving from every
+direction and the distance to the surfaces around it, which keeps the light of one room out of the next.
+
+Where the grids reach, they replace the ambient light of the sky and the reflection
+probes on diffuse surfaces and in the fog. Reflections keep their sources (screen space,
+reflection probes, sky), but the sky's are dimmed where the probes see geometry instead of
+sky. Beyond the coarsest grid the light is as without global illumination.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | false | Turning it off frees its memory. |
+| `intensity` | 1 | Scales the light the probes give to surfaces and fog. |
+| `spacing` | 1 | Meters between probes of the finest grid; each further grid doubles it. Rooms need two or three probes across. Changing it starts over. |
+| `cascades` | 4 | Grids (1 to 6). With the default counts and spacing they reach 10, 20, 40 and 80 m to each side, half that up and down. |
+| `cascadesPerFrame` | 2 | Grids updated per frame: the finest always, the others in turn (1: all in turn). The cost is proportional to it. |
+| `raysPerProbe` | 128 | Rays per update (32 to 512, steps of 32), plus 32 that place the probe. More is steadier. |
+| `hysteresis` | 0.97 | Weight of the earlier light. Lower follows changes faster and flickers more. Large changes are followed faster anyway. |
+| `rayDistance` | 500 | Rays end here and see the sky (meters). |
+| `normalBias`, `viewBias` | 0.2, 0.15 | How far off the surface, along its normal and toward the camera, light is looked up (in probe spacings). More hides self-shadowing blotches, less leaks less. |
+| `specularOcclusion` | true | Dim the sky's reflections where geometry hides it. |
+| `vegetation` | false | Materials that sway in the wind block and bounce light too, in their rest pose. Dense grass slows the rays down. |
+| `maxLights` | 64 | Point and spot lights the hits can pick from, in view or not: the brightest and nearest first. |
+| `showProbes` | false | Draw the probes as spheres lit by what they hold (red: inside geometry, unused). |
+
+`GpuSceneConfig::giProbes` (20, 10, 20) sets the probes of each grid (x, height, z), and
+`rayTrianglesPerFrame` (2 million) how many triangles get acceleration structures per
+frame: while a large scene loads, the meshes not built yet block and bounce no light.
+
+It needs `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`, used when the GPU has them unless
+`RendererConfig::device.rayTracing` is false (`GpuInfo::rayQuery` tells), and image-based
+ambient light. Without them the settings have no effect and the sky and the reflection
+probes light the scene as before. Stats: `globalIllumination` (ran last frame),
+`giProbesUpdated`, `giRaysPerProbe`, `giLights`, `rayGeometries`, `rayInstances`,
+`rayPending`, `rayBytes`. `SceneDebugView::GlobalIllumination` shows the probes' light alone.
+Reflection probes are captured again once the grids have settled (48 updates).
+
+Limitations: blended and transmissive surfaces, the ocean and strands receive the light but
+do not block or bounce any, and neither does displacement mapping (the undisplaced mesh does). An
+application's surface shader does not run at the hits: they use the material's own base color and
+emission. Walls thinner than about a quarter of the spacing let some light through at their
+edges. Shadows and details smaller than the spacing are missed. It takes a second or so to settle after a sudden
+change, and longer in the coarse grids.
 
 ### Sheen (cloth)
 

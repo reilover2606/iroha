@@ -67,6 +67,11 @@ public static const uint AMBIENT_ENVIRONMENT = 1; // image-based: environmentSH 
 
 public static const uint OCEAN_MAX_CASCADES = 4;
 
+public static const uint GI_MAX_CASCADES = 6;
+public static const uint GI_PROBE_SOLID = 1u << 8;  // GiProbe.state: inside geometry, not used
+public static const uint GI_PROBE_AIR = 1u << 9;    // no geometry near: updated less often
+public static const uint GI_PROBE_AGE = 0xFF;       // updates since the probe entered the window (saturates)
+
 /// Packed texture reference: bindless sampled-image index in bits 0-23, bindless
 /// sampler index in bits 24-31. 0xFFFFFFFF = no texture.
 public static const uint NO_TEXTURE = 0xFFFFFFFF;
@@ -307,6 +312,50 @@ public struct GpuOcean {
     public float pad;
 };
 
+/// One global illumination probe (its light is in the atlases of GpuGi).
+public struct GiProbe {
+    public float3 offset;          // from its grid point, away from geometry (m)
+    public uint state;             // GI_PROBE_*
+};
+
+/// Ray-traced global illumination (iroha/gi.slang): nested grids of probes around the
+/// camera, each a window onto a world-aligned lattice addressed toroidally.
+/// SceneGlobals.gi[0] is what shading reads.
+public struct GpuGi {
+    public float4 origin[GI_MAX_CASCADES];   // xyz: world position of the window's first grid point, w: probe spacing (m)
+    public int4 cell[GI_MAX_CASCADES];       // xyz: its lattice cell, w: 1 = the cascade holds light
+    public int4 oldCell[GI_MAX_CASCADES];    // the same before this frame's update (probes outside it are new)
+    public float4 rotation[GI_MAX_CASCADES]; // this update's random rotation of the rays (quaternion)
+    public float4 scale[GI_MAX_CASCADES];    // x: stored light to this frame's pre-exposure, y: the same for the
+                                             // history during the update, zw unused
+    public uint4 turn[GI_MAX_CASCADES];      // x: updates so far, y: first ray of the cascade in `rays`
+    public uint3 counts;                     // probes per cascade
+    public uint cascadeCount;                // 0 = off
+    public uint irradiance;                  // sampled: rgb irradiance / pi, a = share of it that is open sky
+    public uint distance;                    // sampled: mean distance to geometry and its square
+    public uint irradianceOut;               // storage
+    public uint distanceOut;                 // storage
+    public float2 irradianceTexel;           // 1 / size of the atlas
+    public float2 distanceTexel;
+    public GiProbe* probes;
+    public uint* indices;                    // the scene's index buffer
+    public uint* lights;                     // light indices (| 1 << 31: casts shadows): directional, then local
+    public uint2* rays;                      // this frame's ray results (packed, see passes/gi.slang)
+    public uint64_t tlas;                    // device address of the scene's acceleration structure
+    public uint rayCount;                    // lit rays per probe
+    public uint fixedRayCount;               // rays that only place and classify probes, traced first
+    public uint localLightCount;             // local lights in `lights`
+    public uint frame;
+    public float intensity;
+    public float hysteresis;                 // weight of the history
+    public float rayDistance;                // rays end here and see the sky (m)
+    public float normalBias;                 // shading offsets, in probe spacings
+    public float viewBias;
+    public float maxRadiance;                // pre-exposed clamp of a ray's light (fireflies)
+    public uint specularOcclusion;           // the sky's reflections are dimmed by its visibility
+    public uint pad;
+};
+
 public struct SceneGlobals {
     public float4x4 viewProj;
     public float4x4 view;
@@ -371,6 +420,8 @@ public struct SceneGlobals {
     public float windTurbulence;   // Wind::turbulence
     public float windDetailDistance; // Wind::detailDistance, 0 = everywhere
     public float4 windEye;         // xyz: the camera vegetation's detail is measured from (kept by probe captures)
+    public GpuGi* gi;              // ray-traced global illumination (cascadeCount 0 = off)
+    public uint64_t pad3;
 };
 
 /// A local reflection probe: a prefiltered cube captured in the scene, applied inside a

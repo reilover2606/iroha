@@ -128,6 +128,8 @@ jobs:
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --ocean-resolution 64 --wind 16,200 --view 0,30,0,0,0,1 --hemisphere-ambient
           # A coast in the ocean: shore waves, a beach, cliffs and a dry hollow
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shore --ocean-resolution 64 --wind 8,0
+          # Ray-traced global illumination (the sky alone where lavapipe has no ray queries)
+          ${{ matrix.sandbox }} --frames 6 --strict --no-gui --probes --gi-probes --size 640x360
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

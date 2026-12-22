@@ -8,6 +8,7 @@ import iroha.bindless;
 import iroha.scene;
 import iroha.pbr;
 import iroha.caustics;
+import iroha.gi;
 
 // -- Attenuation ----------------------------------------------------------------------
 
@@ -426,11 +427,32 @@ public float3 probeDirection(GpuProbe p, float3 local, float3 worldPos, float3 R
     return worldPos + max(t, 0.0) * R - p.capture.xyz;
 }
 
-/// Prefiltered radiance arriving at `worldPos` along R at a perceptual roughness
-/// (pre-exposed): the local reflection probes around the point, each taking its weight of
-/// what the ones before it left, then the environment for the rest. `probes` false: the
-/// environment alone.
-public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 R, float roughness, bool probes = true) {
+/// Direction from a world position toward the camera.
+float3 towardCamera(SceneGlobals* g, float3 worldPos) {
+    if ((g.flags & SCENE_ORTHOGRAPHIC) != 0) return normalize(g.view[2].xyz);
+    float3 d = g.cameraPosition.xyz - worldPos;
+    return d * rsqrt(max(dot(d, d), 1e-12));
+}
+
+/// The sky's prefiltered radiance `sky` along R as it reaches a surface facing `N` among the
+/// scene's geometry (ray-traced global illumination): dimmed by how much of the sky the
+/// probe grids see that way, plus the light that geometry sends instead (without detail:
+/// screen-space reflections and reflection probes have that).
+float3 occludedSky(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float3 sky) {
+    if (g.gi.specularOcclusion == 0) return sky;
+    GiLight l = giSample(g.gi, worldPos, N, towardCamera(g, worldPos), R);
+    if (l.weight <= 0.0) return sky;
+    float seen = l.sky / l.weight;
+    float3 bounced = max(l.irradiance / l.weight - environmentIrradiance(g, R) * seen, float3(0.0)) * g.gi.intensity;
+    return lerp(sky, sky * seen + bounced, l.weight);
+}
+
+/// Prefiltered radiance arriving at `worldPos`, on a surface facing `N`, along R at a
+/// perceptual roughness (pre-exposed): the local reflection probes around the point, each
+/// taking its weight of what the ones before it left, then the environment for the rest,
+/// as far as the global illumination's probe grids see it (occludedSky). `probes` false:
+/// the environment alone, unoccluded.
+public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float roughness, bool probes = true) {
     float3 sum = float3(0.0);
     float remaining = 1.0;
     if (probes) {
@@ -446,16 +468,25 @@ public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 R, float 
         }
     }
     if (remaining > 1e-3) {
-        sum += gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R, roughness * g.environment.y)
-                   .rgb * (g.environment.x * remaining);
+        float3 sky = gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R,
+                                                                  roughness * g.environment.y).rgb * g.environment.x;
+        if (probes && giEnabled(g)) sky = occludedSky(g, worldPos, N, R, sky);
+        sum += sky * remaining;
     }
     return sum;
 }
 
-/// Irradiance / pi at `worldPos` facing `n` (pre-exposed), blended like ambientRadiance.
+/// Irradiance / pi at `worldPos` facing `n` (pre-exposed): the ray-traced global
+/// illumination where its probe grids reach, then blended like ambientRadiance.
 public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool probes = true) {
     float3 sum = float3(0.0);
     float remaining = 1.0;
+    if (probes && giEnabled(g)) {
+        GiLight l = giSample(g.gi, worldPos, n, towardCamera(g, worldPos), n);
+        sum = l.irradiance * g.gi.intensity;
+        remaining = 1.0 - l.weight;
+        if (remaining <= 1e-3) return sum;
+    }
     if (probes) {
         for (uint i = 0; i < g.probeCount; ++i) {
             GpuProbe p = g.probes[i];
@@ -473,13 +504,14 @@ public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool
 /// Light reflected toward V from the ambient light: image-based (the SH irradiance and
 /// GGX-prefiltered cubes of the reflection probes around `worldPos` and of the sky, with
 /// the split-sum BRDF) or hemispheric.
+/// With ray-traced global illumination, its probe grids give the irradiance and dim the sky.
 /// `skyOnly`: reflections that point below the horizon are mirrored up (a water surface,
 /// whose downward reflections meet more water, which reflects the sky), and the probes
 /// are not used.
 public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worldPos, float3 V, bool skyOnly = false) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT)
         return evaluateAmbient(s, V, g.ambientSky.rgb, skyOnly ? g.ambientSky.rgb : g.ambientGround.rgb);
-    bool probes = !skyOnly && g.probeCount > 0;
+    bool probes = !skyOnly && (g.probeCount > 0 || giEnabled(g));
     if (s.hair) return evaluateHairAmbient(s, V, ambientIrradiance(g, worldPos, hairNormal(s, V), probes));
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
@@ -491,7 +523,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
     float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
     float3 specularAlbedo = f0 * ab.x + ab.y;
-    float3 prefiltered = ambientRadiance(g, worldPos, R, s.roughness, probes);
+    float3 prefiltered = ambientRadiance(g, worldPos, N, R, s.roughness, probes);
     float3 specular = prefiltered * specularAlbedo;
     // The diffuse lobe gets what the specular lobe does not reflect.
     float3 diffuse = ambientIrradiance(g, worldPos, N, probes) * s.albedo * diffuseWeight(s) *
@@ -513,7 +545,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
         float sa = s.sheenRoughness * s.sheenRoughness;
         float3 Rs = normalize(lerp(reflect(-V, N), N, sa * sa));
         if (skyOnly) Rs.y = abs(Rs.y);
-        float3 sheenLight = ambientRadiance(g, worldPos, Rs, s.sheenRoughness, probes);
+        float3 sheenLight = ambientRadiance(g, worldPos, N, Rs, s.sheenRoughness, probes);
         float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
         l.diffuse *= keep;
         l.specular *= keep;
@@ -538,7 +570,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
         float2 abc = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NcV, s.clearcoatRoughness), 0.0).rg;
         float coatAO = saturate(pow(NcV + ao, exp2(-16.0 * ca - 1.0)) - 1.0 + ao);
         float3 coatReflectance = float3(s.clearcoat * (kClearcoatF0 * abc.x + abc.y) * coatAO);
-        l.clearcoat = ambientRadiance(g, worldPos, Rc, s.clearcoatRoughness, probes) * coatReflectance;
+        l.clearcoat = ambientRadiance(g, worldPos, Nc, Rc, s.clearcoatRoughness, probes) * coatReflectance;
         l.clearcoatReflectance = coatReflectance;
     }
     return l;
@@ -558,5 +590,5 @@ public float3 ambientReflection(SceneGlobals* g, float3 worldPos, float3 N, floa
     }
     float a = roughness * roughness;
     float3 R = normalize(lerp(reflect(-V, N), N, a * a));
-    return ambientRadiance(g, worldPos, R, roughness, g.probeCount > 0);
+    return ambientRadiance(g, worldPos, N, R, roughness, g.probeCount > 0 || giEnabled(g));
 }

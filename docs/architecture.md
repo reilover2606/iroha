@@ -1348,6 +1348,51 @@ about joints or blend shapes.
   local space) gives the lookup direction from the capture point. Diffuse light (SH) is not
   parallax-corrected: it varies slowly.
 
+## Ray-traced global illumination (M33)
+
+```
+ addPasses
+   lights                  local lights near the grids (≤ maxLights, by brightness / distance²) join the list
+   scene: acceleration structures   BLAS builds and refits, then the TLAS (only when something changed)
+   scene: gi trace         csTrace per updated cascade: 32 fixed + raysPerProbe turning rays per probe
+   scene: gi update        csIrradiance, csDistance (atlas tiles), csClassify (placement, age)
+ gi.slang
+   giSample                finest grid that covers the point, 8 probes, blending into the next
+ lighting.slang
+   ambientIrradiance       probe grids, then reflection probes, then the sky
+   ambientRadiance         the sky's share dimmed by the sky visibility the grids hold (occludedSky)
+```
+
+- **Ray queries only.** `RayScene` needs no ray tracing pipeline or shader binding table: a compute
+  shader traces with `RayQuery` and shades the hit itself from the scene's own buffers
+  (instance id = draw index, vertices and indices by address, bindless textures). The TLAS
+  is passed by device address, so the bindless layout is the same with and without ray tracing.
+- **Acceleration structures.** One BLAS per mesh, shared by its instances; the instance
+  sets opaque or alpha-tested, since meshes are shared between materials. A skinned or
+  morphed instance has its own, refitted from the skinning pass's vertices on frames that posed it
+  and rebuilt every 60 refits. The TLAS is rebuilt when draws or materials changed. All
+  builds go into the frame's command buffer, within a triangle budget. BLASes are not compacted yet.
+- **Grids.** A cascade is a window onto a world-aligned lattice, addressed modulo its size:
+  the camera's movement only brings new probes in at the edges (found by comparing with the last
+  update's window), and nothing is copied. A window moves only when its cascade is updated.
+- **Two views of the grids.** The rays read the light of earlier updates, before this frame's
+  windows move, so the globals carry two `GpuGi` blocks: `gi[0]` for shading and the update,
+  `gi[1]` for the rays. A third one, off, keeps the pointer valid when there is no global illumination.
+- **Exposure.** Light is stored pre-exposed. Each cascade remembers the exposure of its last
+  update; shading and the history blend scale by the ratio.
+- **Placement.** The 32 fixed rays never turn, so a probe's position does not jitter. More than
+  a quarter of them hitting back faces means it is inside geometry: it moves out through the nearest one
+  and starts over. Within 0.2 cells of a surface it moves away. It never moves more than 0.45 cells.
+  Probes with nothing near update every fourth turn.
+- **Leaks.** The visibility test is Chebyshev's bound on the stored distances, raised to the sixth
+  power, with the variance held between 0.02 and 0.0225 cells². The usual test (third power, free variance) let probes on
+  top of a 20 cm roof light the walls below it: seen at a grazing angle the roof's
+  distance varies so much that anything might be behind it. An update's distances also
+  count by how many rays point a texel's way, or stray rays blur them.
+- **Half floats.** Ray results are packed with `PackHalf2x16`; Slang's `f32tof16` would require
+  16-bit types from the GPU. The TLAS address is converted with inline SPIR-V, because Slang's constructor
+  declares the ray tracing pipeline extension, which the engine does not enable.
+
 ## Screenshots
 
 - **Where.** The backbuffer at the end of `endFrame`, after the application's passes and

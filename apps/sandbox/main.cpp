@@ -52,6 +52,7 @@
 //   --sun AZ,EL     sun azimuth and elevation in degrees (default 50,50)
 //   --view X,Y,Z,TX,TY,TZ  start the editor camera at X,Y,Z looking at TX,TY,TZ
 //   --frames N      quit after N frames (smoke tests / CI)
+//   --size WxH      window size (default 1600x900)
 //   --strict        exit with code 3 if the Vulkan validation layer reported errors
 //   --no-gui        disable the Dear ImGui debug UI
 //   --capture F     screenshot frame 30 (or the last frame of a shorter --frames run) to
@@ -131,6 +132,10 @@
 //                   inside, an ellipsoid at its opening), and the camera looking in
 //   --no-probes     start with reflection probes off (with --probes: the room lit by the sky's
 //                   reflections alone, to compare)
+//   --gi            ray-traced global illumination (needs a GPU with ray queries; --probes has a
+//                   closed-in room to see it in)
+//   --gi-probes     the same, with its probes drawn as spheres
+//   --no-ray-tracing  do not use the GPU's ray queries even if it has them
 //   --vegetation    a meadow beyond the scene: grass and three trees swaying with the wind
 //                   (see --wind), and the camera looking at it
 //   --custom-shaders  start with the app's custom shaders on (sandbox/surface on the pyramid and
@@ -230,7 +235,7 @@ constexpr const char* kDebugViews[] = {"lit",       "base color", "normals",    
                                        "occlusion", "emissive",   "uv",          "draw id",         "material id",
                                        "light count", "shadow cascades", "clusters", "fog transmittance",
                                        "caustics",  "ambient",    "subsurface", "sheen", "direction", "reflections",
-                                       "reflection probes", "clear coat"};
+                                       "reflection probes", "clear coat", "global illumination"};
 constexpr u32 kDebugViewCount = IM_ARRAYSIZE(kDebugViews);
 constexpr const char* kBuckets[] = {"opaque",         "opaque 2-sided", "masked",       "masked 2-sided",
                                     "blend",          "blend 2-sided",  "transmission", "transmission 2-sided"};
@@ -333,6 +338,9 @@ struct SandboxOptions {
     bool probes = false;
     bool vegetation = false;
     bool probesEnabled = true;
+    bool gi = false;
+    bool giProbes = false;
+    bool rayTracing = true;
     std::optional<f32> shaftIntensity;
     bool environmentLighting = true;
     std::optional<std::array<f32, 6>> view; // eye xyz, target xyz
@@ -491,6 +499,10 @@ protected:
         scene_->settings.subsurface.enabled = options_.subsurface;
         scene_->settings.reflections.enabled = options_.reflections;
         scene_->settings.probes.enabled = options_.probesEnabled;
+        scene_->settings.globalIllumination.enabled = options_.gi;
+        scene_->settings.globalIllumination.showProbes = options_.giProbes;
+        if (options_.gi && !gpu_->globalIlluminationSupported())
+            log::warn("--gi: this GPU has no ray queries (or --no-ray-tracing): the sky lights the scene alone");
         scene_->settings.caustics.enabled = options_.caustics;
         scene_->settings.sunShafts.enabled = options_.sunShafts;
         if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
@@ -1849,9 +1861,52 @@ private:
 
     /// --self-test: exercise the runtime paths a static scene never hits. Run it with
     /// --strict and a --frames count of at least 40.
+    /// Self-test frames 33 to 41: ray-traced probes on (where the GPU can), with fewer and
+    /// closer grids, over skinned and morphed instances being posed, then off again.
+    void selfTestGlobalIllumination() {
+        GlobalIlluminationSettings& gis = scene_->settings.globalIllumination;
+        const bool expected = gpu_->globalIlluminationSupported() && options_.environmentLighting;
+        const GpuSceneStats st = gpu_->stats();
+        switch (selfTestFrame_) {
+        case 33:
+            testGi_ = gis;
+            gis = GlobalIlluminationSettings{};
+            gis.enabled = true;
+            gis.cascades = 3;
+            gis.raysPerProbe = 32;
+            break;
+        case 35:
+            check(st.globalIllumination == expected, "global illumination: runs where the GPU has ray queries");
+            if (expected) {
+                check(st.rayInstances > 0 && st.rayGeometries > 0 && st.rayPending == 0, "global illumination: acceleration structures built");
+                check(st.giRaysPerProbe == 64 && st.giProbesUpdated > 0, "global illumination: two grids of probes updated");
+            }
+            gis.showProbes = true;
+            gis.vegetation = true;
+            break;
+        case 37:
+            // Everything starts over with another spacing; one grid per frame.
+            gis.spacing = 0.5f;
+            gis.cascadesPerFrame = 1;
+            gis.cascades = 6;
+            break;
+        case 39:
+            if (expected) check(st.globalIllumination, "global illumination: runs after a change of its grids");
+            log::info("Global illumination self-test: {} instances of {} meshes, {:.1f} MB, {} probes x {} rays", st.rayInstances,
+                      st.rayGeometries, static_cast<f64>(st.rayBytes) / 1048576.0, st.giProbesUpdated, st.giRaysPerProbe);
+            gis = testGi_;
+            break;
+        case 41:
+            if (!gis.enabled) check(!st.globalIllumination && st.rayBytes == 0, "global illumination: off again, memory freed");
+            break;
+        default: break;
+        }
+    }
+
     void runSelfTestStep() {
         ++selfTestFrame_;
         PostSettings& post = post_->settings;
+        selfTestGlobalIllumination();
         switch (selfTestFrame_) {
         case 3:
             post.antiAliasing = AntiAliasing::Fxaa;
@@ -3180,6 +3235,29 @@ private:
                                                       Transform{.position = fly_.position, .scale = glm::vec3(6.f)});
         }
 
+        ImGui::SeparatorText("Global illumination");
+        if (gpu_->globalIlluminationSupported()) {
+            GlobalIlluminationSettings& gis = scene_->settings.globalIllumination;
+            ImGui::Checkbox("ray-traced probes", &gis.enabled);
+            ImGui::SameLine();
+            ImGui::Checkbox("show probes", &gis.showProbes);
+            ImGui::Checkbox("occlude sky reflections", &gis.specularOcclusion);
+            ImGui::SameLine();
+            ImGui::Checkbox("vegetation blocks light", &gis.vegetation);
+            ImGui::SliderFloat("intensity##gi", &gis.intensity, 0.f, 4.f, "%.2f");
+            ImGui::SliderFloat("probe spacing (m)", &gis.spacing, 0.25f, 4.f, "%.2f");
+            auto slider = [](const char* label, u32& value, int lo, int hi) {
+                int v = static_cast<int>(value);
+                if (ImGui::SliderInt(label, &v, lo, hi)) value = static_cast<u32>(v);
+            };
+            slider("grids", gis.cascades, 1, 6);
+            slider("grids per frame", gis.cascadesPerFrame, 1, 6);
+            slider("rays per probe", gis.raysPerProbe, 32, 512);
+            ImGui::SliderFloat("hysteresis", &gis.hysteresis, 0.f, 0.995f, "%.3f");
+        } else {
+            ImGui::TextDisabled("needs a GPU with ray queries");
+        }
+
         ImGui::SeparatorText("Custom shaders");
         bool custom = customShaders_;
         if (ImGui::Checkbox("app shaders", &custom)) setCustomShaders(custom);
@@ -3343,6 +3421,12 @@ private:
         }
         ImGui::Text("reflection probes: %u (%u captured, %u blended), %u captures (%u last frame)", st.reflectionProbes,
                     st.readyReflectionProbes, st.visibleReflectionProbes, st.probeCaptures, st.probeCapturesLastFrame);
+        if (st.globalIllumination) {
+            ImGui::Text("global illumination: %u probes x %u rays, %u lights", st.giProbesUpdated, st.giRaysPerProbe,
+                        st.giLights);
+            ImGui::Text("ray tracing: %u instances of %u meshes (%u waiting), %.1f MB", st.rayInstances, st.rayGeometries,
+                        st.rayPending, static_cast<f64>(st.rayBytes) / 1048576.0);
+        }
         if (ImGui::TreeNode("per bucket")) {
             for (u32 b = 0; b < GpuScene::kBucketCount; ++b) ImGui::Text("%-16s %u", kBuckets[b], st.visibleDraws[b]);
             ImGui::TreePop();
@@ -3887,6 +3971,7 @@ private:
     u32 testProbeCaptures_ = 0;
     u32 testProbeCount_ = 0;
     ReflectionProbeSettings testProbeSettings_;
+    GlobalIlluminationSettings testGi_;
     MeshHandle boxMesh_;
     Entity probeRoom_ = kNullEntity;
     Entity meadow_ = kNullEntity;
@@ -3970,6 +4055,11 @@ int main(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--frames" && i + 1 < argc) {
             parseNumber(argv[++i], config.maxFrames);
+        } else if (arg == "--size" && i + 1 < argc) {
+            const std::string_view v = argv[++i];
+            const usize x = v.find('x');
+            parseNumber(v.substr(0, x), config.window.width);
+            if (x != std::string_view::npos) parseNumber(v.substr(x + 1), config.window.height);
         } else if (arg == "--model" && i + 1 < argc) {
             options.models.emplace_back(argv[++i]);
         } else if (arg == "--grid" && i + 1 < argc) {
@@ -4190,6 +4280,13 @@ int main(int argc, char** argv) {
             options.probes = true;
         } else if (arg == "--vegetation") {
             options.vegetation = true;
+        } else if (arg == "--gi") {
+            options.gi = true;
+        } else if (arg == "--gi-probes") {
+            options.gi = true;
+            options.giProbes = true;
+        } else if (arg == "--no-ray-tracing") {
+            options.rayTracing = false;
         } else if (arg == "--no-probes") {
             options.probesEnabled = false;
         } else if (arg == "--shaft-intensity" && i + 1 < argc) {
@@ -4246,6 +4343,7 @@ int main(int argc, char** argv) {
     config.renderer.displayMode = options.display;
     if (options.paperWhite) config.renderer.display.paperWhiteNits = *options.paperWhite;
     if (options.peak) config.renderer.display.peakNits = *options.peak;
+    config.renderer.device.rayTracing = options.rayTracing;
 
     Sandbox app(config, options);
     return app.run();

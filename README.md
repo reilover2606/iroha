@@ -48,6 +48,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Wind on vegetation: bend over the root on an arc, per-stem flexible sway (lagging tops, a whipping second mode, cross-wind sway), fluid-like gust fronts that curl and break, leaf flutter, full detail near the camera only, in every pass (shadows included), with motion vectors
 - Clear coat (`KHR_materials_clearcoat`): a second specular layer with its own roughness and normal map, energy-conserving over the base, emission and transmission
 - Local reflection probes: box or ellipsoid volumes captured in the scene into prefiltered cube maps and SH, parallax-corrected, blended by priority, recaptured when moved or when the sky changes
+- Ray-traced global illumination (optional, GPUs with ray queries): nested probe grids around the camera, many bounces, emissive surfaces and sky occlusion, fully dynamic
 - Hair: strand meshes drawn as camera-facing ribbons, Marschner-style R, TT and TRT lobes with multiple scattering; anisotropic GGX (`KHR_materials_anisotropy`)
 - Screenshots after post-processing and without the debug UI: the whole screen or a region, to PNG, PPM or memory, read back without stalling (HDR displays mapped to SDR)
 - Custom shaders: application surface shaders (per-material id, parameters and textures) inside the scene's passes, and pass hooks after the opaque scene and around tonemapping
