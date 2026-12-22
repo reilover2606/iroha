@@ -15,6 +15,7 @@ import iroha.scene;
 import iroha.lighting;
 import iroha.fog;
 import iroha.caustics;
+import iroha.gi;
 
 [[vk::push_constant]] ConstantBuffer<ScenePush> gPush;
 
@@ -56,7 +57,15 @@ void csScatter(uint3 id: SV_DispatchThreadID) {
     // Light scattered toward the camera per meter.
     float3 inscatter = emission;
     if (any(scattering > 0.0)) {
-        float3 light = ambientAverage(g) * f.ambientScale;
+        float3 light = ambientAverage(g);
+        if (giEnabled(g)) {
+            // Among geometry: the mean of the probe grids' light from above and below.
+            float3 none = float3(0.0), up = float3(0.0, 1.0, 0.0);
+            GiLight above = giSample(g.gi, p, none, none, up);
+            GiLight below = giSample(g.gi, p, none, none, -up);
+            light = light * (1.0 - above.weight) + 0.5 * (above.irradiance + below.irradiance) * g.gi.intensity;
+        }
+        light *= f.ambientScale;
         bool shadows = (f.flags & FOG_SHADOWS) != 0;
         for (uint i = 0; i < g.directionalCount; ++i) {
             GpuLight l = g.lights[i];

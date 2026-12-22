@@ -298,6 +298,43 @@ struct Ocean {
 };
 static_assert(sizeof(Ocean) == 176);
 
+inline constexpr u32 kGiMaxCascades = 6;
+inline constexpr u32 kGiLightCasts = 1u << 31;
+
+/// One global illumination probe.
+struct GiProbe {
+    glm::vec3 offset; ///< from its grid point (m)
+    u32 state;        ///< GI_PROBE_* and the age
+};
+static_assert(sizeof(GiProbe) == 16);
+
+/// Ray-traced global illumination; see GpuGi in shaders/iroha/scene.slang.
+struct Gi {
+    glm::vec4 origin[kGiMaxCascades];
+    glm::ivec4 cell[kGiMaxCascades];
+    glm::ivec4 oldCell[kGiMaxCascades];
+    glm::vec4 rotation[kGiMaxCascades];
+    glm::vec4 scale[kGiMaxCascades];
+    glm::uvec4 turn[kGiMaxCascades];
+    glm::uvec3 counts;
+    u32 cascadeCount;
+    u32 irradiance, distance, irradianceOut, distanceOut;
+    glm::vec2 irradianceTexel, distanceTexel;
+    u64 probes, indices, lights, rays, tlas;
+    u32 rayCount, fixedRayCount, localLightCount, frame;
+    f32 intensity, hysteresis, rayDistance, normalBias, viewBias, maxRadiance;
+    u32 specularOcclusion;
+    u32 pad;
+};
+static_assert(sizeof(Gi) == 96 * kGiMaxCascades + 16 * 3 + 40 + 48);
+
+/// Push constants of passes/gi.slang.
+struct GiPush {
+    u64 globals;
+    u32 cascade;
+    u32 pad;
+};
+
 struct SceneGlobals {
     glm::mat4 viewProj;
     glm::mat4 view;
@@ -362,8 +399,10 @@ struct SceneGlobals {
     f32 windTurbulence;      ///< Wind::turbulence
     f32 windDetailDistance;  ///< Wind::detailDistance, 0 = everywhere
     glm::vec4 windEye;       ///< xyz: the camera vegetation's detail is measured from (kept by probe captures)
+    u64 gi;                  ///< Gi x 3: shading's, the one the rays read, one that is off
+    u64 pad3;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16);
 
 /// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
 struct Probe {

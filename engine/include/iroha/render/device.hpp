@@ -29,6 +29,9 @@ struct DeviceConfig {
     bool validation = true; ///< enable VK_LAYER_KHRONOS_validation when installed
 #endif
     bool preferDiscreteGpu = true;
+    /// Enable hardware ray queries when the GPU has them (GpuInfo::rayQuery): ray-traced
+    /// global illumination needs them. Off: the device is created as if it had none.
+    bool rayTracing = true;
     std::string applicationName = "iroha application";
     BindlessCapacity bindless{16384, 4096, 256};
 };
@@ -50,6 +53,9 @@ struct GpuInfo {
     bool textureCompressionBC = false;
     bool textureCompressionASTC = false; ///< ASTC LDR
     bool textureCompressionETC2 = false;
+    /// VK_KHR_acceleration_structure and VK_KHR_ray_query are enabled (optional).
+    bool rayQuery = false;
+    u32 accelerationScratchAlignment = 256; ///< alignment of build scratch addresses (rayQuery)
 };
 
 /// @brief One mip level for Device::uploadImageLevels: tightly packed rows (or blocks) of

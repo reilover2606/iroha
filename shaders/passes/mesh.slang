@@ -48,6 +48,7 @@ import iroha.pbr;
 import iroha.lighting;
 import iroha.fog;
 import iroha.caustics;
+import iroha.gi;
 #if defined(IROHA_CUSTOM_SURFACE) || defined(IROHA_CUSTOM_COLOR)
 import iroha.custom; // an application's surface shader includes this file (iroha/custom.slang)
 #endif
@@ -520,9 +521,15 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         if (g.debugView == 20) {
             // What a mirror reflects from the probes and the environment.
             float3 mirror = g.ambientMode == AMBIENT_ENVIRONMENT
-                                ? ambientRadiance(g, i.worldPos, reflect(-V, N), 0.0, g.probeCount > 0)
+                                ? ambientRadiance(g, i.worldPos, N, reflect(-V, N), 0.0, g.probeCount > 0 || giEnabled(g))
                                 : float3(0.0);
             return shaded(float4(mirror, 1.0));
+        }
+        if (g.debugView == 22) {
+            // The light the global illumination's probe grids bring (black outside them).
+            float3 light = float3(0.0);
+            if (giEnabled(g)) light = giSample(g.gi, i.worldPos, N, V, N).irradiance * g.gi.intensity;
+            return shaded(float4(light, 1.0));
         }
         Lighting ambient = evaluateAmbientLight(g, s, i.worldPos, V, ocean);
         if (g.debugView == 15)

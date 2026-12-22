@@ -32,6 +32,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/subsurface.slang
         passes/light_sources.slang
         passes/reflections.slang
+        passes/gi.slang
 )
 
 # Make the library modules visible in IDEs.
@@ -42,6 +43,7 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/scene.slang
     iroha/lighting.slang
     iroha/fog.slang
+    iroha/gi.slang
     iroha/caustics.slang
     iroha/tonemap.slang
     iroha/display.slang

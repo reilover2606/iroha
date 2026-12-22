@@ -46,6 +46,7 @@ struct SceneSettings {
     SubsurfaceSettings subsurface;
     ReflectionSettings reflections;
     ReflectionProbeSettings probes;
+    GlobalIlluminationSettings globalIllumination;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
