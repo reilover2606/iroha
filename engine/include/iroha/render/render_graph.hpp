@@ -208,6 +208,8 @@ public:
         std::string name;
         f64 ms = 0.0;     ///< of the latest frame read back
         f64 meanMs = 0.0; ///< smoothed over about 30 frames
+        u64 vertices = 0;  ///< vertex shader runs (graphics passes, with setCountersEnabled)
+        u64 fragments = 0; ///< fragment shader runs, likewise (what counts is up to the driver)
     };
     /// @brief GPU time per pass, in the order they ran, a few frames late. Each pass gets the
     /// time from the end of the one before it to its own end, so overlapping work counts
@@ -215,6 +217,10 @@ public:
     [[nodiscard]] const std::vector<PassTiming>& timings() const { return timings_; }
     void setTimingsEnabled(bool on) { timingsOn_ = on; }
     [[nodiscard]] bool timingsEnabled() const { return timingsOn_; }
+    /// @brief Also count the shader runs of graphics passes (pipeline statistics; off by
+    /// default, needs timings and GpuInfo::pipelineStatistics).
+    void setCountersEnabled(bool on) { countersOn_ = on; }
+    [[nodiscard]] bool countersEnabled() const { return countersOn_; }
 
     // -- Engine internal ---------------------------------------------------------
     GraphImage importSwapchainImage(VkImage image, VkImageView view, VkFormat format, VkExtent2D extent);
@@ -232,6 +238,7 @@ private:
     Stats stats_;
     std::vector<PassTiming> timings_;
     bool timingsOn_ = true;
+    bool countersOn_ = false;
 };
 
 [[nodiscard]] constexpr ShaderStages operator|(ShaderStages a, ShaderStages b) {

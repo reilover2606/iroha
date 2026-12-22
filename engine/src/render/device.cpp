@@ -165,6 +165,9 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     info_.textureCompressionBC = phys->enable_features_if_present(bc);
     info_.textureCompressionASTC = phys->enable_features_if_present(astc);
     info_.textureCompressionETC2 = phys->enable_features_if_present(etc2);
+    VkPhysicalDeviceFeatures statistics{};
+    statistics.pipelineStatisticsQuery = VK_TRUE;
+    info_.pipelineStatistics = phys->enable_features_if_present(statistics);
 
     // Ray queries (ray-traced global illumination): optional, all or nothing.
     if (config.rayTracing) {

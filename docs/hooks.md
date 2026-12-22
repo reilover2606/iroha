@@ -148,6 +148,7 @@ the window are destroyed.
 | `device.applicationName` | window title | Reported to the driver. |
 | `device.bindless` | `{16384, 4096, 256}` | Sampled images, storage images, samplers. Clamped to device limits. |
 | `gpuTimings` | `true` | Time every render graph pass on the GPU ([GPU timings](#gpu-timings)). |
+| `gpuCounters` | `false` | Also count the vertex and fragment shader runs of graphics passes (`setGpuCounters`). |
 | `presentMode` | `Fifo` | `Fifo` (vsync), `Mailbox`, `Immediate`. Falls back to `Fifo` if unsupported. |
 | `enableGui` | `true` | Dear ImGui debug UI. |
 | `guiMaxTextures` | `1024` | Textures the debug UI can show at once ([`addGuiTexture`](#textures-in-the-ui)). |
@@ -393,6 +394,11 @@ Each pass counts from the end of the one before it to its own end, so the sum
 work includes the wait. If `gpuMs` is well below the frame time, the CPU (or vsync) is
 what holds the frame back. The list is empty on GPUs without timestamps and with
 `RendererConfig::gpuTimings` off. The sandbox shows it under *GPU*, and `--timings` logs it.
+
+With `RendererConfig::gpuCounters` or `setGpuCounters(true)`, graphics passes also have
+`vertices` and `fragments`: how often their shaders ran. `fragments` of `scene: draw` over the
+number of pixels is the overdraw, close to 1 with the depth prepass (drivers may count the
+helper pixels of small triangles as well). It needs `GpuInfo::pipelineStatistics`.
 
 ### Screenshots
 
@@ -1169,7 +1175,8 @@ Per-frame input to `addPasses`:
 | `view`, `proj` | World-to-view and projection (`perspectiveReverseZ` or `orthographicReverseZ`, without off-center terms). |
 | `zNear`, `zFar` | The near and far distances used to build `proj` (`zFar = 0`: infinite). The clusters and the shadow cascades are laid out from them. `Scene::view` fills them. |
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
-| `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (`scene: masked depth`, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
+| `opaqueDepthPrepass` | `true`: opaque surfaces get a depth prepass (`scene: depth prepass`, vertex shader only) and are then shaded at depth `EQUAL`, so each pixel is lit once however many surfaces overlap in it (grass, forests, rooms behind walls). `false`: one pass; saves the vertex shader's second run where little overlaps. The image is the same either way. |
+| `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (in the same pass, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
 | `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). `GlobalIllumination` is the light of the ray-traced probes alone. |
 | `environment` | `SceneEnvironment`, below. |
@@ -1604,13 +1611,18 @@ brings a probe more than twice the light it already has, and most of the light
 of a small, very bright emissive surface is left out. Give flames and bulbs a point light of their
 own (as they need anyway to light what is near them); large emissive surfaces need none.
 
-**Cost.** The rays are only a part of it. In this order, for a 1080p interior:
+**Cost.** The rays are the smaller part of it. In this order:
 
-- *Rays*: `cascadesPerFrame` x `raysPerProbe`. Probes in the open air and out of view take
-  every fourth turn, and those with steady light every other one; `giRays` tells how many are left.
-- *Lookups*: every shaded pixel reads 8 probes (16 where two grids blend), whatever the
-  settings above. `specularOcclusion` off saves a third of its texture reads. The fog reads them on
-  a grid of half its resolution.
+- *Lookups*, inside `scene: draw`: every shaded surface reads 8 probes (16 where two grids blend),
+  whatever the settings above. On an RTX 4060 at 1080p they took 4 ms in a room and 12 ms in a
+  field of grass, where blades overlap; keep `SceneView::opaqueDepthPrepass` on, so that only what
+  is visible reads them. `specularOcclusion` off saves a third of the texture reads.
+  Vegetation with `diffuseTransmission` shares one lookup for its two sides if its material
+  has wind; other surfaces with it (curtains) take two. The fog reads on a grid of half its
+  resolution.
+- *Rays*: `cascadesPerFrame` x `raysPerProbe`, about 1 ms there with the defaults. Probes in the
+  open air and out of view take every fourth turn, and those with steady light every other one;
+  `giRays` tells how many are left.
 - *Acceleration structures*: every posed (skinned or morphed) instance is refitted, and the list of
   all instances rebuilt on the CPU and the GPU, on each frame that poses anything.
 
@@ -1955,8 +1967,8 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: caustic resolve` | Compute: sums to the caustic map (`RGBA16F`), and to the caustic volume (3D `RGBA16F`) when it is used. |
 | `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps, the caustic volume and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
-| `scene: masked depth` | Graphics into `depth` only, on frames with alpha-masked draws and `SceneView::maskedDepthPrepass` (default): the masked and masked double-sided buckets with `vsMesh` and `psMaskedDepth` (the alpha test), depth writes on. Clears `depth` in place of `scene: draw` when it runs. |
-| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). After the masked prepass, the masked buckets are shaded at depth `EQUAL` with writes off and no discard (only their visible layer is lit); without it, with discard and depth writes. On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
+| `scene: depth prepass` | Graphics into `depth` only, on frames with opaque draws and `SceneView::opaqueDepthPrepass` or alpha-masked draws and `maskedDepthPrepass` (both default): the opaque buckets with `vsMesh` and no fragment shader, then the masked ones with `vsMesh` and `psMaskedDepth` (the alpha test), depth writes on. Clears `depth` in place of `scene: draw` when it runs. |
+| `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). After the depth prepass, they are shaded at depth `EQUAL` with writes off and no discard (only the visible layer is lit); without it, with depth writes, the masked ones with discard. On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
 | app passes (`PassHookPoint::AfterOpaque`) | Whatever the application's hooks add (see [Custom shaders](#27-custom-shaders-surface-shaders-and-pass-hooks)), on `color` in place, with `depth` and `velocity`. Reflections, the refraction background and transparency see their result. |
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
@@ -1981,7 +1993,7 @@ lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMap
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `subsurfaceDraws` (draw records with subsurface
-materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `maskedPrepassLastFrame` (the last frame ran the masked depth prepass), `hairDraws`
+materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `opaquePrepassLastFrame` and `maskedPrepassLastFrame` (the last frame ran the depth prepass for opaque and for masked draws), `hairDraws`
 (draw records with hair materials), `strandDraws` (draw records of strand meshes),
 `reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
 (their trace resolution), `reflectionLevels` (the depth pyramid's levels, the depth
@@ -2733,8 +2745,10 @@ float3 customColor(float3 color, SurfaceData s, CustomSurface c) {
 #include "passes/mesh.slang"
 ```
 
-The hooks cannot change which pixels an alpha-masked material covers: the alpha test
-(base color alpha against `alphaCutoff`) runs before them, and with the masked depth
+The hooks cannot change which pixels a material covers. Do not `discard` in them: the depth
+prepass has already written the pixel's depth, and nothing else would be drawn there. For
+masked materials the alpha test
+(base color alpha against `alphaCutoff`) runs before them, and with the
 prepass (`SceneView::maskedDepthPrepass`) it runs only in `psMaskedDepth`, which the
 engine takes from the same module (the included `passes/mesh.slang`).
 

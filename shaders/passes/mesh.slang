@@ -20,7 +20,8 @@
 //   psMasked        alpha-tested materials (discard below alphaCutoff): probe captures and
 //                   custom pipelines; the scene pass draws masked buckets after
 //                   psMaskedDepth (the depth prepass) with psOpaque at depth EQUAL
-//   psMaskedDepth   masked depth prepass: the alpha test only, depth writes
+//   psMaskedDepth   depth prepass of masked materials: the alpha test only, depth writes
+//                   (opaque ones run vsMesh alone)
 //   psTransmission  transmissive materials (alpha-tested if their alpha mode is mask)
 //   psOit           blended materials, weighted blended OIT: target 0 sums weighted
 //                   premultiplied colors (rgb) and multiplies the revealage (a),
@@ -370,6 +371,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
     // light that crosses them by the subsurface profile.
     s.scatterRadius = m.subsurfaceRadius * maxScale(draw);
     s.diffuseTransmission = 0.0;
+    s.foliage = m.windBend > 0.0 || m.windFlutter > 0.0;
     s.diffuseTransmissionColor = float3(1.0);
     s.backTransmittance = float3(1.0);
     bool thin = true;

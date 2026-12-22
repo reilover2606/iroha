@@ -55,6 +55,7 @@ struct GpuInfo {
     bool textureCompressionETC2 = false;
     /// VK_KHR_acceleration_structure and VK_KHR_ray_query are enabled (optional).
     bool rayQuery = false;
+    bool pipelineStatistics = false; ///< pipelineStatisticsQuery is enabled (optional)
     u32 accelerationScratchAlignment = 256; ///< alignment of build scratch addresses (rayQuery)
 };
 

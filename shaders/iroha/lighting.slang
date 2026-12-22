@@ -547,7 +547,18 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
     grids.first.sky = 0.0;
     grids.first.weight = 0.0;
     grids.second = grids.first;
-    if (occluded) grids = giSamplePair(g.gi, worldPos, N, towardCamera(g, worldPos), N, R);
+    GiLight behind = grids.first;
+    // Leaves and blades take the light behind them from the same probes, which do not see
+    // them (GlobalIlluminationSettings::vegetation); a curtain's far side needs its own.
+    bool back = s.foliage && s.diffuseTransmission > 0.0;
+    if (back && probes && giEnabled(g)) {
+        // Their second direction is the far side; how much sky a blade's faint reflection
+        // sees is taken from the normal's hemisphere.
+        GiPair sides = giSamplePair(g.gi, worldPos, N, towardCamera(g, worldPos), N, -N);
+        grids.first = sides.first;
+        grids.second = sides.first;
+        behind = sides.second;
+    } else if (occluded) grids = giSamplePair(g.gi, worldPos, N, towardCamera(g, worldPos), N, R);
     else if (probes && giEnabled(g)) grids.first = giSample(g.gi, worldPos, N, towardCamera(g, worldPos), N);
     float3 prefiltered = ambientRadianceWith(g, worldPos, R, s.roughness, probes, occluded, grids.second);
     float3 specular = prefiltered * specularAlbedo;
@@ -557,7 +568,9 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
     float3 transmitted = float3(0.0);
     if (s.diffuseTransmission > 0.0) {
         // Diffuse transmission: the environment behind the surface, through it.
-        transmitted = ambientIrradiance(g, worldPos, -N, probes) * s.diffuseTransmissionColor * s.backTransmittance *
+        float3 light = back ? ambientIrradianceWith(g, worldPos, -N, probes, behind)
+                            : ambientIrradiance(g, worldPos, -N, probes);
+        transmitted = light * s.diffuseTransmissionColor * s.backTransmittance *
                       diffuseWeight(s) * s.diffuseTransmission * (1.0 - specularAlbedo);
     }
     // Specular occlusion from ambient occlusion (Lagarde and de Rousiers 2014).

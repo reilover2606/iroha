@@ -62,6 +62,9 @@ struct RendererConfig {
     u32 guiMaxTextures = 1024;
     /// Time every pass on the GPU with timestamps (Renderer::gpuTimings).
     bool gpuTimings = true;
+    /// Also count each graphics pass's vertex and fragment shader runs (PassTiming::vertices,
+    /// fragments), to see overdraw. Costs a little; off by default.
+    bool gpuCounters = false;
 #ifdef NDEBUG
     bool shaderHotReload = false;
 #else
@@ -122,6 +125,8 @@ public:
     [[nodiscard]] const std::vector<RenderGraph::PassTiming>& gpuTimings() const { return graph_->timings(); }
     /// @brief Measure them or not (default: RendererConfig::gpuTimings).
     void setGpuTimings(bool on) { graph_->setTimingsEnabled(on); }
+    /// @brief Count shader runs or not (default: RendererConfig::gpuCounters).
+    void setGpuCounters(bool on) { graph_->setCountersEnabled(on); }
 
     void setPresentMode(PresentMode mode);
     [[nodiscard]] PresentMode presentMode() const { return presentMode_; }

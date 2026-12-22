@@ -30,6 +30,7 @@ public struct SurfaceData {
     public float transmission;// fraction of the diffuse lobe replaced by transmission (0..1)
     public float diffuseTransmission;       // share of the diffuse lobe leaving the far side (0..1)
     public float3 diffuseTransmissionColor; // color of the light that gets through
+    public bool foliage;                    // thin vegetation (wind): its two sides see the same probes
     public float3 backTransmittance;        // light left after crossing the object where no shadow map tells (1 = thin)
     public float3 scatterRadius;            // Burley scatter distance per channel (world units)
     public float3 sheenColor;               // KHR_materials_sheen color (0 = no sheen)
