@@ -287,9 +287,16 @@ struct Ocean {
     f32 lodSpacing;
     f32 lodGrowth;
     f32 crestGlow;
+    u32 shoreField;   ///< packed texture reference, kNoTexture = no seabed
+    glm::vec4 shoreRegion;
+    glm::vec4 shoreWindow;
+    glm::vec4 shoreDepth;
+    u32 shoreDisplacement;
+    u32 shoreDerivatives;
+    f32 shoreFoamScale;
     f32 pad;
 };
-static_assert(sizeof(Ocean) == 112);
+static_assert(sizeof(Ocean) == 176);
 
 struct SceneGlobals {
     glm::mat4 viewProj;

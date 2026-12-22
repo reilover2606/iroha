@@ -110,6 +110,7 @@
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
+//   --shore         a coast in that ocean (a beach, cliffs, rocks), and the camera on its beach
 //   --wind S,DEG[,T] global wind: speed in m/s and the direction it blows toward in degrees
 //                   (0 = +X, 90 = +Z; default 5,0), and the gusts' turbulence (0..1,
 //                   default 0.5); drives the ocean's waves and sways vegetation
@@ -244,6 +245,9 @@ constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
 const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
 constexpr f32 kOceanLevel = -3.f;
+/// Center (x, z) and side (m) of the --shore coast.
+constexpr glm::vec2 kShorePosition(0.f, 150.f);
+constexpr f32 kShoreSize = 240.f;
 constexpr const char* kDitherArgs[] = {"none", "bayer", "blue-noise"};
 constexpr const char* kDitherNames[] = {"none (keep banding)", "Bayer", "void-and-cluster (blue noise)"};
 
@@ -309,6 +313,7 @@ struct SandboxOptions {
     bool waterRain = false;
     bool ocean = false;
     u32 oceanResolution = 256;
+    bool shore = false;
     std::optional<Wind> wind;
     std::optional<u32> spikePoints;
     f32 lightSourceRadius = 0.03f;
@@ -579,7 +584,15 @@ protected:
         if (options_.wind) scene_->settings.wind = *options_.wind;
         if (options_.ocean) {
             createOcean(options_.oceanResolution);
-            if (!options_.view) {
+            if (options_.shore) createShore();
+            if (options_.shore && !options_.view) {
+                // On the beach, along the surf toward the headland.
+                const glm::vec3 eye(kShorePosition.x + 16.f, kOceanLevel + 4.5f, kShorePosition.y - 34.f);
+                const glm::vec3 target(kShorePosition.x - 16.f, kOceanLevel, kShorePosition.y + 14.f);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            } else if (!options_.view) {
                 // From the edge of the platform, out to sea toward the sun.
                 const glm::vec3 eye(-11.f, 2.5f, 11.f), target(-40.f, -2.f, 40.f);
                 fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
@@ -1291,6 +1304,7 @@ private:
         desc.cascadeCount = cascades;
         desc.meshResolution = meshResolution;
         desc.level = kOceanLevel;
+        desc.shoreResolution = 4 * std::clamp(std::bit_ceil(resolution), 64u, 512u);
         auto ocean = Ocean::create(*renderer(), *gpu_, desc);
         if (!ocean) {
             log::error("Ocean: {}", ocean.error().message);
@@ -1304,8 +1318,133 @@ private:
         return true;
     }
 
+    /// Height of the --shore ground over the sea's level, at x, z from its center: open sea
+    /// toward -x, a beach along a curved coast, a headland with cliffs, rocks in the surf,
+    /// and behind the dunes a hollow below sea level that must stay dry.
+    static f32 shoreGround(f32 x, f32 z) {
+        const f32 coast = 12.f * std::sin(z * 0.035f) + 5.f * std::sin(z * 0.083f + 1.3f);
+        const f32 inland = x - coast;
+        f32 h = inland < 0.f ? std::max(0.055f * inland, -10.f)
+                             : 3.2f * (1.f - std::exp(-inland * 0.075f / 3.2f));
+        h += glm::smoothstep(12.f, 40.f, inland) * (1.2f + 0.7f * std::sin(x * 0.11f) * std::sin(z * 0.09f + 1.f));
+        // The hollow.
+        const f32 hollow = glm::length(glm::vec2(x - 70.f, z + 25.f));
+        h = glm::mix(-1.5f, h, glm::smoothstep(8.f, 22.f, hollow));
+        // The headland: a plateau with an uneven outline.
+        const glm::vec2 q(x + 12.f, z - 62.f);
+        const f32 bearing = std::atan2(q.y, q.x);
+        const f32 outline = 30.f + 4.f * std::sin(3.f * bearing + 0.6f) + 2.f * std::sin(7.f * bearing) +
+                            1.f * std::sin(13.f * bearing + 2.f);
+        const f32 top = 8.f + 0.8f * std::sin(x * 0.2f) * std::cos(z * 0.17f);
+        h = glm::mix(std::max(h, top), h, glm::smoothstep(outline - 3.f, outline + 1.5f, glm::length(q)));
+        // Rocks: center x, z, radius, height above the sea.
+        for (const glm::vec4& rock : {glm::vec4(-20.f, -4.f, 3.2f, 1.3f), glm::vec4(-26.f, -10.f, 2.4f, 0.7f),
+                                      glm::vec4(-34.f, 12.f, 4.f, 1.8f), glm::vec4(-8.f, -62.f, 3.f, 1.4f)}) {
+            const f32 d = glm::length(glm::vec2(x - rock.x, z - rock.y)) / rock.z;
+            const f32 bump = rock.w + 0.25f * std::sin(x * 2.1f) * std::sin(z * 1.7f);
+            h = glm::mix(std::max(h, bump), h, glm::smoothstep(0.55f, 1.f, d));
+        }
+        return h;
+    }
+
+    /// A coast in the ocean: solid ground drawn as a mesh, and given to the ocean as its seabed.
+    bool createShore() {
+        destroyShore();
+        if (!ocean_) return false;
+        constexpr u32 kSide = 321;
+        constexpr f32 kCell = kShoreSize / static_cast<f32>(kSide - 1);
+        const f32 level = ocean_->level();
+        auto local = [](u32 i) { return (static_cast<f32>(i) - 0.5f * static_cast<f32>(kSide - 1)) * kCell; };
+        std::vector<f32> heights(static_cast<usize>(kSide) * kSide);
+        std::vector<Vertex> vertices(heights.size());
+        std::vector<u32> indices;
+        indices.reserve(static_cast<usize>(kSide - 1) * (kSide - 1) * 6);
+        for (u32 j = 0; j < kSide; ++j) {
+            for (u32 i = 0; i < kSide; ++i) {
+                const f32 x = local(i), z = local(j);
+                const usize c = static_cast<usize>(j) * kSide + i;
+                const f32 h = shoreGround(x, z);
+                heights[c] = level + h;
+                const glm::vec3 slope(shoreGround(x - kCell, z) - shoreGround(x + kCell, z), 2.f * kCell,
+                                      shoreGround(x, z - kCell) - shoreGround(x, z + kCell));
+                vertices[c] = {.position = {x, h, z},
+                               .normal = glm::normalize(slope),
+                               .tangent = {1.f, 0.f, 0.f, 1.f},
+                               .uv = {x / kShoreSize + 0.5f, z / kShoreSize + 0.5f}};
+                if (i + 1 < kSide && j + 1 < kSide) {
+                    const u32 a = static_cast<u32>(c), b = a + kSide;
+                    for (u32 k : {a, b, a + 1, a + 1, b, b + 1}) indices.push_back(k);
+                }
+            }
+        }
+        if (auto r = ocean_->setSeabed(
+                {.heights = heights, .resolution = {kSide, kSide}, .cellSize = kCell, .center = kShorePosition});
+            !r) {
+            log::error("Shore: {}", r.error().message);
+            return false;
+        }
+        // Colors: sand, wet near the water, grass behind the dunes, rock where it is steep.
+        constexpr u32 kTex = 1024;
+        ImageData img;
+        img.width = img.height = kTex;
+        img.name = "shore color";
+        img.pixels.resize(static_cast<usize>(kTex) * kTex * 4);
+        std::mt19937 rng(31);
+        std::uniform_real_distribution<f32> unit(0.f, 1.f);
+        for (u32 j = 0; j < kTex; ++j) {
+            for (u32 i = 0; i < kTex; ++i) {
+                const f32 x = ((static_cast<f32>(i) + 0.5f) / kTex - 0.5f) * kShoreSize;
+                const f32 z = ((static_cast<f32>(j) + 0.5f) / kTex - 0.5f) * kShoreSize;
+                const f32 h = shoreGround(x, z);
+                const f32 steep = glm::length(glm::vec2(shoreGround(x + 0.4f, z) - h, shoreGround(x, z + 0.4f) - h)) / 0.4f;
+                glm::vec3 c = glm::mix(glm::vec3(0.27f, 0.21f, 0.14f), glm::vec3(0.56f, 0.47f, 0.33f),
+                                       glm::smoothstep(0.2f, 0.9f, h));
+                c = glm::mix(c, glm::vec3(0.16f, 0.24f, 0.08f), glm::smoothstep(3.f, 4.2f, h + 0.5f * unit(rng)));
+                c = glm::mix(c, glm::vec3(0.23f, 0.21f, 0.19f), glm::smoothstep(0.35f, 0.7f, steep));
+                c *= 0.85f + 0.3f * unit(rng);
+                u8* px = img.pixels.data() + (static_cast<usize>(j) * kTex + i) * 4;
+                for (int k = 0; k < 3; ++k) px[k] = static_cast<u8>(std::clamp(std::pow(c[k], 1.f / 2.2f), 0.f, 1.f) * 255.f);
+                px[3] = 255;
+            }
+        }
+        Material ground{.name = "shore ground", .metallicFactor = 0.f, .roughnessFactor = 0.9f};
+        if (auto tex = gpu_->createTexture(img, true)) {
+            shoreTexture_ = *tex;
+            ground.baseColorTexture = {shoreTexture_, static_cast<BindlessIndex>(DefaultSampler::LinearClamp)};
+        }
+        auto mesh = gpu_->createMesh(vertices, indices, "shore ground");
+        auto material = gpu_->createMaterial(ground);
+        if (!mesh || !material) {
+            log::error("Shore: no room for its ground");
+            return false;
+        }
+        shoreMesh_ = *mesh;
+        shoreMaterial_ = *material;
+        shoreEntity_ = scene_->createEntity("shore", kNullEntity,
+                                            Transform{.position = {kShorePosition.x, level, kShorePosition.y}});
+        scene_->setMesh(shoreEntity_, shoreMesh_, shoreMaterial_);
+        log::info("Shore: {0}x{0} samples of {1:.2f} m, {2:.0f} m² below the sea stay dry", kSide, kCell,
+                  ocean_->stats().dryBasinArea);
+        return true;
+    }
+
+    void destroyShore() {
+        if (ocean_) ocean_->clearSeabed();
+        if (scene_ && scene_->valid(shoreEntity_)) scene_->destroyEntity(shoreEntity_);
+        shoreEntity_ = kNullEntity;
+        if (gpu_) {
+            gpu_->destroyMesh(shoreMesh_);
+            gpu_->destroyMaterial(shoreMaterial_);
+            gpu_->destroyTexture(shoreTexture_);
+        }
+        shoreMesh_ = {};
+        shoreMaterial_ = {};
+        shoreTexture_ = {};
+    }
+
     void destroyOcean() {
         if (!ocean_) return;
+        destroyShore();
         if (scene_ && scene_->valid(oceanEntity_)) scene_->destroyEntity(oceanEntity_);
         oceanEntity_ = kNullEntity;
         ocean_.reset(); // frees its mesh, material and textures and clears the scene's waves
@@ -2205,7 +2344,14 @@ private:
                   "increasing patch sizes refused");
             check(!Ocean::create(*renderer(), *gpu_, {.meshResolution = 1}).has_value(), "bad mesh resolution refused");
             scene_->settings.wind = {.speed = 10.f, .direction = 30.f};
-            if (check(createOcean(64, 2, 64), "ocean created")) ocean_->settings.windResponse = 0.f;
+            if (check(createOcean(64, 2, 64), "ocean created")) {
+                ocean_->settings.windResponse = 0.f;
+                // A coast: a seabed with too few heights is refused, the sandbox's is not.
+                const std::array<f32, 9> few{};
+                check(!ocean_->setSeabed({.heights = few, .resolution = {4, 3}}).has_value(), "bad seabed refused");
+                check(!ocean_->hasSeabed() && !ocean_->shoreAt({0.f, 0.f}), "no seabed yet");
+                check(createShore() && ocean_->hasSeabed(), "shore created");
+            }
             break;
         case 32: {
             // Frames 21 to 24 were lit: every hook point ran (BeforeTonemap is lit-only).
@@ -2231,6 +2377,24 @@ private:
                 // Fully developed sea at 10 m/s: Hs about 2 m (Pierson-Moskowitz: 0.21 U²/g).
                 check(os.significantHeight > 0.5f && os.significantHeight < 5.f, "ocean wave height plausible");
                 check(gpu_->oceanWaves().cascadeCount == 2, "ocean waves handed to the scene");
+                // The coast: deep water off it, dry sand behind it, and a hollow below the
+                // sea's level that the sea does not reach.
+                const auto offshore = ocean_->shoreAt(kShorePosition + glm::vec2(-100.f, -30.f));
+                const auto surf = ocean_->shoreAt(kShorePosition + glm::vec2(-35.f, -30.f));
+                const auto dune = ocean_->shoreAt(kShorePosition + glm::vec2(35.f, -30.f));
+                const auto hollow = ocean_->shoreAt(kShorePosition + glm::vec2(70.f, -25.f));
+                if (check(offshore && surf && dune && hollow, "shore points inside the seabed")) {
+                    check(offshore->reached && offshore->depth > surf->depth && surf->depth > 0.f, "sea deepens offshore");
+                    check(offshore->travelTime > surf->travelTime && surf->travelTime > 0.f, "waves take longer from afar");
+                    check(offshore->distance > surf->distance && surf->distance > 0.f, "distance to the shore");
+                    check(dune->depth < 0.f && dune->distance < 0.f && dune->travelTime < 0.f, "land is above the sea");
+                    check(hollow->depth > 1.f && !hollow->reached && os.dryBasinArea > 100.f, "hollow stays dry");
+                    testShoreDistance_ = surf->distance;
+                }
+                check(!ocean_->shoreAt(kShorePosition + glm::vec2(kShoreSize)), "nothing outside the seabed");
+                check(gpu_->oceanWaves().shore.field.texture.valid() && os.shoreWaveHeight > 0.3f && os.shoreDepth > 1.f,
+                      "shore waves handed to the scene");
+                ocean_->setLevel(kOceanLevel + 0.5f); // a tide: the shore moves inland
                 testSignificantHeight_ = os.significantHeight;
                 testSpectrumUpdates_ = os.spectrumUpdates;
                 scene_->settings.wind = {.speed = 15.f, .direction = 120.f};
@@ -2252,6 +2416,10 @@ private:
                 check(glm::length(os.wind - scene_->settings.wind.vector() * 15.f) < 1e-3f, "ocean turned with the wind");
                 log::info("Ocean self-test: Hs {:.2f} m at 10 m/s, {:.2f} m at 15 m/s", testSignificantHeight_,
                           os.significantHeight);
+                const auto surf = ocean_->shoreAt(kShorePosition + glm::vec2(-35.f, -30.f));
+                check(surf && surf->distance > testShoreDistance_ + 1.f, "a higher sea moves the shore inland");
+                destroyShore();
+                check(!ocean_->hasSeabed(), "shore removed");
                 const u32 instances = gpu_->stats().instances;
                 destroyOcean();
                 check(gpu_->stats().instances + 1 == instances, "ocean instance removed");
@@ -3130,6 +3298,22 @@ private:
         ImGui::SliderFloat("crest glow", &os.crestGlow, 0.f, 3.f, "%.2f");
         f32 level = ocean_->level();
         if (ImGui::SliderFloat("sea level", &level, -20.f, 5.f, "%.2f m")) ocean_->setLevel(level);
+        if (!ocean_->hasSeabed()) {
+            if (ImGui::Button("add shore")) createShore();
+        } else if (ImGui::TreeNode("shore")) {
+            OceanShoreSettings& ss = os.shore;
+            ImGui::Text("waves %.2f m high, from %.1f m of water", st.shoreWaveHeight, st.shoreDepth);
+            ImGui::SliderFloat("wave height", &ss.waveHeight, 0.f, 3.f, "%.2f");
+            ImGui::SliderFloat("from depth (m)", &ss.depth, 0.f, 20.f, "%.1f (0 = auto)");
+            ImGui::SliderFloat("run-up", &ss.runup, 0.f, 3.f, "%.2f");
+            ImGui::SliderFloat("variation", &ss.variation, 0.f, 1.5f, "%.2f");
+            ImGui::SliderFloat("lee exposure", &ss.leeExposure, 0.f, 1.f, "%.2f");
+            ImGui::SliderFloat("foam##shore", &ss.foamIntensity, 0.f, 2.f, "%.2f");
+            ImGui::SliderFloat("foam decay##shore", &ss.foamDecay, 0.05f, 3.f, "%.2f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("foam cells (m)", &ss.foamScale, 0.1f, 3.f, "%.2f");
+            if (ImGui::Button("remove shore")) destroyShore();
+            ImGui::TreePop();
+        }
         if (ImGui::Button("remove ocean")) destroyOcean();
     }
 
@@ -3444,7 +3628,7 @@ private:
     /// the world origin (shadows, sky). Content that is not an entity (water, ocean) stays.
     void offsetWorld(const glm::vec3& offset) {
         for (Entity e : scene_->roots()) {
-            if (e == editorCamera_) continue;
+            if (e == editorCamera_ || e == shoreEntity_) continue; // the coast stays with the ocean
             Transform t = scene_->transform(e);
             t.position += offset;
             scene_->setTransform(e, t);
@@ -3733,7 +3917,13 @@ private:
     // FFT ocean (--ocean, the GUI or the self-test).
     std::unique_ptr<Ocean> ocean_;
     Entity oceanEntity_ = kNullEntity;
+    // The coast in it (--shore).
+    Entity shoreEntity_ = kNullEntity;
+    MeshHandle shoreMesh_;
+    MaterialHandle shoreMaterial_;
+    TextureHandle shoreTexture_;
     f32 testSignificantHeight_ = 0.f;
+    f32 testShoreDistance_ = 0.f;
     u32 testSpectrumUpdates_ = 0;
     PipelineHandle falseColorPso_;
     // Custom shaders (--custom-shaders): the surface shader and the hook passes.
@@ -3941,6 +4131,9 @@ int main(int argc, char** argv) {
             options.waterOpen = true;
             options.shallowWater = true;
         } else if (arg == "--ocean") {
+            options.ocean = true;
+        } else if (arg == "--shore") {
+            options.shore = true;
             options.ocean = true;
         } else if (arg == "--ocean-resolution" && i + 1 < argc) {
             parseNumber(argv[++i], options.oceanResolution);

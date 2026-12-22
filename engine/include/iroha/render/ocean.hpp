@@ -24,13 +24,19 @@
 /// what lies under it, scatters sunlight and skylight back up, reflects the sky, and
 /// casts caustics.
 ///
+/// With a seabed (setSeabed: the terrain's heights) the sea meets solid ground. The waves
+/// fade out over the shallows, cascade by cascade, and waves that travel toward the shore
+/// take over: they turn with the coast, steepen, break and run up the beach. Steep shores
+/// (cliffs, rocks) turn the water back instead, and ground below sea level that the sea
+/// cannot reach stays dry. The terrain itself is the application's to draw.
+///
 /// @code
 /// ocean_ = std::move(*iroha::Ocean::create(*renderer(), *gpu_, {.level = 0.f}));
 /// oceanInstance_ = *gpu_->addInstance(ocean_->mesh(), ocean_->material(), glm::mat4(1.f));
 ///
 /// // onRender, before GpuScene::addPasses (wind: the global wind, e.g. Scene::settings.wind):
-/// ocean_->addPasses(f, time().delta, view.wind);
 /// gpu_->setTransform(oceanInstance_, ocean_->meshTransform(cameraPosition));
+/// ocean_->addPasses(f, time().delta, view.wind);
 /// @endcode
 ///
 /// Main thread only. One ocean per GpuScene.
@@ -44,6 +50,8 @@
 #include <glm/vec3.hpp>
 
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 
 namespace iroha {
@@ -67,7 +75,54 @@ struct OceanDesc {
     f32 meshSpacing = 0.1f;
     f32 meshExtent = 6000.f;
     u32 seed = 1;
+    /// The waves near a shore (used with setSeabed): texels per side (64 to 2048, a power
+    /// of 2) and size (m) of the window around the camera they are computed in. Past it,
+    /// only the shallows' calming of the sea remains.
+    u32 shoreResolution = 1024;
+    f32 shoreWindow = 512.f;
     std::string name = "ocean";
+};
+
+/// @brief The ground under and around the sea: a grid of heights, usually the vertices of
+/// the terrain's mesh.
+struct OceanSeabed {
+    /// World height (y) of each sample, x fastest (resolution.x × resolution.y values).
+    std::span<const f32> heights;
+    glm::uvec2 resolution{0}; ///< samples along x and z (3 to 4096)
+    f32 cellSize = 1.f;       ///< distance between samples (m)
+    /// World x, z of the grid's center: sample (i, j) is at
+    /// center + (vec2(i, j) - (resolution - 1) / 2) × cellSize.
+    glm::vec2 center{0.f};
+};
+
+/// @brief The waves at the shore (with a seabed), per frame.
+struct OceanShoreSettings {
+    /// Height of the waves that reach the shore, relative to the sea's (0 = none).
+    f32 waveHeight = 1.f;
+    /// Water depth (m) where they begin to take over from the open sea's waves.
+    /// 0 = from the sea: 15% of the peak wavelength, at least 3 × its significant height.
+    f32 depth = 0.f;
+    /// How far waves run up the beach (1 = Hunt's formula, 0 = a still waterline).
+    f32 runup = 1.f;
+    /// How much waves differ from each other and along their crests (0 = all alike).
+    f32 variation = 1.f;
+    /// Wave height on shores the wind blows away from, relative to those it blows onto.
+    f32 leeExposure = 0.25f;
+    f32 foamIntensity = 1.f;
+    f32 foamDecay = 0.5f;  ///< per second
+    f32 foamScale = 0.6f;  ///< size of the cells in the foam's pattern (m)
+    /// Land patches smaller than this (m²) stop the waves but do not turn them toward
+    /// themselves. Read by setSeabed and setLevel.
+    f32 minIslandArea = 150.f;
+};
+
+/// @brief What the ocean knows about a point of its seabed (Ocean::shoreAt).
+struct OceanShorePoint {
+    f32 depth = 0.f;      ///< still water depth (m), negative above the sea
+    f32 distance = 0.f;   ///< to the nearest waterline (m), negative on land
+    f32 travelTime = 0.f; ///< seconds a wave takes to the shore, negative on land
+    f32 slope = 0.f;      ///< of the shore the waves travel to (rise over run)
+    bool reached = true;  ///< false in basins below sea level that the sea cannot reach
 };
 
 struct OceanSettings {
@@ -111,6 +166,8 @@ struct OceanSettings {
     glm::vec3 scattering{0.004f, 0.012f, 0.018f};
     /// Sunlight through thin wave crests toward the camera (0 = none).
     f32 crestGlow = 0.6f;
+
+    OceanShoreSettings shore;
 };
 
 /// @brief Values the CPU tracks (nothing is read back from the GPU).
@@ -121,6 +178,10 @@ struct OceanStats {
     f32 peakPeriod = 0;        ///< seconds
     f64 time = 0.0;            ///< simulated seconds
     u32 spectrumUpdates = 0;   ///< times the spectrum was regenerated
+    // With a seabed:
+    f32 shoreDepth = 0;        ///< where the shore's waves take over (m), see OceanShoreSettings::depth
+    f32 shoreWaveHeight = 0;   ///< mean height of the waves offshore of a shore facing the wind (m)
+    f32 dryBasinArea = 0;      ///< ground below sea level that the sea does not reach (m²)
 };
 
 class Ocean {
@@ -141,12 +202,26 @@ public:
     void addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind);
 
     /// @brief The transform for the ocean's instance: centered under the camera (snapped
-    /// to the mesh's central spacing) at the sea's level.
+    /// to the mesh's central spacing) at the sea's level. The shore's window follows the
+    /// last position given here: call it every frame, before addPasses.
     [[nodiscard]] glm::mat4 meshTransform(glm::vec3 cameraPosition) const;
 
     /// @brief Height of the sea at rest.
     [[nodiscard]] f32 level() const;
+    /// With a seabed, a change of more than 2 cm moves the shores: the next addPasses
+    /// recomputes them (as setSeabed).
     void setLevel(f32 level);
+
+    /// @brief Give the sea solid ground (copied) to meet. Computes the shores on the CPU
+    /// (time proportional to the samples: tens of milliseconds for 512 × 512) and
+    /// uploads them. Call it again when the terrain changes. Fails with InvalidArgument
+    /// for a bad size or heights that are not finite, keeping the previous seabed.
+    Expected<void> setSeabed(const OceanSeabed& seabed);
+    /// @brief Back to the open sea.
+    void clearSeabed();
+    [[nodiscard]] bool hasSeabed() const;
+    /// @brief The seabed at world x, z (interpolated); nothing outside it or without one.
+    [[nodiscard]] std::optional<OceanShorePoint> shoreAt(glm::vec2 xz) const;
 
     [[nodiscard]] MeshHandle mesh() const;
     /// The material: transmissive water (ior 1.33, roughness 0.04) with oceanSurface. Edit

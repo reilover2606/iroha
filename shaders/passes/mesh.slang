@@ -208,26 +208,28 @@ float oceanSunShadow(SceneGlobals* g, float3 worldPos, float viewDepth) {
     return inside ? lerp(visible, 1.0, fade) : 1.0;
 }
 
+/// Distance from an ocean surface point through the water to the opaque scene under this
+/// pixel (from the depth copy; nothing under it = deep).
+float oceanPathLength(SceneGlobals* g, float3 worldPos, float2 pixel) {
+    if (gPush.backgroundDepth == NO_INDEX) return 1e6;
+    float d = loadTexture2D(gPush.backgroundDepth, int2(pixel)).r;
+    if (d <= 0.0) return 1e6; // reverse-Z: 0 = sky
+    float2 ndc = pixel * g.viewport.zw * 2.0 - 1.0;
+    float4 h = mul(g.invViewProj, float4(ndc, d, 1.0));
+    return distance(worldPos, h.xyz / h.w);
+}
+
 /// Light reaching the eye from the ocean's water body under a surface point: the opaque
-/// scene under the water, absorbed and scattered over the distance to it (from the depth
-/// copy; nothing = deep water), plus the sun and sky light the water scatters back up
+/// scene under the water, absorbed and scattered over the distance to it (`pathLength`),
+/// plus the sun and sky light the water scatters back up
 /// (single scattering in a homogeneous medium lit from above) and the glow of sunlight
 /// through wave crests. `fog` is the fog between the camera and the surface.
-float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V, float2 pixel,
+float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V, float pathLength,
                  float viewDepth, float4 fog) {
     GpuOcean* o = g.ocean;
     float ior = max(m.ior, 1.0);
     float3 sigmaS = o.scattering;
     float3 sigmaT = max(o.absorption + sigmaS, float3(1e-5));
-    float pathLength = 1e6; // nothing under the water in view: deep
-    if (gPush.backgroundDepth != NO_INDEX) {
-        float d = loadTexture2D(gPush.backgroundDepth, int2(pixel)).r;
-        if (d > 0.0) { // reverse-Z: 0 = sky
-            float2 ndc = pixel * g.viewport.zw * 2.0 - 1.0;
-            float4 h = mul(g.invViewProj, float4(ndc, d, 1.0));
-            pathLength = distance(worldPos, h.xyz / h.w);
-        }
-    }
     float3 transmittance = exp(-sigmaT * pathLength);
     float3 behind = float3(0.0);
     if (gPush.background != NO_INDEX && any(transmittance > 1e-3)) {
@@ -569,7 +571,15 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
                        (1.0 - max3(s.sheenColor) * s.sheenAlbedoV) * clearcoatScaling(s); // under the sheen and coat
         color -= fog.rgb * share;
         if (ocean) {
-            color += oceanBody(g, m, s, i.worldPos, V, i.position.xy, viewDepth, fog) * share;
+            float pathLength = oceanPathLength(g, i.worldPos, i.position.xy);
+            color += oceanBody(g, m, s, i.worldPos, V, pathLength, viewDepth, fog) * share;
+            // At a shore the last centimeters of water thin out into the ground.
+            if (hasShore(g) && gPush.background != NO_INDEX) {
+                float shown = smoothstep(0.0, 0.015, pathLength * max(abs(V.y), 0.1));
+                float2 screen = i.position.xy * g.viewport.zw;
+                color = lerp(sampleTexture2DLevel(gPush.background, SAMPLER_LINEAR_CLAMP, screen, 0.0).rgb, color, shown);
+                reflectance *= shown;
+            }
         } else {
             color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
         }
@@ -596,9 +606,14 @@ SceneOutput psOpaque(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
 [shader("fragment")]
 SceneOutput psTransmission(MeshVaryings i, bool frontFace: SV_IsFrontFace) {
     SceneGlobals* g = gPush.globals;
-    bool masked = g.materials[materialIndex(g.draws[i.drawIndex])].alphaMode == ALPHA_MASK;
+    GpuDraw draw = g.draws[i.drawIndex];
+    bool masked = g.materials[materialIndex(draw)].alphaMode == ALPHA_MASK;
+    // Ground below the sea's level that it does not reach stays dry. (Here, not in
+    // shadeSurface: the opaque entry points must not contain a discard.)
+    bool dry = isOcean(g, draw) && hasShore(g) && oceanShore(g, i.uv).dry;
     SceneOutput o;
     o.color = float4(shade(i, frontFace, masked).rgb, 1.0);
+    if (dry) discard;
     o.velocity = velocityOf(i);
     return o;
 }
