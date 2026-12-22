@@ -147,6 +147,7 @@ the window are destroyed.
 | `device.preferDiscreteGpu` | `true` | Rank discrete GPUs above integrated ones. |
 | `device.applicationName` | window title | Reported to the driver. |
 | `device.bindless` | `{16384, 4096, 256}` | Sampled images, storage images, samplers. Clamped to device limits. |
+| `gpuTimings` | `true` | Time every render graph pass on the GPU ([GPU timings](#gpu-timings)). |
 | `presentMode` | `Fifo` | `Fifo` (vsync), `Mailbox`, `Immediate`. Falls back to `Fifo` if unsupported. |
 | `enableGui` | `true` | Dear ImGui debug UI. |
 | `guiMaxTextures` | `1024` | Textures the debug UI can show at once ([`addGuiTexture`](#textures-in-the-ui)). |
@@ -369,11 +370,29 @@ Application drives it; you reach it through `renderer()` and the `FrameContext`.
 | `displayTargetFormat(DisplayMode)` | A storage-capable format for an image holding values encoded for the mode: `R8G8B8A8_UNORM` (SDR), `A2B10G10R10_UNORM_PACK32` (HDR10; `R16G16B16A16_SFLOAT` if the GPU cannot store to it), `R16G16B16A16_SFLOAT` (scRGB). |
 | `requestScreenshot(ScreenshotRequest)` | Capture the screen after post-processing, without the debug UI: the whole screen or a region, to a PNG or PPM file and/or to memory. See [Screenshots](#screenshots). |
 | `pendingScreenshots()` / `flushScreenshots()` | Screenshots requested or in flight; wait for the GPU and deliver them all now. |
-| `stats()` | `RendererStats`: CPU record time, passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
+| `gpuTimings()` / `setGpuTimings(bool)` | GPU time of every pass; measure it or not. See [GPU timings](#gpu-timings). |
+| `stats()` | `RendererStats`: CPU record time, GPU time of the frame (`gpuMs`, smoothed), passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
 
 Window resizes are handled for you: the swapchain is recreated whenever the framebuffer
 size changes, or the presentation engine reports it out of date. Size your render
 targets from `frame.extent` each frame and transient images follow automatically.
+
+### GPU timings
+
+`Renderer::gpuTimings()` lists what the GPU spent on each render graph pass, the
+application's own included: `name`, `ms` (the latest frame read back, a frame or two old) and
+`meanMs` (smoothed over about 30 frames). Passes with the same name are added up.
+
+```cpp
+for (const auto& pass : renderer()->gpuTimings())
+    if (pass.meanMs > 0.5) log::info("{:.2f} ms  {}", pass.meanMs, pass.name);
+```
+
+Each pass counts from the end of the one before it to its own end, so the sum
+(`RendererStats::gpuMs`) is the GPU's time for the frame, and a pass that waits for an earlier one's
+work includes the wait. If `gpuMs` is well below the frame time, the CPU (or vsync) is
+what holds the frame back. The list is empty on GPUs without timestamps and with
+`RendererConfig::gpuTimings` off. The sandbox shows it under *GPU*, and `--timings` logs it.
 
 ### Screenshots
 
@@ -1557,9 +1576,9 @@ sky. Beyond the coarsest grid the light is as without global illumination.
 | `intensity` | 1 | Scales the light the probes give to surfaces and fog. |
 | `spacing` | 1 | Meters between probes of the finest grid; each further grid doubles it. Rooms need two or three probes across. Changing it starts over. |
 | `cascades` | 4 | Grids (1 to 6). With the default counts and spacing they reach 10, 20, 40 and 80 m to each side, half that up and down. |
-| `cascadesPerFrame` | 2 | Grids updated per frame: the finest always, the others in turn (1: all in turn). The cost is proportional to it. |
-| `raysPerProbe` | 128 | Rays per update (32 to 512, steps of 32), plus 32 that place the probe. More is steadier. |
-| `hysteresis` | 0.97 | Weight of the earlier light. Lower follows changes faster and flickers more. Large changes are followed faster anyway. |
+| `cascadesPerFrame` | 2 | Grids updated per frame: the finest always, the others in turn (1: all in turn). The cost of the rays is proportional to it. |
+| `raysPerProbe` | 64 | Rays per update (32 to 512, steps of 32), plus 32 that place the probe while it is new and every eighth update after. More finds small bright things better. |
+| `hysteresis` | 0.97 | Weight of the earlier light. Lower follows changes faster and flickers more. Lasting changes are followed faster anyway, and probes whose light is noisy take up to four times as long. |
 | `rayDistance` | 500 | Rays end here and see the sky (meters). |
 | `normalBias`, `viewBias` | 0.2, 0.15 | How far off the surface, along its normal and toward the camera, light is looked up (in probe spacings). More hides self-shadowing blotches, less leaks less. |
 | `specularOcclusion` | true | Dim the sky's reflections where geometry hides it. |
@@ -1575,9 +1594,27 @@ It needs `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`, used when the G
 `RendererConfig::device.rayTracing` is false (`GpuInfo::rayQuery` tells), and image-based
 ambient light. Without them the settings have no effect and the sky and the reflection
 probes light the scene as before. Stats: `globalIllumination` (ran last frame),
-`giProbesUpdated`, `giRaysPerProbe`, `giLights`, `rayGeometries`, `rayInstances`,
+`giProbesUpdated` (at most), `giProbesLit` (in fact), `giRays` (traced, without shadow rays), `giRaysPerProbe`, `giLights`, `rayGeometries`, `rayInstances`,
 `rayPending`, `rayBytes`. `SceneDebugView::GlobalIllumination` shows the probes' light alone.
 Reflection probes are captured again once the grids have settled (48 updates).
+
+**Small bright things.** A candle flame a few centimeters across is hit by a handful of the
+frame's rays, now here and now there, and would make single probes flash. So one ray never
+brings a probe more than twice the light it already has, and most of the light
+of a small, very bright emissive surface is left out. Give flames and bulbs a point light of their
+own (as they need anyway to light what is near them); large emissive surfaces need none.
+
+**Cost.** The rays are only a part of it. In this order, for a 1080p interior:
+
+- *Rays*: `cascadesPerFrame` x `raysPerProbe`. Probes in the open air and out of view take
+  every fourth turn, and those with steady light every other one; `giRays` tells how many are left.
+- *Lookups*: every shaded pixel reads 8 probes (16 where two grids blend), whatever the
+  settings above. `specularOcclusion` off saves a third of its texture reads. The fog reads them on
+  a grid of half its resolution.
+- *Acceleration structures*: every posed (skinned or morphed) instance is refitted, and the list of
+  all instances rebuilt on the CPU and the GPU, on each frame that poses anything.
+
+[Architecture](architecture.md#ray-traced-global-illumination-m33) has numbers.
 
 Limitations: blended and transmissive surfaces, the ocean and strands receive the light but
 do not block or bounce any, and neither does displacement mapping (the undisplaced mesh does). An

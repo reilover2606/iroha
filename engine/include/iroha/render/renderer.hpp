@@ -60,6 +60,8 @@ struct RendererConfig {
     bool enableGui = true;
     /// Textures the debug UI can show at once (addGuiTexture); one descriptor each.
     u32 guiMaxTextures = 1024;
+    /// Time every pass on the GPU with timestamps (Renderer::gpuTimings).
+    bool gpuTimings = true;
 #ifdef NDEBUG
     bool shaderHotReload = false;
 #else
@@ -88,6 +90,7 @@ struct FrameContext {
 
 struct RendererStats {
     f64 cpuRecordMs = 0.0;           ///< time spent in endFrame (graph execute + submit)
+    f64 gpuMs = 0.0;                 ///< GPU time of the frame, smoothed (0 = not measured); gpuTimings() has the passes
     u32 passes = 0;
     u32 barriers = 0;
     u32 transientImages = 0;
@@ -114,6 +117,11 @@ public:
     [[nodiscard]] PassHooks& passHooks() { return passHooks_; }
     [[nodiscard]] Swapchain& swapchain() { return *swapchain_; }
     [[nodiscard]] const RendererStats& stats() const { return stats_; }
+
+    /// @brief GPU time per render graph pass (RenderGraph::timings), a few frames late.
+    [[nodiscard]] const std::vector<RenderGraph::PassTiming>& gpuTimings() const { return graph_->timings(); }
+    /// @brief Measure them or not (default: RendererConfig::gpuTimings).
+    void setGpuTimings(bool on) { graph_->setTimingsEnabled(on); }
 
     void setPresentMode(PresentMode mode);
     [[nodiscard]] PresentMode presentMode() const { return presentMode_; }

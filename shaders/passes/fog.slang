@@ -6,6 +6,9 @@
 //                 lights (sun cascades; the caustic volume behind transmissive
 //                 surfaces), the froxel's cluster lights (spot shadows) and the
 //                 ambient, then blended with the reprojected previous frame
+//   csLightGrid   with ray-traced global illumination: one thread per 2 x 2 x 2 froxels, the
+//                 light of the probe grids there, which csScatter interpolates (looking it up
+//                 for every froxel would cost more than for every pixel on screen)
 //   csIntegrate   one thread per froxel column: accumulates in-scattered light and
 //                 transmittance from the camera outward
 
@@ -33,6 +36,23 @@ void addVolume(GpuFogVolume v, float3 p, inout float extinction, inout float3 sc
 }
 
 [shader("compute")]
+[numthreads(4, 4, 4)]
+void csLightGrid(uint3 id: SV_DispatchThreadID) {
+    SceneGlobals* g = gPush.globals;
+    GpuFog* f = g.fog;
+    uint3 grid = (f.grid + 1) / 2;
+    if (any(id >= grid)) return;
+    float3 cell = (float3(id) + 0.5) / float3(grid);
+    float3 p = mul(f.invView, float4(fogViewPoint(g, cell.xy * 2.0 - 1.0, fogSliceDepth(f, cell.z)), 1.0)).xyz;
+    // Among geometry: the mean of the probe grids' light from above and below.
+    float3 none = float3(0.0), up = float3(0.0, 1.0, 0.0);
+    GiPair l = giSamplePair(g.gi, p, none, none, up, -up);
+    float3 light = ambientAverage(g) * (1.0 - l.first.weight) +
+                   0.5 * (l.first.irradiance + l.second.irradiance) * g.gi.intensity;
+    storeImage3D(f.lightGridOut, id, float4(light, 1.0));
+}
+
+[shader("compute")]
 [numthreads(8, 8, 1)]
 void csScatter(uint3 id: SV_DispatchThreadID) {
     SceneGlobals* g = gPush.globals;
@@ -57,14 +77,8 @@ void csScatter(uint3 id: SV_DispatchThreadID) {
     // Light scattered toward the camera per meter.
     float3 inscatter = emission;
     if (any(scattering > 0.0)) {
-        float3 light = ambientAverage(g);
-        if (giEnabled(g)) {
-            // Among geometry: the mean of the probe grids' light from above and below.
-            float3 none = float3(0.0), up = float3(0.0, 1.0, 0.0);
-            GiLight above = giSample(g.gi, p, none, none, up);
-            GiLight below = giSample(g.gi, p, none, none, -up);
-            light = light * (1.0 - above.weight) + 0.5 * (above.irradiance + below.irradiance) * g.gi.intensity;
-        }
+        float3 light = f.lightGrid != NO_TEXTURE ? sampleTexture3DLevel(f.lightGrid, SAMPLER_LINEAR_CLAMP, cell, 0.0).rgb
+                                                 : ambientAverage(g);
         light *= f.ambientScale;
         bool shadows = (f.flags & FOG_SHADOWS) != 0;
         for (uint i = 0; i < g.directionalCount; ++i) {

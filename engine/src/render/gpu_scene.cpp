@@ -431,6 +431,7 @@ struct GpuScene::Impl {
         Buffer skinPalette;       ///< joint matrices of the instances skinned this frame
         u64 skinPaletteRows = 0;  ///< capacity in vec4 rows
         u64 drawsVersion = 0, materialsVersion = 0;
+        bool readbackGi = false;     ///< readback holds global illumination counts
         u32 readbackViews = 0;       ///< views counted by the readback (0 = none yet)
         u32 readbackShadowViews = 0; ///< of which shadow views (1 .. readbackShadowViews)
     };
@@ -467,7 +468,7 @@ struct GpuScene::Impl {
     Image sheenLut; ///< Charlie sheen directional albedo (sheen_lut.inc), R16F
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
-    PipelineHandle fogScatterPso, fogIntegratePso;
+    PipelineHandle fogLightPso, fogScatterPso, fogIntegratePso;
     PipelineHandle oitCompositePso;
     PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
     PipelineHandle depthCopyPso;
@@ -579,6 +580,8 @@ struct GpuScene::Impl {
     // result, created when fog is first enabled.
     Image fogScatter[2];
     Image fogIntegrated;
+    Image fogLightGrid;           ///< the probe grids' light at half the froxels' resolution
+    u32 giCounts[2]{};            ///< probes lit and placed in a recent frame
     u32 fogWrite = 0;             ///< fogScatter image written this frame
     bool fogHistoryValid = false;
     glm::mat4 fogPrevView{1.f};
@@ -645,6 +648,7 @@ struct GpuScene::Impl {
         for (auto& img : probeShadowMaps) device.destroyImage(img);
         for (Image& img : fogScatter) device.destroyImage(img);
         device.destroyImage(fogIntegrated);
+        device.destroyImage(fogLightGrid);
         device.destroyBuffer(causticAccumMap);
         device.destroyBuffer(causticAccumVolume);
         destroyCausticImages();
@@ -674,6 +678,7 @@ struct GpuScene::Impl {
         pm.destroy(shadowLayeredPso);
         pm.destroy(shadowMaskedLayeredPso);
         pm.destroy(fogScatterPso);
+        pm.destroy(fogLightPso);
         pm.destroy(fogIntegratePso);
         pm.destroy(oitCompositePso);
         pm.destroy(sunShaftMaskPso);
@@ -901,7 +906,7 @@ struct GpuScene::Impl {
             auto m = device.createBuffer({u64(config.maxMaterials) * sizeof(gpu::Material),
                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
                                           "scene materials"});
-            auto rb = device.createBuffer({u64(maxViews()) * gpu::kCountStride * sizeof(u32),
+            auto rb = device.createBuffer({giCountsOffset() + GlobalIllumination::kCountsBytes,
                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuToCpu,
                                            "scene stats readback"});
             auto v = device.createBuffer({u64(maxViews()) * sizeof(gpu::View), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -990,6 +995,9 @@ struct GpuScene::Impl {
         auto fogScatterMade = pm.createCompute({.compute = {"passes/fog", "csScatter"}, .debugName = "scene fog scatter"});
         if (!fogScatterMade) return Unexpected(fogScatterMade.error());
         fogScatterPso = *fogScatterMade;
+        auto fogLightMade = pm.createCompute({.compute = {"passes/fog", "csLightGrid"}, .debugName = "scene fog light grid"});
+        if (!fogLightMade) return Unexpected(fogLightMade.error());
+        fogLightPso = *fogLightMade;
         auto fogIntegrateMade =
             pm.createCompute({.compute = {"passes/fog", "csIntegrate"}, .debugName = "scene fog integrate"});
         if (!fogIntegrateMade) return Unexpected(fogIntegrateMade.error());
@@ -1538,6 +1546,31 @@ struct GpuScene::Impl {
             *targets[i] = *made;
         }
         fogHistoryValid = false;
+        return true;
+    }
+
+    /// Where FrameBuffers::readback holds the global illumination's counts.
+    [[nodiscard]] u64 giCountsOffset() const { return u64(maxViews()) * gpu::kCountStride * sizeof(u32); }
+
+    [[nodiscard]] glm::uvec3 fogLightGridSize() const { return glm::max((config.fogGrid + 1u) / 2u, glm::uvec3(1)); }
+
+    /// The grid of the probe grids' light in the fog, on first use. Without it the fog is lit
+    /// by the plain ambient light.
+    bool ensureFogLightGrid() {
+        if (fogLightGrid.valid()) return true;
+        const glm::uvec3 grid = fogLightGridSize();
+        auto made = device.createImage({.dimension = ImageDimension::Tex3D,
+                                        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                        .width = grid.x,
+                                        .height = grid.y,
+                                        .depth = grid.z,
+                                        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                        .debugName = "fog light grid"});
+        if (!made) {
+            log::error("GpuScene: fog light grid: {}", made.error().message);
+            return false;
+        }
+        fogLightGrid = *made;
         return true;
     }
 
@@ -2785,6 +2818,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (fb.readbackViews > 0) {
         vmaInvalidateAllocation(s.device.allocator(), fb.readback.allocation, 0, VK_WHOLE_SIZE);
         const auto* c = static_cast<const u32*>(fb.readback.mapped);
+        if (fb.readbackGi) std::memcpy(s.giCounts, static_cast<const u8*>(fb.readback.mapped) + s.giCountsOffset(), sizeof(s.giCounts));
         for (u32 b = 0; b < kBucketCount; ++b) s.visible[b] = c[b];
         s.shadowDraws = 0;
         for (u32 v = 1; v < fb.readbackShadowViews; ++v) {
@@ -3585,6 +3619,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const VolumetricFogSettings& fs = view.fog;
     const bool fogView = view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::FogTransmittance;
     const bool fogOn = fs.enabled && fogView && s.ensureFogImages();
+    const bool fogGridOn = fogOn && giOn && s.ensureFogLightGrid();
     gpu::Fog fog{};
     const glm::uvec3 fogGrid = glm::max(s.config.fogGrid, glm::uvec3(1));
     s.lastFogVolumes = 0;
@@ -3638,6 +3673,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         fog.integratedOut = s.fogIntegrated.storageIndex;
         fog.integrated = s.fogIntegrated.sampledIndex;
         fog.volumeCount = static_cast<u32>(candidates.size());
+        fog.lightGrid = fogGridOn ? s.fogLightGrid.sampledIndex : gpu::kNoIndex;
+        fog.lightGridOut = fogGridOn ? s.fogLightGrid.storageIndex : gpu::kNoIndex;
         fog.volumes = fb.fog.address + sizeof(gpu::Fog);
 
         s.fogPrevView = view.view;
@@ -3958,7 +3995,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         graph.addComputePass("scene: acceleration structures", [](PassBuilder&) {},
                              [build = std::move(buildRayScene)](PassContext& ctx) { build(ctx.cmd()); });
     }
-    if (giOn) s.gi->addPasses(graph, fb.globals.address);
+    if (giOn) s.gi->addPasses(graph, fb.globals.address, fb.readback.buffer, s.giCountsOffset());
 
     if (drawCount > 0) {
         const PipelineHandle cull = s.cullPso;
@@ -4349,11 +4386,23 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         fogIntegrated = graph.importImage("fog integrated", s.fogIntegrated);
         const PipelineHandle scatterPso = s.fogScatterPso;
         const PipelineHandle integratePso = s.fogIntegratePso;
+        GraphImage lightGrid;
+        if (fogGridOn) {
+            lightGrid = graph.importImage("fog light grid", s.fogLightGrid);
+            graph.addComputePass(
+                "scene: fog light grid", [&](PassBuilder& b) { b.storageWrite(lightGrid, ShaderStages::Compute); },
+                [pso = s.fogLightPso, basePush, grid = s.fogLightGridSize()](PassContext& ctx) {
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(basePush);
+                    ctx.dispatchFor(grid.x, grid.y, grid.z, 4, 4, 4);
+                });
+        }
         graph.addComputePass(
             "scene: fog scatter",
             [&](PassBuilder& b) {
                 b.storageWrite(scatter, ShaderStages::Compute);
                 b.sampled(history, ShaderStages::Compute);
+                if (lightGrid.valid()) b.sampled(lightGrid, ShaderStages::Compute);
                 b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Compute);
                 b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Compute);
                 for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Compute);
@@ -4980,6 +5029,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             dep.pMemoryBarriers = &toHost;
             vkCmdPipelineBarrier2(ctx.cmd(), &dep);
         });
+    fb.readbackGi = giOn;
     fb.readbackViews = viewCount;
     fb.readbackShadowViews = shadowViewCount;
 }
@@ -5026,6 +5076,9 @@ GpuSceneStats GpuScene::stats() const {
     if (s.lastGi) {
         st.giProbesUpdated = s.gi->updatedProbes();
         st.giRaysPerProbe = s.gi->raysPerProbe();
+        st.giRays = u64(s.giCounts[0]) * (s.gi->raysPerProbe() - GlobalIllumination::kFixedRays) +
+                    u64(s.giCounts[1]) * GlobalIllumination::kFixedRays;
+        st.giProbesLit = s.giCounts[0];
         st.giLights = s.lastGiLights;
     }
     if (s.rayScene) {

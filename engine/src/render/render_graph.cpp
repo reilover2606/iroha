@@ -117,8 +117,72 @@ u64 bytesPerPixel(VkFormat f) {
 
 } // namespace
 
+/// Passes past this many are not timed (their time goes to nobody).
+constexpr usize kMaxTimedPasses = 255;
+
 struct RenderGraph::Impl {
-    explicit Impl(Device& d) : device(d) {}
+    explicit Impl(Device& d) : device(d) {
+        u32 count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(d.physicalDevice(), &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(d.physicalDevice(), &count, families.data());
+        timestampBits = d.graphicsQueueFamily() < count ? families[d.graphicsQueueFamily()].timestampValidBits : 0;
+    }
+
+    /// One frame in flight's timestamps: the frame's start, then the end of each pass.
+    struct TimerSlot {
+        VkQueryPool pool = VK_NULL_HANDLE;
+        std::vector<std::string> names; ///< written by the last frame recorded in this slot
+    };
+    std::vector<TimerSlot> timers;
+    u32 timestampBits = 0;
+
+    TimerSlot* beginTimings(VkCommandBuffer cmd, u32 slot) {
+        if (timestampBits == 0) return nullptr;
+        if (timers.size() <= slot) timers.resize(slot + 1);
+        TimerSlot& t = timers[slot];
+        if (!t.pool) {
+            VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            ci.queryCount = static_cast<u32>(kMaxTimedPasses) + 1;
+            if (vkCreateQueryPool(device.handle(), &ci, nullptr, &t.pool) != VK_SUCCESS) {
+                log::warn("Render graph: no timestamp queries, passes are not timed");
+                timestampBits = 0;
+                return nullptr;
+            }
+        }
+        t.names.clear();
+        vkCmdResetQueryPool(cmd, t.pool, 0, static_cast<u32>(kMaxTimedPasses) + 1);
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, t.pool, 0);
+        return &t;
+    }
+
+    void readTimings(u32 slot, std::vector<PassTiming>& out) {
+        if (slot >= timers.size() || timers[slot].names.empty()) return;
+        TimerSlot& t = timers[slot];
+        std::vector<u64> ticks(t.names.size() + 1);
+        const VkResult r = vkGetQueryPoolResults(device.handle(), t.pool, 0, static_cast<u32>(ticks.size()),
+                                                 ticks.size() * sizeof(u64), ticks.data(), sizeof(u64),
+                                                 VK_QUERY_RESULT_64_BIT);
+        if (r != VK_SUCCESS) return;
+        const u64 mask = timestampBits >= 64 ? ~u64{0} : (u64{1} << timestampBits) - 1;
+        const f64 toMs = static_cast<f64>(device.info().limits.timestampPeriod) * 1e-6;
+        std::vector<PassTiming> now;
+        for (usize i = 0; i < t.names.size(); ++i) {
+            const u64 passed = (ticks[i + 1] - ticks[i]) & mask;
+            // A step back (possible where stages report out of order) counts as nothing.
+            const f64 ms = passed > mask / 2 ? 0.0 : static_cast<f64>(passed) * toMs;
+            auto same = std::ranges::find(now, t.names[i], &PassTiming::name);
+            if (same == now.end()) now.push_back({t.names[i], ms, 0.0});
+            else same->ms += ms;
+        }
+        for (PassTiming& p : now) {
+            const auto before = std::ranges::find(out, p.name, &PassTiming::name);
+            p.meanMs = before == out.end() ? p.ms : before->meanMs + (p.ms - before->meanMs) / 30.0;
+        }
+        out = std::move(now);
+        t.names.clear();
+    }
 
     Device& device;
     std::vector<ImageRecord> images;
@@ -464,6 +528,8 @@ RenderGraph::~RenderGraph() { releaseAll(); }
 void RenderGraph::releaseAll() {
     for (auto& e : impl_->pool) impl_->device.destroyImage(e->image);
     impl_->pool.clear();
+    for (Impl::TimerSlot& t : impl_->timers) vkDestroyQueryPool(impl_->device.handle(), t.pool, nullptr);
+    impl_->timers.clear();
 }
 
 GraphImage RenderGraph::createImage(std::string_view name, const GraphImageDesc& desc) {
@@ -560,8 +626,11 @@ void RenderGraph::reset() {
     impl_->localStates.clear();
 }
 
-void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines) {
+void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines, u32 slot) {
     auto& impl = *impl_;
+    impl.readTimings(slot, timings_);
+    Impl::TimerSlot* timer = timingsOn_ ? impl.beginTimings(cmd, slot) : nullptr;
+    if (!timingsOn_) timings_.clear();
     ++impl.frame;
     impl.barrierCount = 0;
 
@@ -670,6 +739,11 @@ void RenderGraph::execute(VkCommandBuffer cmd, PipelineManager& pipelines) {
 
         if (rendering) vkCmdEndRendering(cmd);
         impl.device.endLabel(cmd);
+        if (timer && timer->names.size() < kMaxTimedPasses) {
+            timer->names.push_back(pass.name);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timer->pool,
+                                 static_cast<u32>(timer->names.size()));
+        }
     }
 
     // Final layouts (e.g. PRESENT_SRC for the backbuffer).

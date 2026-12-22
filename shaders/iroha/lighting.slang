@@ -434,25 +434,22 @@ float3 towardCamera(SceneGlobals* g, float3 worldPos) {
     return d * rsqrt(max(dot(d, d), 1e-12));
 }
 
-/// The sky's prefiltered radiance `sky` along R as it reaches a surface facing `N` among the
-/// scene's geometry (ray-traced global illumination): dimmed by how much of the sky the
-/// probe grids see that way, plus the light that geometry sends instead (without detail:
-/// screen-space reflections and reflection probes have that).
-float3 occludedSky(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float3 sky) {
-    if (g.gi.specularOcclusion == 0) return sky;
-    GiLight l = giSample(g.gi, worldPos, N, towardCamera(g, worldPos), R);
+/// The sky's prefiltered radiance `sky` along R as it reaches a surface among the scene's
+/// geometry (ray-traced global illumination): dimmed by how much of the sky the probe grids
+/// see that way (`l`, their light around R), plus the light that geometry sends instead
+/// (without detail: screen-space reflections and reflection probes have that).
+float3 occludedSky(SceneGlobals* g, GiLight l, float3 R, float3 sky) {
     if (l.weight <= 0.0) return sky;
     float seen = l.sky / l.weight;
     float3 bounced = max(l.irradiance / l.weight - environmentIrradiance(g, R) * seen, float3(0.0)) * g.gi.intensity;
     return lerp(sky, sky * seen + bounced, l.weight);
 }
 
-/// Prefiltered radiance arriving at `worldPos`, on a surface facing `N`, along R at a
-/// perceptual roughness (pre-exposed): the local reflection probes around the point, each
-/// taking its weight of what the ones before it left, then the environment for the rest,
-/// as far as the global illumination's probe grids see it (occludedSky). `probes` false:
-/// the environment alone, unoccluded.
-public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float roughness, bool probes = true) {
+/// Whether the sky's reflections need the probe grids' light around the reflected direction.
+bool skyIsOccluded(SceneGlobals* g) { return giEnabled(g) && g.gi.specularOcclusion != 0; }
+
+/// ambientRadiance with the probe grids' light around R at hand (`l`, used if `occluded`).
+float3 ambientRadianceWith(SceneGlobals* g, float3 worldPos, float3 R, float roughness, bool probes, bool occluded, GiLight l) {
     float3 sum = float3(0.0);
     float remaining = 1.0;
     if (probes) {
@@ -470,23 +467,32 @@ public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 N, float3
     if (remaining > 1e-3) {
         float3 sky = gTexturesCube[g.environmentCube].SampleLevel(gSamplers[SAMPLER_LINEAR_CLAMP], R,
                                                                   roughness * g.environment.y).rgb * g.environment.x;
-        if (probes && giEnabled(g)) sky = occludedSky(g, worldPos, N, R, sky);
+        if (occluded) sky = occludedSky(g, l, R, sky);
         sum += sky * remaining;
     }
     return sum;
 }
 
-/// Irradiance / pi at `worldPos` facing `n` (pre-exposed): the ray-traced global
-/// illumination where its probe grids reach, then blended like ambientRadiance.
-public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool probes = true) {
-    float3 sum = float3(0.0);
-    float remaining = 1.0;
-    if (probes && giEnabled(g)) {
-        GiLight l = giSample(g.gi, worldPos, n, towardCamera(g, worldPos), n);
-        sum = l.irradiance * g.gi.intensity;
-        remaining = 1.0 - l.weight;
-        if (remaining <= 1e-3) return sum;
-    }
+/// Prefiltered radiance arriving at `worldPos`, on a surface facing `N`, along R at a
+/// perceptual roughness (pre-exposed): the local reflection probes around the point, each
+/// taking its weight of what the ones before it left, then the environment for the rest,
+/// as far as the global illumination's probe grids see it (occludedSky). `probes` false:
+/// the environment alone, unoccluded.
+public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float roughness, bool probes = true) {
+    bool occluded = probes && skyIsOccluded(g);
+    GiLight l;
+    l.irradiance = float3(0.0);
+    l.sky = 0.0;
+    l.weight = 0.0;
+    if (occluded) l = giSample(g.gi, worldPos, N, towardCamera(g, worldPos), R);
+    return ambientRadianceWith(g, worldPos, R, roughness, probes, occluded, l);
+}
+
+/// ambientIrradiance with the probe grids' light around `n` at hand (`l`, weight 0 = none).
+float3 ambientIrradianceWith(SceneGlobals* g, float3 worldPos, float3 n, bool probes, GiLight l) {
+    float3 sum = l.irradiance * g.gi.intensity;
+    float remaining = 1.0 - l.weight;
+    if (remaining <= 1e-3) return sum;
     if (probes) {
         for (uint i = 0; i < g.probeCount; ++i) {
             GpuProbe p = g.probes[i];
@@ -499,6 +505,17 @@ public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool
     }
     if (remaining > 1e-3) sum += environmentIrradiance(g, n) * remaining;
     return sum;
+}
+
+/// Irradiance / pi at `worldPos` facing `n` (pre-exposed): the ray-traced global
+/// illumination where its probe grids reach, then blended like ambientRadiance.
+public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool probes = true) {
+    GiLight l;
+    l.irradiance = float3(0.0);
+    l.sky = 0.0;
+    l.weight = 0.0;
+    if (probes && giEnabled(g)) l = giSample(g.gi, worldPos, n, towardCamera(g, worldPos), n);
+    return ambientIrradianceWith(g, worldPos, n, probes, l);
 }
 
 /// Light reflected toward V from the ambient light: image-based (the SH irradiance and
@@ -523,10 +540,19 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
     float3 f0 = lerp(float3(s.f0), s.albedo, s.metallic);
     float2 ab = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NoV, s.roughness), 0.0).rg;
     float3 specularAlbedo = f0 * ab.x + ab.y;
-    float3 prefiltered = ambientRadiance(g, worldPos, N, R, s.roughness, probes);
+    // The probe grids' light around the normal and the reflected direction in one lookup.
+    bool occluded = probes && skyIsOccluded(g);
+    GiPair grids;
+    grids.first.irradiance = float3(0.0);
+    grids.first.sky = 0.0;
+    grids.first.weight = 0.0;
+    grids.second = grids.first;
+    if (occluded) grids = giSamplePair(g.gi, worldPos, N, towardCamera(g, worldPos), N, R);
+    else if (probes && giEnabled(g)) grids.first = giSample(g.gi, worldPos, N, towardCamera(g, worldPos), N);
+    float3 prefiltered = ambientRadianceWith(g, worldPos, R, s.roughness, probes, occluded, grids.second);
     float3 specular = prefiltered * specularAlbedo;
     // The diffuse lobe gets what the specular lobe does not reflect.
-    float3 diffuse = ambientIrradiance(g, worldPos, N, probes) * s.albedo * diffuseWeight(s) *
+    float3 diffuse = ambientIrradianceWith(g, worldPos, N, probes, grids.first) * s.albedo * diffuseWeight(s) *
                      (1.0 - s.diffuseTransmission) * (1.0 - specularAlbedo);
     float3 transmitted = float3(0.0);
     if (s.diffuseTransmission > 0.0) {

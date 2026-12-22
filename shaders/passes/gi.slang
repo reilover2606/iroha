@@ -5,11 +5,13 @@
 // Entry points (compute, GiPush: one cascade per dispatch):
 //   csTrace       one group row per probe: rays into the scene's acceleration structure. The
 //                 first fixedRayCount rays never turn; they only measure distances, to
-//                 move and classify the probe. The others turn every update and are
+//                 move and classify the probe, while it is new and every eighth turn after.
+//                 The others turn every update and are
 //                 lit where they hit: emission, the directional lights and one local light
 //                 (picked in proportion to its light there) with shadow rays, and the probe
 //                 grids' own light of the last update, which adds one bounce per update
-//   csIrradiance  one group per probe tile: blends the rays' light into the irradiance atlas
+//   csIrradiance  one group per probe tile: blends the rays' light into the irradiance atlas,
+//                 as much of it as followLight decides
 //   csDistance    the same for the distances
 //   csClassify    one thread per probe: moves it out of and away from geometry, marks it
 //                 solid (inside) or in the air, and counts its age
@@ -57,9 +59,27 @@ float3 sphericalFibonacci(uint i, uint n) {
     return float3(cos(phi) * r, y, sin(phi) * r);
 }
 
-float3 rayDirection(GpuGi* gi, uint cascade, uint ray) {
-    if (ray < gi.fixedRayCount) return sphericalFibonacci(ray, gi.fixedRayCount);
-    return normalize(rotate(gi.rotation[cascade], sphericalFibonacci(ray - gi.fixedRayCount, gi.rayCount)));
+/// Placement ray `ray`: always the same.
+float3 fixedDirection(GpuGi* gi, uint ray) { return sphericalFibonacci(ray, gi.fixedRayCount); }
+
+/// Lit ray `ray` (from 0) of a probe turned by `rotation`.
+float3 litDirection(GpuGi* gi, float4 rotation, uint ray) {
+    return normalize(rotate(rotation, sphericalFibonacci(ray, gi.rayCount)));
+}
+
+/// How probe `index` turns its rays this update: a random rotation of its own (with one for
+/// all, neighbors would err the same way and whole walls would pulse), which over the updates
+/// covers all rotations evenly (Roberts' R3 sequence).
+float4 probeRotation(GpuGi* gi, uint cascade, uint index) {
+    uint seed = index;
+    uint3 u;
+    u.x = pcg(seed);
+    u.y = pcg(seed);
+    u.z = pcg(seed);
+    u += gi.turn[cascade].x * uint3(3518319155u, 2882110345u, 2360945575u);
+    float3 r = float3(u >> 8) * (1.0 / 16777216.0);
+    float a = sqrt(1.0 - r.x), b = sqrt(r.x);
+    return float4(a * sin(TWO_PI * r.y), a * cos(TWO_PI * r.y), b * sin(TWO_PI * r.z), b * cos(TWO_PI * r.z));
 }
 
 struct RayResult {
@@ -120,13 +140,36 @@ ProbeRef loadProbe(GpuGi* gi, uint cascade, uint index) {
     return p;
 }
 
-/// Probes in the air, once settled, take every fourth turn.
+/// Whether anything on screen can be lit by the probe directly: its cells reach into the view.
+bool probeInView(SceneGlobals* g, float3 position, float spacing) {
+    if ((g.flags & SCENE_ORTHOGRAPHIC) != 0) return true;
+    float3 v = mul(g.view, float4(position, 1.0)).xyz;
+    float reach = 2.2 * spacing; // the cells' diagonal and the probe's offset
+    float2 scale = abs(g.projParams.xy);
+    return v.z < reach && all(abs(v.xy) * scale + v.z <= reach * sqrt(1.0 + scale * scale));
+}
+
+/// Settled probes take every fourth turn in the air and out of view (where they only light
+/// what bounces into it), and every other one where the light is steady; unless the stored
+/// light is being rescaled.
 bool probeRests(GpuGi* gi, uint cascade, ProbeRef p) {
-    return (p.probe.state & GI_PROBE_AIR) != 0 && (p.probe.state & GI_PROBE_AGE) >= 8 &&
-           ((p.index + gi.turn[cascade].x) & 3u) != 0;
+    if (gi.scale[cascade].z != 0.0 || (p.probe.state & GI_PROBE_AGE) < 8) return false;
+    uint turn = p.index + gi.turn[cascade].x;
+    if ((turn & 3u) == 0) return false;
+    if ((p.probe.state & GI_PROBE_AIR) != 0) return true;
+    if (!probeInView(gPush.globals, p.position, gi.origin[cascade].w)) return true;
+    return (p.probe.state & GI_PROBE_CALM) != 0 && (turn & 1u) != 0;
 }
 
 bool probeSolid(ProbeRef p) { return (p.probe.state & GI_PROBE_SOLID) != 0; }
+
+/// Whether the probe is placed and classified this turn: always while it is new, then now and
+/// then, since only things that move change the outcome.
+bool probePlaces(GpuGi* gi, uint cascade, ProbeRef p) {
+    uint turn = p.index + gi.turn[cascade].x;
+    if (probeSolid(p)) return (turn & 3u) == 0;
+    return (p.probe.state & GI_PROBE_AGE) < 16 || (turn & 7u) == 0;
+}
 
 // -- Tracing ------------------------------------------------------------------------------
 
@@ -266,9 +309,10 @@ void csTrace(uint3 id: SV_DispatchThreadID) {
     uint rayIndex = id.x;
     ProbeRef p = loadProbe(gi, cascade, id.y);
     bool fixedRay = rayIndex < gi.fixedRayCount;
-    if (probeRests(gi, cascade, p) || (probeSolid(p) && !fixedRay)) return;
+    if (probeRests(gi, cascade, p) || (fixedRay ? !probePlaces(gi, cascade, p) : probeSolid(p))) return;
 
-    float3 dir = rayDirection(gi, cascade, rayIndex);
+    float3 dir = fixedRay ? fixedDirection(gi, rayIndex)
+                          : litDirection(gi, probeRotation(gi, cascade, p.index), rayIndex - gi.fixedRayCount);
     RayResult r;
     r.radiance = float3(0.0);
     r.distance = GI_MISS;
@@ -345,6 +389,78 @@ float blendWeight(GpuGi* gi, ProbeRef p) {
     return max(1.0 - gi.hysteresis, 1.0 / (age + 1.0));
 }
 
+/// Most lit rays per probe (GlobalIlluminationSettings::raysPerProbe).
+static const uint MAX_RAYS = 512;
+/// The probe's lit rays, unpacked once for all its texels: direction, and for csIrradiance
+/// 1 = sky, 0 = a surface, -1 = the back of one; for csDistance the distance.
+groupshared float4 sRays[MAX_RAYS];
+groupshared float3 sLight[MAX_RAYS];
+groupshared float2 sBlend; // weight of this update, brightest luminance a ray may have
+
+/// Decide how much this update counts, from how the probe's light has behaved: returns the
+/// update's weight and the luminance that rays are capped at.
+///
+/// Rays that find something small and very bright (a flame, the floor right beside a candle)
+/// are rare, and each would light the whole probe up for a moment. So one ray may bring at
+/// most twice the light the probe has in all, a real change of the light shows in the
+/// mean of all rays over several updates, beyond their usual scatter, and probes whose light
+/// is noisy average over up to four times as many updates.
+float2 followLight(GpuGi* gi, uint cascade, ProbeRef p) {
+    float age = float(p.probe.state & GI_PROBE_AGE);
+    float rescale = gi.scale[cascade].y;
+    GiStats s = gi.stats[p.index];
+    s.recent *= rescale;
+    s.settled *= rescale;
+    s.variance *= rescale * rescale;
+    if (age == 0.0) {
+        s.recent = 0.0;
+        s.settled = 0.0;
+        s.variance = 0.0;
+    }
+
+    // A mean that single bright rays hardly move.
+    float roots = 0.0, count = 0.0;
+    for (uint i = 0; i < gi.rayCount; ++i) {
+        if (sRays[i].w < 0.0) continue;
+        roots += sqrt(max(luminance(sLight[i]), 0.0));
+        count += 1.0;
+    }
+    count = max(count, 1.0);
+    float typical = roots / count * (roots / count);
+    // A ray's share of a texel is up to 4 / rayCount.
+    float cap = max(typical, max(s.recent, s.settled)) * 2.0 * 0.25 * float(gi.rayCount);
+    float mean = 0.0;
+    for (uint k = 0; k < gi.rayCount; ++k) {
+        if (sRays[k].w >= 0.0) mean += min(luminance(sLight[k]), cap);
+    }
+    mean /= count;
+
+    float first = 1.0 / (age + 1.0);
+    float off = mean - s.recent;
+    s.recent += off * max(0.25, first);
+    s.variance = age == 0.0 ? mean * mean : lerp(s.variance, off * off, max(0.1, first));
+
+    // Noise of the result with weight a: about 2 x sqrt(a / 2) x the relative scatter
+    // (a texel sees a part of the rays); keep it under 2%.
+    float follow = 1.0 - gi.hysteresis;
+    float level = max(max(s.recent, s.settled), 1e-9);
+    float steady = 2e-4 * level * level / max(s.variance, 1e-20);
+    float alpha = max(first, clamp(steady, 0.25 * follow, follow));
+    float expected = 3.0 * sqrt(0.143 * s.variance) + 0.1 * level; // of recent - settled, by chance
+    float changed = age >= 4.0 ? smoothstep(1.0, 2.0, abs(s.recent - s.settled) / expected) : 0.0;
+    alpha = max(alpha, 0.2 * changed);
+    s.settled = lerp(s.settled, mean, alpha);
+    s.calm = age >= 32.0 && steady >= follow && changed == 0.0 ? 1 : 0;
+    gi.stats[p.index] = s;
+    return float2(alpha, cap);
+}
+
+/// This frame's counts, after the last probe's stats: probes lit, probes placed.
+uint* updateCounts(GpuGi* gi) {
+    uint3 n = gi.counts;
+    return (uint*)(gi.stats + n.x * n.y * n.z * GI_MAX_CASCADES);
+}
+
 uint probeAt(GpuGi* gi, uint2 tile) {
     uint3 n = gi.counts;
     return tile.x + n.x * n.z * tile.y; // giProbeIndex's order: x, then z, then y
@@ -352,58 +468,82 @@ uint probeAt(GpuGi* gi, uint2 tile) {
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csIrradiance(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
+void csIrradiance(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uint lane: SV_GroupIndex) {
     GpuGi* gi = gPush.globals.gi;
     uint cascade = gPush.cascade;
     ProbeRef p = loadProbe(gi, cascade, probeAt(gi, group.xy));
     if (probeRests(gi, cascade, p) || probeSolid(p)) return;
+    float4 rotation = probeRotation(gi, cascade, p.index);
+    for (uint k = lane; k < gi.rayCount; k += 64) {
+        RayResult r = unpackRay(gi.rays[p.firstRay + gi.fixedRayCount + k]);
+        // The back of a surface: no light there.
+        sRays[k] = float4(litDirection(gi, rotation, k),
+                          r.distance < 0.0 ? -1.0 : r.distance >= GI_MISS * 0.9 ? 1.0 : 0.0);
+        sLight[k] = r.radiance * gi.scale[cascade].w;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+        sBlend = followLight(gi, cascade, p);
+        InterlockedAdd(updateCounts(gi)[0], 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     float3 dir = tileDirection(local.xy, GI_IRRADIANCE_TEXELS);
     float4 sum = float4(0.0);
     float total = 0.0;
     for (uint i = 0; i < gi.rayCount; ++i) {
-        uint ray = gi.fixedRayCount + i;
-        float w = dot(dir, rayDirection(gi, cascade, ray));
-        if (w <= 0.0) continue;
-        RayResult r = unpackRay(gi.rays[p.firstRay + ray]);
-        if (r.distance < 0.0) continue; // the back of a surface: no light there
-        sum += w * float4(r.radiance, r.distance >= GI_MISS * 0.9 ? 1.0 : 0.0);
+        float4 ray = sRays[i];
+        float w = dot(dir, ray.xyz);
+        if (w <= 0.0 || ray.w < 0.0) continue;
+        float3 light = sLight[i];
+        light *= min(1.0, sBlend.y / max(luminance(light), 1e-20));
+        sum += w * float4(light, ray.w);
         total += w;
     }
     uint2 texel = uint2(group.x, group.y + cascade * gi.counts.y) * 8 + local.xy;
-    float alpha = blendWeight(gi, p);
+    float alpha = sBlend.x;
     float4 old = alpha < 1.0 ? loadImage2D(gi.irradianceOut, texel) : float4(0.0);
     old.rgb *= gi.scale[cascade].y;
     float4 now = total > 1e-4 ? sum / total : old;
-    // Lights that went on or off: follow quickly.
-    float a = luminance(now.rgb), b = luminance(old.rgb);
-    float change = abs(a - b) / max(max(a, b), 1e-6);
-    alpha = max(alpha, 0.25 * smoothstep(0.5, 0.9, change));
-    storeImage2D(gi.irradianceOut, texel, min(lerp(old, now, alpha), float4(60000.0)));
+    float4 result = min(lerp(old, now, alpha), float4(60000.0));
+    // Half floats would swallow small steps: round up or down at random.
+    uint seed = (texel.x + texel.y * 8192u) ^ (gi.frame * 26699u);
+    pcg(seed);
+    storeImage2D(gi.irradianceOut, texel, result * (1.0 + (random(seed) - 0.5) / 1024.0));
 }
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void csDistance(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID) {
+void csDistance(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uint lane: SV_GroupIndex) {
     GpuGi* gi = gPush.globals.gi;
     uint cascade = gPush.cascade;
     ProbeRef p = loadProbe(gi, cascade, probeAt(gi, group.xy));
     if (probeRests(gi, cascade, p) || probeSolid(p)) return;
-    float3 dir = tileDirection(local.xy, GI_DISTANCE_TEXELS);
+    // Geometry changes less than light: once settled, every other time, counting double.
+    bool settled = (p.probe.state & GI_PROBE_AGE) >= 32;
+    if (settled && (((p.index + gi.turn[cascade].x) >> 1) & 1u) != 0) return;
     float reach = gi.origin[cascade].w * 1.5 * 1.7320508; // farther makes no difference to the cells around
+    float4 rotation = probeRotation(gi, cascade, p.index);
+    for (uint k = lane; k < gi.rayCount; k += 256) {
+        float d = min(abs(unpackRay(gi.rays[p.firstRay + gi.fixedRayCount + k]).distance), reach);
+        sRays[k] = float4(litDirection(gi, rotation, k), d);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float3 dir = tileDirection(local.xy, GI_DISTANCE_TEXELS);
     float2 sum = float2(0.0);
     float total = 0.0;
     for (uint i = 0; i < gi.rayCount; ++i) {
-        uint ray = gi.fixedRayCount + i;
-        float w = dot(dir, rayDirection(gi, cascade, ray));
-        if (w <= 0.0) continue;
+        float4 ray = sRays[i];
+        float w = dot(dir, ray.xyz);
+        if (w <= 0.76) continue; // under 1e-6 once raised
         w = pow(w, 50.0);
-        if (w < 1e-6) continue;
-        float d = min(abs(unpackRay(gi.rays[p.firstRay + ray]).distance), reach);
-        sum += w * float2(d, d * d);
+        sum += w * float2(ray.w, ray.w * ray.w);
         total += w;
     }
     uint2 texel = uint2(group.x, group.y + cascade * gi.counts.y) * 16 + local.xy;
     float alpha = blendWeight(gi, p);
+    if (settled) alpha = alpha * (2.0 - alpha);
     float2 old = alpha < 1.0 ? loadImage2D(gi.distanceOut, texel).rg : float2(reach, reach * reach);
     // An update counts by how much its rays point this way (1 = as much as evenly spread
     // rays do on average), or stray ones would blur the lobe.
@@ -424,6 +564,14 @@ void csClassify(uint3 id: SV_DispatchThreadID) {
     if (id.x >= n.x * n.y * n.z) return;
     ProbeRef p = loadProbe(gi, cascade, id.x);
     if (probeRests(gi, cascade, p)) return;
+    if (!probePlaces(gi, cascade, p)) {
+        if (probeSolid(p)) return;
+        p.probe.state = min((p.probe.state & GI_PROBE_AGE) + 1, 255u) | (p.probe.state & GI_PROBE_AIR) |
+                        (gi.stats[p.index].calm != 0 ? GI_PROBE_CALM : 0u);
+        gi.probes[p.index] = p.probe;
+        return;
+    }
+    InterlockedAdd(updateCounts(gi)[1], 1u);
     float spacing = gi.origin[cascade].w;
     float clearance = 0.2 * spacing;
 
@@ -432,7 +580,7 @@ void csClassify(uint3 id: SV_DispatchThreadID) {
     uint backs = 0;
     for (uint i = 0; i < gi.fixedRayCount; ++i) {
         float d = unpackRay(gi.rays[p.firstRay + i]).distance;
-        float3 dir = rayDirection(gi, cascade, i);
+        float3 dir = fixedDirection(gi, i);
         if (d < 0.0) {
             ++backs;
             d *= -5.0;
@@ -442,7 +590,9 @@ void csClassify(uint3 id: SV_DispatchThreadID) {
             if (d > farDistance) { farDistance = d; farDir = dir; }
         }
     }
-    bool inside = backs * 4 > gi.fixedRayCount;
+    // Solid from a quarter of back faces on, until under an eighth: a figure moving about a
+    // probe would switch it on and off.
+    bool inside = backs * (probeSolid(p) ? 8 : 4) > gi.fixedRayCount;
     float3 offset = p.probe.offset;
     if (inside) {
         // Out through the nearest back face.
@@ -467,8 +617,10 @@ void csClassify(uint3 id: SV_DispatchThreadID) {
     bool wasSolid = probeSolid(p);
     uint flags = inside ? GI_PROBE_SOLID : 0u;
     if (!inside && frontDistance > 1.75 * spacing) flags |= GI_PROBE_AIR;
-    // What it held was seen from elsewhere, or it held nothing yet.
-    if (moved || wasSolid) age = min(age, 2u);
+    if (!inside && !wasSolid && gi.stats[p.index].calm != 0) flags |= GI_PROBE_CALM;
+    // What it held was seen from elsewhere: a little of it is still right, and keeping it
+    // hides the step (someone walking past a probe moves it back and forth).
+    if (moved) age = min(age, 8u);
     if (inside || wasSolid) age = 0;
     p.probe.state = age | flags;
     gi.probes[p.index] = p.probe;

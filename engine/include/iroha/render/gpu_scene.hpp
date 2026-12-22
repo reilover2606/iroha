@@ -667,9 +667,11 @@ struct GlobalIlluminationSettings {
     f32 spacing = 1.f;
     u32 cascades = 4;          ///< grids (1..6)
     u32 cascadesPerFrame = 2;  ///< grids updated per frame: the finest, and the others in turn
-    u32 raysPerProbe = 128;    ///< per update (32..512, in steps of 32); more is steadier
+    u32 raysPerProbe = 64;     ///< per update (32..512, in steps of 32); more finds small bright things better
     /// Weight of earlier updates (0..0.995): higher is steadier and slower to follow changes.
-    /// Large changes are followed faster than that.
+    /// Lasting changes are followed faster than that, and probes whose light is noisy (small
+    /// flames in a dark room) take up to four times as long. One ray never brings more than
+    /// twice the light a probe already has, so give small bright things a light of their own.
     f32 hysteresis = 0.97f;
     f32 rayDistance = 500.f;   ///< geometry beyond it is not seen (meters)
     f32 normalBias = 0.2f;     ///< how far from the surface light is looked up, in probe spacings
@@ -838,8 +840,10 @@ struct GpuSceneStats {
     u32 probeCapturesLastFrame = 0;    ///< probes captured last frame
     u32 probeCaptures = 0;             ///< probe captures since creation
     bool globalIllumination = false;   ///< last frame used ray-traced global illumination
-    u32 giProbesUpdated = 0;           ///< probes updated last frame (those in the air rest three turns of four)
+    u32 giProbesUpdated = 0;           ///< probes updated last frame (at most: see giProbesLit)
     u32 giRaysPerProbe = 0;            ///< including the 32 that place it
+    u64 giRays = 0;                    ///< rays traced in a recent frame, without the shadow rays at their hits
+    u32 giProbesLit = 0;               ///< probes whose light was updated in that frame
     u32 giLights = 0;                  ///< point and spot lights the rays' hits could pick from
     u32 rayGeometries = 0;             ///< meshes and posed instances with an acceleration structure
     u32 rayInstances = 0;              ///< instances rays can hit

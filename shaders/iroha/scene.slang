@@ -70,6 +70,7 @@ public static const uint OCEAN_MAX_CASCADES = 4;
 public static const uint GI_MAX_CASCADES = 6;
 public static const uint GI_PROBE_SOLID = 1u << 8;  // GiProbe.state: inside geometry, not used
 public static const uint GI_PROBE_AIR = 1u << 9;    // no geometry near: updated less often
+public static const uint GI_PROBE_CALM = 1u << 10;  // its light is steady: updated every other turn
 public static const uint GI_PROBE_AGE = 0xFF;       // updates since the probe entered the window (saturates)
 
 /// Packed texture reference: bindless sampled-image index in bits 0-23, bindless
@@ -251,8 +252,8 @@ public struct GpuFog {
     public uint integratedOut;     // storage: integrated fog (rgb in-scattered light, a transmittance)
     public uint integrated;        // sampled: integrated fog
     public uint volumeCount;
-    public uint pad0;
-    public uint pad1;
+    public uint lightGrid;         // sampled: the probe grids' light on a coarser grid (NO_TEXTURE without them)
+    public uint lightGridOut;      // storage
     public GpuFogVolume* volumes;
     public uint64_t pad2;
 };
@@ -318,6 +319,15 @@ public struct GiProbe {
     public uint state;             // GI_PROBE_*
 };
 
+/// How the light around a probe behaves over its updates (passes/gi.slang): the mean
+/// luminance over all its rays, in the units of the stored light.
+public struct GiStats {
+    public float recent;           // over the last few updates
+    public float settled;          // over as many as the irradiance holds
+    public float variance;         // of one update's about `recent`
+    public uint calm;              // 1 = hardly any noise
+};
+
 /// Ray-traced global illumination (iroha/gi.slang): nested grids of probes around the
 /// camera, each a window onto a world-aligned lattice addressed toroidally.
 /// SceneGlobals.gi[0] is what shading reads.
@@ -325,9 +335,9 @@ public struct GpuGi {
     public float4 origin[GI_MAX_CASCADES];   // xyz: world position of the window's first grid point, w: probe spacing (m)
     public int4 cell[GI_MAX_CASCADES];       // xyz: its lattice cell, w: 1 = the cascade holds light
     public int4 oldCell[GI_MAX_CASCADES];    // the same before this frame's update (probes outside it are new)
-    public float4 rotation[GI_MAX_CASCADES]; // this update's random rotation of the rays (quaternion)
-    public float4 scale[GI_MAX_CASCADES];    // x: stored light to this frame's pre-exposure, y: the same for the
-                                             // history during the update, zw unused
+    public float4 scale[GI_MAX_CASCADES];    // x: stored light to this frame's pre-exposure; during the update,
+                                             // y: rescales the history, z: 1 = no probe may rest (y is not 1),
+                                             // w: this frame's light to stored
     public uint4 turn[GI_MAX_CASCADES];      // x: updates so far, y: first ray of the cascade in `rays`
     public uint3 counts;                     // probes per cascade
     public uint cascadeCount;                // 0 = off
@@ -341,6 +351,7 @@ public struct GpuGi {
     public uint* indices;                    // the scene's index buffer
     public uint* lights;                     // light indices (| 1 << 31: casts shadows): directional, then local
     public uint2* rays;                      // this frame's ray results (packed, see passes/gi.slang)
+    public GiStats* stats;                   // one per probe, then this frame's counts
     public uint64_t tlas;                    // device address of the scene's acceleration structure
     public uint rayCount;                    // lit rays per probe
     public uint fixedRayCount;               // rays that only place and classify probes, traced first

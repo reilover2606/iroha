@@ -62,6 +62,7 @@ Expected<void> Renderer::init(const RendererConfig& config, Window& window) {
     }
 
     graph_ = std::make_unique<RenderGraph>(*device_);
+    graph_->setTimingsEnabled(config.gpuTimings);
 
     for (u32 i = 0; i < kFramesInFlight; ++i) {
         auto& s = slots_[i];
@@ -256,7 +257,7 @@ void Renderer::endFrame() {
         addSdrPass(*graph_, "debug ui composite", ui, backbuffer_, BlitKind::SdrEncodePremultiplied);
     }
 
-    graph_->execute(slot.cmd, *pipelines_);
+    graph_->execute(slot.cmd, *pipelines_, slotIndex_);
     IROHA_VK_CHECK(vkEndCommandBuffer(slot.cmd));
 
     const u64 signalValue = device_->currentFrameValue();
@@ -297,6 +298,8 @@ void Renderer::endFrame() {
 
     const auto& gs = graph_->stats();
     stats_.cpuRecordMs = (monotonicSeconds() - t0) * 1000.0;
+    stats_.gpuMs = 0.0;
+    for (const auto& t : graph_->timings()) stats_.gpuMs += t.meanMs;
     stats_.passes = gs.passes;
     stats_.barriers = gs.barriers;
     stats_.transientImages = gs.transientImages;
