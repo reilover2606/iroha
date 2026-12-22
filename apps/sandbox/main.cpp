@@ -763,9 +763,11 @@ protected:
         post_->prepare(f, view, {w, h});
         if (water_) {
             if (waterRain_ && time().delta > 0.0) addRaindrops(static_cast<f32>(time().delta));
-            water_->addPasses(f, static_cast<f32>(time().delta)); // before the scene draws its meshes
+            water_->addPasses(f, static_cast<f32>(time().delta), view.wind,
+                              scene_->worldMatrix(waterSurface_)); // before the scene draws its meshes
         }
         if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
+        if (testWindWater_) testWindWater_->addPasses(f, 0.1f, {.speed = 15.f, .direction = 90.f});
         if (ocean_) ocean_->addPasses(f, static_cast<f32>(time().delta), view.wind); // before the scene draws it
         gpu_->addPasses(f, view, hdr, depth, velocity);
         post_->addPasses(f, view, hdr, depth, velocity, display, out);
@@ -829,6 +831,7 @@ protected:
         r.device().destroyImage(testGuiImage_);
         post_.reset();
         testOpenWater_.reset();
+        testWindWater_.reset();
         if (water_ && water_->stats().valid) {
             const ShallowWaterStats& ws = water_->stats();
             log::info("Shallow water: {:.4f} m³ after {:.1f} s ({:.4f} m³ added), deepest {:.2f} m, fastest {:.2f} m/s, "
@@ -2405,6 +2408,12 @@ private:
                       "bad resolution refused");
                 check(!ShallowWater::create(*renderer(), *gpu_, {.bed = {1.f, 2.f}}).has_value(), "bad bed refused");
             }
+            // Still water in walls: only the wind can move it.
+            if (auto windy = ShallowWater::create(*renderer(), *gpu_,
+                                                  {.resolution = {16, 16}, .cellSize = 0.25f, .level = 0.5f,
+                                                   .name = "windy basin"})) {
+                testWindWater_ = std::move(*windy);
+            }
             log::info("Self-test: {} entities, {} models, {} instances, {} lights ({} visible), {} shadow maps, "
                       "{} meshes, {} materials, {} textures ({} block-compressed), {} / {} vertices",
                       scene_->entityCount(), st.models, st.instances, st.lights, st.visibleLights, st.shadowMaps,
@@ -2508,6 +2517,12 @@ private:
                 const ShallowWaterStats& os = testOpenWater_->stats();
                 check(os.valid && os.volume < 0.5 * 16.0 - 0.05 && os.volume > 0.0, "open edges let water out");
                 testOpenWater_.reset();
+            }
+            if (testWindWater_) {
+                const ShallowWaterStats& ds = testWindWater_->stats();
+                check(ds.valid && ds.maxSpeed > 1e-4f && ds.maxSpeed < 1.f, "wind drags still water along");
+                check(std::abs(ds.volume - 0.5 * 16.0) < 1e-3, "and none is lost");
+                testWindWater_.reset();
             }
             if (water_) {
                 const ShallowWaterStats& ws = water_->stats();
@@ -3336,6 +3351,12 @@ private:
         ImGui::SliderFloat("time scale##water", &ws.timeScale, 0.f, 4.f, "%.2f");
         ImGui::SliderFloat("friction", &ws.friction, 0.f, 2.f, "%.2f");
         ImGui::SliderFloat("gravity", &ws.gravity, 1.f, 30.f, "%.2f");
+        ImGui::SliderFloat("wind drag", &ws.windDrag, 0.f, 100.f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        if (const Material* m = gpu_->material(water_->surfaceMaterial())) {
+            Material edited = *m;
+            if (ImGui::SliderFloat("wind ripples", &edited.windRipples, 0.f, 3.f, "%.2f"))
+                gpu_->updateMaterial(water_->surfaceMaterial(), edited);
+        }
         bool open = ws.boundary == ShallowWaterBoundary::Open;
         if (ImGui::Checkbox("open edges", &open))
             ws.boundary = open ? ShallowWaterBoundary::Open : ShallowWaterBoundary::Wall;
@@ -3977,6 +3998,7 @@ private:
     Sphere testSkinBounds_{0.f};
     f32 testMinCasterTexels_ = 0.f;
     u32 testShadowDraws_ = 0;
+    std::unique_ptr<ShallowWater> testWindWater_; // simulated, not drawn
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
     glm::mat4 testCameraMatrix_{1.f};

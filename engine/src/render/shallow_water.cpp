@@ -32,6 +32,14 @@ struct WaterStats {
 };
 static_assert(sizeof(WaterStats) == 16);
 
+struct WaterWind {
+    glm::vec4 wind;
+    glm::vec2 origin, axisX, axisZ;
+    f32 gustSize, turbulence, time, drag;
+    glm::vec2 pad;
+};
+static_assert(sizeof(WaterWind) == 64);
+
 struct WaterPush {
     VkDeviceAddress sources, stats;
     u32 source, target, bed, sourceCount;
@@ -40,10 +48,12 @@ struct WaterPush {
     u32 boundary, first, normal, thickness;
     f32 hideDepth;
     u32 coverage;
+    VkDeviceAddress wind;
 };
-static_assert(offsetof(WaterPush, cells) == 32 && sizeof(WaterPush) == 88);
+static_assert(offsetof(WaterPush, cells) == 32 && offsetof(WaterPush, wind) == 88 && sizeof(WaterPush) == 96);
 
 constexpr u32 kMaxSources = 256; // entries per frame: instant additions plus continuous sources
+constexpr u64 kWindOffset = kMaxSources * sizeof(WaterSource); // the wind, after the sources
 constexpr u32 kStatsGroup = 16;  // csStats group size
 constexpr f32 kCourant = 0.4f;   // cells a wave may cross per substep
 constexpr VkFormat kStateFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -98,6 +108,7 @@ struct ShallowWater::Impl {
     ShallowWaterStats stats;
     f32 depthHint = 0.f; // deepest water expected (readback, or the initial state)
     f32 speedHint = 0.f;
+    f64 windTime = 0.0; // the gusts' clock (s)
 
     Impl(Renderer& r, GpuScene& s, const ShallowWaterDesc& d)
         : renderer(r), device(r.device()), scene(s), res(d.resolution), cell(d.cellSize), name(d.name) {}
@@ -158,7 +169,7 @@ struct ShallowWater::Impl {
             *e.handle = *p;
         }
         for (u32 i = 0; i < Renderer::kFramesInFlight; ++i) {
-            auto b = device.createBuffer({kMaxSources * sizeof(WaterSource), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            auto b = device.createBuffer({kWindOffset + sizeof(WaterWind), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                           MemoryUsage::CpuToGpu, "shallow water sources"});
             if (!b) return Unexpected(b.error());
             sourceBuffers[i] = *b;
@@ -236,6 +247,7 @@ struct ShallowWater::Impl {
         water.attenuationDistance = 1.f;
         water.normalTexture = {textures.normal, linear};
         water.displacementTexture = {textures.displacement, nearest};
+        water.windRipples = 1.f;  // SceneView::wind roughens it
         water.doubleSided = true; // seen from under water too
         water.displacementBound = displacementBound();
         auto wm = scene.createMaterial(water);
@@ -431,7 +443,7 @@ MeshHandle ShallowWater::bedMesh() const { return impl_->bedMesh; }
 MaterialHandle ShallowWater::bedMaterial() const { return impl_->bedMaterial; }
 const ShallowWater::Textures& ShallowWater::textures() const { return impl_->textures; }
 
-void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime) {
+void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind, const glm::mat4& transform) {
     Impl& s = *impl_;
     const ShallowWaterSettings& st = settings;
     RenderGraph& graph = frame.graph;
@@ -487,12 +499,28 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime) {
         for (const auto& [id, src] : s.sources) {
             if (src.rate != 0.f) push(src.position, src.radius, src.rate * dt, false);
         }
+        s.windTime += static_cast<f64>(dt) * steps;
+        const glm::vec2 to = wind.vector();
+        const glm::vec2 axisX(transform[0].x, transform[0].z), axisZ(transform[2].x, transform[2].z);
+        // A domain stood on edge has no level surface for the wind to pull on.
+        const bool level = glm::length(axisX) > 1e-4f && glm::length(axisZ) > 1e-4f;
+        WaterWind w{};
+        w.wind = glm::vec4(to, std::max(wind.speed, 0.f), std::clamp(wind.gustStrength, 0.f, 1.f));
+        w.origin = glm::vec2(transform[3].x, transform[3].z);
+        w.axisX = axisX;
+        w.axisZ = axisZ;
+        w.gustSize = std::max(wind.gustSize, 0.1f);
+        w.turbulence = std::clamp(wind.turbulence, 0.f, 1.f);
+        w.time = static_cast<f32>(s.windTime);
+        w.drag = level && wind.speed > 0.f ? std::max(st.windDrag, 0.f) : 0.f;
+        std::memcpy(static_cast<u8*>(s.sourceBuffers[slot].mapped) + kWindOffset, &w, sizeof(w));
         vmaFlushAllocation(s.device.allocator(), s.sourceBuffers[slot].allocation, 0, VK_WHOLE_SIZE);
     }
 
     WaterPush base{};
     base.sources = s.sourceBuffers[slot].address;
     base.stats = s.statsBuffers[slot].address;
+    base.wind = s.sourceBuffers[slot].address + kWindOffset;
     base.sourceCount = entryCount;
     base.cells = s.res;
     base.dt = dt;
@@ -518,6 +546,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime) {
             [&](PassBuilder& b) {
                 b.sampled(in, ShaderStages::Compute);
                 b.sampled(bed, ShaderStages::Compute);
+                b.buffer(sourceBuffer, BufferAccess::StorageRead, ShaderStages::Compute); // the wind
                 b.storageWrite(out, ShaderStages::Compute);
             },
             [=](PassContext& ctx) {

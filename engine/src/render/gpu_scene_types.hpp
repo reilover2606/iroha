@@ -133,7 +133,7 @@ struct Material {
     f32 windFrequency;             ///< sway (Hz)
     f32 windHeight;                ///< mesh units, 0 = the top of the mesh's bounds
     u32 windGroup;                 ///< vertices per stem, 0 = one stem
-    u32 pad2;
+    f32 windRipples;               ///< strength of wind ripples (water), 0 = none
 };
 static_assert(sizeof(Material) == 320);
 

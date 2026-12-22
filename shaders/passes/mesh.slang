@@ -182,12 +182,17 @@ float3 backgroundAlong(SceneGlobals* g, float3 worldPos, float3 V, float3 N, flo
     float4 clip = mul(g.viewProj, float4(exitPos, 1.0));
     if (clip.w <= 1e-6) clip = mul(g.viewProj, float4(worldPos, 1.0));
     float2 screen = clip.xy / clip.w * 0.5 + 0.5;
+    float4 own = mul(g.viewProj, float4(worldPos, 1.0));
+    float2 straight = saturate(own.xy / own.w * 0.5 + 0.5);
+    float2 bend = screen - straight;
+    // Nothing is known past the screen's edge: bend only up to it, or its last pixels smear.
+    float2 room = float2(bend.x > 0.0 ? 1.0 - straight.x : straight.x, bend.y > 0.0 ? 1.0 - straight.y : straight.y);
+    float2 used = room / max(abs(bend), 1e-6);
+    bend *= min(1.0, min(used.x, used.y));
+    screen = straight + bend;
     if (gPush.backgroundDepth != NO_INDEX) {
         // The screen may show something nearer there (a person in front of the water): bend
         // the ray less until it lands behind the surface, in the end not at all.
-        float4 own = mul(g.viewProj, float4(worldPos, 1.0));
-        float2 straight = own.xy / own.w * 0.5 + 0.5;
-        float2 bend = screen - straight;
         float share = 1.0;
         for (uint k = 0; k < 4; ++k) {
             if (backgroundBehind(g, worldPos, plane, (straight + bend * share) * g.viewport.xy, lod)) break;
@@ -426,6 +431,14 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         T = normalize(T - N * dot(N, T));
         float3 B = cross(N, T) * (i.tangent.w < 0.0 ? -1.0 : 1.0);
         N = normalize(tn.x * T + tn.y * B + tn.z * N);
+    }
+    if (m.windRipples > 0.0 && !ocean) {
+        float depth = m.thicknessTexture != NO_TEXTURE
+            ? m.thickness * sampleOr(m.thicknessTexture, i.uv, float4(1.0)).g * maxScale(draw) : 1e3;
+        float fine = applyWindRipples(g, m, N, i.worldPos, ddx(i.worldPos.xz), ddy(i.worldPos.xz), depth);
+        // alpha^2 = roughness^4 is the mean square slope of the microfacets.
+        float r2 = s.roughness * s.roughness;
+        s.roughness = min(sqrt(sqrt(r2 * r2 + fine)), 1.0);
     }
     s.normal = N;
     // The clear coat follows the geometry, or its own normal map (in the same tangent frame).

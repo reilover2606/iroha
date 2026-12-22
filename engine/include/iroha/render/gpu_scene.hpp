@@ -235,6 +235,13 @@ struct Material {
     /// neighbors together. 0 = the whole mesh is one stem (a tree, or the pieces of one
     /// plant, which must keep 0 to bend together).
     u32 windGroup = 0;
+    /// Water: ripples the global wind raises on a level surface (up to 50 cm long, finer
+    /// than any mesh), tilting its normal in the shading and in the caustics it casts.
+    /// They run downwind, rougher in gusts and where the wind is stronger, smoother in
+    /// shallow water (thicknessTexture, if set, is the depth) and gone in films; those too
+    /// fine for a pixel widen the reflections instead. Scales their steepness: 1 = as wind
+    /// does on a pond, 0 = none (the default). Not for the ocean, whose waves have their own.
+    f32 windRipples = 0.f;
     /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
     /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
     /// secondary highlight tinted by the base color shifted toward the tip, light through

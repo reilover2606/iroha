@@ -2302,7 +2302,7 @@ gpu_->addInstance(water_->surfaceMesh(), water_->surfaceMaterial(), transform);
 gpu_->addInstance(water_->bedMesh(), water_->bedMaterial(), transform);
 
 // onRender, before GpuScene::addPasses:
-water_->addPasses(f, time().delta);
+water_->addPasses(f, time().delta, view.wind, transform); // the wind and transform are optional
 water_->addWater({2.f, 0.f}, 0.5f, 0.2f); // a splash: 0.2 m³ over a 0.5 m disk
 ```
 
@@ -2336,13 +2336,14 @@ and likewise z with j.
 | `maxSubsteps` | 16 | Substeps per frame at most; past that the simulation runs slower than real time. |
 | `boundary` | `Wall` | `Wall`: water reflects at the domain's edges (a closed basin). `Open`: water flows out freely and none flows in (a river leaving the domain). |
 | `dryDepth` | 0.001 | Cells shallower than this (m) are dry: no water leaves them. The surface is cut away (alpha test) where the water is shallower than 10 × `dryDepth`, at least 5 mm. |
+| `windDrag` | 10 | Drag of the wind given to `addPasses` (see [below](#wind-on-shallow-water)). 1 = the stress of real air on the whole water column, 0 = none. |
 
 API:
 
 | Method | Notes |
 |---|---|
 | `create(renderer, scene, desc)` | Creates the images, the two grid meshes (one vertex per cell center), their textures (imported into `scene`) and materials. Fails with `InvalidArgument` for a resolution outside 2 to 4096, a cell size ≤ 0, or `bed` / `depth` of the wrong size. `scene` must outlive it. |
-| `addPasses(frame, deltaTime)` | Advance by `deltaTime × timeScale` in substeps and update the meshes' textures. Once per frame, before `GpuScene::addPasses`. |
+| `addPasses(frame, deltaTime, wind = none, transform = identity)` | Advance by `deltaTime × timeScale` in substeps and update the meshes' textures. Once per frame, before `GpuScene::addPasses`. `wind` (e.g. `SceneView::wind`) drags the water along; `transform` is the meshes' object-to-world matrix, for the wind's direction in the domain and where its gusts are. |
 | `addWater(position, radius, volume)` | Add (or, negative, remove) `volume` m³ at once as a cosine bump over a disk: a splash or a dropped bucket, sending out waves. Applied in the next `addPasses`. Removal stops at empty cells. |
 | `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. Up to 256 sources and pending `addWater` calls per frame. |
 | `setBed(heights)` | Replace the bed (same size); the water keeps its depth. |
@@ -2366,11 +2367,44 @@ Passes (compute, 8 × 8 groups; the first four once per substep):
 | `shallow water: sources` | Adds the sources' water this substep (and `addWater` on the first substep). Only when there are sources. |
 | `shallow water: advect` | Semi-Lagrangian advection of the face velocities. |
 | `shallow water: height` | Depth update from the face fluxes. |
-| `shallow water: velocity` | Gravity, friction, wet/dry and boundary handling on the faces. |
+| `shallow water: velocity` | Gravity, the wind's drag, friction, wet/dry and boundary handling on the faces. |
 | `shallow water: surface` | Surface height, normals, flow and coverage textures. |
 | `shallow water: bed` | Bed height and normals, when the bed changed. |
 | `shallow water: stats` | Per-16 × 16 sums (volume, wet cells, max depth and speed) into a host-visible buffer, read when the frame slot comes back. |
 | `shallow water: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
+
+### Wind on shallow water
+
+The global wind acts on the water in two ways, each with its own control:
+
+- **Drift** (`ShallowWaterSettings::windDrag`, in the simulation). The wind given to
+  `addPasses` pulls the water toward its own velocity with the stress air has on water
+  (air density × drag coefficient × speed²), spread over the depth, so shallow water moves
+  sooner. Water drifts downwind, stands a little higher against the far shore, and gusts
+  (`Wind::gustStrength`, `gustSize`, `turbulence`: the same field vegetation sways in) push
+  harder where they pass. The volume stays exact. Real drift takes minutes to build up, so
+  the default exaggerates it tenfold.
+- **Ripples** (`Material::windRipples`, in the shading). Waves 2.5 to 50 cm long, finer
+  than the grid's cells, tilt the surface's normal per pixel, for reflections, refraction
+  and the caustics on the bed. The water's material has `windRipples` = 1 (as on a pond);
+  it is read from `SceneView::wind`, so it works without passing the wind to `addPasses`.
+  They run downwind, each length at its own speed, steeper with the wind's speed (smooth
+  below about 1 m/s) and in gusts, weaker where the water is shallow (`thicknessTexture`)
+  and gone in films. Far away, ripples finer than a pixel widen the reflections
+  (roughness) instead of shimmering.
+
+`windRipples` works on any level surface: set it on the material of a puddle, a pool or a
+glass of water drawn without the simulation (default 0). It has no effect on the ocean,
+whose cascades have ripples of their own. It needs `SceneView::time` to move.
+
+```cpp
+iroha::Material puddle{.name = "puddle", .roughnessFactor = 0.05f, .transmissionFactor = 1.f, .ior = 1.33f,
+                       .windRipples = 0.6f};
+```
+
+Limits: ripples are a normal effect (the surface's outline and the simulated height do not
+change), are not carried by the current, and do not know about shelter: banks and objects
+do not shield the water from the wind.
 
 Limitations: one layer of water with a single velocity per column, so no breaking waves,
 overturning or waterfalls (water falling off a cliff arrives as a steep, fast flow);
@@ -2387,7 +2421,8 @@ yet: add or remove water with `addWater` and sources.
 `vector()` is the unit direction in the xz plane. Set it on `Scene::settings.wind` (or
 `SceneView::wind`); `GpuScene` uploads it every frame as `SceneGlobals.wind` = (x, z of the
 direction, speed, gust strength), for any shader. The ocean follows it (without gusts), and
-vegetation sways with it, gusts included (see [Wind on vegetation](#wind-on-vegetation)):
+vegetation sways with it, gusts included (see [Wind on vegetation](#wind-on-vegetation)),
+as shallow water drifts and ripples with it ([Wind on shallow water](#wind-on-shallow-water)):
 `gustStrength` (0.4) is how much the push varies (0 = steady, 1 = from calm to about twice
 the mean), `gustSize` (20 m) the distance between gust fronts, which drift downwind at the
 wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
@@ -2800,8 +2835,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M30 to M32):** wind on shallow water (ripples and drift with `SceneView::wind`),
-  sparse morph targets (only the vertices a target moves), and glTF animation playback
+- **Next (M31 and M32):** sparse morph targets (only the vertices a target moves), and glTF animation playback
   (joint, node and morph-weight clips, with blending between clips).
 - **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
@@ -2830,7 +2864,7 @@ Planned (see [roadmap.md](roadmap.md)):
   transparency) and custom vertex shading for surface shaders (displacement and wind in the
   application's own code), caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
-  files), shallow water that objects push (two-way coupling), foam and spray on
-  shallow water, and a level of detail for large shallow water domains; for the ocean,
+  files), shallow water that objects push (two-way coupling), ripples carried by the current,
+  foam and spray on shallow water, and a level of detail for large shallow water domains; for the ocean,
   plunging breakers, wet sand, objects that float and leave wakes, spray, an underwater view, and gusts (wind that varies in space
   and time).

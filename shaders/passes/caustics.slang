@@ -25,6 +25,7 @@ struct CausticVaryings {
     float3 normal : NORMAL0;
     float4 tangent : TANGENT0;
     float2 uv : TEXCOORD0;
+    float3 worldPos : WORLD_POSITION;
     nointerpolation uint drawIndex : DRAW_INDEX;
 };
 
@@ -34,7 +35,8 @@ CausticVaryings vsCaustic(uint vertexId: SV_VertexID, uint drawIndex: SV_StartIn
     GpuDraw draw = g.draws[drawIndex];
     Vertex v = g.vertices[draw.baseVertex + vertexId];
     CausticVaryings o;
-    o.position = viewClip(g.views[gPush.view], displacedWorldPosition(g, draw, v, vertexId, o.uv));
+    o.worldPos = displacedWorldPosition(g, draw, v, vertexId, o.uv);
+    o.position = viewClip(g.views[gPush.view], o.worldPos);
     o.normal = transformNormal(draw, v.normal);
     o.tangent = float4(transformDirection(draw, v.tangent.xyz), v.tangent.w);
     o.drawIndex = drawIndex;
@@ -82,6 +84,11 @@ EmitOutput psCausticEmit(CausticVaryings i, bool frontFace: SV_IsFrontFace) {
     float metallic = saturate(m.metallic * sampleOr(m.metallicRoughnessTexture, i.uv, float4(1.0)).b);
     float transmission = saturate(m.transmission * sampleOr(m.transmissionTexture, i.uv, float4(1.0)).r);
     float thickness = m.thickness * sampleOr(m.thicknessTexture, i.uv, float4(1.0)).g * maxScale(draw);
+
+    if (m.windRipples > 0.0 && !isOcean(g, draw)) { // the ripples' light dances on the bed
+        float depth = m.thicknessTexture != NO_TEXTURE ? thickness : 1e3;
+        applyWindRipples(g, m, N, i.worldPos, ddx(i.worldPos.xz), ddy(i.worldPos.xz), depth);
+    }
 
     EmitOutput o;
     o.normal = float4(N, thickness);

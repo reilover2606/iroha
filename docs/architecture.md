@@ -472,7 +472,9 @@ Each layer may depend only on the layers below it.
   test. A plane and not a depth comparison, because the ground under water at grazing
   angles can be nearer to the camera than the surface point and still be seen through it,
   and because legs that stand in the water should refract while the body above it should
-  not. What is hidden behind the object cannot be recovered from the screen; its
+  not. The
+  bend also stops at the screen's edge, where the lookup used to smear the last pixels.
+  What is hidden behind the object cannot be recovered from the screen; its
   surroundings stand in.
 - **Reflectance from ior.** Every dielectric now takes its normal-incidence reflectance
   from the material's ior, `((ior - 1) / (ior + 1))²`, instead of a fixed 4 %; with the
@@ -866,6 +868,12 @@ column, for water much shallower than it is wide.
 - **Time step.** Adaptive: the fastest wave √(g·h) plus the flow may cross 0.4 cells per
   substep (the CFL condition), from the maximum depth and speed read back from the GPU
   (a frame slot late, with a margin), capped by `maxTimeStep` and `maxSubsteps`.
+- **Wind (M30).** The velocity kernel also relaxes each face toward the wind along its
+  axis: `v ← (v + a·W) / (1 + a + friction·Δt)`, `a = Δt · drag · (ρair/ρwater) · Cd · |W| ·
+  gust / depth`, with Garratt's drag coefficient (grows with the speed) and the depth
+  floored at 2 cm so films do not run uphill. Implicit, so it is stable for any wind. The
+  gusts are vegetation's field (`windFieldAt`), evaluated at the texel's world position;
+  its parameters travel in the tail of the source buffer (push constants stay at 96 bytes).
 - **Sources.** Each source and `addWater` call becomes a cosine bump. The CPU sums the
   bump's weights over the cells it covers and divides by the sum, so a source adds
   exactly the volume asked, whatever the grid; drains stop at empty cells.
@@ -881,6 +889,16 @@ column, for water much shallower than it is wide.
   stage. So the water refracts what is under it, absorbs by its real depth, reflects the
   sky, casts caustics on the bed and is lit by the scene's lights with no
   water-specific code in the scene passes.
+- **Wind ripples (M30).** Ripples are centimeters long and cells are several, so they are
+  not simulated: `windRipples` (`iroha.scene`) sums 32 sine waves of 50 to 2.5 cm in the
+  fragment shaders of the camera and caustic passes. Their directions are fixed, spread by
+  the golden angle, and the wind only weighs them (cos² of the angle to it): a pattern
+  turned with the wind would sweep across the water far from the origin whenever the wind
+  changes. Each travels by the gravity-capillary dispersion relation, a slow noise warp
+  and wave groups hide the sum's regularity, and the result is normalized to a mean square slope growing
+  linearly with the local wind (after Cox and Munk) and scaled by `tanh(k · depth)` per wave. A wave
+  whose phase turns by more than about a radian per pixel fades out, and the slope lost
+  that way is added to the microfacets' (`α² + Δ`), so distant water keeps its broad glints.
 - **Shorelines.** A film of a few millimeters over the bed would fight it for depth and
   show as combs of triangles. The material is alpha-tested on a coverage texture that
   reaches the cutoff at 10 × `dryDepth`; interpolated between cells, its contour gives a

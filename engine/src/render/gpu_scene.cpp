@@ -1844,7 +1844,7 @@ struct GpuScene::Impl {
         g.windFrequency = std::max(m.windFrequency, 0.f);
         g.windHeight = std::max(m.windHeight, 0.f);
         g.windGroup = m.windGroup;
-        g.pad2 = 0;
+        g.windRipples = std::max(m.windRipples, 0.f);
         if (m.hair && !m.unlit && !m.oceanSurface) {
             g.flags |= gpu::kMaterialHair;
             g.flags &= ~gpu::kMaterialSubsurface;
