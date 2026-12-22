@@ -294,6 +294,16 @@ public struct GpuOcean {
     public float lodSpacing;       // ocean mesh: vertex spacing at the camera (m)
     public float lodGrowth;        // ocean mesh: added spacing per meter of distance
     public float crestGlow;        // light scattered through wave crests toward the camera
+    // The coast (Ocean::setSeabed). Packed, over the seabed: (still water depth, height gain
+    // against a steep shore or -1 where the sea does not reach, the direction toward that
+    // shore x the share of the motion it stops); NO_TEXTURE = open sea everywhere.
+    public uint shoreField;
+    public float4 shoreRegion;     // seabed: uv = (xz - xy) * zw
+    public float4 shoreWindow;     // shore waves: xy = the window's center, z = 1 / its size (m)
+    public float4 shoreDepth;      // depth (m) under which each cascade fades out
+    public uint shoreDisplacement; // packed: (dx, dy, dz, foam) of the shore waves, repeating every window
+    public uint shoreDerivatives;  // packed, as derivatives
+    public float shoreFoamScale;   // size of the shore foam's cells (m)
     public float pad;
 };
 
@@ -434,19 +444,66 @@ public bool isOcean(SceneGlobals* g, GpuDraw draw) {
     return (g.materials[materialIndex(draw)].flags & MATERIAL_OCEAN) != 0 && g.ocean.cascadeCount > 0;
 }
 
+/// The coast at world point xz: how much of each cascade is left, and what the shore does.
+public struct OceanShore {
+    public float4 cascades; // share of each cascade
+    public float gain;      // height gain against a steep shore
+    public float2 blocked;  // direction toward it x the share of the motion it stops
+    public float2 uv;       // of the shore waves
+    public float waves;     // share of the shore waves (fades out at the window's edge)
+    public bool dry;        // the sea does not reach this point
+};
+
+public bool hasShore(SceneGlobals* g) { return g.ocean.shoreField != NO_TEXTURE; }
+
+/// Only with hasShore.
+public OceanShore oceanShore(SceneGlobals* g, float2 xz) {
+    GpuOcean* o = g.ocean;
+    float2 uv = (xz - o.shoreRegion.xy) * o.shoreRegion.zw;
+    float4 field = sampleTexture2DLevel(textureIndex(o.shoreField), samplerIndex(o.shoreField), uv, 0.0);
+    // Past the seabed's edge the ground falls away, 1 in 10, from the depth at the edge.
+    float2 beyond = max(abs(uv - 0.5) - 0.5, 0.0) / o.shoreRegion.zw;
+    float depth = field.x > 0.0 ? field.x + 0.1 * length(beyond) : field.x;
+    OceanShore r;
+    r.cascades = smoothstep(float4(0.0), o.shoreDepth, float4(depth));
+    r.gain = max(field.y, 0.0);
+    r.blocked = field.zw;
+    r.dry = field.y < -0.5;
+    r.uv = xz * o.shoreWindow.z;
+    float2 fromCenter = abs(xz - o.shoreWindow.xy) * o.shoreWindow.z; // 0.5 at the edge
+    r.waves = 1.0 - smoothstep(0.4, 0.49, max(fromCenter.x, fromCenter.y));
+    return r;
+}
+
 /// Sum of the ocean's cascades at world point xz (its position at rest): the offset of
 /// the water there. Each cascade is read at the mip whose texels match the ocean mesh's
 /// vertex spacing at that distance, so waves shorter than the mesh resolves fade out
-/// instead of aliasing.
+/// instead of aliasing. At a coast, the cascades fade out over the shallows and the shore
+/// waves take over.
 public float3 oceanDisplacement(SceneGlobals* g, float2 xz) {
     GpuOcean* o = g.ocean;
     float spacing = o.lodSpacing + o.lodGrowth * length(xz - g.cameraPosition.xz);
+    bool coast = hasShore(g);
+    OceanShore shore;
+    if (coast) shore = oceanShore(g, xz);
     float3 d = float3(0.0);
     for (uint c = 0; c < o.cascadeCount; ++c) {
         float size = o.patchSize[c];
         float lod = log2(max(spacing * o.texels / size, 1.0));
         uint packed = o.displacement[c];
-        d += sampleTexture2DLevel(textureIndex(packed), samplerIndex(packed), xz / size, lod).xyz;
+        float3 wave = sampleTexture2DLevel(textureIndex(packed), samplerIndex(packed), xz / size, lod).xyz;
+        if (coast) wave *= shore.cascades[c];
+        d += wave;
+    }
+    if (coast) {
+        // Solid shores: the water rises against them instead of moving through them.
+        d.y *= 1.0 + shore.gain;
+        float share = length(shore.blocked);
+        if (share > 1e-4) d.xz -= shore.blocked * (dot(d.xz, shore.blocked) / share);
+        uint packed = o.shoreDisplacement;
+        float texel = 1.0 / (o.shoreWindow.z * float(textureSize2D(textureIndex(packed)).x));
+        float lod = log2(max(spacing / texel, 1.0));
+        d += sampleTexture2DLevel(textureIndex(packed), samplerIndex(packed), shore.uv, lod).xyz * shore.waves;
     }
     return d;
 }
@@ -676,9 +733,67 @@ public float3 strandOffset(GpuDraw draw, Vertex v, float3 center, float4 eye, fl
 
 public struct OceanSurface {
     public float3 normal;
-    public float foam;     // 0..1 whitecap coverage
+    public float foam;     // 0..1 whitecap and shore foam coverage
     public float jacobian; // < 1 where the surface is compressed (crests)
+    public bool dry;       // ground below the sea's level that it does not reach: no water here
 };
+
+float2 foamHash(int2 p) {
+    uint h = uint(p.x) * 0x8da6b343u ^ uint(p.y) * 0xd8163841u;
+    h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12)) * 0x297a2d39u;
+    h ^= h >> 15;
+    return float2(float(h & 0xFFFFu), float(h >> 16)) / 65535.0;
+}
+
+/// Distance to the borders of random cells of size 1, 0 at a border: the lace foam makes.
+float foamCells(float2 p) {
+    int2 cell = int2(floor(p));
+    float2 f = p - floor(p);
+    float nearest = 8.0;
+    float second = 8.0;
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            float2 r = float2(int2(i, j)) + foamHash(cell + int2(i, j)) - f;
+            float d = dot(r, r);
+            if (d < nearest) {
+                second = nearest;
+                nearest = d;
+            } else {
+                second = min(second, d);
+            }
+        }
+    }
+    return sqrt(second) - sqrt(nearest);
+}
+
+/// Smooth noise, 0..1 in each of two channels.
+float2 foamNoise(float2 p) {
+    int2 i = int2(floor(p));
+    float2 t = p - floor(p);
+    t = t * t * (3.0 - 2.0 * t);
+    return lerp(lerp(foamHash(i), foamHash(i + int2(1, 0)), t.x),
+                lerp(foamHash(i + int2(0, 1)), foamHash(i + int2(1, 1)), t.x), t.y);
+}
+
+/// What foam of the given density (0..1) looks like at xz: solid when fresh, then patches
+/// of lace that thin out and break up as it fades. `footprint`: the pixel's size there (m);
+/// the pattern gives way to its average where it is finer than that.
+float foamPattern(float2 xz, float density, float scale, float footprint) {
+    if (density <= 0.01) return 0.0;
+    float2 p = xz / scale;
+    float2 wide = foamNoise(p * 0.13);
+    float2 middle = foamNoise(p * 0.41 + 7.7);
+    // Thicker and thinner patches of several sizes.
+    float d = saturate(density * (0.35 + 0.75 * wide.x + 0.65 * middle.x));
+    float2 q = p + 1.6 * (middle - 0.5) + 0.7 * (foamNoise(p * 1.3 + 3.1) - 0.5);
+    float large = foamCells(q * 0.6);
+    float small = foamCells(q * 1.9 + 5.3);
+    float width = d * d * 1.1;
+    float lace = max(1.0 - smoothstep(width, width + 0.16, large), 0.8 * (1.0 - smoothstep(0.8 * width, 0.8 * width + 0.2, small)));
+    float pattern = lace * smoothstep(0.02, 0.5, d) * (1.0 - 0.3 * smoothstep(0.1, 0.5, small)); // bubbles
+    return lerp(pattern, 0.8 * d, saturate(footprint / scale * 1.2 - 0.2));
+}
 
 /// The ocean's shading normal and foam at world point xz (fragment shaders: the
 /// cascades are filtered by their screen-space footprint, anisotropically).
@@ -686,14 +801,34 @@ public OceanSurface oceanSurface(SceneGlobals* g, float2 xz) {
     GpuOcean* o = g.ocean;
     float4 deriv = float4(0.0);
     float foam = 0.0;
+    bool coast = hasShore(g);
+    OceanShore shore;
+    if (coast) shore = oceanShore(g, xz);
     for (uint c = 0; c < o.cascadeCount; ++c) {
         float2 uv = xz / o.patchSize[c];
         uint dp = o.derivatives[c];
-        deriv += sampleTexture2D(textureIndex(dp), samplerIndex(dp), uv);
+        float4 dc = sampleTexture2D(textureIndex(dp), samplerIndex(dp), uv);
         uint fp = o.displacement[c];
-        foam += sampleTexture2D(textureIndex(fp), samplerIndex(fp), uv).w;
+        float fc = sampleTexture2D(textureIndex(fp), samplerIndex(fp), uv).w;
+        if (coast) {
+            dc *= shore.cascades[c];
+            fc *= shore.cascades[c];
+        }
+        deriv += dc;
+        foam += fc;
     }
     OceanSurface r;
+    r.dry = false;
+    if (coast) {
+        deriv.xy *= 1.0 + shore.gain;
+        uint dp = o.shoreDerivatives;
+        uint fp = o.shoreDisplacement;
+        float footprint = max(length(ddx(xz)), length(ddy(xz)));
+        deriv += sampleTexture2D(textureIndex(dp), samplerIndex(dp), shore.uv) * shore.waves;
+        float density = sampleTexture2D(textureIndex(fp), samplerIndex(fp), shore.uv).w * shore.waves;
+        foam = max(foam, foamPattern(xz, density, o.shoreFoamScale, footprint));
+        r.dry = shore.dry;
+    }
     // The surface (x + Dx, Dy, z + Dz): its slope along x is (dDy/dx) / (1 + dDx/dx).
     float2 slope = float2(deriv.x / max(1.0 + deriv.z, 0.05), deriv.y / max(1.0 + deriv.w, 0.05));
     r.normal = normalize(float3(-slope.x, 1.0, -slope.y));

@@ -126,6 +126,8 @@ jobs:
           # with the hemispheric ambient (the sea's far part beyond the shadow cascades).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --ocean --wind 10,30
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --ocean-resolution 64 --wind 16,200 --view 0,30,0,0,0,1 --hemisphere-ambient
+          # A coast in the ocean: shore waves, a beach, cliffs and a dry hollow
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shore --ocean-resolution 64 --wind 8,0
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

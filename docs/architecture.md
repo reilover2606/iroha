@@ -944,6 +944,46 @@ and several cascades of different tile sizes.
   left no lane active through a null pointer (blocks of distant sea, beyond the
   cascades).
 
+### Shorelines
+
+An FFT gives waves for one depth everywhere, so it cannot bend, slow or break at a coast.
+With a seabed (`Ocean::setSeabed`, a grid of ground heights), two things happen instead:
+the FFT's waves fade out over the shallows, and a second, procedural wave train that knows
+the coast takes over.
+
+- **Fields** (`engine/src/render/ocean_shore.cpp`, CPU, on `setSeabed` and when the level
+  moves by more than 2 cm). Flood fills find the water the sea reaches (regions below its
+  level that touch the grid's edge, or the largest) and the dry basins it does not. Fast
+  sweeping (Zhao 2005) solves two eikonal equations from the waterlines, placed within the
+  cells where the depth crosses zero: the distance to the shore (slowness 1) and the travel
+  time to it (slowness 1/√(g·depth)). Land under `minIslandArea` counts for the distance
+  only: a boulder stops waves but does not make the whole sea run toward it. The slope of
+  the shore travels along with the time. Two `RGBA32F` textures hold the result.
+- **Fading.** Cascade c is scaled by smoothstep(0, Dc, depth): D0 is where the shore's waves
+  take over (15 % of the peak wavelength, at least 3 Hs), the shorter cascades go on into
+  water half as deep as their longest wave. Vertices and fragments apply the same factors,
+  to displacement, slopes and whitecaps.
+- **Shore waves** (`shaders/passes/ocean_shore.slang`). The phase is Φ(t) + f·T(x), with T the
+  travel time: crests are lines of equal travel time, so they refract around headlands and
+  close up as the water shallows without any simulation. Φ integrates the frequency, and
+  frequency and offshore direction follow the wind slowly (20 s), because any change shifts
+  every crest by its travel time. A term along the wind makes crests oblique offshore.
+  Low-frequency noise bends the crests, and each wave has its own height, varying along it.
+  Heights shoal by Green's law up to 0.78 × depth, where waves break: crests sharpen, their
+  fronts steepen and lean over, and foam forms.
+- **Swash.** Every wave that arrives runs up the beach to Hunt's height (slope × √(H·L)), fast
+  up and slowly back. Above the waterline the surface is half the bed's height plus half the
+  run-up's, a sheet whose edge is where the run-up's level meets the ground, so the depth
+  test finds the moving waterline by itself. The last 15 mm of water fade into the ground.
+- **Solid shores.** Where the shore is steeper than 0.35 to 1.2, the sea's horizontal motion
+  toward it is removed and its height grows by up to 60 % (a standing wave), beaches' run-up
+  is off, and water rising against the rock leaves foam.
+- **Window.** The shore waves are one more cascade (displacement with foam, and slopes) in a
+  window around the camera. A texel's address is its world position modulo the window, so
+  moving the window rewrites only what enters it, and foam keeps its history.
+- **Dry basins** are cut out of the surface by a discard in `psTransmission` and the caustic
+  pass only, so the opaque entry points stay free of discards (see the masked depth prepass).
+
 ## Skinning (M20) and morph targets (M21)
 
 Skinned and morphed meshes are posed by a compute pre-pass, so nothing downstream knows

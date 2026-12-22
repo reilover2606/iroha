@@ -3,6 +3,7 @@
 #include "iroha/render/device.hpp"
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/renderer.hpp"
+#include "ocean_shore.hpp"
 
 #include <glm/common.hpp>
 #include <glm/exponential.hpp>
@@ -48,6 +49,34 @@ struct OceanPush {
     u32 pad;
 };
 static_assert(sizeof(OceanPush) == 16);
+
+// passes/ocean_shore.slang
+struct ShoreParams {
+    glm::vec4 region;
+    glm::ivec2 base, previousBase;
+    glm::vec2 wind, center;
+    glm::vec2 lean;
+    f32 texel;
+    u32 size;
+    u32 historyValid;
+    f32 phase, frequency, height;
+    f32 wavelength, depth, runup, variation;
+    f32 leeExposure, foam, foamDecay, dt;
+    u32 waves, surface, displacement, derivatives;
+    u32 seaDisplacement;
+    f32 seaPatch, seaHeight;
+};
+static_assert(sizeof(ShoreParams) == 140);
+
+struct ShorePush {
+    VkDeviceAddress params;
+};
+
+/// Waves the shore's phase counts before it wraps (kPhaseWrap in the shader).
+constexpr f64 kShorePhaseWrap = 1024.0;
+/// Seconds for the direction and rhythm of the shore's waves to follow the sea's: slow,
+/// because a change moves every crest between the shore and the open sea.
+constexpr f32 kShoreResponse = 20.f;
 
 constexpr f32 kGravity = 9.81f;
 constexpr VkFormat kComplexFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -153,11 +182,39 @@ struct Ocean::Impl {
     glm::vec3 materialAbsorption{-1.f};
     f64 time = 0.0;
     OceanStats stats;
+    const OceanSettings* settings = nullptr; ///< the owner's
+
+    // The shore (setSeabed). The window's images exist from the first seabed on.
+    std::vector<f32> seabedHeights;
+    glm::uvec2 seabedResolution{0};
+    f32 seabedCell = 1.f;
+    glm::vec2 seabedCenter{0.f};
+    f32 shoreLevel = 0.f; ///< the sea level the fields were computed at
+    shore::Fields shoreFields;
+    Image shoreWaves, shoreSurface;
+    TextureHandle shoreSurfaceTex;
+    Image shoreDisplacement, shoreDerivatives;
+    TextureHandle shoreDisplacementTex, shoreDerivativesTex;
+    PipelineHandle shorePso, shoreDerivePso;
+    Buffer shoreParams[Renderer::kFramesInFlight];
+    glm::ivec2 shoreBase{0};
+    bool shoreHistory = false;
+    f64 shorePhase = 0.0;
+    glm::vec2 shoreLean{0.f}; ///< the wind direction their crests lean with offshore
+    f32 shoreFrequency = 0.f; ///< waves per second, 0 = not set yet
+    f32 shoreWavelength = 0.f;
+    mutable glm::vec2 cameraXz{0.f}; ///< from the last meshTransform
 
     Impl(Renderer& r, GpuScene& s, const OceanDesc& d) : renderer(r), device(r.device()), scene(s), desc(d) {}
 
     ~Impl() {
         scene.setOceanWaves({});
+        destroySeabed();
+        scene.destroyTexture(shoreDisplacementTex);
+        scene.destroyTexture(shoreDerivativesTex);
+        device.destroyImage(shoreDisplacement);
+        device.destroyImage(shoreDerivatives);
+        for (Buffer& b : shoreParams) device.destroyBuffer(b);
         for (u32 c = 0; c < 4; ++c) {
             scene.destroyTexture(displacementTex[c]);
             scene.destroyTexture(derivativesTex[c]);
@@ -172,7 +229,7 @@ struct Ocean::Impl {
         }
         for (Buffer& b : params) device.destroyBuffer(b);
         PipelineManager& pm = renderer.pipelines();
-        for (PipelineHandle h : {spectrumPso, evolvePso, fftPso, assemblePso}) {
+        for (PipelineHandle h : {spectrumPso, evolvePso, fftPso, assemblePso, shorePso, shoreDerivePso}) {
             if (h.valid()) pm.destroy(h);
         }
     }
@@ -220,27 +277,10 @@ struct Ocean::Impl {
         if (!ff) return Unexpected(ff.error());
         fft = *ff;
 
-        // The fields the scene samples: mipmapped, starting flat and without foam.
-        const std::vector<u16> zeros(static_cast<usize>(n) * n * 4, 0);
-        const u64 bytes = zeros.size() * sizeof(u16);
         for (u32 c = 0; c < cascades; ++c) {
             for (auto [img, tex, suffix] : {std::tuple{&displacement[c], &displacementTex[c], " displacement "},
                                             std::tuple{&derivatives[c], &derivativesTex[c], " derivatives "}}) {
-                const std::string dn = desc.name + suffix + std::to_string(c);
-                auto im = device.createImage({.format = kFieldFormat,
-                                              .width = n,
-                                              .height = n,
-                                              .mipLevels = 0,
-                                              .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-                                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                              .debugName = dn.c_str()});
-                if (!im) return Unexpected(im.error());
-                *img = *im;
-                if (auto up = device.uploadImage(*img, zeros.data(), bytes, true); !up) return up;
-                auto t = scene.importTexture(*img);
-                if (!t) return Unexpected(t.error());
-                *tex = *t;
+                if (auto r = createField(desc.name + suffix + std::to_string(c), n, *img, *tex); !r) return r;
             }
         }
 
@@ -261,6 +301,103 @@ struct Ocean::Impl {
         material = *m;
         return {};
     }
+
+    /// A field the scene samples: mipmapped, starting flat and without foam.
+    Expected<void> createField(const std::string& name, u32 n, Image& img, TextureHandle& tex) {
+        auto im = device.createImage({.format = kFieldFormat,
+                                      .width = n,
+                                      .height = n,
+                                      .mipLevels = 0,
+                                      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                      .debugName = name.c_str()});
+        if (!im) return Unexpected(im.error());
+        img = *im;
+        const std::vector<u16> zeros(static_cast<usize>(n) * n * 4, 0);
+        if (auto up = device.uploadImage(img, zeros.data(), zeros.size() * sizeof(u16), true); !up) return up;
+        auto t = scene.importTexture(img);
+        if (!t) return Unexpected(t.error());
+        tex = *t;
+        return {};
+    }
+
+    /// The shore's window, pipelines and parameters: made with the first seabed.
+    Expected<void> createShore() {
+        PipelineManager& pm = renderer.pipelines();
+        for (auto [handle, entry] :
+             {std::pair{&shorePso, "csShore"}, std::pair{&shoreDerivePso, "csShoreDerive"}}) {
+            if (handle->valid()) continue;
+            auto p = pm.createCompute({.compute = {"passes/ocean_shore", entry}, .debugName = desc.name + " " + entry});
+            if (!p) return Unexpected(p.error());
+            *handle = *p;
+        }
+        for (Buffer& b : shoreParams) {
+            if (b.buffer != VK_NULL_HANDLE) continue;
+            auto r = device.createBuffer({sizeof(ShoreParams), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          MemoryUsage::CpuToGpu, "ocean shore params"});
+            if (!r) return Unexpected(r.error());
+            b = *r;
+        }
+        for (auto [img, tex, suffix] :
+             {std::tuple{&shoreDisplacement, &shoreDisplacementTex, " shore displacement"},
+              std::tuple{&shoreDerivatives, &shoreDerivativesTex, " shore derivatives"}}) {
+            if (img->image != VK_NULL_HANDLE) continue;
+            if (auto r = createField(desc.name + suffix, desc.shoreResolution, *img, *tex); !r) return r;
+        }
+        return {};
+    }
+
+    void destroySeabed() {
+        scene.destroyTexture(shoreSurfaceTex);
+        shoreSurfaceTex = {};
+        device.destroyImage(shoreWaves);
+        device.destroyImage(shoreSurface);
+        shoreWaves = {};
+        shoreSurface = {};
+    }
+
+    /// The shore's fields for the seabed at the current sea level, on the GPU.
+    Expected<void> updateShore() {
+        shore::Fields fields = shore::computeFields(seabedHeights, seabedResolution, seabedCell, desc.level,
+                                                    settings->shore.minIslandArea);
+        auto upload = [&](const std::vector<glm::vec4>& data, const std::string& name) -> Expected<Image> {
+            auto im = device.createImage({.format = kComplexFormat,
+                                          .width = seabedResolution.x,
+                                          .height = seabedResolution.y,
+                                          .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                          .debugName = name.c_str()});
+            if (!im) return Unexpected(im.error());
+            Image img = *im;
+            if (auto up = device.uploadImage(img, data.data(), data.size() * sizeof(glm::vec4), false); !up) {
+                device.destroyImage(img);
+                return Unexpected(up.error());
+            }
+            return img;
+        };
+        auto waves = upload(fields.waves, desc.name + " shore waves");
+        if (!waves) return Unexpected(waves.error());
+        auto surface = upload(fields.surface, desc.name + " shore surface");
+        if (!surface) {
+            device.destroyImage(*waves);
+            return Unexpected(surface.error());
+        }
+        auto tex = scene.importTexture(*surface);
+        if (!tex) {
+            device.destroyImage(*waves);
+            device.destroyImage(*surface);
+            return Unexpected(tex.error());
+        }
+        destroySeabed(); // deferred: frames in flight may still read them
+        shoreWaves = *waves;
+        shoreSurface = *surface;
+        shoreSurfaceTex = *tex;
+        shoreFields = std::move(fields);
+        shoreLevel = desc.level;
+        stats.dryBasinArea = shoreFields.dryBasinArea;
+        return {};
+    }
+
+    [[nodiscard]] bool hasSeabed() const { return !seabedHeights.empty(); }
 
     Expected<void> createMesh() {
         const u32 n = desc.meshResolution;
@@ -311,7 +448,7 @@ struct Ocean::Impl {
     }
 };
 
-Ocean::Ocean(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Ocean::Ocean(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) { impl_->settings = &settings; }
 Ocean::~Ocean() = default;
 
 Expected<std::unique_ptr<Ocean>> Ocean::create(Renderer& renderer, GpuScene& scene, const OceanDesc& desc) {
@@ -330,6 +467,11 @@ Expected<std::unique_ptr<Ocean>> Ocean::create(Renderer& renderer, GpuScene& sce
         !(desc.meshExtent > 0.f))
         return makeError(ErrorCode::InvalidArgument,
                          "Ocean '{}': mesh resolution must be 2 to 1024, spacing and extent positive", desc.name);
+    if (desc.shoreResolution < 64 || desc.shoreResolution > 2048 || !std::has_single_bit(desc.shoreResolution) ||
+        !(desc.shoreWindow > 0.f))
+        return makeError(ErrorCode::InvalidArgument,
+                         "Ocean '{}': shoreResolution must be a power of 2 from 64 to 2048, shoreWindow positive",
+                         desc.name);
     auto impl = std::make_unique<Impl>(renderer, scene, desc);
     if (auto r = impl->init(); !r) return Unexpected(r.error());
     return std::unique_ptr<Ocean>(new Ocean(std::move(impl)));
@@ -337,12 +479,69 @@ Expected<std::unique_ptr<Ocean>> Ocean::create(Renderer& renderer, GpuScene& sce
 
 glm::mat4 Ocean::meshTransform(glm::vec3 cameraPosition) const {
     const f32 step = impl_->desc.meshSpacing;
+    impl_->cameraXz = {cameraPosition.x, cameraPosition.z}; // the shore's window follows too
     const glm::vec2 snapped = glm::floor(glm::vec2(cameraPosition.x, cameraPosition.z) / step + 0.5f) * step;
     return glm::translate(glm::mat4(1.f), glm::vec3(snapped.x, impl_->desc.level, snapped.y));
 }
 
 f32 Ocean::level() const { return impl_->desc.level; }
 void Ocean::setLevel(f32 level) { impl_->desc.level = level; }
+
+Expected<void> Ocean::setSeabed(const OceanSeabed& seabed) {
+    Impl& s = *impl_;
+    const glm::uvec2 n = seabed.resolution;
+    if (n.x < 3 || n.y < 3 || n.x > 4096 || n.y > 4096 || seabed.heights.size() != static_cast<usize>(n.x) * n.y ||
+        !(seabed.cellSize > 0.f))
+        return makeError(ErrorCode::InvalidArgument,
+                         "Ocean '{}': a seabed needs 3 to 4096 samples per side, as many heights and a positive cell size",
+                         s.desc.name);
+    if (!std::all_of(seabed.heights.begin(), seabed.heights.end(), [](f32 h) { return std::isfinite(h); }))
+        return makeError(ErrorCode::InvalidArgument, "Ocean '{}': the seabed's heights must be finite", s.desc.name);
+    if (auto r = s.createShore(); !r) return r;
+    auto heights = std::exchange(s.seabedHeights, std::vector<f32>(seabed.heights.begin(), seabed.heights.end()));
+    const auto resolution = std::exchange(s.seabedResolution, n);
+    const auto cell = std::exchange(s.seabedCell, seabed.cellSize);
+    const auto center = std::exchange(s.seabedCenter, seabed.center);
+    if (auto r = s.updateShore(); !r) {
+        s.seabedHeights = std::move(heights);
+        s.seabedResolution = resolution;
+        s.seabedCell = cell;
+        s.seabedCenter = center;
+        return r;
+    }
+    return {};
+}
+
+void Ocean::clearSeabed() {
+    impl_->destroySeabed();
+    impl_->seabedHeights.clear();
+    impl_->shoreFields = {};
+    impl_->shoreHistory = false;
+    impl_->stats.dryBasinArea = impl_->stats.shoreDepth = impl_->stats.shoreWaveHeight = 0.f;
+}
+
+bool Ocean::hasSeabed() const { return impl_->hasSeabed(); }
+
+std::optional<OceanShorePoint> Ocean::shoreAt(glm::vec2 xz) const {
+    const Impl& s = *impl_;
+    if (!s.hasSeabed()) return std::nullopt;
+    const glm::vec2 last = glm::vec2(s.seabedResolution) - 1.f;
+    const glm::vec2 q = (xz - s.seabedCenter) / s.seabedCell + 0.5f * last;
+    if (!(q.x >= 0.f && q.y >= 0.f && q.x <= last.x && q.y <= last.y)) return std::nullopt;
+    const glm::uvec2 i = glm::min(glm::uvec2(q), s.seabedResolution - 2u);
+    const glm::vec2 f = q - glm::vec2(i);
+    auto sample = [&](const std::vector<glm::vec4>& v) {
+        const usize a = static_cast<usize>(i.y) * s.seabedResolution.x + i.x, b = a + s.seabedResolution.x;
+        return glm::mix(glm::mix(v[a], v[a + 1], f.x), glm::mix(v[b], v[b + 1], f.x), f.y);
+    };
+    const glm::vec4 w = sample(s.shoreFields.waves);
+    return OceanShorePoint{.depth = w.w,
+                           .distance = w.y,
+                           .travelTime = w.x,
+                           .slope = w.z,
+                           .reached = sample(s.shoreFields.surface).y > -0.5f};
+}
+
 MeshHandle Ocean::mesh() const { return impl_->mesh; }
 MaterialHandle Ocean::material() const { return impl_->material; }
 const OceanDesc& Ocean::desc() const { return impl_->desc; }
@@ -518,6 +717,118 @@ void Ocean::addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind) {
                 recordMips(ctx.cmd(), ctx.image(deriv[c]));
             }
         });
+
+    // -- The shore: its waves, in a window around the camera.
+    const bool coast = s.hasSeabed();
+    if (coast && std::abs(s.desc.level - s.shoreLevel) > 0.02f) {
+        if (auto r = s.updateShore(); !r) {
+            log::error("Ocean '{}': shore update failed: {}", s.desc.name, r.error().message);
+            s.shoreLevel = s.desc.level; // once
+        }
+    }
+    GraphImage shoreDisp, shoreDeriv;
+    glm::vec2 windowCenter(0.f);
+    if (coast) {
+        const OceanShoreSettings& ss = st.shore;
+        const u32 size = s.desc.shoreResolution;
+        const f32 texel = s.desc.shoreWindow / static_cast<f32>(size);
+        const f32 significant = s.stats.significantHeight;
+        // Very long swells are capped: at the shore they would leave minutes between waves.
+        const f32 frequency = 1.f / std::clamp(s.stats.peakPeriod, 1.f, 14.f);
+        const f32 wavelength = kGravity / (2.f * kPi * frequency * frequency);
+        const glm::vec2 heading(std::cos(angle), std::sin(angle));
+        if (s.shoreFrequency <= 0.f) {
+            s.shoreFrequency = frequency;
+            s.shoreWavelength = wavelength;
+            s.shoreLean = heading;
+        } else {
+            const f32 follow = 1.f - std::exp(-dt / kShoreResponse);
+            s.shoreFrequency += (frequency - s.shoreFrequency) * follow;
+            s.shoreWavelength += (wavelength - s.shoreWavelength) * follow;
+            s.shoreLean += (heading - s.shoreLean) * follow;
+        }
+        s.shorePhase = std::fmod(s.shorePhase + static_cast<f64>(dt) * s.shoreFrequency, kShorePhaseWrap);
+        s.stats.shoreDepth =
+            ss.depth > 0.f ? ss.depth : std::clamp(std::max(0.15f * s.stats.peakWavelength, 3.f * significant), 0.5f, 15.f);
+        s.stats.shoreWaveHeight = 0.7f * significant * std::max(ss.waveHeight, 0.f);
+
+        const glm::vec2 eye = s.cameraXz;
+        const glm::ivec2 corner = glm::ivec2(glm::floor(eye / texel)) - static_cast<i32>(size / 2);
+        windowCenter = (glm::vec2(corner) + 0.5f * static_cast<f32>(size)) * texel;
+        ShoreParams sp{};
+        const glm::vec2 extent = glm::vec2(s.seabedResolution) * s.seabedCell;
+        sp.region = glm::vec4(s.seabedCenter - 0.5f * extent, 1.f / extent);
+        sp.base = corner;
+        sp.previousBase = s.shoreBase;
+        sp.wind = heading;
+        sp.center = s.seabedCenter;
+        sp.lean = s.shoreLean;
+        sp.texel = texel;
+        sp.size = size;
+        sp.historyValid = s.shoreHistory ? 1 : 0;
+        sp.phase = static_cast<f32>(s.shorePhase);
+        sp.frequency = s.shoreFrequency;
+        sp.height = s.stats.shoreWaveHeight;
+        sp.wavelength = s.shoreWavelength;
+        sp.depth = s.stats.shoreDepth;
+        sp.runup = std::max(ss.runup, 0.f);
+        sp.variation = std::clamp(ss.variation, 0.f, 1.5f);
+        sp.leeExposure = std::clamp(ss.leeExposure, 0.f, 1.f);
+        sp.foam = std::max(ss.foamIntensity, 0.f);
+        sp.foamDecay = std::max(ss.foamDecay, 0.f);
+        sp.dt = dt;
+        sp.waves = s.shoreWaves.sampledIndex;
+        sp.surface = s.shoreSurface.sampledIndex;
+        sp.displacement = s.shoreDisplacement.storageIndex;
+        sp.derivatives = s.shoreDerivatives.storageIndex;
+        sp.seaDisplacement = s.displacement[0].sampledIndex;
+        sp.seaPatch = s.desc.patchSizes[0];
+        sp.seaHeight = significant;
+        std::memcpy(s.shoreParams[slot].mapped, &sp, sizeof(sp));
+        vmaFlushAllocation(s.device.allocator(), s.shoreParams[slot].allocation, 0, VK_WHOLE_SIZE);
+        s.shoreBase = corner;
+        s.shoreHistory = true;
+
+        const GraphBuffer shoreBuffer = graph.importBuffer("ocean shore params", s.shoreParams[slot]);
+        shoreDisp = graph.importImage("ocean shore displacement", s.shoreDisplacement, kRead);
+        shoreDeriv = graph.importImage("ocean shore derivatives", s.shoreDerivatives, kRead);
+        const ShorePush push{s.shoreParams[slot].address};
+        graph.addComputePass(
+            "ocean: shore waves",
+            [&](PassBuilder& b) {
+                b.buffer(shoreBuffer, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.sampled(disp[0], ShaderStages::Compute);
+                b.storageReadWrite(shoreDisp, ShaderStages::Compute);
+            },
+            [=, pso = s.shorePso](PassContext& ctx) {
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(push);
+                ctx.dispatchFor(size, size, 1, 8, 8, 1);
+            });
+        graph.addComputePass(
+            "ocean: shore slopes",
+            [&](PassBuilder& b) {
+                b.buffer(shoreBuffer, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.storageRead(shoreDisp, ShaderStages::Compute);
+                b.storageWrite(shoreDeriv, ShaderStages::Compute);
+            },
+            [=, pso = s.shoreDerivePso](PassContext& ctx) {
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(push);
+                ctx.dispatchFor(size, size, 1, 8, 8, 1);
+            });
+        graph.addTransferPass(
+            "ocean: shore mips",
+            [&](PassBuilder& b) {
+                b.transferDst(shoreDisp);
+                b.transferDst(shoreDeriv);
+            },
+            [=](PassContext& ctx) {
+                recordMips(ctx.cmd(), ctx.image(shoreDisp));
+                recordMips(ctx.cmd(), ctx.image(shoreDeriv));
+            });
+    }
+
     // Hand the fields to the scene passes (vertex and fragment shaders, every pass).
     graph.addComputePass(
         "ocean: publish",
@@ -525,6 +836,10 @@ void Ocean::addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind) {
             for (u32 c = 0; c < cascades; ++c) {
                 b.sampled(disp[c], ShaderStages::All);
                 b.sampled(deriv[c], ShaderStages::All);
+            }
+            if (coast) {
+                b.sampled(shoreDisp, ShaderStages::All);
+                b.sampled(shoreDeriv, ShaderStages::All);
             }
         },
         [](PassContext&) {});
@@ -546,6 +861,25 @@ void Ocean::addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind) {
     waves.crestGlow = st.crestGlow;
     waves.lodSpacing = s.desc.meshSpacing;
     waves.lodGrowth = s.growth;
+    if (coast) {
+        OceanShoreWaves& sw = waves.shore;
+        const glm::vec2 extent = glm::vec2(s.seabedResolution) * s.seabedCell;
+        sw.field = {s.shoreSurfaceTex, static_cast<BindlessIndex>(DefaultSampler::LinearClamp)};
+        sw.fieldMin = s.seabedCenter - 0.5f * extent;
+        sw.fieldSize = extent;
+        sw.displacement = {s.shoreDisplacementTex, sampler};
+        sw.derivatives = {s.shoreDerivativesTex, sampler};
+        sw.windowCenter = windowCenter;
+        sw.windowSize = s.desc.shoreWindow;
+        // The long waves hand over to the shore's; shorter ones go on into water about half
+        // their (longest) wavelength deep, where they would touch the ground.
+        for (u32 c = 0; c < 4; ++c) {
+            sw.fadeDepth[static_cast<int>(c)] =
+                c == 0 ? s.stats.shoreDepth
+                       : std::min(s.stats.shoreDepth, s.desc.patchSizes[static_cast<int>(c)] / 12.f);
+        }
+        sw.foamScale = st.shore.foamScale;
+    }
     s.scene.setOceanWaves(waves);
     if (st.absorption != s.materialAbsorption) {
         s.materialAbsorption = st.absorption;

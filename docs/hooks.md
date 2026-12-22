@@ -2367,6 +2367,7 @@ Without the ECS, `gpu_->addInstance(ocean_->mesh(), ocean_->material(), ...)` an
 | `meshSpacing` | 0.1 | Vertex spacing at the grid's center (m). The spacing grows exponentially with distance. |
 | `meshExtent` | 6000 | Distance the grid reaches from its center (m). |
 | `seed` | 1 | Random phases of the waves. |
+| `shoreResolution`, `shoreWindow` | 1024, 512 | Texels per side (64 to 2048, a power of 2) and size (m) of the window around the camera in which the waves at a [shore](#shorelines) are computed. Its images (about 21 MB by default) exist from the first `setSeabed` on. |
 | `name` | "ocean" | Prefix of the images', mesh's and material's debug names. |
 
 `OceanSettings` (the public `settings` member, read every `addPasses`):
@@ -2387,6 +2388,7 @@ Without the ECS, `gpu_->addInstance(ocean_->mesh(), ocean_->material(), ...)` an
 | `foamColor` | (0.9, 0.92, 0.92) | |
 | `absorption`, `scattering` | (0.45, 0.07, 0.035), (0.004, 0.012, 0.018) | The water's coefficients (1/m): clear open ocean, deep blue. More scattering gives greener, milkier water. |
 | `crestGlow` | 0.6 | Sunlight through the thin tops of waves toward the camera. |
+| `shore` | | `OceanShoreSettings`, see [Shorelines](#shorelines). |
 
 API:
 
@@ -2394,10 +2396,11 @@ API:
 |---|---|
 | `create(renderer, scene, desc)` | Creates the cascades' images (displacement and derivatives, `RGBA16F` with mips, imported into `scene` as textures), the grid mesh and the material. Fails with `InvalidArgument` for a resolution that is not 64 to 512 and a power of 2, a cascade count outside 1 to 4, patch sizes that are not positive and decreasing, or a mesh resolution outside 2 to 1024. `scene` must outlive it; destroying it clears the scene's waves. |
 | `addPasses(frame, deltaTime, wind)` | Advance by `deltaTime × timeScale` toward `wind` (regenerating the spectrum when the wind or a spectrum setting changed), update the cascades and hand them to the scene (`GpuScene::setOceanWaves`). Once per frame, before `GpuScene::addPasses`. |
-| `meshTransform(cameraPosition)` | The grid's transform: under the camera, snapped to `meshSpacing`, at the sea level. |
-| `level()`, `setLevel(y)` | Height of the sea at rest. |
+| `meshTransform(cameraPosition)` | The grid's transform: under the camera, snapped to `meshSpacing`, at the sea level. The shore's window follows the last position given here. |
+| `level()`, `setLevel(y)` | Height of the sea at rest. With a seabed, a change of more than 2 cm recomputes the shores in the next `addPasses`. |
+| `setSeabed(OceanSeabed)`, `clearSeabed()`, `hasSeabed()`, `shoreAt(xz)` | See [Shorelines](#shorelines). |
 | `mesh()`, `material()` | The grid and the material: transmissive (1), `ior` 1.33, roughness 0.04, `oceanSurface`. Edit it with `GpuScene::updateMaterial`, keeping `oceanSurface` and the transmission; its attenuation (what caustics under the water use) follows `settings.absorption`. |
-| `desc()`, `stats()` | `OceanStats` from the CPU: `wind` the sea follows now (x, z in m/s), `significantHeight` (mean height of the highest third of the waves, 4√m0 of the spectrum), `peakWavelength`, `peakPeriod`, `time` and `spectrumUpdates`. |
+| `desc()`, `stats()` | `OceanStats` from the CPU: `wind` the sea follows now (x, z in m/s), `significantHeight` (mean height of the highest third of the waves, 4√m0 of the spectrum), `peakWavelength`, `peakPeriod`, `time` and `spectrumUpdates`; with a seabed `shoreDepth`, `shoreWaveHeight` and `dryBasinArea`. |
 
 The spectrum: JONSWAP for a fetch-limited wind sea (Hasselmann et al. 1973), capped at
 full development (Pierson-Moskowitz), with the TMA depth correction, Toba's ω⁻⁴ range for
@@ -2422,23 +2425,76 @@ Passes (compute, 8 × 8 groups, unless noted):
 | `ocean: fft rows`, `ocean: fft columns` | Radix-2 inverse FFTs, one line per 128-thread group in shared memory. |
 | `ocean: assemble` | Displacement (x, y, z, foam) and derivatives (dy/dx, dy/dz, dx/dx, dz/dz) per cascade; the Jacobian and foam. |
 | `ocean: mips` | Transfer: the cascades' mip chains (the far grid reads coarser mips). |
+| `ocean: shore waves`, `ocean: shore slopes`, `ocean: shore mips` | With a seabed: the waves at the shore and their foam in the window around the camera, their derivatives, and the mips of both. |
 | `ocean: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
 
-Limitations: deep-water waves on an infinite sea (no shorelines, no breaking or spray, no
-interaction with objects: they stand in it without displacing it); seen from
+Limitations: no spray, and no interaction with objects other than the seabed (they stand
+in the sea without displacing it); seen from
 under the surface it is not shaded as water; the grid is a heightfield displaced
 horizontally, so very choppy settings can fold it over itself.
+
+### Shorelines
+
+Without a seabed the sea is open everywhere, and passes through any ground. Give it the
+terrain's heights, and it meets a solid shore:
+
+```cpp
+ocean_->setSeabed({.heights = heights,          // world y of each sample, x fastest
+                   .resolution = {513, 513},
+                   .cellSize = 1.f,             // meters between samples
+                   .center = {0.f, 0.f}});      // world x, z of the grid's center
+```
+
+The waves of the open sea calm down over the shallows, long ones first, and waves that
+travel to the shore take over: they turn with the coast, close up, steepen, break into foam
+and run up the beach, whose waterline moves with every wave. Cliffs and rocks stop the
+water, which rises and foams against them. Ground below the sea's level that the sea
+cannot reach (a hollow behind the dunes) stays dry.
+
+The heights are copied. The ocean does not draw the ground: draw the terrain yourself,
+from the same heights (sample (i, j) of an N × M grid lies at `center` + ((i, j) − (N − 1,
+M − 1) / 2) × `cellSize`). Ground and heights that differ show as a gap or as water in the
+sand; samples of 0.5 to 2 m suit beaches. Call `setSeabed` again when the terrain changes. It
+runs on the CPU, in time proportional to the samples, and waits for its upload: do it at
+load time, not every frame. The same goes for `setLevel` with a seabed.
+
+Past the grid's edge the ground goes on: land as land, sea floor falling 1 in 10. Let the
+grid end in deep water or well inland; shore waves fade out over its outer 8 %.
+
+`OceanShoreSettings` (`settings.shore`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `waveHeight` | 1 | Height of the waves that reach the shore, relative to the sea's (0 = none). |
+| `depth` | 0 | Water depth (m) where they begin to take over. 0 = from the sea: 15 % of the peak wavelength, at least 3 × the significant height, 0.5 to 15 m. |
+| `runup` | 1 | How far waves run up the beach (0 = a still waterline). |
+| `variation` | 1 | How much waves differ from each other and along their crests, up to 1.5. |
+| `leeExposure` | 0.25 | Wave height on shores the wind blows away from, relative to those it blows onto. |
+| `foamIntensity`, `foamDecay`, `foamScale` | 1, 0.5, 0.6 | The foam: amount, fading per second, and the size of its pattern's cells (m). |
+| `minIslandArea` | 150 | Land patches smaller than this (m²) stop waves but do not turn them toward themselves. Read by `setSeabed` and `setLevel`. |
+
+| Method | Notes |
+|---|---|
+| `setSeabed(OceanSeabed)` | Fails with `InvalidArgument`, keeping the previous seabed, for a grid outside 3 to 4096 samples per side, a wrong number of heights, heights that are not finite or a cell size that is not positive. |
+| `clearSeabed()`, `hasSeabed()` | Back to the open sea. |
+| `shoreAt(xz)` | What the ocean knows about a point of the seabed (`std::optional<OceanShorePoint>`): `depth`, `distance` to the waterline, `travelTime` to the shore, `slope` of that shore, and `reached` (false in dry basins). For placing foam emitters, sounds or spawn points. It describes the sea at rest, not the current wave. |
+
+Limitations: waves always travel to the nearest shore (in time), so there is no diffraction
+behind islands, and no reflected wave train leaves a cliff; breakers lean but do not curl
+over; the sand does not darken where it was wet; overhangs and caves cannot be in a
+heightfield. The grid near the camera must resolve the beach: raise `meshResolution` if the
+waterline looks angular from far away.
 
 ### Ocean hooks of GpuScene
 
 | Hook | Meaning |
 |---|---|
 | `Material::oceanSurface` | The material belongs to the ocean: its vertices are moved by the waves at their world xz (the grid follows the camera, the waves stay put), and its fragments take their normal and foam from the cascades. Its UV is the undisplaced world xz. Velocity ignores the grid's motion (only the waves' would count). `displacementBound` sets the culling margin. |
-| `setOceanWaves(OceanWaves)` / `oceanWaves()` | The waves materials with `oceanSurface` use: `cascadeCount` (0 = none: such materials draw as plain transmissive surfaces), per cascade `displacement` and `derivatives` (`TextureBinding`s, a repeating sampler) and `patchSize` (m), `texels`, `level`, `absorption`, `scattering`, `foamColor`, `crestGlow`, and `lodSpacing` / `lodGrowth` (vertex spacing at distance d ≈ lodSpacing + lodGrowth × d from the camera: the vertex shader reads the mip that matches it). `Ocean::addPasses` sets it every frame. |
+| `setOceanWaves(OceanWaves)` / `oceanWaves()` | The waves materials with `oceanSurface` use: `cascadeCount` (0 = none: such materials draw as plain transmissive surfaces), per cascade `displacement` and `derivatives` (`TextureBinding`s, a repeating sampler) and `patchSize` (m), `texels`, `level`, `absorption`, `scattering`, `foamColor`, `crestGlow`, and `lodSpacing` / `lodGrowth` (vertex spacing at distance d ≈ lodSpacing + lodGrowth × d from the camera: the vertex shader reads the mip that matches it), and `shore` (`OceanShoreWaves`: the seabed's field, the shore waves' textures and window, and the depth each cascade fades out under; unset = open sea). `Ocean::addPasses` sets it every frame. |
 
 Shaders read the waves through `SceneGlobals.ocean` (`GpuOcean`) with the helpers of
 `iroha/scene.slang`: `isOcean`, `oceanDisplacement`, `displacedWorldPosition`,
-`oceanSurface` (see [shaders.md](shaders.md)).
+`oceanSurface`, `hasShore`, `oceanShore` (see [shaders.md](shaders.md)).
 
 ## 26. Skinning and morph targets
 
@@ -2710,6 +2766,5 @@ Planned (see [roadmap.md](roadmap.md)):
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
   files), shallow water that objects push (two-way coupling), foam and spray on
   shallow water, and a level of detail for large shallow water domains; for the ocean,
-  shorelines (depth from a seabed heightfield, waves breaking on beaches), objects that
-  float and leave wakes, spray, an underwater view, and gusts (wind that varies in space
+  plunging breakers, wet sand, objects that float and leave wakes, spray, an underwater view, and gusts (wind that varies in space
   and time).

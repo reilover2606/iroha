@@ -497,6 +497,26 @@ struct Wind {
     [[nodiscard]] glm::vec2 vector() const;
 };
 
+/// @brief The coast of an ocean (part of OceanWaves): what a solid seabed does to the waves.
+/// Ocean::setSeabed makes it.
+struct OceanShoreWaves {
+    /// Over the seabed (clamped): (still water depth in m; height gain of waves against a
+    /// steep shore, or -1 where the sea does not reach; x and z of the direction toward
+    /// that shore, times the share of the motion it stops). Unset = open sea everywhere.
+    TextureBinding field;
+    glm::vec2 fieldMin{0.f};  ///< world x, z where the field's uv is 0
+    glm::vec2 fieldSize{1.f}; ///< m
+    /// The waves near the shore, as one more cascade tiling every windowSize meters, shown
+    /// within windowSize / 2 of windowCenter (x, z).
+    TextureBinding displacement;
+    TextureBinding derivatives;
+    glm::vec2 windowCenter{0.f};
+    f32 windowSize = 1.f;
+    /// Water depth (m) under which each cascade of the open sea fades out.
+    glm::vec4 fadeDepth{1.f};
+    f32 foamScale = 0.6f; ///< size of the cells in the shore foam's pattern (m)
+};
+
 /// @brief World-space wave cascades for ocean materials (Material::oceanSurface). The
 /// Ocean class sets them every frame; one ocean per scene.
 struct OceanWaves {
@@ -516,6 +536,7 @@ struct OceanWaves {
     /// cascades are read at the mip that spacing resolves.
     f32 lodSpacing = 0.1f;
     f32 lodGrowth = 0.05f;
+    OceanShoreWaves shore;
 };
 
 /// @brief How transparent surfaces are drawn, per frame.

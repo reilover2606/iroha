@@ -69,6 +69,7 @@ EmitOutput psCausticEmit(CausticVaryings i, bool frontFace: SV_IsFrontFace) {
     if (isOcean(g, draw)) {
         // The ocean's waves at the fragment's world xz (its UV): whitecaps let less through.
         OceanSurface os = oceanSurface(g, i.uv);
+        if (os.dry) discard;
         N = frontFace ? os.normal : -os.normal;
         baseColor.rgb *= 1.0 - os.foam;
     } else if (m.normalTexture != NO_TEXTURE) {

@@ -53,6 +53,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/post_quantize` | `csQuantize`: the `PostProcess` color quantization (levels or palette, Bayer or void-and-cluster dithering) |
 | `passes/post_spikes` | `csDownsample` (half resolution), `csStreak` (one pass of a line), `csCombine`: the `PostProcess` diffraction spikes |
 | `passes/ocean` | `csSpectrum` (h0 and ω per cascade), `csEvolve` (h(k, t) and the derivative spectra, two real fields per complex number), `csFft` (radix-2 inverse FFT of a row or column in shared memory, 128 threads), `csAssemble` (displacement, derivatives, Jacobian and foam): the `Ocean` cascades |
+| `passes/ocean_shore` | `csShore` (the waves at a shore from the travel time to it: shoaling, breaking, run-up, foam with history), `csShoreDerive` (their slopes): one more cascade, in a window around the camera |
 | `passes/depth_copy` | `csCopyDepth`: depth into an `R32F` image (`GpuScene`'s refraction depth, for the ocean) |
 | `passes/skinning` | `csSkin` (64 threads per group, one per vertex): `GpuScene`'s skinning pass; blends one instance's morph targets by its weights, then poses the vertex (linear blend of up to four joint matrices), writing it into the instance's range of the vertex buffer and last frame's position into another |
 | `passes/shallow_water` | `csSources`, `csAdvect`, `csHeight`, `csVelocity` (per substep), `csSurface`, `csBed`, `csStats` (16 × 16 groups, partial sums): the `ShallowWater` simulation |

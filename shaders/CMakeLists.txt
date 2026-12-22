@@ -24,6 +24,7 @@ iroha_add_shaders(iroha_engine_shaders
         passes/post_quantize.slang
         passes/post_oklab.slang
         passes/ocean.slang
+        passes/ocean_shore.slang
         passes/shallow_water.slang
         passes/sun_shafts.slang
         passes/depth_copy.slang

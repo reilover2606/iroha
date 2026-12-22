@@ -3516,6 +3516,16 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         ocean.lodSpacing = std::max(ow.lodSpacing, 1e-3f);
         ocean.lodGrowth = std::max(ow.lodGrowth, 0.f);
         ocean.crestGlow = std::max(ow.crestGlow, 0.f);
+        const OceanShoreWaves& sw = ow.shore;
+        ocean.shoreField = ocean.cascadeCount > 0 ? s.resolveTexture(sw.field) : gpu::kNoTexture;
+        ocean.shoreDisplacement = s.resolveTexture(sw.displacement);
+        ocean.shoreDerivatives = s.resolveTexture(sw.derivatives);
+        if (ocean.shoreDisplacement == gpu::kNoTexture || ocean.shoreDerivatives == gpu::kNoTexture)
+            ocean.shoreField = gpu::kNoTexture;
+        ocean.shoreRegion = {sw.fieldMin, 1.f / glm::max(sw.fieldSize, glm::vec2(1e-3f))};
+        ocean.shoreWindow = {sw.windowCenter, 1.f / std::max(sw.windowSize, 1e-3f), 0.f};
+        for (int c = 0; c < 4; ++c) ocean.shoreDepth[c] = std::max(sw.fadeDepth[c], 1e-3f);
+        ocean.shoreFoamScale = std::max(sw.foamScale, 1e-2f);
         s.lastOceanActive = ocean.cascadeCount > 0;
         std::memcpy(fb.ocean.mapped, &ocean, sizeof(ocean));
         vmaFlushAllocation(s.device.allocator(), fb.ocean.allocation, 0, VK_WHOLE_SIZE);
