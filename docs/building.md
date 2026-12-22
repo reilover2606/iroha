@@ -122,6 +122,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--capture F` | Screenshot frame 30 (or the last frame) to `F`, a `.png` or `.ppm` file (`Renderer::requestScreenshot`: after post-processing, without the debug UI). |
 | `--capture-region X,Y,W,H` | With `--capture`: only that rectangle, in pixels from the top-left corner (clipped to the screen). |
 | `--no-gui` | Disable the Dear ImGui debug UI. |
+| `--no-shadow-reuse` | Draw every shadow map every frame (`ShadowSettings::reuse`). Also in the GUI, to compare frame times. |
 | `--no-opaque-prepass` | Shade opaque surfaces without a depth prepass (`SceneView::opaqueDepthPrepass`). Also in the GUI, to compare frame times. |
 | `--no-masked-prepass` | Draw alpha-masked surfaces in one pass with discard instead of a depth prepass then shading at depth `EQUAL` (`SceneView::maskedDepthPrepass`). Also in the GUI, to compare frame times. |
 | `--gui-max-textures N` | Textures the debug UI can show at once (`RendererConfig::guiMaxTextures`, default 1024). |
@@ -162,6 +163,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--gi-probes` | The same, with its probes drawn as spheres. |
 | `--gi-grids N`, `--gi-rays N` | Its grids (1 to 6) and rays per probe (32 to 512). |
 | `--hall` | Add a closed dark hall lit by twelve candles, with a figure pacing in it, and start the camera inside: the hard case for global illumination's steadiness. Use with `--preset night --gi`. |
+| `--shadow-test` | Implies `--hall --paused`. Change one thing every third frame (a figure, its material, a candle, the camera) and check that the shadow maps showing it, and no others, are drawn again; exits with code 4 if not. Use with `--frames 48`. |
 | `--hall-dark N` | Put the candles out at frame N. |
 | `--steadiness N` | Over the last N frames, measure how much 16 × 16 pixel patches of the image change, and log it at the end (with `--hall-dark`, also the mean light of each frame). Use with `--frames` and `--paused`. |
 | `--timings` | Log the GPU time of every pass at the end, averaged over the second half of the run (with `--frames`), and the rays traced. Also how often the vertex and fragment shaders of the scene passes ran in the latest frame, per pixel (overdraw). |

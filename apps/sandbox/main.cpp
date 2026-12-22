@@ -141,9 +141,12 @@
 //   --hall          a closed hall at night, lit by twelve candles, with a figure pacing in it: the
 //                   hard case for global illumination (use with --preset night --gi), and the camera inside
 //   --hall-dark N   put its candles out at frame N
+//   --shadow-test   change one thing at a time in the hall (implies --hall --paused) and check
+//                   that the shadow maps it touches, and no others, are drawn again
 //   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
 //                   change from frame to frame, and log it (use with --paused and --frames)
 //   --no-opaque-prepass  shade opaque surfaces without the depth prepass
+//   --no-shadow-reuse  draw every shadow map every frame, also when nothing in it changed
 //   --timings       log the GPU time of every pass at the end, and the shaders' runs
 //   --no-ray-tracing  do not use the GPU's ray queries even if it has them
 //   --field N       --vegetation with N x N patches of the grass: a stress test for overdraw
@@ -300,6 +303,7 @@ struct SandboxOptions {
     bool culling = true;
     bool maskedPrepass = true;
     bool opaquePrepass = true;
+    bool shadowReuse = true;
     u32 field = 1;
     bool shadows = true;
     std::optional<f32> minCasterTexels;
@@ -357,6 +361,7 @@ struct SandboxOptions {
     std::optional<u32> giGrids, giRays;
     bool hall = false;
     std::optional<u64> hallDark;
+    bool shadowTest = false;
     u32 steadiness = 0;
     bool timings = false;
     bool rayTracing = true;
@@ -512,6 +517,7 @@ protected:
         maskedPrepass_ = options_.maskedPrepass;
         opaquePrepass_ = options_.opaquePrepass;
         scene_->settings.shadows.enabled = options_.shadows;
+        scene_->settings.shadows.reuse = options_.shadowReuse;
         if (options_.minCasterTexels) scene_->settings.shadows.minCasterTexels = *options_.minCasterTexels;
         scene_->settings.fog.enabled = options_.fog;
         scene_->settings.fog.heightFalloff = 0.15f;
@@ -698,6 +704,7 @@ protected:
     void onUpdate(f64) override {
         pollPendingLoads();
         if (options_.selfTest) runSelfTestStep();
+        if (options_.shadowTest) runShadowTestStep();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
         animate();
 
@@ -1691,6 +1698,86 @@ private:
         }
     }
 
+    // -- Shadow reuse (--shadow-test) -----------------------------------------------------------
+
+    /// Every third frame changes one thing; the next must draw the shadow maps that show it,
+    /// the one after it none.
+    void runShadowTestStep() {
+        constexpr u64 kFirst = 8;
+        if (shadowTestFrame_ == 0) {
+            if (!scene_->valid(figure_)) return;
+            shadowTestProp_ = std::exchange(figure_, kNullEntity); // no longer paced by animate()
+        }
+        const u64 frame = shadowTestFrame_++;
+        if (frame < kFirst) return;
+        const u32 step = static_cast<u32>((frame - kFirst) / 3);
+        const u32 phase = static_cast<u32>((frame - kFirst) % 3);
+        const GpuSceneStats st = gpu_->stats(); // of the last frame
+        struct Change {
+            const char* name;
+            u32 atLeast, atMost; ///< views drawn
+        };
+        // The hall's camera sees 4 cascades and 4 cubes: 28 views.
+        static constexpr Change kChanges[] = {
+            {"figure moved", 1, 27},        {"figure set where it is", 0, 0}, {"marble recolored", 0, 0},
+            {"marble made glass", 1, 28},    {"marble solid again", 1, 28},    {"figure casts no shadow", 1, 27},
+            {"figure hidden", 0, 0},         {"figure back", 1, 27},           {"candle moved", 6, 6},
+            {"candle dimmed", 0, 0},         {"camera moved a little", 1, 4},  {"figure removed", 1, 27},
+        };
+        if (step > std::size(kChanges) || (step == std::size(kChanges) && phase > 0)) return;
+        if (!scene_->settings.shadows.reuse) {
+            check(st.shadowViewsDrawn == st.shadowViews, "shadow test: without reuse every view is drawn");
+        } else if (phase != 1) {
+            check(st.shadowViewsDrawn == 0, "shadow test: nothing changed, nothing drawn");
+        } else {
+            const Change& c = kChanges[step];
+            log::info("Shadow test: {}: {} of {} views drawn", c.name, st.shadowViewsDrawn, st.shadowViews);
+            check(st.shadowViewsDrawn >= c.atLeast && st.shadowViewsDrawn <= c.atMost, c.name);
+        }
+        if (step == std::size(kChanges)) log::info("Shadow test finished");
+        if (phase != 0 || step == std::size(kChanges)) return;
+
+        const Entity candle = candles_[23]; // the light of the last, near the camera: it has a shadow map
+        auto editMaterial = [&](auto&& edit) {
+            const MaterialHandle handle = scene_->registry().get<MeshRenderer>(shadowTestProp_).material;
+            Material m = *gpu_->material(handle);
+            edit(m);
+            gpu_->updateMaterial(handle, m);
+        };
+        auto editRenderer = [&](auto&& edit) { scene_->patch<MeshRenderer>(shadowTestProp_, edit); };
+        const glm::vec3 place{0.4f, 0.95f, 0.9f};
+        switch (step) {
+        case 0:
+        case 1: scene_->setPosition(shadowTestProp_, place); break;
+        case 2: editMaterial([](Material& m) { m.baseColorFactor = glm::vec4(0.2f, 0.4f, 0.6f, 1.f); }); break;
+        case 3: editMaterial([](Material& m) { m.transmissionFactor = 1.f; }); break;
+        case 4: editMaterial([](Material& m) { m.transmissionFactor = 0.f; }); break;
+        case 5: editRenderer([](MeshRenderer& r) { r.castShadows = false; }); break;
+        case 6: editRenderer([](MeshRenderer& r) { r.visible = false; }); break;
+        case 7: editRenderer([](MeshRenderer& r) { r.castShadows = r.visible = true; }); break;
+        case 8: {
+            Transform moved = scene_->registry().get<Transform>(candle);
+            moved.position += glm::vec3(0.3f, 0.2f, 0.f);
+            scene_->setTransform(candle, moved);
+            break;
+        }
+        case 9: {
+            Light dimmed = scene_->registry().get<Light>(candle);
+            dimmed.intensity *= 0.97f;
+            scene_->setLight(candle, dimmed);
+            break;
+        }
+        case 10: {
+            const glm::vec3 eye = hallPosition_ + glm::vec3(-5.2f, 1.7f, 3.f);
+            const glm::vec3 target = hallPosition_ + glm::vec3(1.5f, 1.4f, -1.f);
+            fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+            scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+            break;
+        }
+        default: scene_->destroyEntity(shadowTestProp_); break;
+        }
+    }
+
     // -- Steadiness (--steadiness) --------------------------------------------------------------
 
     /// Keep the mean light of every 16 x 16 pixel patch of this frame; report after the last.
@@ -2067,7 +2154,10 @@ private:
     void selfTestShadowCulling() {
         if (!options_.shadows) return;
         ShadowSettings& sh = scene_->settings.shadows;
+        const GpuSceneStats st = gpu_->stats();
+        if (selfTestFrame_ == 34) sh.reuse = false; // count the draws of every map
         if (selfTestFrame_ == 38) {
+            check(st.shadowViews > 0 && st.shadowViewsDrawn == st.shadowViews, "without reuse every shadow view is drawn");
             check(gpu_->stats().shadowDraws > 0, "shadow maps have casters");
             testMinCasterTexels_ = sh.minCasterTexels;
             testShadowDraws_ = gpu_->stats().shadowDraws;
@@ -2077,6 +2167,7 @@ private:
             log::info("Shadow culling self-test: {} -> {} draws", testShadowDraws_, gpu_->stats().shadowDraws);
             check(gpu_->stats().shadowDraws < testShadowDraws_ / 2, "casters under the texel limit are skipped");
             sh.minCasterTexels = testMinCasterTexels_;
+            sh.reuse = options_.shadowReuse;
         }
     }
 
@@ -3353,6 +3444,7 @@ private:
         const GpuSceneStats st = gpu_->stats();
         ImGui::Text("%u lights, %u in view, %u shadow maps (%u point cubes, %u shadow draws)", st.lights,
                     st.visibleLights, st.shadowMaps, st.pointShadowMaps, st.shadowDraws);
+        ImGui::Text("shadow views: %u of %u drawn, the others kept", st.shadowViewsDrawn, st.shadowViews);
         if (ImGui::Button("+ point (L)")) addLightAtView(LightType::Point);
         ImGui::SameLine();
         if (ImGui::Button("+ spot")) addLightAtView(LightType::Spot);
@@ -3415,6 +3507,8 @@ private:
         ShadowSettings& sh = scene_->settings.shadows;
         ImGui::SeparatorText("Shadows");
         ImGui::Checkbox("enabled", &sh.enabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("keep while nothing moves", &sh.reuse);
         ImGui::SliderFloat("distance", &sh.distance, 5.f, 500.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         int cascades = static_cast<int>(sh.cascadeCount);
         if (ImGui::SliderInt("cascades", &cascades, 1, 4)) sh.cascadeCount = static_cast<u32>(cascades);
@@ -3966,7 +4060,7 @@ private:
 
     [[nodiscard]] u64 captureFrame() const {
         const u64 last = config().maxFrames ? config().maxFrames - 1 : 30;
-        return std::min<u64>(30, last);
+        return options_.shadowTest ? last : std::min<u64>(30, last);
     }
 
     /// --world-offset: move every root entity and the camera, to check precision far from
@@ -4125,10 +4219,10 @@ private:
                  }
                  const GpuSceneStats st = gpu_->stats();
                  log::info("Captured frame {} to '{}' ({} x {} at {}, {}; {} of {} draws visible, {} of {} lights "
-                           "in view, {} shadow maps with {} draws)",
+                           "in view, {} shadow maps, {} of {} views drawn with {} draws)",
                            shot->frameIndex, shot->path.string(), shot->extent.x, shot->extent.y, shot->offset.x,
                            shot->offset.y, st.totalVisibleDraws, st.drawRecords, st.visibleLights, st.lights,
-                           st.shadowMaps, st.shadowDraws);
+                           st.shadowMaps, st.shadowViewsDrawn, st.shadowViews, st.shadowDraws);
              }});
         if (!requested) log::error("Capture refused: {}", requested.error().message);
     }
@@ -4241,6 +4335,8 @@ private:
     std::vector<std::pair<std::string, f64>> passTimes_; ///< --timings: sums over timedFrames_
     u32 timedFrames_ = 0;
     Entity figure_ = kNullEntity; ///< paces up and down the hall
+    Entity shadowTestProp_ = kNullEntity; ///< --shadow-test: the figure
+    u64 shadowTestFrame_ = 0; ///< frames since the test began
     std::vector<Entity> candles_; ///< flames and lights of the hall
     std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
     GlobalIlluminationSettings testGi_;
@@ -4377,6 +4473,8 @@ int main(int argc, char** argv) {
             options.maskedPrepass = false;
         } else if (arg == "--no-opaque-prepass") {
             options.opaquePrepass = false;
+        } else if (arg == "--no-shadow-reuse") {
+            options.shadowReuse = false;
         } else if (arg == "--paused") {
             options.paused = true;
         } else if (arg == "--no-shadows") {
@@ -4573,6 +4671,8 @@ int main(int argc, char** argv) {
             options.giRays = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--hall") {
             options.hall = true;
+        } else if (arg == "--shadow-test") {
+            options.shadowTest = options.hall = options.paused = true;
         } else if (arg == "--hall-dark" && i + 1 < argc) {
             options.hallDark = std::strtoull(argv[++i], nullptr, 10);
         } else if (arg == "--steadiness" && i + 1 < argc) {
