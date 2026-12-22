@@ -26,7 +26,7 @@ and rooms reflect themselves: local reflection probes captured in the scene, par
 against their box or ellipsoid and blended by priority, under screen-space reflections (M27),
 and materials can wear a clear coat: a second GGX layer with its own roughness and normal over
 car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and grass and trees
-sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29).
+sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29), and shallow water drifts and ripples in the same gusts (M30).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -39,7 +39,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Sun shafts, image-based lens flare (ghosts, halo, chromatic aberration), lens dirt and diffraction spikes
 - Color quantization to levels or palettes (.hex, .gpl, images), with Bayer or blue-noise (void-and-cluster) dithering
 - Color grading in Oklab (lightness, contrast, chroma, vibrance, hue, split toning) with hue-preserving gamut mapping
-- 2D shallow water simulation (wetting and drying, sources and splashes) rendered with displacement-mapped meshes
+- 2D shallow water simulation (wetting and drying, sources and splashes, wind drift) rendered with displacement-mapped meshes, with gravity-capillary wind ripples in the shading and caustics
 - FFT ocean (Tessendorf) driven by a global wind: JONSWAP spectrum in cascades, whitecaps, a camera-following grid to the horizon
 - GPU skinning of glTF skins and morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds
 - Subsurface scattering (Burley diffusion profiles, screen space) and diffuse transmission (`KHR_materials_diffuse_transmission`), thin or thick

@@ -47,6 +47,13 @@ void csCull(uint3 id: SV_DispatchThreadID) {
         float3 center = transformPoint(draw, draw.boundsSphere.xyz);
         float radius = (draw.boundsSphere.w + material.displacementBound + windBound(material, draw)) * maxScale(draw);
         if (!sphereVisible(view, center, radius)) return;
+        // Shadow casters too small for the map: narrower than ShadowSettings::minCasterTexels
+        // where they are closest to the light (a texel's size grows with distance from a
+        // spot or point light).
+        if (shadowView) {
+            float nearest = view.eye.w > 0.5 ? max(length(center - view.eye.xyz) - radius, 0.0) : 1.0;
+            if (2.0 * radius < view.origin.w * view.texelSize * nearest) return;
+        }
     }
 
     uint bucket = (transmissive ? BUCKET_TRANSMISSIVE : material.alphaMode * 2) +

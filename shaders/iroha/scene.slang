@@ -141,7 +141,7 @@ public struct GpuMaterial {
     public float windFrequency;            // sway (Hz)
     public float windHeight;               // mesh units, 0 = the top of the mesh's bounds
     public uint windGroup;                 // vertices per stem, 0 = one stem
-    public uint pad2;
+    public float windRipples;              // strength of wind ripples (water), 0 = none
 };
 
 public struct GpuDraw {
@@ -176,7 +176,7 @@ public struct GpuView {
     public uint countBase;        // first of its COUNT_STRIDE counters in SceneGlobals.counts
     public uint flags;            // VIEW_*
     public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
-    public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin
+    public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin; w: shadow views skip draws fewer texels across
 };
 
 public struct GpuLight {
@@ -448,7 +448,7 @@ public struct ScenePush {
     public uint view;
     public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
     public uint layer;             // layered shadow passes: the cube face drawn
-    public uint backgroundDepth;   // sampled: the depth behind transmissive surfaces (ocean draws), NO_INDEX = none
+    public uint backgroundDepth;   // sampled: depth of the opaque scene behind refracting surfaces, NO_INDEX = none
     public uint pad;
 };
 
@@ -604,9 +604,9 @@ float windNoise(float2 x) {
 
 /// The wind at a point: how hard it gusts there (the push's factor) and the direction it
 /// blows toward.
-struct WindSample {
-    float gust;
-    float2 dir;
+public struct WindSample {
+    public float gust;
+    public float2 dir;
 };
 
 /// The global wind `w` at world `xz` and time `t`: gust fronts across the wind, a
@@ -616,16 +616,17 @@ struct WindSample {
 /// field sets how strong the fronts are where (patchy), a large, slow one how turbulent
 /// each area is, and the warp also swirls the direction. `detail` (0..1) adds a finer,
 /// noisier octave.
-WindSample windField(SceneGlobals* g, float4 w, float t, float2 xz, float detail) {
+/// `gustSize`: meters between fronts, `turbulence`: how much they curl.
+public WindSample windFieldAt(float4 w, float gustSize, float turbulence, float t, float2 xz, float detail) {
     float2 dir = w.xy;
     float2 side = float2(-dir.y, dir.x);
-    float size = max(g.gustSize, 0.1);
+    float size = max(gustSize, 0.1);
     float travel = w.z * t / size;
     // Wind-aligned, in gust sizes, moving with the air; features twice as wide across it.
     float2 q = float2(dot(xz, dir) / size - travel, dot(xz, side) / (2.0 * size));
     // Uneven areas: calmer, straighter fronts in some, churning eddies in others.
     float region = saturate(0.5 + 0.6 * windNoise(q * 0.19 + float2(17.3, 5.1 + 0.05 * travel)));
-    float curl = g.windTurbulence * (0.25 + 1.5 * region);
+    float curl = turbulence * (0.25 + 1.5 * region);
     // Eddies: a warp that drifts against the air, so the pattern keeps changing shape.
     float2 e = float2(q.x * 0.5 + 3.7 + 0.3 * travel, q.y * 1.3 + 9.2 - 0.15 * travel);
     float2 warp = float2(windNoise(e), windNoise(e + float2(11.7, 4.3)));
@@ -646,6 +647,77 @@ WindSample windField(SceneGlobals* g, float4 w, float t, float2 xz, float detail
     float c = cos(angle), sn = sin(angle);
     o.dir = dir * c + side * sn;
     return o;
+}
+
+/// The scene's wind (SceneGlobals: gust size and turbulence) at a point.
+WindSample windField(SceneGlobals* g, float4 w, float t, float2 xz, float detail) {
+    return windFieldAt(w, g.gustSize, g.windTurbulence, t, xz, detail);
+}
+
+static const uint kRippleWaves = 32;
+static const float kRippleLongest = 0.5;   // meters
+static const float kRippleShortest = 0.025;
+
+/// Ripples the global wind raises on water (Material::windRipples) at world `xz`: xy =
+/// slope of the surface along world x and z, z = the mean square slope of the ripples too
+/// fine for the pixel (`dx`, `dy`: change of xz across it), which the caller adds to the
+/// surface's roughness. `depth`: meters of water.
+/// A fixed set of small waves traveling every way, each at its own speed (gravity and
+/// surface tension); the wind picks those going with it. So the pattern never jumps when
+/// the wind turns or changes.
+[noinline]
+public float3 windRipples(SceneGlobals* g, float strength, float2 xz, float2 dx, float2 dy, float depth) {
+    float4 w = g.wind;
+    if (strength <= 0.0 || w.z <= 0.0) return float3(0.0);
+    // Gusts roughen patches of the water as they pass; below about 1 m/s it stays smooth.
+    float local = min(w.z * windField(g, w, g.time, xz, 0.0).gust, 20.0);
+    // About half the slopes Cox and Munk (1954) measured at sea, where longer waves add theirs.
+    float slopes = strength * strength * 0.003 * local * smoothstep(0.8, 3.0, local);
+    slopes *= smoothstep(0.002, 0.04, depth); // films hold still
+    if (slopes < 1e-7) return float3(0.0);
+    // Uneven spacing, drifting with the wind, so that the sum does not look regular.
+    float2 q = (xz - w.xy * (0.1 * g.time)) * 1.1;
+    float2 p = xz + 0.09 * float2(windNoise(q), windNoise(q + float2(23.1, 7.7)));
+
+    float2 slope = float2(0.0);
+    float total = 0.0; // twice the mean square slope of all waves, of unit strength
+    float lost = 0.0;
+    float k = kWindTwoPi / kRippleLongest;
+    const float ratio = pow(kRippleLongest / kRippleShortest, 1.0 / float(kRippleWaves - 1));
+    for (uint i = 0; i < kRippleWaves; ++i) {
+        float angle = 2.39996323 * float(i); // the golden angle: every way, evenly
+        float2 d = float2(cos(angle), sin(angle));
+        float c = max(dot(d, w.xy), 0.0);
+        float a = c * c;
+        total += a * a;
+        a *= tanh(k * depth); // the bed holds back waves long against the depth
+        // Phase per pixel: fade a wave out before it aliases.
+        float across = k * max(abs(dot(d, dx)), abs(dot(d, dy)));
+        float shown = 1.0 - smoothstep(0.8, 2.4, across);
+        lost += a * a * (1.0 - shown * shown);
+        if (a * shown > 0.0) {
+            float omega = sqrt(9.81 * k + 7.3e-5 * k * k * k);
+            // Waves come in groups, a few crests long and wide, that travel at half the speed.
+            float seed = 1.7 * float(i);
+            float group = 1.0 + 0.45 * (sin(0.13 * (k * dot(d, p) - 0.5 * omega * g.time) + seed) +
+                                        sin(0.17 * k * (d.x * p.y - d.y * p.x) + 2.3 * seed));
+            slope += d * (a * group * shown * cos(k * dot(d, p) - omega * g.time + 2.4 * float(i * i)));
+        }
+        k *= ratio;
+    }
+    float norm = 2.0 * slopes / max(total, 1e-4);
+    return float3(slope * sqrt(norm), 0.5 * lost * norm);
+}
+
+/// Wind ripples (Material::windRipples) on the normal `N` of a water surface: tilts it, and
+/// returns the mean square slope of the ripples too fine to show.
+public float applyWindRipples(SceneGlobals* g, GpuMaterial m, inout float3 N, float3 worldPos, float2 dx, float2 dy,
+                              float depth) {
+    float3 r = windRipples(g, m.windRipples, worldPos.xz, dx, dy, depth);
+    float up = N.y < 0.0 ? -1.0 : 1.0; // seen from below, the normal points down
+    float level = saturate(2.0 * abs(N.y) - 0.5); // none on steep faces
+    N = normalize(N - up * level * float3(r.x, 0.0, r.y));
+    return r.z * level;
 }
 
 /// The wind's offset (world) of a vegetation vertex (Material::windBend, windFlutter): `p`

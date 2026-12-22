@@ -152,14 +152,56 @@ float3 heatColor(float t) {
     return saturate(float3(1.5 - abs(4.0 * t - 3.0), 1.5 - abs(4.0 * t - 2.0), 1.5 - abs(4.0 * t - 1.0)));
 }
 
+/// Whether the opaque scene at `pixel` (and in a footprint of mip `lod` around it) lies
+/// behind the plane through `worldPos` facing the viewer (`plane`: its normal). What
+/// stands in front of the surface cannot be seen through it, though it is on screen.
+bool backgroundBehind(SceneGlobals* g, float3 worldPos, float3 plane, float2 pixel, float lod) {
+    float reach = 0.5 * exp2(lod); // at mip 0, the four texels of a bilinear lookup
+    int2 last = int2(g.viewport.xy) - 1;
+    // How far in front still counts as behind: waves, normals and depth are not exact.
+    float slack = 0.01 + 0.002 * length(g.cameraPosition.xyz - worldPos);
+    bool behind = true;
+    for (uint k = 0; k < 4; ++k) {
+        float2 corner = pixel + float2((k & 1u) != 0u ? reach : -reach, (k & 2u) != 0u ? reach : -reach);
+        int2 texel = clamp(int2(floor(corner)), int2(0), last);
+        float d = loadTexture2D(gPush.backgroundDepth, texel).r;
+        // Homogeneous: the sky (depth 0) is a direction, w near 0.
+        float4 h = mul(g.invViewProj, float4((float2(texel) + 0.5) * g.viewport.zw * 2.0 - 1.0, d, 1.0));
+        if (dot(h.xyz - worldPos * h.w, plane) > slack * h.w) behind = false;
+    }
+    return behind;
+}
+
 /// The background where the ray refracted with `ior` leaves a volume `thickness` thick.
-float3 backgroundAlong(SceneGlobals* g, float3 worldPos, float3 V, float3 N, float ior, float thickness, float lod) {
+/// `plane`: the surface's own normal (without waves or a normal map), facing the viewer.
+float3 backgroundAlong(SceneGlobals* g, float3 worldPos, float3 V, float3 N, float3 plane, float ior, float thickness,
+                       float lod) {
     float3 rd = refract(-V, N, 1.0 / ior);
     if (dot(rd, rd) < 1e-6) rd = -V; // total internal reflection cannot happen entering; guard anyway
     float3 exitPos = worldPos + normalize(rd) * thickness;
     float4 clip = mul(g.viewProj, float4(exitPos, 1.0));
     if (clip.w <= 1e-6) clip = mul(g.viewProj, float4(worldPos, 1.0));
     float2 screen = clip.xy / clip.w * 0.5 + 0.5;
+    float4 own = mul(g.viewProj, float4(worldPos, 1.0));
+    float2 straight = saturate(own.xy / own.w * 0.5 + 0.5);
+    float2 bend = screen - straight;
+    // Nothing is known past the screen's edge: bend only up to it, or its last pixels smear.
+    float2 room = float2(bend.x > 0.0 ? 1.0 - straight.x : straight.x, bend.y > 0.0 ? 1.0 - straight.y : straight.y);
+    float2 used = room / max(abs(bend), 1e-6);
+    bend *= min(1.0, min(used.x, used.y));
+    screen = straight + bend;
+    if (gPush.backgroundDepth != NO_INDEX) {
+        // The screen may show something nearer there (a person in front of the water): bend
+        // the ray less until it lands behind the surface, in the end not at all.
+        float share = 1.0;
+        for (uint k = 0; k < 4; ++k) {
+            if (backgroundBehind(g, worldPos, plane, (straight + bend * share) * g.viewport.xy, lod)) break;
+            share = k == 3 ? 0.0 : share * 0.6;
+        }
+        screen = straight + bend * share;
+        // Straight through, a blurred lookup would still mix in what stands beside.
+        if (share == 0.0 && lod > 0.0 && !backgroundBehind(g, worldPos, plane, screen * g.viewport.xy, lod)) lod = 0.0;
+    }
     return sampleTexture2DLevel(gPush.background, SAMPLER_LINEAR_CLAMP, screen, lod).rgb;
 }
 
@@ -167,7 +209,7 @@ float3 backgroundAlong(SceneGlobals* g, float3 worldPos, float3 V, float3 N, flo
 /// the refracted ray leaves the volume (per channel for dispersive materials),
 /// attenuated by absorption inside it.
 float3 refractedBackground(SceneGlobals* g, GpuDraw draw, GpuMaterial m, SurfaceData s, float3 worldPos, float3 V,
-                           float2 uv) {
+                           float3 plane, float2 uv) {
     float ior = max(m.ior, 1.0);
     float thickness = m.thickness * sampleOr(m.thicknessTexture, uv, float4(1.0)).g * maxScale(draw);
     // Rough surfaces blur what is behind them (Khronos glTF sample viewer's mip choice).
@@ -176,11 +218,11 @@ float3 refractedBackground(SceneGlobals* g, GpuDraw draw, GpuMaterial m, Surface
     if (m.dispersion > 0.0 && thickness > 0.0) {
         // KHR_materials_dispersion: each channel refracts with its own ior.
         float halfSpread = (ior - 1.0) * 0.025 * m.dispersion;
-        behind.r = backgroundAlong(g, worldPos, V, s.normal, max(ior - halfSpread, 1.0), thickness, lod).r;
-        behind.g = backgroundAlong(g, worldPos, V, s.normal, ior, thickness, lod).g;
-        behind.b = backgroundAlong(g, worldPos, V, s.normal, ior + halfSpread, thickness, lod).b;
+        behind.r = backgroundAlong(g, worldPos, V, s.normal, plane, max(ior - halfSpread, 1.0), thickness, lod).r;
+        behind.g = backgroundAlong(g, worldPos, V, s.normal, plane, ior, thickness, lod).g;
+        behind.b = backgroundAlong(g, worldPos, V, s.normal, plane, ior + halfSpread, thickness, lod).b;
     } else {
-        behind = backgroundAlong(g, worldPos, V, s.normal, ior, thickness, lod);
+        behind = backgroundAlong(g, worldPos, V, s.normal, plane, ior, thickness, lod);
     }
     if (m.attenuationDistance > 0.0 && thickness > 0.0) {
         behind *= pow(max(m.attenuationColor, float3(1e-4)), float3(thickness / m.attenuationDistance));
@@ -234,7 +276,8 @@ float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos,
     float3 transmittance = exp(-sigmaT * pathLength);
     float3 behind = float3(0.0);
     if (gPush.background != NO_INDEX && any(transmittance > 1e-3)) {
-        behind = backgroundAlong(g, worldPos, V, s.normal, ior, min(pathLength, 4.0), 0.0);
+        float3 plane = float3(0.0, V.y < 0.0 ? -1.0 : 1.0, 0.0); // the sea's level, from either side
+        behind = backgroundAlong(g, worldPos, V, s.normal, plane, ior, min(pathLength, 4.0), 0.0);
     }
 
     // Scattered light: E / (4 pi) x sigmaS / (sigmaT (1 + muV / muL)) for light of
@@ -388,6 +431,14 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         T = normalize(T - N * dot(N, T));
         float3 B = cross(N, T) * (i.tangent.w < 0.0 ? -1.0 : 1.0);
         N = normalize(tn.x * T + tn.y * B + tn.z * N);
+    }
+    if (m.windRipples > 0.0 && !ocean) {
+        float depth = m.thicknessTexture != NO_TEXTURE
+            ? m.thickness * sampleOr(m.thicknessTexture, i.uv, float4(1.0)).g * maxScale(draw) : 1e3;
+        float fine = applyWindRipples(g, m, N, i.worldPos, ddx(i.worldPos.xz), ddy(i.worldPos.xz), depth);
+        // alpha^2 = roughness^4 is the mean square slope of the microfacets.
+        float r2 = s.roughness * s.roughness;
+        s.roughness = min(sqrt(sqrt(r2 * r2 + fine)), 1.0);
     }
     s.normal = N;
     // The clear coat follows the geometry, or its own normal map (in the same tangent frame).
@@ -588,7 +639,8 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
                 reflectance *= shown;
             }
         } else {
-            color += refractedBackground(g, draw, m, s, i.worldPos, V, i.uv) * share * s.albedo;
+            float3 plane = dot(geometricNormal, V) < 0.0 ? -geometricNormal : geometricNormal;
+            color += refractedBackground(g, draw, m, s, i.worldPos, V, plane, i.uv) * share * s.albedo;
         }
     }
     Shaded r = shaded(float4(color, baseColor.a), scattered);

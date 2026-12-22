@@ -251,6 +251,12 @@ Each layer may depend only on the layers below it.
 - **Spot shadows.** The nearest casting spot lights in view (up to `maxSpotShadows`)
   get a perspective shadow map with a field of view a little wider than the outer cone
   and a far plane at the light's range.
+- **Small casters.** The cull pass leaves out of a shadow view every draw whose bounding
+  sphere is narrower than `ShadowSettings::minCasterTexels` (2) of its texels: a texel's
+  world size for cascades, times the caster's nearest distance to the light for spot and
+  point lights. Each cascade judges for itself, so a pebble keeps its shadow in the first
+  one and stops costing a draw in the far ones, where its shadow would be a flickering
+  speck. The sphere already includes displacement and wind.
 - **Filtering and bias.** Shadow maps are reverse-Z `D32_SFLOAT`, sampled through a
   comparison sampler with a 3 × 3 tent of bilinear comparisons. Casters use slope-scaled
   depth bias; receivers move along their geometric normal by `normalBias` texels (scaled
@@ -433,6 +439,7 @@ Each layer may depend only on the layers below it.
  GPU, per frame (after scene: draw: opaque, masked, sky)
  ------------------------------------------------------------------------------------
  scene: refraction background  blit color -> transient copy, blit its mip chain down
+ scene: refraction depth       copy depth -> R32F
  scene: transmission           transmission buckets: depth written, refract the copy
  scene: oit accumulate         blend buckets -> RGBA16F (sum c·a·w | prod 1-a), R16F (sum a·w)
  scene: oit composite          full screen: average = rgb / w, coverage 1 - revealage
@@ -453,6 +460,22 @@ Each layer may depend only on the layers below it.
   shows, so that share is not fogged again. With refraction off (or in frames without
   transmissive draws) nothing is copied and the surface is shaded as an opaque
   dielectric.
+- **Nothing from in front.** The background is a picture of the screen, so the pixel the
+  refracted ray leads to may show something that stands between the camera and the
+  surface: a person on a beach would get a displaced, tinted copy of their back on the
+  water behind them. Light cannot do that. So the lookup first reads the opaque depth of
+  the texels it is about to sample and compares them with the plane through the shaded
+  point (the surface's own normal, without waves and normal maps, facing the viewer).
+  If one lies in front of the plane, the ray's bend is shortened (to 60 %, 36 %, 22 %)
+  until the lookup lands behind the surface, and at last dropped: straight through the
+  pixel the opaque scene is behind the surface, or the surface would have failed the depth
+  test. A plane and not a depth comparison, because the ground under water at grazing
+  angles can be nearer to the camera than the surface point and still be seen through it,
+  and because legs that stand in the water should refract while the body above it should
+  not. The
+  bend also stops at the screen's edge, where the lookup used to smear the last pixels.
+  What is hidden behind the object cannot be recovered from the screen; its
+  surroundings stand in.
 - **Reflectance from ior.** Every dielectric now takes its normal-incidence reflectance
   from the material's ior, `((ior - 1) / (ior + 1))²`, instead of a fixed 4 %; with the
   default 1.5 nothing changes.
@@ -845,6 +868,12 @@ column, for water much shallower than it is wide.
 - **Time step.** Adaptive: the fastest wave √(g·h) plus the flow may cross 0.4 cells per
   substep (the CFL condition), from the maximum depth and speed read back from the GPU
   (a frame slot late, with a margin), capped by `maxTimeStep` and `maxSubsteps`.
+- **Wind (M30).** The velocity kernel also relaxes each face toward the wind along its
+  axis: `v ← (v + a·W) / (1 + a + friction·Δt)`, `a = Δt · drag · (ρair/ρwater) · Cd · |W| ·
+  gust / depth`, with Garratt's drag coefficient (grows with the speed) and the depth
+  floored at 2 cm so films do not run uphill. Implicit, so it is stable for any wind. The
+  gusts are vegetation's field (`windFieldAt`), evaluated at the texel's world position;
+  its parameters travel in the tail of the source buffer (push constants stay at 96 bytes).
 - **Sources.** Each source and `addWater` call becomes a cosine bump. The CPU sums the
   bump's weights over the cells it covers and divides by the sum, so a source adds
   exactly the volume asked, whatever the grid; drains stop at empty cells.
@@ -860,6 +889,16 @@ column, for water much shallower than it is wide.
   stage. So the water refracts what is under it, absorbs by its real depth, reflects the
   sky, casts caustics on the bed and is lit by the scene's lights with no
   water-specific code in the scene passes.
+- **Wind ripples (M30).** Ripples are centimeters long and cells are several, so they are
+  not simulated: `windRipples` (`iroha.scene`) sums 32 sine waves of 50 to 2.5 cm in the
+  fragment shaders of the camera and caustic passes. Their directions are fixed, spread by
+  the golden angle, and the wind only weighs them (cos² of the angle to it): a pattern
+  turned with the wind would sweep across the water far from the origin whenever the wind
+  changes. Each travels by the gravity-capillary dispersion relation, a slow noise warp
+  and wave groups hide the sum's regularity, and the result is normalized to a mean square slope growing
+  linearly with the local wind (after Cox and Munk) and scaled by `tanh(k · depth)` per wave. A wave
+  whose phase turns by more than about a radian per pixel fades out, and the slope lost
+  that way is added to the microfacets' (`α² + Δ`), so distant water keeps its broad glints.
 - **Shorelines.** A film of a few millimeters over the bed would fight it for depth and
   show as combs of triangles. The material is alpha-tested on a coverage texture that
   reaches the cutoff at 10 × `dryDepth`; interpolated between cells, its contour gives a

@@ -21,6 +21,7 @@
 
 import iroha.common;
 import iroha.bindless;
+import iroha.scene;
 
 static const uint BOUNDARY_WALL = 0u;
 static const uint BOUNDARY_OPEN = 1u;
@@ -38,6 +39,19 @@ struct WaterStats {
     float maxDepth;
     float maxSpeed;
     float wetCells;
+};
+
+/// The global wind over the domain, in world space.
+struct WaterWind {
+    float4 wind;        // the way it blows (world x, z), speed, gust strength (as SceneGlobals.wind)
+    float2 origin;      // world x, z of the domain's center
+    float2 axisX;       // world x, z of a meter along the domain's x and z
+    float2 axisZ;
+    float gustSize;
+    float turbulence;
+    float time;
+    float drag;         // ShallowWaterSettings::windDrag, 0 = no wind
+    float2 pad;
 };
 
 struct WaterPush {
@@ -60,6 +74,7 @@ struct WaterPush {
     uint thickness;         // storage: (speed, depth) (csSurface)
     float hideDepth;        // dry surface vertices away from water sink this far below the bed
     uint coverage;          // storage: (1, 1, 1, coverage) (csSurface)
+    WaterWind* wind;        // csVelocity
 };
 
 [[vk::push_constant]] ConstantBuffer<WaterPush> gPush;
@@ -164,8 +179,25 @@ void csHeight(uint3 id: SV_DispatchThreadID) {
 
 // -- Velocity -------------------------------------------------------------------------
 
+/// The wind at a texel: xy = its velocity along the domain's x and z (m/s), z = the drag it
+/// has on the water there, over depth: 1/s per meter of water.
+float3 windAt(int2 p) {
+    WaterPush pc = gPush;
+    WaterWind w = pc.wind[0];
+    if (w.drag <= 0.0) return float3(0.0);
+    float2 local = (float2(p) + 0.5 - 0.5 * float2(pc.cells)) * pc.cellSize;
+    float2 world = w.origin + w.axisX * local.x + w.axisZ * local.y;
+    WindSample s = windFieldAt(w.wind, w.gustSize, w.turbulence, w.time, world, 0.0);
+    float speed = w.wind.z;
+    float2 v = speed * float2(dot(s.dir, normalize(w.axisX)), dot(s.dir, normalize(w.axisZ)));
+    // Stress: air density x Cd x speed^2 (Garratt 1977), on water 1000 kg/m^3.
+    float cd = min(0.75e-3 + 0.067e-3 * speed, 3e-3);
+    return float3(v, w.drag * 1.2e-3 * cd * speed * s.gust);
+}
+
 /// Updated velocity of the face between cells a and b (b = a + one step along the axis).
-float faceVelocity(float vel, int2 a, int2 b) {
+/// `wind`, `drag`: the wind along that axis and its drag (windAt).
+float faceVelocity(float vel, int2 a, int2 b, float wind, float drag) {
     WaterPush pc = gPush;
     bool inA = inside(a), inB = inside(b);
     if (!inA && !inB) return 0.0;
@@ -175,7 +207,10 @@ float faceVelocity(float vel, int2 a, int2 b) {
     float ha = inA ? stateAt(a).x : 0.0, hb = inB ? stateAt(b).x : 0.0;
     float ba = bedAt(inA ? a : b), bb = bedAt(inB ? b : a);
     vel -= pc.gravity * pc.dt / pc.cellSize * ((hb + bb) - (ha + ba));
-    vel /= 1.0 + pc.dt * pc.friction;
+    // The wind pulls the whole column toward its own velocity, the harder the shallower it
+    // is (never as if under 2 cm: films stick to the ground); implicit, like friction.
+    float pull = pc.dt * drag / max(0.5 * (ha + hb), 0.02);
+    vel = (vel + pull * wind) / (1.0 + pull + pc.dt * pc.friction);
     // No flow out of a dry cell (or in from outside).
     if ((vel > 0.0 && ha <= pc.dryDepth) || (vel < 0.0 && hb <= pc.dryDepth)) vel = 0.0;
     return clamp(vel, -pc.maxSpeed, pc.maxSpeed);
@@ -188,8 +223,9 @@ void csVelocity(uint3 id: SV_DispatchThreadID) {
     if (any(id.xy > pc.cells)) return;
     int2 p = int2(id.xy);
     float4 s = stateAt(p);
-    s.y = p.y < int(pc.cells.y) ? faceVelocity(s.y, p - int2(1, 0), p) : 0.0;
-    s.z = p.x < int(pc.cells.x) ? faceVelocity(s.z, p - int2(0, 1), p) : 0.0;
+    float3 wind = windAt(p);
+    s.y = p.y < int(pc.cells.y) ? faceVelocity(s.y, p - int2(1, 0), p, wind.x, wind.z) : 0.0;
+    s.z = p.x < int(pc.cells.x) ? faceVelocity(s.z, p - int2(0, 1), p, wind.y, wind.z) : 0.0;
     storeImage2D(pc.target, id.xy, s);
 }
 

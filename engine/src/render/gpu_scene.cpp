@@ -1844,7 +1844,7 @@ struct GpuScene::Impl {
         g.windFrequency = std::max(m.windFrequency, 0.f);
         g.windHeight = std::max(m.windHeight, 0.f);
         g.windGroup = m.windGroup;
-        g.pad2 = 0;
+        g.windRipples = std::max(m.windRipples, 0.f);
         if (m.hair && !m.unlit && !m.oceanSurface) {
             g.flags |= gpu::kMaterialHair;
             g.flags &= ~gpu::kMaterialSubsurface;
@@ -2936,7 +2936,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // `eye`: where the view looks from (w = 1), or the direction toward it (w = 0,
     // orthographic); strand meshes turn their ribbons toward it.
     // `origin`: viewProj maps (world position - origin), see shadowAnchor.
-    auto makeView = [](const glm::mat4& vp, const std::array<glm::vec4, 6>& planes, u32 flags, const glm::vec4& eye,
+    const f32 minCasterTexels = std::max(view.shadows.minCasterTexels, 0.f);
+    auto makeView = [minCasterTexels](const glm::mat4& vp, const std::array<glm::vec4, 6>& planes, u32 flags, const glm::vec4& eye,
                        f32 texelSize = 0.f, const glm::vec4& origin = glm::vec4(0.f)) {
         gpu::View v{};
         v.viewProj = vp;
@@ -2944,7 +2945,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         v.eye = eye;
         v.flags = flags;
         v.texelSize = texelSize;
-        v.origin = origin;
+        v.origin = glm::vec4(glm::vec3(origin), (flags & gpu::kViewShadow) != 0 ? minCasterTexels : 0.f);
         return v;
     };
     const glm::vec4 cameraEye = ortho ? glm::vec4(glm::normalize(glm::vec3(invView[2])), 0.f) : glm::vec4(cameraPos, 1.f);
@@ -4746,10 +4747,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 ctx.drawFullscreen();
             });
     }
-    // The ocean measures the water between its surface and what lies under it: a copy of
-    // the depth so far (the opaque scene) for its fragments to read.
+    // Refracting surfaces must tell what is behind them from what stands in front, and the
+    // ocean measures the water between its surface and what lies under it: a copy of the
+    // depth so far (the opaque scene) for their fragments to read.
     GraphImage backgroundDepth;
-    if (transmissive && s.lastOceanActive) {
+    if (refractionBackground || (transmissive && s.lastOceanActive)) {
         const GraphImageDesc& dd = graph.desc(depth);
         const glm::uvec2 size(dd.width, dd.height);
         backgroundDepth = graph.createImage("scene refraction depth",
@@ -4803,11 +4805,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.depth(depth, LoadOp::Load, 0.f, false);
                 shadingReads(b);
                 if (hasBackground) b.sampled(background, ShaderStages::Fragment);
+                if (hasBackgroundDepth) b.sampled(backgroundDepth, ShaderStages::Fragment);
             },
             [=](PassContext& ctx) {
                 const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
+                const u32 bgDepth = hasBackgroundDepth ? ctx.sampledIndex(backgroundDepth) : gpu::kNoIndex;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return oit[bucket - 4]; }, bg);
+                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return oit[bucket - 4]; }, bg, 0, bgDepth);
             });
         const PipelineHandle compositePso = s.oitCompositePso;
         graph.addGraphicsPass(
@@ -4831,11 +4835,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.depth(depth, LoadOp::Load, 0.f, false);
                 shadingReads(b);
                 if (hasBackground) b.sampled(background, ShaderStages::Fragment);
+                if (hasBackgroundDepth) b.sampled(backgroundDepth, ShaderStages::Fragment);
             },
             [=](PassContext& ctx) {
                 const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
+                const u32 bgDepth = hasBackgroundDepth ? ctx.sampledIndex(backgroundDepth) : gpu::kNoIndex;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return psos[bucket]; }, bg);
+                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return psos[bucket]; }, bg, 0, bgDepth);
             });
     }
 

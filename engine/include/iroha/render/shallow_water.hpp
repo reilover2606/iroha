@@ -26,7 +26,7 @@
 /// scene.addInstance(water_->bedMesh(), water_->bedMaterial(), transform);
 ///
 /// // onRender, before GpuScene::addPasses:
-/// water_->addPasses(f, deltaTime);
+/// water_->addPasses(f, deltaTime, view.wind); // the global wind drags it along (optional)
 /// water_->addWater({2.f, 0.f}, 0.5f, 0.2f);   // a splash: 0.2 m³ in a 0.5 m disk
 /// @endcode
 ///
@@ -85,6 +85,12 @@ struct ShallowWaterSettings {
     /// Cells shallower than this are dry: no water leaves them. The surface is cut away
     /// (alpha-tested) where the water is shallower than 10 × dryDepth (at least 5 mm).
     f32 dryDepth = 1e-3f;
+    /// Drag of the wind given to addPasses: it pushes the water downwind (drift), piles it
+    /// up a little against the far shore, and gusts send out faint waves. 1 = the stress of
+    /// real air on the whole column, which takes minutes to show; more by default, since
+    /// the surface, which one sees, runs ahead of the column. 0 = none. (The ripples are
+    /// the surface material's: Material::windRipples.)
+    f32 windDrag = 10.f;
 };
 
 /// @brief Totals from the GPU, a few frames old (ShallowWater::stats).
@@ -124,7 +130,10 @@ public:
 
     /// @brief Advance the simulation by deltaTime × timeScale and update the meshes'
     /// textures. Call once per frame, before GpuScene::addPasses.
-    void addPasses(FrameContext& frame, f32 deltaTime);
+    /// `wind`: what blows over it (e.g. Scene::settings.wind), none by default.
+    /// `transform`: the meshes' object-to-world matrix, for the wind's direction and gusts.
+    void addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind = Wind{.speed = 0.f},
+                   const glm::mat4& transform = glm::mat4(1.f));
 
     /// @brief Add (or with a negative volume, remove) water at once: `volume` m³ over a
     /// disk, as a cosine bump (a splash or a dropped bucket sends out waves). Applied in

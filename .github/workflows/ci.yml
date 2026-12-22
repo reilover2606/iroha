@@ -74,7 +74,7 @@ jobs:
           ${{ matrix.sandbox }} --frames 120 --strict --capture sandbox.ppm
           # Runtime model load / remove / re-instance with growing geometry buffers, light and
           # camera add / remove and re-parenting (exit code 4 on a failed check).
-          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --self-test
+          ${{ matrix.sandbox }} --frames 42 --strict --no-gui --self-test
           # GPU culling over a 10 x 10 grid of the test scene (2100 draws).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --grid 10
           # Clustered lighting with 1000 random point lights, at night.
@@ -94,7 +94,7 @@ jobs:
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --hemisphere-ambient
           # KTX2: a Basis Universal sky (transcoded to BC7), then the uncompressed transcode path.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sky apps/sandbox/assets/test_sky.ktx2
-          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --self-test --texture-compression none
+          ${{ matrix.sandbox }} --frames 42 --strict --no-gui --self-test --texture-compression none
           # Point-light shadows: the lamp's cube map seen from above at night, then lighting the fog.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --view 0.5,9,7,0,0,-1
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --preset night --fog-density 0.08
@@ -120,7 +120,7 @@ jobs:
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --oklab-chroma 1.5 --oklab-hue 30 --oklab-contrast 1.2 --quantize levels
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --oklab-lightness 1.3 --oklab-tint 0.02,0.03 --hdr-preview scrgb
           # Shallow water: the pond with rain, then a coarse pond with open edges.
-          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shallow-water --water-rain
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shallow-water --water-rain --wind 9,45
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --water-cells 64 --water-open
           # FFT ocean: following a 10 m/s wind toward 30 degrees, then small cascades from above
           # with the hemispheric ambient (the sea's far part beyond the shadow cascades).
