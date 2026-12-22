@@ -1225,6 +1225,24 @@ Per-frame input to `addPasses`:
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
 | `minCasterTexels` | 2 | Casters whose bounding sphere is less than this many shadow-map texels across are left out of that map (each cascade, spot map and cube face judges by its own texel size; for spot and point lights at the caster's distance from the light). They would leave a speck at most, and the far cascades are full of them. `GpuSceneStats::shadowDraws` shows the saving. 0 = draw every caster; raise it in scenes full of small props. |
+| `reuse` | true | Keep each shadow map until something it shows changes, instead of drawing all of them every frame. The image is the same. See below. |
+
+With `reuse`, a map (for a point light, each of the six faces) is drawn again only when:
+
+- its light moved, turned, or changed its range or cone (color and intensity do not count);
+- a caster in its view was added, removed, moved, hidden, posed (joints, morph weights) or
+  got another shape-changing material value (alpha mode, cutoff, base color alpha or texture
+  of masked materials, transmission, displacement, wind);
+- it sees vegetation and the wind blows, or a caster whose displacement (or masked base color)
+  comes from an imported texture (`importTexture`), which the application may write at any time;
+- for sun cascades, the camera moved: they follow it. Spot and point maps do not.
+
+So a still room costs no shadow drawing, a walk through it only the cascades, and setting an
+instance to the transform it already has costs nothing. To profit, leave static objects with
+`castShadows` near lights alone, and turn `castShadows` off for small things that always move.
+The light a lamp gives may flicker freely; its position should not. An automatic light range
+(`LightDesc::range` = 0) follows the exposure, so the maps use it rounded up in steps of 19 %.
+`GpuSceneStats::shadowViews` and `shadowViewsDrawn` show how much was kept.
 
 ### Image-based lighting
 
@@ -1954,7 +1972,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: skinning` | Compute, when skinned or morphed instances changed pose or weights this frame or last frame: one dispatch per instance (64 threads per group, one thread per vertex) blends its morph targets, applies its joints, and writes the posed vertices and last frame's positions into its own ranges of the vertex buffer. The pass orders its writes against earlier frames' readers and makes them visible to every later stage itself (the ranges live outside the graph). |
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones; then, per probe captured this frame, six face views (opaque and masked only) and its sun shadow view. Skipped when there are no instances. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
-| `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map: depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
+| `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map that has to be drawn (maps whose content is unchanged are kept: `ShadowSettings::reuse`): depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
 | `scene: probe sun shadow` | Graphics, one per probe captured this frame, with a sun: depth of the opaque and masked buckets from the sun, an orthographic box around the capture sphere. |
 | `scene: probe capture` | Graphics, one per probe captured this frame: the opaque and masked buckets of its six face views into a cleared `RGBA16F` cube and `D32` depth cube (layered, each face's draws from its own view), lit by the capture's own globals (one light cluster, its sun shadow). |
 | `scene: probe filter` | Compute, after each capture: copy the capture, with the sky where nothing was drawn, into a mipmapped source cube, downsample it, GGX-prefilter it into the probe's cube and project its SH, with its own barriers (the probe's images live outside the graph). |
@@ -1988,7 +2006,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: stats readback` | Transfer: copy the counters to a host buffer for `stats()`. |
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
-lights), `shadowMaps` (cascades, spot maps and point cube maps), `pointShadowMaps`, `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
+lights), `shadowMaps` (cascades, spot maps and point cube maps in use), `pointShadowMaps`, `shadowViews` (one per map, six per cube), `shadowViewsDrawn` (the others were kept: `ShadowSettings::reuse`), `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
 `environmentLighting`, `environmentUpdates`, `sunShafts`, `lightSources` (point and spot
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and

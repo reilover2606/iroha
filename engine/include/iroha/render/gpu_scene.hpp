@@ -411,6 +411,9 @@ struct ShadowSettings {
     /// (sun cascades, spot and point lights): they would leave a speck at most, and far
     /// cascades are full of them. 0 = draw every caster.
     f32 minCasterTexels = 2.f;
+    /// Keep each shadow map (each face of a point light's) until its light or a caster it
+    /// sees changes, instead of drawing all of them every frame. The image is the same.
+    bool reuse = true;
 };
 
 enum class SceneDebugView : u32 {
@@ -818,9 +821,11 @@ struct GpuSceneStats {
     u32 totalVisibleDraws = 0;
     u32 lights = 0;              ///< all lights
     u32 visibleLights = 0;       ///< directional lights plus point / spot lights in the view
-    u32 shadowMaps = 0;          ///< cascades, spot maps and point-light cube maps rendered last frame
+    u32 shadowMaps = 0;          ///< cascades, spot maps and point-light cube maps used last frame
     u32 pointShadowMaps = 0;     ///< of which point-light cube maps (six views each)
-    u32 shadowDraws = 0;         ///< draws in all shadow views (two frames late)
+    u32 shadowViews = 0;         ///< views of those maps: one each, six per cube map
+    u32 shadowViewsDrawn = 0;    ///< of which drawn last frame, the others being up to date (ShadowSettings::reuse)
+    u32 shadowDraws = 0;         ///< draws in the shadow views drawn (two frames late)
     u32 fogVolumes = 0;          ///< all fog volumes
     u32 visibleFogVolumes = 0;   ///< fog volumes inside the fog range of the view, last frame
     f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics

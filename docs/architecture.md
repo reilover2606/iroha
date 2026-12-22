@@ -262,6 +262,15 @@ Each layer may depend only on the layers below it.
   point lights. Each cascade judges for itself, so a pebble keeps its shadow in the first
   one and stops costing a draw in the far ones, where its shadow would be a flickering
   speck. The sphere already includes displacement and wind.
+- **Reuse.** `ShadowCache` keeps, per map and cube face, the culling view it was drawn with.
+  Every change of a draw record or of a material's shape reports the caster's bounds before
+  and after; before a frame's maps are chosen, those spheres are tested against the kept
+  views with the cull pass's own tests (plus a rounding margin), and the faces that saw one
+  are drawn again. Vegetation in the wind and application-written displacement change without
+  a report: their bounds are gathered into 8 m cells and tested every frame. Kept faces add
+  no view to the cull pass; a cube drawn in part loads its image and clears only the stale
+  layers. Lights keep their map while others come and go (least recently used first when all
+  are taken). Hot-reloaded shaders and maps not used for 120 frames are drawn anew.
 - **Filtering and bias.** Shadow maps are reverse-Z `D32_SFLOAT`, sampled through a
   comparison sampler with a 3 × 3 tent of bilinear comparisons. Casters use slope-scaled
   depth bias; receivers move along their geometric normal by `normalBias` texels (scaled
