@@ -93,6 +93,8 @@ struct FrameContext {
 
 struct RendererStats {
     f64 cpuRecordMs = 0.0;           ///< time spent in endFrame (graph execute + submit)
+    f64 cpuWaitMs = 0.0;             ///< time beginFrame waited for the GPU (large = the GPU limits the frame rate)
+    Device::UploadStats uploads;     ///< uploads since the frame before, and what waiting for the GPU cost them
     f64 gpuMs = 0.0;                 ///< GPU time of the frame, smoothed (0 = not measured); gpuTimings() has the passes
     u32 passes = 0;
     u32 barriers = 0;

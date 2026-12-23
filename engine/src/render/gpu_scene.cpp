@@ -1668,9 +1668,11 @@ struct GpuScene::Impl {
         auto bigger = device.createBuffer({newSize, usage, MemoryUsage::GpuOnly, name});
         if (!bigger) return Unexpected(bigger.error());
         const Buffer old = buffer;
-        auto copied = device.immediateSubmit([&](VkCommandBuffer cmd) {
+        // With the next submission, after the uploads into the old one: no waiting.
+        const auto cmd = device.uploadCommands();
+        if (cmd) {
             VkBufferCopy region{0, 0, old.size};
-            vkCmdCopyBuffer(cmd, old.buffer, bigger->buffer, 1, &region);
+            vkCmdCopyBuffer(*cmd, old.buffer, bigger->buffer, 1, &region);
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
             mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -1679,11 +1681,10 @@ struct GpuScene::Impl {
             VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             dep.memoryBarrierCount = 1;
             dep.pMemoryBarriers = &mb;
-            vkCmdPipelineBarrier2(cmd, &dep);
-        });
-        if (!copied) {
+            vkCmdPipelineBarrier2(*cmd, &dep);
+        } else {
             device.destroyBuffer(*bigger);
-            return copied;
+            return Unexpected(cmd.error());
         }
         Buffer retired = old;
         device.destroyBuffer(retired); // frames in flight may still read it
@@ -1694,9 +1695,11 @@ struct GpuScene::Impl {
     Expected<u64> allocateRange(bool isVertex, u64 count) {
         RangeAllocator& ranges = isVertex ? vertexRanges : indexRanges;
         if (auto r = ranges.allocate(count)) return *r;
-        processPendingFrees(true);
+        processPendingFrees();
         if (auto r = ranges.allocate(count)) return *r;
 
+        // Grow rather than wait for the frames in flight to give their ranges back: an
+        // application that streams meshes would wait for the GPU every frame.
         const u64 newCapacity = std::max(ranges.capacity() * 2, ranges.capacity() + count);
         Buffer& buf = isVertex ? vertexBuffer : indexBuffer;
         const VkBufferUsageFlags usage = geometryUsage(isVertex);
@@ -1720,14 +1723,8 @@ struct GpuScene::Impl {
     }
 
     /// Free geometry ranges whose last possible reader has finished.
-    void processPendingFrees(bool waitForAll) {
+    void processPendingFrees() {
         if (pendingFrees.empty()) return;
-        if (waitForAll) {
-            // Only called when allocation fails: wait for the frames that could use them.
-            u64 newest = 0;
-            for (const auto& p : pendingFrees) newest = std::max(newest, p.frameValue);
-            if (newest < device.currentFrameValue()) device.waitFrameValue(newest);
-        }
         const u64 done = device.completedFrameValue();
         std::erase_if(pendingFrees, [&](const PendingRangeFree& p) {
             if (p.frameValue > done) return false;
@@ -3004,7 +3001,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
 void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage color, GraphImage depth,
                          GraphImage velocity) {
     Impl& s = *impl_;
-    s.processPendingFrees(false);
+    s.processPendingFrees();
     Impl::FrameBuffers& fb = s.frames[frame.frameSlot];
     RenderGraph& graph = frame.graph;
 

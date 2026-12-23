@@ -17,6 +17,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace iroha {
 
@@ -111,8 +112,12 @@ public:
     [[nodiscard]] Expected<Sampler> createSampler(const SamplerDesc& desc);
     void destroySampler(Sampler& sampler);
 
-    // -- Uploads (blocking; use at load time) ---------------------------------
-    /// @brief Copy CPU data into a buffer through a staging buffer, and wait for it.
+    // -- Uploads ----------------------------------------------------------------
+    // They return at once: the data is copied to staging memory, and the GPU copies it from
+    // there before anything of the next frame submitted (or the next immediateSubmit).
+    // Only past kUploadFlushBytes waiting does one block, to give the memory back.
+
+    /// @brief Copy CPU data into a buffer. Ready for the frame being recorded.
     Expected<void> uploadBuffer(const Buffer& dst, const void* data, u64 size, u64 dstOffset = 0);
 
     /// @brief Upload mip 0 (all layers, tightly packed) and leave the image in
@@ -125,8 +130,28 @@ public:
     /// The format's texel block must be 1, 2, 4, 8 or 16 bytes.
     Expected<void> uploadImageLevels(const Image& dst, std::span<const ImageLevelUpload> levels);
 
-    /// @brief Record commands into a one-shot command buffer, submit it, and wait.
+    /// @brief Record commands into a one-shot command buffer, submit it (after the uploads
+    /// so far), and wait. Waits for the frames in flight too: not for use every frame.
     Expected<void> immediateSubmit(const std::function<void(VkCommandBuffer)>& record);
+
+    /// @brief The command buffer of the uploads waiting for the next submission, to record
+    /// copies of your own into, without waiting. Everything before it on the queue is done
+    /// when it runs; end with a barrier that makes the result visible to later commands.
+    [[nodiscard]] Expected<VkCommandBuffer> uploadCommands();
+    /// @brief End the waiting uploads and hand them over for submission before the frame's
+    /// commands (null = none). Renderer internal.
+    [[nodiscard]] VkCommandBuffer takeUploads();
+
+    static constexpr u64 kUploadFlushBytes = 64ull << 20;
+
+    struct UploadStats {
+        u32 uploads = 0;     ///< uploadBuffer / uploadImage / uploadImageLevels calls
+        u64 bytes = 0;       ///< their data
+        u32 waits = 0;       ///< submissions that waited for the GPU (immediateSubmit)
+        f64 waitMs = 0.0;    ///< the CPU time that took
+    };
+    /// @brief Uploads since the last call (Renderer keeps the last frame's in its stats).
+    UploadStats takeUploadStats();
 
     // -- Deferred destruction --------------------------------------------------
     /// @brief Run `fn` once every frame recorded up to now has finished on the GPU.
@@ -162,6 +187,13 @@ private:
     Expected<VkImageView> createView(VkImage image, const ImageDesc& desc, VkImageViewType type,
                                      VkImageAspectFlags aspect, u32 baseMip, u32 mipCount);
 
+    struct Staged {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        u64 offset = 0;
+    };
+    /// Put `size` bytes into staging memory for the waiting uploads.
+    Expected<Staged> stage(u64 size, const std::function<void(u8*)>& fill);
+
     static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                         VkDebugUtilsMessageTypeFlagsEXT types,
                                                         const VkDebugUtilsMessengerCallbackDataEXT* data,
@@ -184,6 +216,12 @@ private:
 
     VkCommandPool uploadPool_ = VK_NULL_HANDLE;
     VkFence uploadFence_ = VK_NULL_HANDLE;
+    VkCommandBuffer uploads_ = VK_NULL_HANDLE; ///< waiting for the next submission
+    Buffer staging_;                           ///< filled from the front, then replaced
+    u64 stagingUsed_ = 0;
+    std::vector<Buffer> stagingFull_;          ///< read by the waiting uploads
+    u64 stagedBytes_ = 0;                      ///< by the waiting uploads
+    UploadStats uploadStats_;
 
     std::atomic<u64> nextResourceId_{1};
     std::atomic<u32> validationErrors_{0};
