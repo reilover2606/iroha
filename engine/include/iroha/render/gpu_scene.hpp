@@ -915,6 +915,7 @@ struct ModelInfo {
     std::vector<LightData> lights;
     std::vector<CameraData> cameras;
     std::vector<SkinData> skins;
+    std::vector<std::shared_ptr<const AnimationClip>> animations; ///< shared with every Animator that plays them
 };
 
 class GpuScene {

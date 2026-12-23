@@ -3018,6 +3018,7 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
     }
     info.nodes = data.nodes;
     info.skins = data.skins;
+    for (const AnimationClip& clip : data.animations) info.animations.push_back(std::make_shared<const AnimationClip>(clip));
     info.roots = data.roots;
     info.lights = data.lights;
     info.cameras = data.cameras;

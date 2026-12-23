@@ -1116,6 +1116,29 @@ about joints or blend shapes.
   `extras.targetNames`, read with a fastgltf extras callback (simdjson, now a direct
   dependency at the version fastgltf requires).
 
+## Animation (M32)
+
+```
+ Scene::animate(dt)   Animator: advance and fade the states, sample, blend -> Transform, MorphWeights
+ Scene::update()      world matrices -> skin poses, weights -> GpuScene (scene: skinning)
+```
+
+- **On entities.** A clip's channels name nodes, and `Scene::instantiate` makes one entity per
+  node, so an `Animator` holds the entity of each and writes ordinary `Transform`s: what hangs from a
+  hand follows it, and nothing after it knows about clips. Clips are shared by all instances
+  (`ModelInfo::animations`); an `Animator` holds only what differs.
+- **An explicit `animate(dt)`** instead of a time step for `update()`: applications that do not
+  animate call nothing new, one that adds to a pose does so in between, and time is theirs.
+- **Blending.** Per layer, node and property: a weighted sum of the samples (quaternions on one
+  side, normalized), then a mix over the layers below by the sum of the weights, up to 1. A
+  cross-fade keeps that sum at 1. A property that only one of two clips animates fades to the layers
+  below, or the rest pose. What was animated last frame and no longer is gets one more
+  write, then belongs to the application again.
+- **No work when still.** The clips, times and weights last written are kept; if they are the same,
+  nothing is sampled or marked changed, so paused characters keep their shadow maps and skins.
+- **Sampling** finds the key by binary search each time: no cursors to keep per instance, and
+  seeking costs the same as playing. Cubic spline tangents are scaled by the key distance, as glTF has it.
+
 ## Subsurface scattering (M22)
 
 ```

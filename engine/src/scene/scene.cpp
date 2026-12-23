@@ -449,12 +449,22 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
     std::unordered_set<u32> visited;
     std::vector<Entity> nodeEntities(info->nodes.size(), kNullEntity);
     std::vector<std::pair<Entity, i32>> skinned; // (mesh entity, skin index)
+    Animator animator;
+    if (!info->animations.empty()) {
+        animator.clips = info->animations;
+        animator.nodes.resize(info->nodes.size());
+    }
     auto build = [&](auto&& self, u32 index, Entity parentNode) -> void {
         if (index >= info->nodes.size() || !visited.insert(index).second) return; // cycle guard
         const NodeData& node = info->nodes[index];
         const std::string nodeName = node.name.empty() ? "node " + std::to_string(index) : node.name;
         const Entity e = createEntity(nodeName, parentNode, Transform::fromMatrix(node.local));
         nodeEntities[index] = e;
+        Animator::Node* animated = animator.nodes.empty() ? nullptr : &animator.nodes[index];
+        if (animated) {
+            animated->entity = e;
+            animated->rest = registry_.get<Transform>(e);
+        }
 
         for (usize k = 0; k < node.meshes.size(); ++k) {
             const u32 m = node.meshes[k];
@@ -467,6 +477,10 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
                 MorphWeights mw;
                 for (usize t = 0; t < targets.size(); ++t) {
                     mw.weights.push_back(t < node.morphWeights.size() ? node.morphWeights[t] : targets[t].defaultWeight);
+                }
+                if (animated) {
+                    animated->morphs.push_back(target);
+                    animated->restWeights = mw.weights;
                 }
                 registry_.emplace_or_replace<MorphWeights>(target, std::move(mw));
             }
@@ -503,6 +517,7 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
         for (u32 j : sd.joints) skin.joints.push_back(j < nodeEntities.size() ? nodeEntities[j] : kNullEntity);
         setSkin(target, std::move(skin));
     }
+    if (!animator.nodes.empty()) registry_.emplace<Animator>(root, std::move(animator));
     return root;
 }
 

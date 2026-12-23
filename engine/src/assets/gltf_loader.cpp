@@ -501,6 +501,86 @@ void loadMorphTargets(const fg::Asset& asset, const fg::Primitive& prim, const f
     }
 }
 
+/// The file's animations. Channels that cannot play (no node, broken keys) are left out.
+void loadAnimations(const fg::Asset& asset, ModelData& model) {
+    for (usize k = 0; k < asset.animations.size(); ++k) {
+        const fg::Animation& src = asset.animations[k];
+        AnimationClip clip;
+        clip.name = src.name.empty() ? "animation " + std::to_string(k) : std::string(src.name);
+        usize skipped = 0;
+        for (const fg::AnimationChannel& ch : src.channels) {
+            if (!ch.nodeIndex || *ch.nodeIndex >= asset.nodes.size() || ch.samplerIndex >= src.samplers.size()) {
+                ++skipped;
+                continue;
+            }
+            const fg::AnimationSampler& sampler = src.samplers[ch.samplerIndex];
+            if (sampler.inputAccessor >= asset.accessors.size() || sampler.outputAccessor >= asset.accessors.size()) {
+                ++skipped;
+                continue;
+            }
+            const fg::Accessor& input = asset.accessors[sampler.inputAccessor];
+            const fg::Accessor& output = asset.accessors[sampler.outputAccessor];
+            AnimationChannel out;
+            out.node = static_cast<u32>(*ch.nodeIndex);
+            out.interpolation = sampler.interpolation == fg::AnimationInterpolation::Step ? AnimationInterpolation::Step
+                                : sampler.interpolation == fg::AnimationInterpolation::CubicSpline
+                                    ? AnimationInterpolation::CubicSpline
+                                    : AnimationInterpolation::Linear;
+            const usize perKey = out.interpolation == AnimationInterpolation::CubicSpline ? 3 : 1;
+            fg::AccessorType expected = fg::AccessorType::Vec3;
+            switch (ch.path) {
+            case fg::AnimationPath::Translation: out.path = AnimationPath::Translation; break;
+            case fg::AnimationPath::Scale: out.path = AnimationPath::Scale; break;
+            case fg::AnimationPath::Rotation:
+                out.path = AnimationPath::Rotation;
+                expected = fg::AccessorType::Vec4;
+                break;
+            case fg::AnimationPath::Weights:
+                out.path = AnimationPath::Weights;
+                expected = fg::AccessorType::Scalar;
+                break;
+            }
+            const usize keys = input.count;
+            usize elements = keys * perKey; // of the output accessor
+            if (out.path == AnimationPath::Weights && keys > 0) {
+                out.width = static_cast<u32>(output.count / elements);
+                elements *= out.width;
+            } else {
+                out.width = out.path == AnimationPath::Rotation ? 4 : 3;
+            }
+            if (keys == 0 || out.width == 0 || input.type != fg::AccessorType::Scalar || output.type != expected ||
+                output.count != elements) {
+                ++skipped;
+                continue;
+            }
+            out.times.resize(keys);
+            fg::iterateAccessorWithIndex<f32>(asset, input, [&](f32 t, usize i) { out.times[i] = t; });
+            out.values.resize(keys * perKey * out.width);
+            if (out.path == AnimationPath::Weights) {
+                fg::iterateAccessorWithIndex<f32>(asset, output, [&](f32 v, usize i) { out.values[i] = v; });
+            } else if (out.path == AnimationPath::Rotation) {
+                fg::iterateAccessorWithIndex<glm::vec4>(asset, output, [&](glm::vec4 v, usize i) {
+                    for (int c = 0; c < 4; ++c) out.values[i * 4 + static_cast<usize>(c)] = v[c];
+                });
+            } else {
+                fg::iterateAccessorWithIndex<glm::vec3>(asset, output, [&](glm::vec3 v, usize i) {
+                    for (int c = 0; c < 3; ++c) out.values[i * 3 + static_cast<usize>(c)] = v[c];
+                });
+            }
+            if (!std::is_sorted(out.times.begin(), out.times.end()) || !std::isfinite(out.times.back())) {
+                ++skipped;
+                continue;
+            }
+            clip.duration = std::max(clip.duration, out.times.back());
+            clip.channels.push_back(std::move(out));
+        }
+        if (skipped > 0) {
+            model.warnings.push_back("animation '" + clip.name + "': " + std::to_string(skipped) + " channels skipped");
+        }
+        model.animations.push_back(std::move(clip));
+    }
+}
+
 /// What the loader reads from `extras` (fastgltf hands them to a callback while parsing).
 struct Extras {
     std::vector<std::vector<std::string>> targetNames; ///< per glTF mesh
@@ -705,7 +785,6 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
             model.warnings.push_back("extension " + ext + " is not supported");
         }
     }
-    if (!gltf.animations.empty()) model.warnings.push_back("animations are not supported yet");
 
     loadTextures(gltf, model);
     loadImages(gltf, path.parent_path(), options, model);
@@ -832,6 +911,8 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
         }
     }
 
+    loadAnimations(gltf, model);
+
     // Default scene: world transforms and bounds. Without scenes, every parentless node is a root.
     if (!gltf.scenes.empty()) {
         const usize sceneIndex = gltf.defaultScene ? *gltf.defaultScene : 0;
@@ -878,8 +959,8 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
 
     std::sort(model.warnings.begin(), model.warnings.end());
     model.warnings.erase(std::unique(model.warnings.begin(), model.warnings.end()), model.warnings.end());
-    log::info("Loaded '{}': {} meshes, {} materials, {} images, {} nodes, {} triangles", path.filename().string(),
-              model.meshes.size(), model.materials.size(), model.images.size(), model.nodes.size(),
+    log::info("Loaded '{}': {} meshes, {} materials, {} images, {} nodes, {} animations, {} triangles", path.filename().string(),
+              model.meshes.size(), model.materials.size(), model.images.size(), model.nodes.size(), model.animations.size(),
               model.triangleCount());
     for (const auto& w : model.warnings) log::warn("{}: {}", path.filename().string(), w);
     return model;

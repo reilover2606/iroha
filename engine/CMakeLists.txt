@@ -21,6 +21,7 @@ add_library(iroha STATIC
     src/render/shadow_cache.cpp
     src/render/global_illumination.cpp
     src/scene/scene.cpp
+    src/scene/animation.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
     src/render/pipeline.cpp
