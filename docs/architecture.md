@@ -1212,6 +1212,14 @@ about joints or blend shapes.
   other component turns the local direction. Evaluated per vertex at its world xz, so a
   long object samples one smooth field and stays coherent. Gradient noise rather than
   value noise: value noise showed grid-aligned blocks in the field.
+- **Wind map.** The field takes six gradient noises, and every vertex of every pass took them, twice in
+  the draw pass (motion vectors). It hardly changes within a meter, so `passes/wind.slang`
+  computes it once per frame into a camera-centered `RGBA16F` map (fronts, finer octave, direction)
+  and keeps last frame's. The finer octave has a channel of its own because each vertex fades it by
+  distance. The map moves by whole texels, or the interpolation would make still plants
+  shiver as the camera moves. The pass orders its own barriers, like skinning: any pass that places
+  vertices may read the map. Interpolated, the push is off by 0.3 % of the gusts' strength on average
+  (2 % at worst in a thousand).
 - **Detail by distance.** The finer gust octave, the second mode, the cross sway and
   flutter fade out between 0.75 and 1 × `Wind::detailDistance` from the camera
   (`SceneGlobals.windEye`, which probe captures keep, so a probe sees the same sway) and

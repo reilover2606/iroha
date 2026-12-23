@@ -480,6 +480,14 @@ struct GpuScene::Impl {
     PipelineHandle oitCompositePso;
     PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
     PipelineHandle depthCopyPso;
+    PipelineHandle windPso;
+    static constexpr u32 kWindMapSize = 512;
+    static constexpr f32 kWindMapTexels = 24.f; ///< per gustSize: the finest eddies are a third of it wide
+    Image windMap[2];              ///< the wind's field this frame and last
+    u32 windMapIndex = 0;          ///< written next
+    glm::vec4 windWindow{0.f};     ///< SceneGlobals::windWindow of the last one written
+    bool windMapValid = false;     ///< the last frame wrote one
+    u32 windDraws = 0;             ///< draws the wind moves or ripples
     PipelineHandle skinPso;
     PipelineHandle lightSourcePso;
     PipelineHandle causticDepthPso, causticDepthMaskedPso, causticEmitPso[2], causticBackPso;
@@ -724,6 +732,8 @@ struct GpuScene::Impl {
         pm.destroy(oitCompositePso);
         pm.destroy(sunShaftMaskPso);
         pm.destroy(depthCopyPso);
+        pm.destroy(windPso);
+        for (Image& img : windMap) device.destroyImage(img);
         pm.destroy(skinPso);
         pm.destroy(sunShaftBlurPso);
         pm.destroy(sunShaftCompositePso);
@@ -1184,6 +1194,9 @@ struct GpuScene::Impl {
             pm.createCompute({.compute = {"passes/depth_copy", "csCopyDepth"}, .debugName = "scene depth copy"});
         if (!depthCopy) return Unexpected(depthCopy.error());
         depthCopyPso = *depthCopy;
+        auto wind = pm.createCompute({.compute = {"passes/wind", "csField"}, .debugName = "scene wind"});
+        if (!wind) return Unexpected(wind.error());
+        windPso = *wind;
         auto skin = pm.createCompute({.compute = {"passes/skinning", "csSkin"}, .debugName = "scene skinning"});
         if (!skin) return Unexpected(skin.error());
         skinPso = *skin;
@@ -1598,6 +1611,24 @@ struct GpuScene::Impl {
         return true;
     }
 
+    /// The wind maps, on first use. Without them every vertex computes the wind.
+    bool ensureWindMaps() {
+        for (Image& img : windMap) {
+            if (img.valid()) continue;
+            auto made = device.createImage({.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                            .width = kWindMapSize,
+                                            .height = kWindMapSize,
+                                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                            .debugName = "wind map"});
+            if (!made) {
+                log::error("GpuScene: wind map: {}", made.error().message);
+                return false;
+            }
+            img = *made;
+        }
+        return true;
+    }
+
     /// The columns' slice counts, on first use. Without them all fog is computed.
     bool ensureFogColumns() {
         const glm::uvec3 grid = glm::max(config.fogGrid, glm::uvec3(1));
@@ -1647,6 +1678,7 @@ struct GpuScene::Impl {
         subsurfaceDraws = 0;
         hairDraws = 0;
         strandDraws = 0;
+        windDraws = 0;
         for (const gpu::Draw& d : draws) {
             const u32 mi = d.material & gpu::kDrawMaterialMask;
             const gpu::Material& m = gpuMaterials[mi < gpuMaterials.size() ? mi : defaultMaterialIndex];
@@ -1657,6 +1689,7 @@ struct GpuScene::Impl {
             if (m.flags & gpu::kMaterialSubsurface) ++subsurfaceDraws;
             if (m.flags & gpu::kMaterialHair) ++hairDraws;
             if (d.strandRootWidth > 0.f) ++strandDraws;
+            if (m.windBend > 0.f || m.windFlutter > 0.f || m.windRipples > 0.f) ++windDraws;
         }
         u32 offset = 0;
         for (u32 b = 0; b < GpuScene::kBucketCount; ++b) {
@@ -4060,6 +4093,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.causticLight = causticLight;
 
     // -- Wind and ocean.
+    bool windMapOn = false;
+    Image windMapWritten;
     {
         const glm::vec2 w = view.wind.vector();
         g.wind = glm::vec4(w.x, w.y, std::max(view.wind.speed, 0.f), std::clamp(view.wind.gustStrength, 0.f, 1.f));
@@ -4070,6 +4105,29 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         // Last frame's wind and time, for the motion vectors of swaying vegetation.
         g.prevWind = s.prevWind.value_or(g.wind);
         g.prevTime = s.prevWind ? s.prevTime : view.time;
+        // The map of its field. It moves by whole texels, so that a point reads the same between
+        // the same texels while the camera moves.
+        g.windMap = g.prevWindMap = gpu::kNoIndex;
+        windMapOn = view.wind.map && g.wind.z > 0.f && s.windDraws > 0 && s.ensureWindMaps();
+        if (windMapOn) {
+            const f64 texel = static_cast<f64>(g.gustSize) / Impl::kWindMapTexels;
+            const f64 half = 0.5 * Impl::kWindMapSize;
+            const glm::dvec2 corner = (glm::floor(glm::dvec2(cameraPos.x, cameraPos.z) / texel) - half) * texel;
+            g.windWindow = glm::vec4(glm::vec2(corner), static_cast<f32>(1.0 / (texel * Impl::kWindMapSize)), 0.f);
+            const u32 write = s.windMapIndex;
+            g.windMap = s.windMap[write].sampledIndex;
+            if (!s.prevWind) { // nothing before: as if it had been the same
+                g.prevWindMap = g.windMap;
+                g.prevWindWindow = g.windWindow;
+            } else if (s.windMapValid) {
+                g.prevWindMap = s.windMap[write ^ 1u].sampledIndex;
+                g.prevWindWindow = s.windWindow;
+            }
+            windMapWritten = s.windMap[write];
+            s.windMapIndex ^= 1u;
+            s.windWindow = g.windWindow;
+        }
+        s.windMapValid = windMapOn;
         s.prevWind = g.wind;
         s.prevTime = view.time;
         const OceanWaves& ow = s.oceanWaves;
@@ -4327,6 +4385,42 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     graph.addTransferPass(
         "scene: reset counts", [&](PassBuilder& b) { b.buffer(counts, BufferAccess::TransferDst); },
         [countsBuffer, countBytes](PassContext& ctx) { vkCmdFillBuffer(ctx.cmd(), countsBuffer, 0, countBytes, 0); });
+
+    if (windMapOn) {
+        // Like the skinned vertices, read by every pass that places vertices: it lives outside the
+        // graph, and this pass orders its own write.
+        graph.addComputePass("scene: wind", [](PassBuilder&) {},
+                             [image = windMapWritten.image, target = windMapWritten.storageIndex, pso = s.windPso,
+                              globals = fb.globals.address](PassContext& ctx) {
+            auto barrier = [&](VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
+                               VkAccessFlags2 dstAccess, VkImageLayout from, VkImageLayout to) {
+                VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                b.srcStageMask = srcStage;
+                b.srcAccessMask = srcAccess;
+                b.dstStageMask = dstStage;
+                b.dstAccessMask = dstAccess;
+                b.oldLayout = from;
+                b.newLayout = to;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = image;
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.imageMemoryBarrierCount = 1;
+                di.pImageMemoryBarriers = &b;
+                vkCmdPipelineBarrier2(ctx.cmd(), &di);
+            };
+            constexpr VkPipelineStageFlags2 kReaders = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                                                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            barrier(kReaders, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(gpu::WindPush{globals, target, Impl::kWindMapSize});
+            ctx.dispatchFor(Impl::kWindMapSize, Impl::kWindMapSize);
+            barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, kReaders,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        });
+    }
 
     if (!skinJobs.empty()) {
         // The posed ranges live outside the graph, read by every pass that pulls vertices:

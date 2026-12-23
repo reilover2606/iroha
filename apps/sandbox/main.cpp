@@ -359,6 +359,7 @@ struct SandboxOptions {
     bool fogVolume = false;
     bool fogSkipHidden = true;
     bool giHalf = true;
+    bool windMap = true;
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
@@ -651,6 +652,7 @@ protected:
         }
         if (!options_.sky.empty()) (void)loadSky(options_.sky);
         if (options_.wind) scene_->settings.wind = *options_.wind;
+        scene_->settings.wind.map = options_.windMap;
         if (options_.ocean) {
             createOcean(options_.oceanResolution);
             if (options_.shore) createShore();
@@ -4829,6 +4831,8 @@ int main(int argc, char** argv) {
             options.field = std::clamp(options.field, 1u, 32u);
         } else if (arg == "--gi") {
             options.gi = true;
+        } else if (arg == "--no-wind-map") {
+            options.windMap = false;
         } else if (arg == "--gi-full") {
             options.giHalf = false;
         } else if (arg == "--gi-probes") {

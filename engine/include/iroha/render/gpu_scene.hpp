@@ -526,6 +526,9 @@ struct Wind {
     /// second mode, sway across the wind, flutter, and the gusts' finer eddies); fading
     /// out over the last quarter, so distant vertices skip that work. 0 = everywhere.
     f32 detailDistance = 40.f;
+    /// Compute the gusts once per frame into a map around the camera (about 21 gustSize wide)
+    /// that vertices read, instead of per vertex and pass. Outside it, and off: per vertex.
+    bool map = true;
     /// Unit vector (x, z) the wind blows toward.
     [[nodiscard]] glm::vec2 vector() const;
 };

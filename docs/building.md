@@ -162,6 +162,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--probes` | Add a reflection probe room 9 m past the scene (red, green and blue walls, a polished floor, a mirror block and a rough gold one, lit by a lamp) with a box probe fitted to it and an ellipsoid probe over its open side, and start the camera looking into it. |
 | `--gi` | Ray-traced global illumination, if the GPU has ray queries (a warning otherwise). `--probes --gi` shows it in a room. |
 | `--gi-probes` | The same, with its probes drawn as spheres. |
+| `--no-wind-map` | Compute the wind at every vertex instead of once per frame (`Wind::map` off), to compare. |
 | `--gi-full` | Global illumination with full lookups per pixel (`halfResolution` off), to compare. |
 | `--gi-grids N`, `--gi-rays N` | Its grids (1 to 6) and rays per probe (32 to 512). |
 | `--hall` | Add a closed dark hall lit by twelve candles, with a figure pacing in it, and start the camera inside: the hard case for global illumination's steadiness. Use with `--preset night --gi`. |

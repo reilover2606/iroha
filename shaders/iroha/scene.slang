@@ -447,6 +447,11 @@ public struct SceneGlobals {
     public float4 windEye;         // xyz: the camera vegetation's detail is measured from (kept by probe captures)
     public GpuGi* gi;              // ray-traced global illumination (cascadeCount 0 = off)
     public GpuGiScreen* giScreen;  // its light at half resolution (null = none: look it up in the grids)
+    public float4 windWindow;      // the wind's field in windMap: world xz of its first corner, 1 / its side (m)
+    public float4 prevWindWindow;  // the same for prevWindMap, last frame's
+    public uint windMap;           // sampled (passes/wind.slang): WindParts, NO_INDEX = none (compute it)
+    public uint prevWindMap;
+    public uint2 pad3;
 };
 
 /// The probe grids' light on the surfaces of the depth prepass at half resolution, from every
@@ -644,15 +649,22 @@ public struct WindSample {
     public float2 dir;
 };
 
+/// What makes up a WindSample but for the distance's detail, as passes/wind.slang stores it.
+public struct WindParts {
+    public float fronts; // the gust fronts' push, about -1..1
+    public float fine;   // the finer octave's
+    public float2 dir;
+};
+
 /// The global wind `w` at world `xz` and time `t`: gust fronts across the wind, a
 /// gustSize apart, carried downwind at the wind's speed (frozen turbulence), laid out in
 /// coordinates warped by a noise field that drifts more slowly, so the fronts bend, curl
 /// and break instead of marching in straight lines, and keep changing shape. A second
 /// field sets how strong the fronts are where (patchy), a large, slow one how turbulent
-/// each area is, and the warp also swirls the direction. `detail` (0..1) adds a finer,
-/// noisier octave.
+/// each area is, and the warp also swirls the direction. `fine`: compute the finer, noisier
+/// octave too.
 /// `gustSize`: meters between fronts, `turbulence`: how much they curl.
-public WindSample windFieldAt(float4 w, float gustSize, float turbulence, float t, float2 xz, float detail) {
+public WindParts windFieldParts(float4 w, float gustSize, float turbulence, float t, float2 xz, bool fine) {
     float2 dir = w.xy;
     float2 side = float2(-dir.y, dir.x);
     float size = max(gustSize, 0.1);
@@ -669,14 +681,13 @@ public WindSample windFieldAt(float4 w, float gustSize, float turbulence, float 
     // Fronts, strong in some stretches and faint in others.
     float strength = clamp(0.55 + 1.1 * windNoise(float2(r.x * 0.45 + 31.0, r.y * 0.9 + 3.0)), 0.05, 1.5);
     float front = 0.7 * sin(kWindTwoPi * r.x) + 0.3 * sin(kWindTwoPi * (2.1 * r.x + 0.8 * r.y));
-    float n = 0.85 * strength * front;
-    if (detail > 0.0) {
+    WindParts o;
+    o.fronts = 0.85 * strength * front;
+    o.fine = 0.0;
+    if (fine) {
         // A finer octave of noise, turned so its grid does not line up with the others'.
-        float2 fine = float2(0.8 * r.x - 0.6 * r.y, 0.6 * r.x + 0.8 * r.y) * 2.9 + float2(7.0, 61.0);
-        n += detail * 0.3 * windNoise(fine);
+        o.fine = 0.3 * windNoise(float2(0.8 * r.x - 0.6 * r.y, 0.6 * r.x + 0.8 * r.y) * 2.9 + float2(7.0, 61.0));
     }
-    WindSample o;
-    o.gust = clamp(1.0 + w.w * n, 0.05, kWindMaxGust);
     // The direction wanders with the eddies (radians, up to about 0.3 at full turbulence).
     float angle = curl * 0.35 * clamp(warp.y, -1.0, 1.0);
     float c = cos(angle), sn = sin(angle);
@@ -684,9 +695,35 @@ public WindSample windFieldAt(float4 w, float gustSize, float turbulence, float 
     return o;
 }
 
-/// The scene's wind (SceneGlobals: gust size and turbulence) at a point.
-WindSample windField(SceneGlobals* g, float4 w, float t, float2 xz, float detail) {
-    return windFieldAt(w, g.gustSize, g.windTurbulence, t, xz, detail);
+/// The wind with `detail` (0..1) of the finer octave.
+WindSample windSampleOf(float4 w, WindParts p, float detail) {
+    WindSample o;
+    o.gust = clamp(1.0 + w.w * (p.fronts + detail * p.fine), 0.05, kWindMaxGust);
+    o.dir = p.dir;
+    return o;
+}
+
+/// windFieldParts and windSampleOf in one.
+public WindSample windFieldAt(float4 w, float gustSize, float turbulence, float t, float2 xz, float detail) {
+    return windSampleOf(w, windFieldParts(w, gustSize, turbulence, t, xz, detail > 0.0), detail);
+}
+
+/// The scene's wind at a point, now or last frame: from the frame's map of it near the
+/// camera, computed outside.
+WindSample windField(SceneGlobals* g, bool previous, float2 xz, float detail) {
+    float4 w = previous ? g.prevWind : g.wind;
+    float4 window = previous ? g.prevWindWindow : g.windWindow;
+    uint map = previous ? g.prevWindMap : g.windMap;
+    float2 uv = (xz - window.xy) * window.z;
+    if (map != NO_INDEX && all(uv > 0.002) && all(uv < 0.998)) {
+        float4 v = sampleTexture2DLevel(map, SAMPLER_LINEAR_CLAMP, uv, 0.0);
+        WindParts p;
+        p.fronts = v.x;
+        p.fine = v.y;
+        p.dir = v.zw;
+        return windSampleOf(w, p, detail);
+    }
+    return windFieldAt(w, g.gustSize, g.windTurbulence, previous ? g.prevTime : g.time, xz, detail);
 }
 
 static const uint kRippleWaves = 32;
@@ -705,7 +742,7 @@ public float3 windRipples(SceneGlobals* g, float strength, float2 xz, float2 dx,
     float4 w = g.wind;
     if (strength <= 0.0 || w.z <= 0.0) return float3(0.0);
     // Gusts roughen patches of the water as they pass; below about 1 m/s it stays smooth.
-    float local = min(w.z * windField(g, w, g.time, xz, 0.0).gust, 20.0);
+    float local = min(w.z * windField(g, false, xz, 0.0).gust, 20.0);
     // About half the slopes Cox and Munk (1954) measured at sea, where longer waves add theirs.
     float slopes = strength * strength * 0.003 * local * smoothstep(0.8, 3.0, local);
     slopes *= smoothstep(0.002, 0.04, depth); // films hold still
@@ -783,7 +820,7 @@ public float3 windOffset(SceneGlobals* g, GpuDraw draw, float3 p, float3 rest, f
         float d = length(rest - g.windEye.xyz);
         detail = saturate((g.windDetailDistance - d) / (0.25 * g.windDetailDistance));
     }
-    WindSample field = windField(g, w, t, rest.xz, detail);
+    WindSample field = windField(g, previous, rest.xz, detail);
     float2 dir = field.dir;
     float2 side = float2(-dir.y, dir.x);
 

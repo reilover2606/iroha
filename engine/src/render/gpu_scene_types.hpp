@@ -348,6 +348,13 @@ struct GiScreen {
 };
 static_assert(sizeof(GiScreen) == 64);
 
+/// Push constants of passes/wind.slang.
+struct WindPush {
+    u64 globals;
+    u32 target;
+    u32 size;
+};
+
 /// Push constants of passes/gi.slang.
 struct GiPush {
     u64 globals;
@@ -421,8 +428,13 @@ struct SceneGlobals {
     glm::vec4 windEye;       ///< xyz: the camera vegetation's detail is measured from (kept by probe captures)
     u64 gi;                  ///< Gi x 3: shading's, the one the rays read, one that is off
     u64 giScreen;            ///< GiScreen (0 = none)
+    glm::vec4 windWindow;     ///< the wind map: world xz of its first corner, 1 / its side (m)
+    glm::vec4 prevWindWindow; ///< last frame's
+    u32 windMap;              ///< sampled, kNoIndex = none
+    u32 prevWindMap;
+    glm::uvec2 pad3;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16 + 48);
 
 /// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
 struct Probe {

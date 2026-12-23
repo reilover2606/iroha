@@ -2563,6 +2563,14 @@ wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
 `windEye` (the camera's position, which probe captures keep), and `prevWind` / `prevTime`
 last frame's wind and time (for motion vectors).
 
+`map` (true): the gusts are computed once per frame into a 512 × 512 map around the camera
+(`scene: wind`), 24 texels per `gustSize`, so about 21 × `gustSize` wide: 213 m each way at
+the default 20 m. Vegetation's vertices, in every pass that draws them, and the ripples on water
+read it instead of computing the noise; last frame's map gives the motion vectors. Each vertex
+still bends on its own (stem, phase, height, flutter). Outside the map, and with `map = false`,
+the noise is computed on the spot, with the same result to about 0.3 % of the gusts. The map is only
+made while something in the scene sways or ripples and the wind blows.
+
 ### Ocean
 
 `iroha/render/ocean.hpp`. `Ocean` simulates deep-water waves for seas and large lakes
