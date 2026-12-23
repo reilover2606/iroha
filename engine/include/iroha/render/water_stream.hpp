@@ -75,6 +75,7 @@ struct WaterStreamLanding {
     glm::vec3 position{0.f};
     glm::vec3 velocity{0.f}; ///< m/s
     f32 radius = 0.f;        ///< of the stream there (sheets: half the width)
+    glm::vec3 across{0.f};   ///< sheets: half the width, as a vector
     f32 flow = 0.f;          ///< m³/s
 };
 

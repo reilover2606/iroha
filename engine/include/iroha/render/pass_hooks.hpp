@@ -51,8 +51,11 @@ enum class PassHookPoint : u8 {
     /// PostProcess: after tonemapping, Oklab grading, FXAA and quantization. color: the
     /// post output, encoded for `display` (sRGB in SDR). Every view.
     AfterTonemap,
+    /// GpuScene: after transmissive and blended surfaces, before light sources and sun
+    /// shafts. color: the HDR scene target. For particles and other late transparent things.
+    AfterTransparency,
 };
-inline constexpr u32 kPassHookPointCount = 3;
+inline constexpr u32 kPassHookPointCount = 4;
 
 /// @brief What a hook gets: the frame, the view and the images at its point.
 struct PassHookContext {
@@ -65,6 +68,9 @@ struct PassHookContext {
     glm::uvec2 size;     ///< of color, depth and velocity
     VkFormat colorFormat;
     DisplayOutput display; ///< how AfterTonemap's color is encoded
+    /// Points of GpuScene: the view's SceneGlobals (iroha.scene) for the hook's shaders:
+    /// camera, lights, shadows, fog. Read images through it in fragment shaders only. Else 0.
+    VkDeviceAddress sceneGlobals = 0;
 
     /// @brief Add a pass that copies `color` into a new image of the same format and
     /// size (Renderer::addBlitPass), and return it: sample it while writing `color`.

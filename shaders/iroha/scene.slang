@@ -628,7 +628,7 @@ float windHash(float3 p) {
 
 /// Gradient noise in 2D, about -1..1 (quintic fade): smooth, without value noise's
 /// grid-aligned blocks.
-float windNoise(float2 x) {
+public float windNoise(float2 x) {
     float2 i = floor(x);
     float2 f = x - i;
     float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);

@@ -205,6 +205,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--water-cells N` | The pond's resolution, N × N cells (default 128; 2 to 4096). Implies `--shallow-water`. |
 | `--water-open` | The pond's edges let water out instead of reflecting it. Implies `--shallow-water`. |
 | `--river` | Add a river (`ShallowWater` with an inflow, an open edge and foam): banks, rocks, a drop with rapids and a cliff with a waterfall (`WaterStream`). The camera starts there. |
+| `--wading` | Add a pool with a robot wading through it, balls thrown in and a floating crate (`WaterBody`, `WaterSpray`). The camera starts there. |
 | `--faucet` | Add a tap running into a sink (`WaterStream` pouring into a `ShallowWater` with a drain). The camera starts there. |
 | `--water-rain` | Raindrops on the pond (40 per second). Implies `--shallow-water`. |
 | `--ocean` | Add an FFT ocean (`Ocean`) around the test scene, at y = −3 (under the platform), following the global wind. Without `--view`, the camera starts at the platform's edge looking out to sea. |
@@ -326,7 +327,7 @@ On Windows it ships with the Vulkan SDK.
 auto-exposure runs, a lens run (85 mm f/1.4, auto focus, 1/20 s shutter), and a
 night fog run with a fog volume and 200 lights, and a run with plain alpha blending and
 no refraction (`--no-oit --no-refraction`), the caustics debug view and a run without
-caustics, the ambient debug view and a run with the hemispheric ambient, quantization and Oklab grading runs, two shallow water runs, a river and a faucet and three ocean runs (`--ocean --wind 10,30`, small cascades seen from above, and `--shore`). Volumetric fog is on in every run but the `--no-fog` one; order-independent
+caustics, the ambient debug view and a run with the hemispheric ambient, quantization and Oklab grading runs, two shallow water runs, a river, a faucet, a pool with bodies and spray, and three ocean runs (`--ocean --wind 10,30`, small cascades seen from above, and `--shore`). Volumetric fog is on in every run but the `--no-fog` one; order-independent
 transparency, refraction and caustics are on in every run but their own. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.

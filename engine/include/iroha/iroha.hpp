@@ -29,6 +29,7 @@
 #include "iroha/render/resources.hpp"
 #include "iroha/render/ocean.hpp"
 #include "iroha/render/shallow_water.hpp"
+#include "iroha/render/water_spray.hpp"
 #include "iroha/render/water_stream.hpp"
 #include "iroha/scene/animation.hpp"
 #include "iroha/scene/components.hpp"

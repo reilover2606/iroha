@@ -112,6 +112,7 @@
 //   --water-rain    raindrops on the pond
 //   --river         a river with rapids, rocks and a waterfall, and the camera on it
 //   --faucet        a tap running into a sink, and the camera on it
+//   --wading        a pool with a robot wading through it, balls thrown in, a floating crate
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -274,6 +275,8 @@ constexpr const char* kPresets[] = {"day", "sunset", "night"};
 constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
 /// Center of the --shallow-water pond: behind the test scene's spheres.
 const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
+/// Center of the --wading pool.
+const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
 constexpr f32 kOceanLevel = -3.f;
 /// Center (x, z) and side (m) of the --shore coast.
@@ -352,6 +355,7 @@ struct SandboxOptions {
     bool shallowWater = false;
     bool river = false;
     bool faucet = false;
+    bool wading = false;
     u32 waterCells = 128;
     bool waterOpen = false;
     bool waterRain = false;
@@ -721,6 +725,11 @@ protected:
             if (!options_.view) lookFrom(kFaucetPosition + glm::vec3(0.45f, 0.55f, 0.6f), kFaucetPosition + glm::vec3(0.f, 0.15f, 0.f));
         }
 
+        if (options_.wading) {
+            createPool();
+            if (!options_.view) lookFrom(kPoolPosition + glm::vec3(1.f, 2.2f, 5.6f), kPoolPosition + glm::vec3(0.2f, 0.4f, 0.f));
+        }
+
         if (options_.worldOffset != glm::vec3(0.f)) offsetWorld(options_.worldOffset);
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
@@ -770,6 +779,7 @@ protected:
         animate();
         // After the sandbox's own motion: clips win where both move something.
         if (!options_.selfTest) {
+        if (pool_) movePool(static_cast<f32>(time().delta));
             cueCharacters();
             scene_->animate(static_cast<f32>(dt));
         }
@@ -881,10 +891,34 @@ protected:
         if (river_) river_->addPasses(f, waterDt, view.wind, scene_->worldMatrix(riverSurface_));
         if (tap_) tap_->addPasses(f, waterDt);
         if (sink_) sink_->addPasses(f, waterDt);
+        if (pool_) {
+            pool_->addPasses(f, waterDt, view.wind, glm::translate(glm::mat4(1.f), kPoolPosition));
+        }
+        if (spray_) {
+            for (const ShallowWater* pond : {water_.get(), river_.get(), sink_.get(), pool_.get()}) {
+                if (pond) spray_->from(*pond);
+            }
+            for (const WaterStream* jet : {riverFall_.get(), tap_.get()}) {
+                if (jet) spray_->from(*jet, waterDt);
+            }
+            spray_->addPasses(f, waterDt, view.wind);
+        }
         if (testJet_) {
             testJet_->addPasses(f, 0.2f);
         }
         if (testChannel_) testChannel_->addPasses(f, 0.2f);
+        if (testTank_) {
+            if (testTankFrame_ == 3) testTank_->updateBody(testBall_, testBallAt(0.5f, -3.f));
+            if (testTankFrame_ == 4) testTank_->updateBody(testBall_, testBallAt(0.5f, 0.f));
+            testTank_->addPasses(f, 0.1f, {.speed = 0.f}, glm::translate(glm::mat4(1.f), glm::vec3(50.f, 2.f, 0.f)));
+            for (const WaterSplash& s : testTank_->splashes()) testSplashes_.push_back(s);
+            if (testSpray_) {
+                testSpray_->from(*testTank_);
+                testSpray_->addPasses(f, 0.02f);
+                testDrops_ = std::max(testDrops_, testSpray_->stats().drops);
+            }
+            ++testTankFrame_;
+        }
         if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
         if (testWindWater_) testWindWater_->addPasses(f, 0.1f, {.speed = 15.f, .direction = 90.f});
         if (ocean_) ocean_->addPasses(f, static_cast<f32>(time().delta), view.wind); // before the scene draws it
@@ -956,6 +990,8 @@ protected:
         testWindWater_.reset();
         testJet_.reset();
         testChannel_.reset();
+        testSpray_.reset();
+        testTank_.reset();
         if (water_ && water_->stats().valid) {
             const ShallowWaterStats& ws = water_->stats();
             log::info("Shallow water: {:.4f} m³ after {:.1f} s ({:.4f} m³ added), deepest {:.2f} m, fastest {:.2f} m/s, "
@@ -1485,6 +1521,7 @@ private:
             f.aeration = 0.2f;
             riverFall_->pourInto(river_.get(), glm::translate(glm::mat4(1.f), kRiverPosition));
         }
+        createSpray();
     }
 
     /// --faucet: a tap running into a sink with a drain.
@@ -1546,9 +1583,184 @@ private:
             f.floor = kFaucetPosition.y;
             tap_->pourInto(sink_.get(), glm::translate(glm::mat4(1.f), kFaucetPosition));
         }
+        createSpray();
+    }
+
+    /// Drops and mist for every water of the sandbox.
+    void createSpray() {
+        if (spray_) return;
+        if (auto s = WaterSpray::create(*renderer())) spray_ = std::move(*s);
+        else log::error("WaterSpray: {}", s.error().message);
+    }
+
+    /// A ball of radius 1.
+    MeshHandle ballMesh() {
+        if (ballMesh_.valid()) return ballMesh_;
+        constexpr u32 kAround = 32, kDown = 16;
+        std::vector<Vertex> vertices;
+        std::vector<u32> indices;
+        for (u32 j = 0; j <= kDown; ++j) {
+            for (u32 i = 0; i <= kAround; ++i) {
+                const glm::vec2 uv(static_cast<f32>(i) / kAround, static_cast<f32>(j) / kDown);
+                const f32 a = uv.x * 6.2831853f, b = uv.y * 3.1415927f;
+                Vertex v;
+                v.position = v.normal = {std::sin(b) * std::cos(a), std::cos(b), -std::sin(b) * std::sin(a)};
+                v.tangent = {-std::sin(a), 0.f, -std::cos(a), 1.f};
+                v.uv = uv;
+                vertices.push_back(v);
+            }
+        }
+        for (u32 j = 0; j < kDown; ++j) {
+            for (u32 i = 0; i < kAround; ++i) {
+                const u32 k = j * (kAround + 1) + i, below = k + kAround + 1;
+                for (u32 t : {k, below, k + 1, k + 1, below, below + 1}) indices.push_back(t);
+            }
+        }
+        if (auto m = gpu_->createMesh(vertices, indices, "ball")) ballMesh_ = *m;
+        return ballMesh_;
+    }
+
+    /// --wading: a pool with a robot walking through it, balls dropped in and a floating crate.
+    void createPool() {
+        ShallowWaterDesc desc;
+        desc.resolution = {192, 192};
+        desc.cellSize = 0.05f;
+        desc.level = 0.42f;
+        desc.name = "pool";
+        const f32 half = 0.5f * desc.cellSize * 192.f;
+        const auto bed = [half](f32 x, f32 z) {
+            return 0.75f * glm::smoothstep(0.86f * half, 0.95f * half, std::max(std::abs(x), std::abs(z)));
+        };
+        for (u32 j = 0; j < 192; ++j) {
+            for (u32 i = 0; i < 192; ++i)
+                desc.bed.push_back(bed((static_cast<f32>(i) + 0.5f) * desc.cellSize - half, (static_cast<f32>(j) + 0.5f) * desc.cellSize - half));
+        }
+        auto water = ShallowWater::create(*renderer(), *gpu_, desc);
+        if (!water) {
+            log::error("--wading: {}", water.error().message);
+            return;
+        }
+        pool_ = std::move(*water);
+        pool_->settings.friction = 0.25f;
+        const Transform t{.position = kPoolPosition};
+        scene_->setMesh(scene_->createEntity("pool bed", kNullEntity, t), pool_->bedMesh(), pool_->bedMaterial());
+        scene_->setMesh(scene_->createEntity("pool water", kNullEntity, t), pool_->surfaceMesh(), pool_->surfaceMaterial());
+        poolBedTexture_ = paintBed(*pool_, [bed](f32 x, f32 z) {
+            return glm::mix(glm::vec3(0.36f, 0.32f, 0.25f), glm::vec3(0.45f, 0.43f, 0.4f), glm::smoothstep(0.3f, 0.7f, bed(x, z)));
+        });
+        createSpray();
+
+        auto paint = [&](const char* name, glm::vec3 color) {
+            auto m = gpu_->createMaterial({.name = name, .baseColorFactor = glm::vec4(color, 1.f), .roughnessFactor = 0.4f});
+            return m ? *m : MaterialHandle{};
+        };
+        const MeshHandle ball = ballMesh();
+        const glm::vec3 colors[3] = {{0.75f, 0.12f, 0.08f}, {0.85f, 0.6f, 0.08f}, {0.1f, 0.3f, 0.7f}};
+        for (u32 k = 0; k < 3; ++k) {
+            Floater f;
+            f.radius = 0.14f + 0.05f * static_cast<f32>(k);
+            f.density = 350.f;
+            f.position = {-1.2f + 1.1f * static_cast<f32>(k), 2.f + 0.8f * static_cast<f32>(k), -1.9f + 0.5f * static_cast<f32>(k)};
+            f.entity = scene_->createEntity("ball", kNullEntity, Transform{.scale = glm::vec3(f.radius)});
+            scene_->setMesh(f.entity, ball, paint("ball", colors[k]));
+            f.body = pool_->addBody({.halfExtents = glm::vec3(f.radius)});
+            floaters_.push_back(f);
+        }
+        if (const MeshHandle box = boxMesh(); box.valid()) {
+            Floater f;
+            f.box = true;
+            f.radius = 0.22f;
+            f.density = 450.f;
+            f.position = {2.6f, 0.9f, 1.9f};
+            f.entity = scene_->createEntity("crate", kNullEntity, Transform{.scale = glm::vec3(2.f * f.radius)});
+            scene_->setMesh(f.entity, box, paint("crate", {0.42f, 0.27f, 0.13f}));
+            f.body = pool_->addBody({.shape = WaterBodyShape::Box, .halfExtents = glm::vec3(f.radius)});
+            floaters_.push_back(f);
+        }
+
+        // The robot, and the parts of its legs that touch the water.
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto model = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!model) return;
+        wader_ = scene_->instantiate(*model, Transform{.position = kPoolPosition});
+        scene_->playAnimation(wader_, "walk", {});
+        for (auto [e, name] : scene_->registry().view<Name>().each()) {
+            if (name.value != "shin.L" && name.value != "shin.R" && name.value != "thigh.L" && name.value != "thigh.R") continue;
+            Entity up = e;
+            while (scene_->valid(up) && up != wader_) up = scene_->parent(up);
+            if (up == wader_) limbs_.push_back({e, pool_->addBody({.shape = WaterBodyShape::Capsule})});
+        }
+    }
+
+    /// The robot walks a circle; the balls and the crate fall, float and are thrown again.
+    void movePool(f32 dt) {
+        poolTime_ += dt;
+        if (scene_->valid(wader_)) {
+            constexpr f32 kCircle = 2.2f, kPace = 0.95f; // m, m/s
+            const f32 a = poolTime_ * kPace / kCircle;
+            const glm::vec3 at = kPoolPosition + kCircle * glm::vec3(std::cos(a), 0.f, std::sin(a));
+            const glm::vec3 ahead(-std::sin(a), 0.f, std::cos(a));
+            scene_->setTransform(wader_, Transform{.position = at,
+                                                   .rotation = glm::angleAxis(std::atan2(ahead.x, ahead.z), glm::vec3(0.f, 1.f, 0.f))});
+            for (Limb& l : limbs_) {
+                const glm::mat4 world = scene_->worldMatrix(l.joint) * glm::translate(glm::mat4(1.f), glm::vec3(0.f, -0.2f, 0.f));
+                const glm::vec3 now(world[3]);
+                const glm::vec3 v = l.moved && dt > 1e-5f ? (now - l.last) / dt : glm::vec3(0.f);
+                pool_->updateBody(l.body, {.shape = WaterBodyShape::Capsule, .transform = world, .halfExtents = {0.075f, 0.16f, 0.f}, .velocity = v});
+                l.last = now;
+                l.moved = true;
+            }
+        }
+        for (usize k = 0; k < floaters_.size(); ++k) {
+            Floater& f = floaters_[k];
+            f.rest += dt;
+            if (!f.box && f.rest > 5.f + 1.3f * static_cast<f32>(k)) { // thrown in again
+                f.rest = 0.f;
+                f.position = {-1.2f + 1.1f * static_cast<f32>(k), 2.6f, -1.9f + 0.5f * static_cast<f32>(k)};
+                f.velocity = {0.4f, 0.f, 0.3f};
+            }
+            const f32 volume = f.box ? 8.f * f.radius * f.radius * f.radius : 4.18879f * f.radius * f.radius * f.radius;
+            const f32 mass = f.density * volume;
+            constexpr u32 kSteps = 4;
+            const f32 h = dt / static_cast<f32>(kSteps);
+            const WaterBodyState w = pool_->body(f.body);
+            for (u32 i = 0; i < kSteps; ++i) {
+                f.velocity.y -= 9.81f * h;
+                // The force is of a few frames ago: buoyancy follows the height now, the drag
+                // (and the water moving with the body) is taken in implicitly.
+                if (w.valid && w.inWater) {
+                    const f32 under = glm::clamp((w.surface - kPoolPosition.y - f.position.y + f.radius) / (2.f * f.radius), 0.f, 1.f);
+                    f.velocity.y += 9.81f * 1000.f * volume * under / (1.5f * mass) * h;
+                    f.velocity = glm::mix(f.velocity, w.flow, 1.f - std::exp(-6.f * under * h));
+                }
+                f.position += f.velocity * h;
+                if (f.position.y < f.radius) {
+                    f.position.y = f.radius;
+                    f.velocity.y = std::abs(f.velocity.y) * 0.3f;
+                }
+                for (int axis : {0, 2}) {
+                    if (std::abs(f.position[axis]) > 3.9f) {
+                        f.position[axis] = std::copysign(3.9f, f.position[axis]);
+                        f.velocity[axis] *= -0.4f;
+                    }
+                }
+            }
+            const glm::vec3 at = kPoolPosition + f.position;
+            scene_->setTransform(f.entity, Transform{.position = at, .scale = glm::vec3(f.box ? 2.f * f.radius : f.radius)});
+            pool_->updateBody(f.body, {.shape = f.box ? WaterBodyShape::Box : WaterBodyShape::Ball,
+                                       .transform = glm::translate(glm::mat4(1.f), at),
+                                       .halfExtents = glm::vec3(f.radius),
+                                       .velocity = f.velocity});
+        }
     }
 
     void destroyFlowingWater() {
+        spray_.reset();
+        pool_.reset();
+        floaters_.clear();
+        limbs_.clear();
+        if (gpu_) gpu_->destroyTexture(poolBedTexture_);
+        poolBedTexture_ = {};
         riverFall_.reset();
         tap_.reset();
         river_.reset();
@@ -2244,6 +2456,36 @@ private:
                 log::info("  {:8.3f} M vertices {:8.3f} M fragments ({:.2f} a pixel)  {}", static_cast<f64>(t.vertices) / 1e6,
                           static_cast<f64>(t.fragments) / 1e6,
                           static_cast<f64>(t.fragments) / (static_cast<f64>(size.width) * size.height), t.name);
+    }
+
+    /// The self-test's ball: radius 0.3 m, `y` above the bed of its tank.
+    static WaterBody testBallAt(f32 y, f32 speed) {
+        return {.transform = glm::translate(glm::mat4(1.f), glm::vec3(50.f, 2.f + y, 0.f)), .halfExtents = glm::vec3(0.3f), .velocity = {0.f, speed, 0.f}};
+    }
+
+    /// It lies half under water: what it displaces, how it is lifted and what it threw up.
+    void testWaterBody() {
+        if (!testTank_) return;
+        const WaterBodyState b = testTank_->body(testBall_);
+        const ShallowWaterStats& st = testTank_->stats();
+        log::info("Self-test: ball {:.1f} l under water at {:.3f} m, {:.0f} N up; {:.4f} m³ in the tank; {} drops", b.submergedVolume * 1000.f,
+                  b.surface - 2.f, b.force.y, st.volume, testDrops_);
+        check(b.valid && b.inWater && std::abs(b.submergedFraction - 0.5f) < 0.2f, "a body half under water");
+        check(std::abs(b.submergedVolume - 0.1131f * b.submergedFraction) < 1e-3f, "its volume under water");
+        check(b.force.y > 0.6f * 9810.f * b.submergedVolume && b.centerOfBuoyancy.y < b.surface, "it is lifted");
+        check(b.surface > 2.5f, "the water rises around it");
+        check(std::abs(st.volume - 0.5 * 2.4 * 2.4) < 2e-3, "a body neither adds nor takes water");
+        check(testSplashes_.size() == 1 && testSplashes_[0].kind == WaterSplash::Kind::Entry && testSplashes_[0].body == testBall_ &&
+                  testSplashes_[0].volume > 0.f,
+              "one splash as it falls in");
+        check(testDrops_ > 100 && testDrops_ <= 2000, "it throws up drops");
+        if (testSpray_) {
+            testSpray_->clear();
+            check(testSpray_->stats().drops == 0, "no drops left");
+        }
+        testSplashes_.clear();
+        testSpray_.reset();
+        testTank_.reset();
     }
 
     /// The channel and the jet of frame 31: a current, probes and where the jet lands.
@@ -3362,6 +3604,15 @@ private:
                     testJet_->pourInto(testChannel_.get(), glm::translate(glm::mat4(1.f), glm::vec3(30.f, 0.f, 30.f)));
                 }
             }
+            // A ball over a tank of still water, 2.4 m square; it falls in three frames on.
+            if (auto tank = ShallowWater::create(*renderer(), *gpu_, {.resolution = {24, 24}, .cellSize = 0.1f, .level = 0.5f, .name = "tank"})) {
+                testTank_ = std::move(*tank);
+                testTankFrame_ = 0;
+                testBall_ = testTank_->addBody(testBallAt(1.3f, 0.f));
+                check(!testTank_->body(testBall_).valid, "a body has no state yet");
+                check(!WaterSpray::create(*renderer(), {.maxDrops = 0}).has_value(), "a spray without drops refused");
+                if (auto spray = WaterSpray::create(*renderer(), {.maxDrops = 2000})) testSpray_ = std::move(*spray);
+            }
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
                                                   {.resolution = {16, 16}, .cellSize = 0.25f, .level = 0.5f,
@@ -3720,6 +3971,7 @@ private:
             break;
         case 37:
             check(!testJet_ || testJet_->landing().landing, "turned off, the last of it still falls");
+            testWaterBody();
             testJet_.reset();
             testChannel_.reset();
             if (water_) {
@@ -4344,6 +4596,16 @@ private:
         if (!ImGui::CollapsingHeader("Flowing water")) return;
         if (!river_ && ImGui::Button("create river")) createRiver();
         if (!tap_ && ImGui::Button("create faucet")) createFaucet();
+        if (!pool_ && ImGui::Button("create wading pool")) createPool();
+        if (spray_) {
+            WaterSpraySettings& ss = spray_->settings;
+            ImGui::SeparatorText("spray");
+            ImGui::Text("%u bursts, %u drops", spray_->stats().bursts, spray_->stats().drops);
+            ImGui::SliderFloat("amount##spray", &ss.amount, 0.f, 3.f, "%.2f");
+            ImGui::SliderFloat("mist##spray", &ss.mist, 0.f, 3.f, "%.2f");
+            ImGui::SliderFloat("drop size (m)", &ss.dropSize, 0.001f, 0.03f, "%.4f");
+            ImGui::SliderFloat("height##spray", &ss.height, 0.f, 2.f, "%.2f");
+        }
         const auto controls = [](const char* id, WaterStream& stream, f32 fastest) {
             WaterStreamSettings& s = stream.settings;
             ImGui::PushID(id);
@@ -5049,6 +5311,10 @@ private:
     std::unique_ptr<ShallowWater> testWindWater_; // simulated, not drawn
     std::unique_ptr<ShallowWater> testChannel_;   // simulated, not drawn
     std::unique_ptr<WaterStream> testJet_;
+    std::unique_ptr<ShallowWater> testTank_;      // simulated, not drawn
+    std::unique_ptr<WaterSpray> testSpray_;
+    std::vector<WaterSplash> testSplashes_;
+    u32 testTankFrame_ = 0, testBall_ = 0, testDrops_ = 0;
     u32 testProbes_[2]{};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
@@ -5086,7 +5352,7 @@ private:
     std::vector<Entity> candles_; ///< flames and lights of the hall
     std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
     GlobalIlluminationSettings testGi_;
-    MeshHandle boxMesh_;
+    MeshHandle boxMesh_, ballMesh_;
     Entity probeRoom_ = kNullEntity;
     Entity meadow_ = kNullEntity;
     glm::vec3 meadowPosition_{0.f};
@@ -5109,6 +5375,26 @@ private:
     static constexpr glm::vec3 kRiverPosition{0.f, 0.f, 110.f}, kFaucetPosition{40.f, 0.8f, 0.f};
     std::unique_ptr<ShallowWater> river_, sink_;
     std::unique_ptr<WaterStream> riverFall_, tap_;
+    std::unique_ptr<ShallowWater> pool_;
+    std::unique_ptr<WaterSpray> spray_;
+    TextureHandle poolBedTexture_;
+    f32 poolTime_ = 0.f;
+    struct Floater {
+        Entity entity = kNullEntity;
+        u32 body = 0;
+        bool box = false;
+        f32 radius = 0.1f, density = 500.f, rest = 0.f;
+        glm::vec3 position{0.f}, velocity{0.f}; ///< from kPoolPosition
+    };
+    std::vector<Floater> floaters_;
+    struct Limb {
+        Entity joint = kNullEntity;
+        u32 body = 0;
+        glm::vec3 last{0.f};
+        bool moved = false;
+    };
+    std::vector<Limb> limbs_;
+    Entity wader_ = kNullEntity;
     Entity riverSurface_ = kNullEntity, sinkSurface_ = kNullEntity;
     TextureHandle riverBedTexture_;
     // Shallow water pond (--shallow-water, the GUI or the self-test).
@@ -5353,6 +5639,8 @@ int main(int argc, char** argv) {
             options.oklab.gamutMapping = false;
         } else if (arg == "--river") {
             options.river = true;
+        } else if (arg == "--wading") {
+            options.wading = true;
         } else if (arg == "--faucet") {
             options.faucet = true;
         } else if (arg == "--shallow-water") {

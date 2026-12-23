@@ -56,6 +56,14 @@ struct WaterAnswer {
 };
 static_assert(sizeof(WaterAnswer) == 32);
 
+constexpr u32 kNone = 0xffffffffu;
+
+struct WaterSolid {
+    glm::vec4 rows[3];
+    glm::vec4 shape, velocity, cells;
+};
+static_assert(sizeof(WaterSolid) == 96);
+
 struct WaterPush {
     VkDeviceAddress sources, stats;
     u32 source, target, bed, sourceCount;
@@ -66,19 +74,23 @@ struct WaterPush {
     u32 coverage;
     VkDeviceAddress wind;
     u32 motion;
-    u32 pad;
+    u32 bodiesBefore = kNone, bodies = kNone;
+    f32 bodyBlend;
 };
-static_assert(offsetof(WaterPush, cells) == 32 && offsetof(WaterPush, wind) == 88 && sizeof(WaterPush) == 104);
+static_assert(offsetof(WaterPush, cells) == 32 && offsetof(WaterPush, wind) == 88 && sizeof(WaterPush) == 112);
 
 constexpr u32 kMaxSources = 256; // entries per frame: instant additions plus continuous sources
 constexpr u64 kWindOffset = kMaxSources * sizeof(WaterSource); // the wind, after the sources
 constexpr u32 kMaxProbes = 128;
-constexpr u32 kMaxQueries = kMaxProbes;
+constexpr u32 kMaxBodies = 64;
+constexpr u32 kMaxQueries = kMaxProbes + kMaxBodies;
 constexpr u64 kQueryOffset = kWindOffset + sizeof(WaterWind); // the queries, after the wind
+constexpr u64 kBodyOffset = kQueryOffset + kMaxQueries * sizeof(WaterQuery); // the bodies, after the queries
 constexpr u32 kStatsGroup = 16;  // csStats group size
 constexpr f32 kCourant = 0.4f;   // cells a wave may cross per substep
 constexpr VkFormat kStateFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
 constexpr VkFormat kOffsetFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
+constexpr VkFormat kBodyFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kNormalFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
 u32 groups(u32 n, u32 size) { return (n + size - 1) / size; }
@@ -89,6 +101,56 @@ std::vector<u16> halfPixels(usize count, glm::vec4 value) {
     std::vector<u16> out(count * 4);
     for (usize i = 0; i < count; ++i) std::memcpy(out.data() + i * 4, h, sizeof(h));
     return out;
+}
+
+/// Where the vertical line through (x, z) runs through a body (see solidColumn in
+/// passes/shallow_water.slang): lowest and highest height, empty if x > y.
+glm::vec2 solidColumn(const WaterSolid& s, glm::vec2 p) {
+    const glm::vec4 at(p.x, 0.f, p.y, 1.f);
+    const glm::vec3 o(glm::dot(s.rows[0], at), glm::dot(s.rows[1], at), glm::dot(s.rows[2], at));
+    const glm::vec3 d(s.rows[0].y, s.rows[1].y, s.rows[2].y);
+    const glm::vec2 none(1.f, 0.f);
+    const auto shape = static_cast<WaterBodyShape>(static_cast<u32>(s.shape.w));
+    if (shape == WaterBodyShape::Box) {
+        glm::vec2 r(-1e9f, 1e9f);
+        for (int k = 0; k < 3; ++k) {
+            if (std::abs(d[k]) < 1e-6f) {
+                if (std::abs(o[k]) > s.shape[k]) return none;
+                continue;
+            }
+            const f32 a = (-s.shape[k] - o[k]) / d[k], b = (s.shape[k] - o[k]) / d[k];
+            r = {std::max(r.x, std::min(a, b)), std::min(r.y, std::max(a, b))};
+        }
+        return r;
+    }
+    const auto join = [](glm::vec2 a, glm::vec2 b) {
+        return a.x > a.y ? b : glm::vec2(std::min(a.x, b.x), std::max(a.y, b.y));
+    };
+    const f32 radius = s.shape.x, half = shape == WaterBodyShape::Capsule ? s.shape.y : 0.f;
+    glm::vec2 r = none;
+    for (const f32 side : {-1.f, 1.f}) {
+        const glm::vec3 q = o - glm::vec3(0.f, half * side, 0.f);
+        const f32 b = glm::dot(q, d), dd = glm::dot(d, d);
+        const f32 det = b * b - dd * (glm::dot(q, q) - radius * radius);
+        if (det >= 0.f) r = join(r, glm::vec2(-b - std::sqrt(det), -b + std::sqrt(det)) / dd);
+    }
+    if (half <= 0.f) return r;
+    glm::vec2 c(-1e9f, 1e9f);
+    const f32 a = d.x * d.x + d.z * d.z, b = o.x * d.x + o.z * d.z, e = o.x * o.x + o.z * o.z - radius * radius;
+    if (a < 1e-8f) {
+        if (e > 0.f) return r;
+    } else {
+        const f32 det = b * b - a * e;
+        if (det < 0.f) return r;
+        c = glm::vec2(-b - std::sqrt(det), -b + std::sqrt(det)) / a;
+    }
+    if (std::abs(d.y) < 1e-6f) {
+        if (std::abs(o.y) > half) return r;
+    } else {
+        const f32 lo = (-half - o.y) / d.y, hi = (half - o.y) / d.y;
+        c = {std::max(c.x, std::min(lo, hi)), std::min(c.y, std::max(lo, hi))};
+    }
+    return c.x > c.y ? r : join(r, c);
 }
 
 } // namespace
@@ -107,6 +169,9 @@ struct ShallowWater::Impl {
     u32 current = 0;
     Image bedImage;
     Image displacement, normal, flow, coverage, bedDisplacement, bedNormal, motion;
+    Image bodyImages[2]; ///< what the bodies displace: this frame's and the last one's
+    u32 bodyCurrent = 0;
+    u32 bodyFrames = 0;  ///< frames until both images are empty again
     bool bedDirty = true;
     Buffer sourceBuffers[Renderer::kFramesInFlight];
     Buffer statsBuffers[Renderer::kFramesInFlight];
@@ -114,7 +179,7 @@ struct ShallowWater::Impl {
     Buffer answerBuffers[Renderer::kFramesInFlight];
     std::vector<u32> asked[Renderer::kFramesInFlight]; ///< the probe behind each query of the slot
 
-    PipelineHandle advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso, queryPso;
+    PipelineHandle advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso, queryPso, bodiesPso;
 
     struct Pending {
         glm::vec2 position;
@@ -129,6 +194,16 @@ struct ShallowWater::Impl {
     };
     std::map<u32, Probe> probes;
     u32 nextProbeId = 1;
+    struct Body {
+        WaterBody desc;
+        WaterBodyState state;
+        ShallowWaterSample around; ///< the water around it (domain space)
+        f32 sinceWade = 0.f;
+    };
+    std::map<u32, Body> bodies;
+    u32 nextBodyId = 1;
+    static constexpr u32 kBodyQuery = 0x80000000u; ///< in `asked`: a body's, not a probe's
+    std::vector<WaterSplash> splashes;
 
     Textures textures;
     MeshHandle surfaceMesh, bedMesh;
@@ -152,14 +227,15 @@ struct ShallowWater::Impl {
         scene.destroyMaterial(surfaceMaterial);
         scene.destroyMaterial(bedMaterial);
         for (Image* img : {&state[0], &state[1], &bedImage, &displacement, &normal, &flow, &coverage, &bedDisplacement,
-                            &bedNormal, &motion}) {
+                            &bedNormal, &motion, &bodyImages[0], &bodyImages[1]}) {
             device.destroyImage(*img);
         }
         for (Buffer& b : sourceBuffers) device.destroyBuffer(b);
         for (Buffer& b : statsBuffers) device.destroyBuffer(b);
         for (Buffer& b : answerBuffers) device.destroyBuffer(b);
         PipelineManager& pm = renderer.pipelines();
-        for (PipelineHandle h : {advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso, queryPso}) {
+        for (PipelineHandle h : {advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso, queryPso,
+                                 bodiesPso}) {
             if (h.valid()) pm.destroy(h);
         }
     }
@@ -194,13 +270,13 @@ struct ShallowWater::Impl {
         for (const Entry& e : {Entry{&advectPso, "csAdvect"}, Entry{&heightPso, "csHeight"},
                                Entry{&velocityPso, "csVelocity"}, Entry{&sourcesPso, "csSources"},
                                Entry{&surfacePso, "csSurface"}, Entry{&bedPso, "csBed"}, Entry{&statsPso, "csStats"},
-                               Entry{&queryPso, "csQuery"}}) {
+                               Entry{&queryPso, "csQuery"}, Entry{&bodiesPso, "csBodies"}}) {
             auto p = pm.createCompute({.compute = {"passes/shallow_water", e.entry}, .debugName = name + " " + e.entry});
             if (!p) return Unexpected(p.error());
             *e.handle = *p;
         }
         for (u32 i = 0; i < Renderer::kFramesInFlight; ++i) {
-            auto b = device.createBuffer({kQueryOffset + kMaxQueries * sizeof(WaterQuery), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            auto b = device.createBuffer({kBodyOffset + kMaxBodies * sizeof(WaterSolid), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                           MemoryUsage::CpuToGpu, "shallow water sources"});
             if (!b) return Unexpected(b.error());
             sourceBuffers[i] = *b;
@@ -241,6 +317,10 @@ struct ShallowWater::Impl {
         if (auto r = mk(bedNormal, kNormalFormat, "bed normals", flat.data(), halfBytes); !r) return r;
 
         if (auto r = mk(motion, kNormalFormat, "motion", none.data(), halfBytes); !r) return r;
+
+        for (Image& img : bodyImages) {
+            if (auto r = mk(img, kBodyFormat, "bodies", none.data(), halfBytes); !r) return r;
+        }
 
         auto imp = [&](TextureHandle& out, const Image& img) -> Expected<void> {
             auto t = scene.importTexture(img);
@@ -410,10 +490,15 @@ struct ShallowWater::Impl {
         vmaInvalidateAllocation(device.allocator(), b.allocation, 0, VK_WHOLE_SIZE);
         const auto* answers = static_cast<const WaterAnswer*>(b.mapped);
         for (usize i = 0; i < asked[slot].size(); ++i) {
-            const auto it = probes.find(asked[slot][i]);
-            if (it == probes.end()) continue;
             const WaterAnswer& a = answers[i];
-            it->second.sample = {.valid = true, .wet = a.wet > 0.f, .surface = a.surface, .depth = a.depth, .bed = a.bed,
+            ShallowWaterSample* sample = nullptr;
+            if (const u32 id = asked[slot][i]; id & kBodyQuery) {
+                if (const auto it = bodies.find(id & ~kBodyQuery); it != bodies.end()) sample = &it->second.around;
+            } else if (const auto it = probes.find(id); it != probes.end()) {
+                sample = &it->second.sample;
+            }
+            if (!sample) continue;
+            *sample = {.valid = true, .wet = a.wet > 0.f, .surface = a.surface, .depth = a.depth, .bed = a.bed,
                                  .velocity = a.velocity};
         }
         asked[slot].clear();
@@ -421,6 +506,116 @@ struct ShallowWater::Impl {
 
     /// Domain meters to cells.
     [[nodiscard]] glm::vec2 toCells(glm::vec2 position) const { return (position + 0.5f * size()) / cell; }
+
+    /// The body in domain space, and the box around it (domain meters).
+    [[nodiscard]] WaterSolid solid(const WaterBody& b, const glm::mat4& toDomain, glm::vec3& lo, glm::vec3& hi) const {
+        const glm::mat4 m = toDomain * b.transform;
+        const glm::mat4 inv = glm::inverse(m);
+        WaterSolid s{};
+        for (int k = 0; k < 3; ++k) s.rows[k] = {inv[0][k], inv[1][k], inv[2][k], inv[3][k]};
+        const glm::vec3 he = glm::max(glm::abs(b.halfExtents), glm::vec3(1e-4f));
+        s.shape = glm::vec4(he, static_cast<f32>(b.shape));
+        s.velocity = glm::vec4(glm::mat3(toDomain) * b.velocity, 0.f);
+        glm::vec3 reach(0.f);
+        for (int k = 0; k < 3; ++k) {
+            const glm::vec3 axis = glm::abs(glm::vec3(m[k]));
+            // A ball reaches its radius along every axis.
+            const glm::vec3 row(m[0][k], m[1][k], m[2][k]);
+            if (b.shape == WaterBodyShape::Box) reach += axis * he[k];
+            else reach[k] += glm::length(row) * he.x;
+        }
+        if (b.shape == WaterBodyShape::Capsule) reach += glm::abs(glm::vec3(m[1])) * he.y;
+        lo = glm::vec3(m[3]) - reach;
+        hi = glm::vec3(m[3]) + reach;
+        return s;
+    }
+
+    /// How a body lies in the water around it, and what it throws up. `s`, `lo`, `hi`: solid().
+    void updateBody(u32 id, Body& b, const WaterSolid& s, const glm::vec3& lo, const glm::vec3& hi,
+                    const glm::mat4& transform, f32 gravity, f32 dt) {
+        const WaterBodyState before = b.state;
+        b.state = {};
+        if (!b.around.valid) return;
+        WaterBodyState& now = b.state;
+        now.valid = true;
+        const glm::vec3 center = 0.5f * (lo + hi);
+        now.surface = (transform * glm::vec4(center.x, b.around.surface, center.z, 1.f)).y;
+        now.flow = glm::mat3(transform) * glm::vec3(b.around.velocity.x, 0.f, b.around.velocity.y);
+
+        // Its volume under the surface, in columns.
+        constexpr int kColumns = 12;
+        f64 under = 0.0, all = 0.0;
+        glm::dvec3 moment(0.0);
+        for (int j = 0; j < kColumns; ++j) {
+            for (int i = 0; i < kColumns; ++i) {
+                const glm::vec2 p = glm::mix(glm::vec2(lo.x, lo.z), glm::vec2(hi.x, hi.z), (glm::vec2(i, j) + 0.5f) / static_cast<f32>(kColumns));
+                const glm::vec2 c = solidColumn(s, p);
+                if (c.x >= c.y) continue;
+                all += c.y - c.x;
+                const f32 top = std::min(c.y, b.around.surface);
+                if (!b.around.wet || top <= c.x) continue;
+                under += top - c.x;
+                moment += glm::dvec3(p.x, 0.5f * (top + c.x), p.y) * static_cast<f64>(top - c.x);
+            }
+        }
+        const glm::vec3 he = glm::vec3(s.shape);
+        constexpr f32 kPi = std::numbers::pi_v<f32>;
+        f32 volume = 4.f / 3.f * kPi * he.x * he.x * he.x;
+        if (b.desc.shape == WaterBodyShape::Box) volume = 8.f * he.x * he.y * he.z;
+        if (b.desc.shape == WaterBodyShape::Capsule) volume += 2.f * kPi * he.x * he.x * he.y;
+        volume *= std::abs(glm::determinant(glm::mat3(b.desc.transform)));
+        now.submergedFraction = all > 0.0 ? static_cast<f32>(under / all) : 0.f;
+        now.submergedVolume = volume * now.submergedFraction;
+        now.inWater = under > 0.0;
+        const glm::vec3 relative = b.desc.velocity - now.flow;
+        if (now.inWater) {
+            now.centerOfBuoyancy = glm::vec3(transform * glm::vec4(glm::vec3(moment / under), 1.f));
+            const f32 area = std::pow(volume, 2.f / 3.f) * now.submergedFraction;
+            now.force = 1000.f * (glm::vec3(0.f, gravity * now.submergedVolume, 0.f) -
+                                  0.5f * std::max(b.desc.drag, 0.f) * area * glm::length(relative) * relative);
+        }
+
+        // -- What it throws up.
+        if (dt <= 0.f || !before.valid) return;
+        const f32 scale = glm::length(glm::vec3(transform[0]));
+        const f32 radius = 0.25f * scale * (hi.x - lo.x + hi.z - lo.z);
+        const glm::vec3 at(b.desc.transform[3].x, now.surface, b.desc.transform[3].z);
+        const f32 falling = -relative.y;
+        const f32 level = glm::length(glm::vec2(relative.x, relative.z));
+        if (now.inWater && !before.inWater && falling > 0.3f) {
+            b.sinceWade = 0.f;
+            splashes.push_back({.kind = WaterSplash::Kind::Entry,
+                                .position = at,
+                                .velocity = relative,
+                                .radius = 0.8f * radius,
+                                .volume = 0.25f * std::min(volume, 6.f * radius * radius * radius) * glm::smoothstep(0.2f, 5.f, falling),
+                                .duration = std::clamp(0.7f * radius / falling, 0.02f, 0.25f),
+                                .body = id});
+        } else if (!now.inWater && before.inWater && b.desc.velocity.y > 0.05f) {
+            splashes.push_back({.kind = WaterSplash::Kind::Exit,
+                                .position = {at.x, (transform * glm::vec4(center.x, lo.y, center.z, 1.f)).y, at.z},
+                                .velocity = b.desc.velocity,
+                                .radius = 0.6f * radius,
+                                .volume = 2.5e-4f * 4.f * radius * radius * kPi, // a film a quarter of a millimeter thin
+                                .duration = 0.6f,
+                                .body = id});
+        } else if (now.inWater && hi.y > b.around.surface && level > 0.45f) {
+            // It stands out of the water and cuts through it.
+            constexpr f32 kEvery = 1.f / 15.f;
+            b.sinceWade += dt;
+            if (b.sinceWade >= kEvery) {
+                const f32 draft = std::min(scale * (b.around.surface - lo.y), 2.f * radius);
+                splashes.push_back({.kind = WaterSplash::Kind::Wade,
+                                    .position = at,
+                                    .velocity = relative,
+                                    .radius = radius,
+                                    .volume = 0.03f * 2.f * radius * draft * level * b.sinceWade * glm::smoothstep(0.4f, 2.2f, level),
+                                    .duration = b.sinceWade,
+                                    .body = id});
+                b.sinceWade = 0.f;
+            }
+        }
+    }
 
     /// One source entry: a cosine bump over a disk, scaled so its cells add `volume` m³.
     /// Returns false (and adds nothing) if the disk misses the domain.
@@ -505,6 +700,27 @@ ShallowWaterSample ShallowWater::probe(u32 id) const {
     return it != impl_->probes.end() ? it->second.sample : ShallowWaterSample{};
 }
 
+u32 ShallowWater::addBody(const WaterBody& body) {
+    if (impl_->bodies.size() == kMaxBodies)
+        log::warn("ShallowWater '{}': more than {} bodies; the rest do not touch the water", impl_->name, kMaxBodies);
+    const u32 id = impl_->nextBodyId++;
+    impl_->bodies[id].desc = body;
+    return id;
+}
+
+void ShallowWater::updateBody(u32 id, const WaterBody& body) {
+    if (auto it = impl_->bodies.find(id); it != impl_->bodies.end()) it->second.desc = body;
+}
+
+void ShallowWater::removeBody(u32 id) { impl_->bodies.erase(id); }
+
+WaterBodyState ShallowWater::body(u32 id) const {
+    const auto it = impl_->bodies.find(id);
+    return it != impl_->bodies.end() ? it->second.state : WaterBodyState{};
+}
+
+std::span<const WaterSplash> ShallowWater::splashes() const { return impl_->splashes; }
+
 glm::uvec2 ShallowWater::resolution() const { return impl_->res; }
 f32 ShallowWater::cellSize() const { return impl_->cell; }
 glm::vec2 ShallowWater::size() const { return impl_->size(); }
@@ -556,7 +772,8 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
     bool continuous = false;
     if (steps > 0) {
         auto* entries = static_cast<WaterSource*>(s.sourceBuffers[slot].mapped);
-        auto push = [&](glm::vec2 position, f32 radius, f32 volume, bool once, glm::vec2 velocity = {}, f32 foam = 0.f, f32 spread = 0.f) {
+        auto push = [&](glm::vec2 position, f32 radius, f32 volume, bool once, glm::vec2 velocity = {}, f32 foam = 0.f,
+                        f32 spread = 0.f) {
             if (entryCount == kMaxSources) {
                 log::warn("ShallowWater '{}': more than {} sources and additions in one frame; the rest skipped",
                           s.name, kMaxSources);
@@ -608,6 +825,34 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
         queries[queryCount++] = {at, 0.f, 0.75f};
         s.asked[slot].push_back(id);
     }
+
+    // -- The bodies: how they lie in the water, and the question for next time.
+    s.splashes.clear();
+    u32 solidCount = 0;
+    const glm::mat4 toDomain = s.bodies.empty() ? glm::mat4(1.f) : glm::inverse(transform);
+    auto* solids = reinterpret_cast<WaterSolid*>(static_cast<u8*>(s.sourceBuffers[slot].mapped) + kBodyOffset);
+    u32 asked = 0;
+    for (auto& [id, body] : s.bodies) {
+        if (asked == kMaxBodies) break;
+        glm::vec3 lo, hi;
+        WaterSolid solid = s.solid(body.desc, toDomain, lo, hi);
+        const glm::vec2 at = s.toCells(0.5f * glm::vec2(lo.x + hi.x, lo.z + hi.z));
+        if (glm::any(glm::lessThan(at, glm::vec2(0.f))) || glm::any(glm::greaterThanEqual(at, glm::vec2(s.res)))) {
+            body.around = {};
+            body.state = {};
+            continue;
+        }
+        s.updateBody(id, body, solid, lo, hi, transform, gravity, dt * static_cast<f32>(steps));
+        const f32 inner = 0.5f * std::max(hi.x - lo.x, hi.z - lo.z) / s.cell + 1.f;
+        queries[queryCount++] = {at, inner, inner + std::max(3.f, 0.5f * inner)};
+        s.asked[slot].push_back(id | Impl::kBodyQuery);
+        ++asked;
+        if (!body.state.inWater) continue;
+        solid.velocity.w = body.around.surface;
+        const glm::vec2 a = glm::floor(s.toCells({lo.x, lo.z})), b = glm::floor(s.toCells({hi.x, hi.z}));
+        solid.cells = {a, b};
+        solids[solidCount++] = solid;
+    }
     vmaFlushAllocation(s.device.allocator(), s.sourceBuffers[slot].allocation, 0, VK_WHOLE_SIZE);
 
     WaterPush base{};
@@ -634,8 +879,53 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
     const GraphBuffer sourceBuffer = graph.importBuffer("shallow water sources", s.sourceBuffers[slot]);
     const glm::uvec2 faces = s.res + 1u;
 
+    // -- What the bodies displace. Gone, they leave empty images behind: two more frames.
+    if (solidCount > 0) s.bodyFrames = 3;
+    const bool bodies = s.bodyFrames > 0 && steps > 0;
+    const bool showBodies = s.bodyFrames > 0;
+    GraphImage bodiesBefore, bodiesNow;
+    if (showBodies) {
+        if (bodies) {
+            --s.bodyFrames;
+            s.bodyCurrent = 1 - s.bodyCurrent;
+        }
+        bodiesNow = graph.importImage("shallow water bodies", s.bodyImages[s.bodyCurrent], kRead);
+        bodiesBefore = graph.importImage("shallow water bodies before", s.bodyImages[1 - s.bodyCurrent], kRead);
+    }
+    if (bodies) {
+        graph.addComputePass(
+            "shallow water: bodies",
+            [&](PassBuilder& b) {
+                b.sampled(bed, ShaderStages::Compute);
+                b.buffer(sourceBuffer, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.storageWrite(bodiesNow, ShaderStages::Compute);
+            },
+            [=, pso = s.bodiesPso, res = s.res, in = s.sourceBuffers[slot].address + kBodyOffset](PassContext& ctx) {
+                WaterPush p = base;
+                p.sources = in;
+                p.motion = solidCount;
+                p.bed = ctx.sampledIndex(bed);
+                p.target = ctx.storageIndex(bodiesNow);
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatchFor(res.x, res.y);
+            });
+    }
+    // The kernels that see the bodies: declare their images, and pass them on.
+    auto readBodies = [=](PassBuilder& b) {
+        if (!showBodies) return;
+        b.sampled(bodiesBefore, ShaderStages::Compute);
+        b.sampled(bodiesNow, ShaderStages::Compute);
+    };
+    auto setBodies = [=](PassContext& ctx, WaterPush& p, f32 blend) {
+        if (!showBodies) return;
+        p.bodiesBefore = ctx.sampledIndex(bodiesBefore);
+        p.bodies = ctx.sampledIndex(bodiesNow);
+        p.bodyBlend = blend;
+    };
+
     // `pass` runs one kernel from image `in` (sampled) to `out` (storage).
-    auto pass = [&](const char* label, PipelineHandle pso, GraphImage in, GraphImage out, u32 first) {
+    auto pass = [&](const char* label, PipelineHandle pso, GraphImage in, GraphImage out, f32 blend) {
         graph.addComputePass(
             label,
             [&](PassBuilder& b) {
@@ -643,13 +933,15 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
                 b.sampled(bed, ShaderStages::Compute);
                 b.buffer(sourceBuffer, BufferAccess::StorageRead, ShaderStages::Compute); // the wind
                 b.storageWrite(out, ShaderStages::Compute);
+                readBodies(b);
             },
             [=](PassContext& ctx) {
                 WaterPush p = base;
                 p.source = ctx.sampledIndex(in);
                 p.bed = ctx.sampledIndex(bed);
                 p.target = ctx.storageIndex(out);
-                p.first = first;
+                p.first = steps;
+                setBodies(ctx, p, blend);
                 ctx.bindPipeline(pso);
                 ctx.pushConstants(p);
                 ctx.dispatchFor(faces.x, faces.y);
@@ -674,9 +966,10 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
                     ctx.dispatchFor(res.x, res.y);
                 });
         }
-        pass("shallow water: advect", s.advectPso, a, b, 0);
-        pass("shallow water: height", s.heightPso, b, a, 0);
-        pass("shallow water: velocity", s.velocityPso, a, b, 0);
+        const f32 blend = static_cast<f32>(step + 1) / static_cast<f32>(steps);
+        pass("shallow water: advect", s.advectPso, a, b, blend);
+        pass("shallow water: height", s.heightPso, b, a, blend);
+        pass("shallow water: velocity", s.velocityPso, a, b, blend);
         s.current = 1 - s.current;
     }
 
@@ -699,6 +992,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
             b.storageWrite(flow, ShaderStages::Compute);
             b.storageWrite(cover, ShaderStages::Compute);
             b.storageWrite(motion, ShaderStages::Compute);
+            readBodies(b);
         },
         [=, pso = s.surfacePso, res = s.res](PassContext& ctx) {
             WaterPush p = base;
@@ -709,6 +1003,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
             p.thickness = ctx.storageIndex(flow);
             p.coverage = ctx.storageIndex(cover);
             p.motion = ctx.storageIndex(motion);
+            setBodies(ctx, p, 1.f);
             ctx.bindPipeline(pso);
             ctx.pushConstants(p);
             ctx.dispatchFor(res.x, res.y);
@@ -768,6 +1063,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
                 b.sampled(bed, ShaderStages::Compute);
                 b.buffer(sourceBuffer, BufferAccess::StorageRead, ShaderStages::Compute);
                 b.buffer(answers, BufferAccess::StorageWrite, ShaderStages::Compute);
+                readBodies(b);
             },
             [=, pso = s.queryPso, in = s.sourceBuffers[slot].address + kQueryOffset,
              out = s.answerBuffers[slot].address](PassContext& ctx) {
@@ -776,6 +1072,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
                 p.bed = ctx.sampledIndex(bed);
                 p.sources = in;
                 p.stats = out;
+                setBodies(ctx, p, 1.f);
                 ctx.bindPipeline(pso);
                 ctx.pushConstants(p);
                 ctx.dispatch(queryCount, 1);

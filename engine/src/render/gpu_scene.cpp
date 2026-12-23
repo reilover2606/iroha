@@ -5165,7 +5165,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (PassHooks& hooks = frame.renderer.passHooks(); !hooks.empty(PassHookPoint::AfterOpaque)) {
         const GraphImageDesc& cd = graph.desc(color);
         PassHookContext hc{frame,       view, PassHookPoint::AfterOpaque, color, depth, velocity, {cd.width, cd.height},
-                           cd.format,   frame.display};
+                           cd.format,   frame.display, fb.globals.address};
         hooks.run(hc);
     }
 
@@ -5483,6 +5483,14 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return psos[bucket]; }, bg, 0, bgDepth);
             });
+    }
+
+    // -- Application passes after transparency (Renderer::passHooks).
+    if (PassHooks& hooks = frame.renderer.passHooks(); !hooks.empty(PassHookPoint::AfterTransparency)) {
+        const GraphImageDesc cd = graph.desc(color);
+        PassHookContext hc{frame,     view,          PassHookPoint::AfterTransparency, color, depth, velocity, {cd.width, cd.height},
+                           cd.format, frame.display, fb.globals.address};
+        hooks.run(hc);
     }
 
     if (giOn && gis.showProbes) s.gi->addDebugPass(graph, fb.globals.address, color, depth);

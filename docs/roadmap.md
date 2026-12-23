@@ -39,7 +39,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M32** | glTF animation playback: joint, node and morph-weight clips, sampled and blended on the CPU (cross-fades, layers, one-shot clips), driving the scene's entities | done |
 | **M33** | Ray-traced global illumination: acceleration structures of the scene, nested grids of light probes around the camera updated by ray queries (dynamic diffuse global illumination), many bounces, emissive surfaces, sky occlusion, lighting surfaces and fog; optional, for GPUs with ray queries | done |
 | **M34** | Flowing water, from a faucet to a river: currents that carry ripples and foam in the shading and the caustics, sources with momentum, open edges one by one, white water below drops, probes for the CPU, and water in the air (`WaterStream`: taps, jets, spouts, waterfalls) that pours into the simulation | done |
-| **M35** | Objects in water: bodies that displace and push shallow water, buoyancy and drag for the CPU, and sprays of droplets where things fall in, wade, or streams land | next |
+| **M35** | Objects in water: bodies that displace and push shallow water, buoyancy and drag for the CPU, and sprays of droplets where things fall in, wade, or streams land | done |
 
 ## Later
 

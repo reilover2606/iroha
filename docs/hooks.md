@@ -2486,6 +2486,7 @@ API:
 | `addWater(position, radius, volume)` | Add (or, negative, remove) `volume` m³ at once as a cosine bump over a disk: a splash or a dropped bucket, sending out waves. Applied in the next `addPasses`. Removal stops at empty cells. |
 | `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. `velocity` is the momentum the water arrives with (a river's inflow), `spread` the speed it runs outward at the rim (a jet from above), `foam` the foam it brings. Up to 256 sources and pending `addWater` calls per frame. |
 | `addProbe(position)` / `moveProbe(id, position)` / `removeProbe(id)`, `probe(id)` | Follow the water at a point (local x, z) on the CPU: `ShallowWaterSample{valid, wet, surface, depth, bed, velocity}`, a few frames old. `valid` is false until the first readback and outside the domain. Up to 128. |
+| `addBody(WaterBody)` / `updateBody(id, body)` / `removeBody(id)`, `body(id)`, `splashes()` | Objects in the water: see [Objects in water](#objects-in-water). Up to 64. |
 | `setBed(heights)` | Replace the bed (same size); the water keeps its depth. |
 | `setDepth(depth, level = 0)` | Replace the water at rest (empty = up to `level`). Resets `simulatedTime` and `addedVolume`. |
 | `resolution()`, `cellSize()`, `size()`, `bed()` | The grid, its extent in meters, and the CPU copy of the bed. |
@@ -2510,7 +2511,8 @@ Passes (compute, 8 × 8 groups; the first four once per substep):
 | `shallow water: velocity` | Gravity, the wind's drag, friction, wet/dry and boundary handling on the faces. |
 | `shallow water: surface` | Surface height, normals, flow and coverage textures. |
 | `shallow water: bed` | Bed height and normals, when the bed changed. |
-| `shallow water: queries` | The water under the probes, into a host-visible buffer. Only when there are probes. |
+| `shallow water: bodies` | What the bodies displace, per cell. Only while there are bodies in the water. |
+| `shallow water: queries` | The water under the probes and around the bodies, into a host-visible buffer. Only when there are any. |
 | `shallow water: stats` | Per-16 × 16 sums (volume, wet cells, max depth and speed) into a host-visible buffer, read when the frame slot comes back. |
 | `shallow water: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
 
@@ -2554,8 +2556,7 @@ Limitations: one layer of water with a single velocity per column, so no breakin
 overturning; water running off a cliff in the bed stays a steep, fast flow (draw the fall
 with a [`WaterStream`](#water-in-the-air-waterstream) instead);
 velocity is clamped to half a cell per substep; the surface is a heightfield of the grid's
-resolution (no detail between cells beyond the normals). Objects do not push the water
-yet: add or remove water with `addWater` and sources.
+resolution (no detail between cells beyond the normals).
 
 ### Flowing water
 
@@ -2577,6 +2578,97 @@ foam ride along with the water, in the shading and in the caustics on the bed, a
 ripples fade where the water runs fast. `flowTexture` works on any level water: a linear
 texture with the velocity along the object's +X and +Z (m/s) in R and G and foam (0 to 1) in
 B, painted by hand for a stream without a simulation.
+
+#### Baking a river
+
+The simulation runs on the GPU in every `addPasses`, and costs the same whether anything
+happens or not. A river nobody touches does not need it: let it settle, then stop calling
+`addPasses`. Its meshes keep their shape, and ripples and foam keep moving along the current
+(they follow `SceneView::time`). It no longer reacts to bodies, sources or splashes until
+`addPasses` runs again, for example when the player comes near. A `WaterStream` is not a
+simulation (its flight is a formula): keep calling its `addPasses`, or it stands still.
+
+### Objects in water
+
+A `WaterBody` is a solid ball, box or capsule that displaces the water of a `ShallowWater`:
+waves run off where it falls in, a wake follows it, and water piles up against it in a
+current. The engine has no physics: move the body yourself, and take the water's force from
+`body(id)` if it should float.
+
+```cpp
+id_ = river_->addBody({.shape = iroha::WaterBodyShape::Capsule, .halfExtents = {0.08f, 0.2f, 0.f}});
+
+// Every frame, before the water's addPasses (which needs the domain's transform):
+river_->updateBody(id_, {.shape = iroha::WaterBodyShape::Capsule, .transform = shinMatrix,
+                         .halfExtents = {0.08f, 0.2f, 0.f}, .velocity = shinVelocity});
+const iroha::WaterBodyState w = river_->body(id_);
+if (w.inWater) applyForce(w.force, w.centerOfBuoyancy); // newtons, world space
+```
+
+A person wading: one capsule per shin and thigh, and one for the body when it goes deeper.
+
+`WaterBody` (world space):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `shape` | `Ball` | `Ball`, `Box` or `Capsule`. |
+| `transform` | identity | Center and axes. |
+| `halfExtents` | 0.5 | Ball: x = radius. Box: half its sides. Capsule: x = radius, y = half its axis (local Y) without the round ends. |
+| `velocity` | 0 | m/s. It drives splashes, foam and the pull on the water: always pass it. |
+| `drag` | 0.6 | Drag coefficient, for `WaterBodyState::force`. |
+
+`WaterBodyState` (from the water a few frames ago): `valid`, `inWater`, `surface` (height of
+the water around it), `submergedVolume` (m³), `submergedFraction`, `centerOfBuoyancy`,
+`flow` (velocity of the water, m/s), `force` (buoyancy and drag, N).
+
+`splashes()` lists what the bodies threw up in the last `addPasses`, for sounds and for
+`WaterSpray`: `WaterSplash{kind, position, velocity, radius, across, volume, duration, body}`,
+with `kind` `Entry` (fell or stepped in), `Wade` (ploughs through, about 15 times a second) or
+`Exit` (came out, dripping).
+
+Limits: bodies thinner than a cell displace the right volume, but spread over that cell; a
+fast, light body needs small physics steps, since the force is a few frames old (damp it).
+
+### Spray: WaterSpray
+
+`iroha/render/water_spray.hpp`. Drops and mist, on any water. Create one for the whole scene:
+
+```cpp
+spray_ = std::move(*iroha::WaterSpray::create(*renderer()));
+
+// onRender, after the waters' addPasses and before GpuScene::addPasses:
+spray_->from(*river_);                         // what its bodies threw up
+spray_->from(*waterfall_, time().delta);       // where a WaterStream lands
+spray_->addPasses(f, time().delta, view.wind);
+
+// By hand, e.g. on the ocean:
+spray_->splash({.position = hit, .velocity = {0.f, -6.f, 0.f}, .radius = 0.3f, .volume = 0.004f});
+```
+
+`WaterSprayDesc`: `maxDrops` (24000, drops and puffs in the air at once; the oldest bursts go
+first), `name`. `WaterSpraySettings` (`settings`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `amount` | 1 | Scales the number of drops of new splashes. 0 = none. |
+| `mist` | 1 | Scales how dense the mist is. 0 = drops only. |
+| `dropSize` | 0.01 | Radius of a large drop (m) of a splash 15 cm in radius; smaller splashes have finer drops. |
+| `height` | 1 | Scales how fast drops are thrown up. |
+| `gravity` | 9.81 | m/s². |
+| `streak` | 0.012 | Seconds of flight a drop is drawn along. |
+| `timeScale` | 1 | |
+
+| Method | Notes |
+|---|---|
+| `create(renderer, desc)` | Fails with `InvalidArgument` for `maxDrops` 0. Draws through `PassHookPoint::AfterTransparency` while it exists; `renderer` must outlive it. |
+| `splash(WaterSplash)` | A splash now; drops end where they fall back to `position.y`. |
+| `from(water)`, `from(stream, deltaTime)` | The splashes of a `ShallowWater`; the spray where a `WaterStream` lands. |
+| `addPasses(frame, deltaTime, wind = none)` | Once per frame. |
+| `clear()`, `stats()` | `stats()`: `bursts` and `drops` in the air. |
+
+Costs nothing while no drops are in the air. Limits: drops do not collide with the scene
+(they end at the height of the water they came from), do not cast shadows and are not seen in
+reflections or refractions.
 
 ### Water in the air: WaterStream
 
@@ -2621,7 +2713,7 @@ cross-sections along the stream), `name`.
 | `addPasses(frame, deltaTime)` | Once per frame, before the `addPasses` of the water it pours into and of the scene. |
 | `pourInto(water, transform)` | Land in `water` (nullptr = none). The water must outlive the stream or be taken off first. |
 | `flowRate()` | m³/s leaving the nozzle with the current settings. |
-| `landing()` | `WaterStreamLanding{landing, position, velocity, radius, flow}`: where it meets the floor or the water now (for sounds). |
+| `landing()` | `WaterStreamLanding{landing, position, velocity, radius, across, flow}`: where it meets the floor or the water now (for sounds). |
 | `instance()`, `material()` | Edit the material with `GpuScene::updateMaterial`, keeping its textures. |
 
 Limits: a stream passes through objects on its way, and lands on a floor or on the water
@@ -3071,6 +3163,7 @@ renderer()->passHooks().remove(hookId_);
 |---|---|---|
 | `AfterOpaque` | `GpuScene::addPasses`: after opaque and masked geometry, the sky and subsurface scattering; before screen-space reflections, the refraction background, transparency, light sources and sun shafts (which all see the result). | The scene's HDR target (pre-exposed radiance, `GpuSceneConfig::colorFormat`). |
 | `BeforeTonemap` | `PostProcess::addPasses`, lit view only: after depth of field, TAA and motion blur; before bloom, lens flare, spikes, the histogram and tonemapping. | A copy of the image at that point (RGBA16F, pre-exposed), so the TAA history keeps none of the hooks' work. |
+| `AfterTransparency` | `GpuScene::addPasses`: after transmissive and blended surfaces; before light sources and sun shafts. For particles. | The scene's HDR target. |
 | `AfterTonemap` | `PostProcess::addPasses`, every view: after tonemapping, Oklab grading, FXAA and quantization. | The post output, encoded for `display` (sRGB in SDR, PQ in HDR10, linear scRGB). |
 
 | `PassHooks` call | Meaning |
@@ -3088,6 +3181,7 @@ renderer()->passHooks().remove(hookId_);
 | `depth`, `velocity` | The scene's depth (reverse-Z; read it) and motion (UV units). |
 | `size`, `colorFormat` | Of `color`. |
 | `display` | How `AfterTonemap`'s `color` is encoded. |
+| `sceneGlobals` | Points of `GpuScene`: device address of the view's `SceneGlobals` (`iroha.scene`: camera, lights, shadows, fog) for the hook's shaders; read images through it in fragment shaders only. 0 elsewhere. |
 | `copyColor(name)` → `GraphImage` | Add a pass that copies `color` into a new image (`Renderer::addBlitPass`), to sample while writing `color` (blurs, distortions). |
 
 Hooks run while the graph is built, on the main thread; what they capture must outlive
@@ -3155,11 +3249,9 @@ Planned (see [roadmap.md](roadmap.md)):
   for the Oklab pass, an FFT starburst from a rendered aperture shape (spikes with their
   interference fringes, and bokeh of the same shape), a parametric HDR AgX, Dolby Vision / HDR10+ dynamic metadata, a
   calibration screen for paper white and peak (today, set them from the display's
-  specs or OS settings), more pass hook points (before the shadow maps, after
-  transparency) and custom vertex shading for surface shaders (displacement and wind in the
+  specs or OS settings), more pass hook points (before the shadow maps) and custom vertex shading for surface shaders (displacement and wind in the
   application's own code), caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
-  files), shallow water that objects push (two-way coupling),
-  spray on shallow water, and a level of detail for large shallow water domains; for the ocean,
+  files), baked shallow water saved to a file, water spilling over a drop as a `WaterStream` by itself, and a level of detail for large shallow water domains; for the ocean,
   plunging breakers, wet sand, objects that float and leave wakes, spray, an underwater view, and gusts (wind that varies in space
   and time).
