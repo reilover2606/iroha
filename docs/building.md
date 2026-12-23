@@ -150,6 +150,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--auto-focus` | Focus on whatever is at the center of the image. |
 | `--no-dof`, `--no-motion-blur`, `--no-bloom` | Start with that effect off. |
 | `--no-fog` | Start with volumetric fog off (it is on by default in the sandbox). |
+| `--no-fog-skip` | Compute the fog hidden behind geometry too (`VolumetricFogSettings::skipHidden` off), to compare. |
 | `--fog-density D` | Height fog extinction in 1/m, instead of the preset's (day 0.004, sunset 0.01, night 0.015). Visibility is about 3 / D meters. |
 | `--fog-volume` | Add a box of fog over the loaded models, glowing faintly blue. |
 | `--no-oit` | Alpha blend blended materials in draw order instead of weighted blended order-independent transparency. |
@@ -161,6 +162,8 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--probes` | Add a reflection probe room 9 m past the scene (red, green and blue walls, a polished floor, a mirror block and a rough gold one, lit by a lamp) with a box probe fitted to it and an ellipsoid probe over its open side, and start the camera looking into it. |
 | `--gi` | Ray-traced global illumination, if the GPU has ray queries (a warning otherwise). `--probes --gi` shows it in a room. |
 | `--gi-probes` | The same, with its probes drawn as spheres. |
+| `--no-wind-map` | Compute the wind at every vertex instead of once per frame (`Wind::map` off), to compare. |
+| `--gi-full` | Global illumination with full lookups per pixel (`halfResolution` off), to compare. |
 | `--gi-grids N`, `--gi-rays N` | Its grids (1 to 6) and rays per probe (32 to 512). |
 | `--hall` | Add a closed dark hall lit by twelve candles, with a figure pacing in it, and start the camera inside: the hard case for global illumination's steadiness. Use with `--preset night --gi`. |
 | `--max-frame-delta S` | A frame advances time by at most S seconds (`ApplicationConfig::maxFrameDelta`, default 0.25). With a value every frame exceeds, such as 0.02 on a software GPU, runs repeat exactly: for comparing captures. |

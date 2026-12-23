@@ -357,6 +357,9 @@ struct SandboxOptions {
     std::optional<f32> fogDensity;
     std::optional<TextureCompression> textureCompression;
     bool fogVolume = false;
+    bool fogSkipHidden = true;
+    bool giHalf = true;
+    bool windMap = true;
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
@@ -531,6 +534,7 @@ protected:
         scene_->settings.shadows.reuse = options_.shadowReuse;
         scene_->settings.shadows.splitMoving = options_.shadowSplit;
         scene_->settings.shadows.staggerCascades = options_.shadowStagger;
+        scene_->settings.fog.skipHidden = options_.fogSkipHidden;
         if (options_.shadowMargin >= 0.f) scene_->settings.shadows.cascadeMargin = options_.shadowMargin;
         if (options_.minCasterTexels) scene_->settings.shadows.minCasterTexels = *options_.minCasterTexels;
         scene_->settings.fog.enabled = options_.fog;
@@ -542,6 +546,7 @@ protected:
         scene_->settings.probes.enabled = options_.probesEnabled;
         scene_->settings.globalIllumination.enabled = options_.gi;
         scene_->settings.globalIllumination.showProbes = options_.giProbes;
+        scene_->settings.globalIllumination.halfResolution = options_.giHalf;
         if (options_.giGrids) scene_->settings.globalIllumination.cascades = *options_.giGrids;
         if (options_.giRays) scene_->settings.globalIllumination.raysPerProbe = *options_.giRays;
         if (options_.gi && !gpu_->globalIlluminationSupported())
@@ -647,6 +652,7 @@ protected:
         }
         if (!options_.sky.empty()) (void)loadSky(options_.sky);
         if (options_.wind) scene_->settings.wind = *options_.wind;
+        scene_->settings.wind.map = options_.windMap;
         if (options_.ocean) {
             createOcean(options_.oceanResolution);
             if (options_.shore) createShore();
@@ -2331,6 +2337,7 @@ private:
             gis.spacing = 0.5f;
             gis.cascadesPerFrame = 1;
             gis.cascades = 6;
+            gis.halfResolution = false;
             break;
         case 39:
             if (expected) {
@@ -3672,6 +3679,7 @@ private:
         ImGui::SliderFloat("range", &fog.range, 5.f, 500.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("max distance", &fog.maxDistance, 10.f, 100000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("temporal blend", &fog.temporalBlend, 0.f, 0.98f);
+        ImGui::Checkbox("skip hidden fog", &fog.skipHidden);
         const GpuSceneStats gst = gpu_->stats();
         ImGui::Text("%u fog volumes, %u in range", gst.fogVolumes, gst.visibleFogVolumes);
         ImGui::SameLine();
@@ -3728,6 +3736,7 @@ private:
             ImGui::Checkbox("occlude sky reflections", &gis.specularOcclusion);
             ImGui::SameLine();
             ImGui::Checkbox("vegetation blocks light", &gis.vegetation);
+            ImGui::Checkbox("half-resolution lookup", &gis.halfResolution);
             ImGui::SliderFloat("intensity##gi", &gis.intensity, 0.f, 4.f, "%.2f");
             ImGui::SliderFloat("probe spacing (m)", &gis.spacing, 0.25f, 4.f, "%.2f");
             auto slider = [](const char* label, u32& value, int lo, int hi) {
@@ -4798,6 +4807,8 @@ int main(int argc, char** argv) {
             options.fogDensity = v;
         } else if (arg == "--fog-volume") {
             options.fogVolume = true;
+        } else if (arg == "--no-fog-skip") {
+            options.fogSkipHidden = false;
         } else if (arg == "--no-oit") {
             options.oit = false;
         } else if (arg == "--no-caustics") {
@@ -4820,6 +4831,10 @@ int main(int argc, char** argv) {
             options.field = std::clamp(options.field, 1u, 32u);
         } else if (arg == "--gi") {
             options.gi = true;
+        } else if (arg == "--no-wind-map") {
+            options.windMap = false;
+        } else if (arg == "--gi-full") {
+            options.giHalf = false;
         } else if (arg == "--gi-probes") {
             options.gi = true;
             options.giProbes = true;

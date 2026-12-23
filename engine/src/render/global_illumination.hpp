@@ -42,6 +42,12 @@ public:
     /// Record it (after the acceleration structures are built). `readback` receives the
     /// frame's counts (kCountsBytes) at `readbackOffset`.
     void addPasses(RenderGraph& graph, u64 globals, VkBuffer readback, u64 readbackOffset);
+    /// Images of the grids' light on screen, `full` pixels large. False if they could not be made.
+    bool ensureScreen(glm::uvec2 full);
+    [[nodiscard]] gpu::GiScreen screen() const;
+    /// Record the lookup of that light (SceneGlobals::giScreen), once the depth prepass is in
+    /// `depth`. Returns the images, for the shading passes to declare.
+    std::array<GraphImage, 7> addScreenPass(RenderGraph& graph, u64 globals, GraphImage depth);
     /// Draw the probes as spheres.
     void addDebugPass(RenderGraph& graph, u64 globals, GraphImage color, GraphImage depth);
     /// Free the atlases and forget the light.
@@ -67,9 +73,12 @@ private:
     Device& device_;
     glm::uvec3 counts_;
     VkFormat colorFormat_;
-    PipelineHandle tracePso_, irradiancePso_, distancePso_, classifyPso_, debugPso_;
+    PipelineHandle tracePso_, irradiancePso_, distancePso_, classifyPso_, probeLightPso_, screenPso_, debugPso_;
     Image irradiance_, distance_;
-    Buffer probes_, stats_, rays_;
+    Buffer probes_, stats_, rays_, probeLight_;
+    std::array<Image, 7> screen_; ///< GiScreen::light, surface
+    glm::uvec2 screenSize_{0};
+    bool screenFailed_ = false;
     bool cleared_ = false; ///< the atlases have a defined layout
     bool failed_ = false;
     std::array<Cascade, gpu::kGiMaxCascades> cascades_;

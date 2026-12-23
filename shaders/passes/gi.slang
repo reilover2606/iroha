@@ -15,6 +15,9 @@
 //   csDistance    the same for the distances
 //   csClassify    one thread per probe: moves it out of and away from geometry, marks it
 //                 solid (inside) or in the air, and counts its age
+//   csProbeLight  one thread per probe: its irradiance along the axes, for
+//   csScreen      one thread per 2 x 2 pixels, after the depth prepass: the grids' light on the
+//                 surface there, from every direction (GpuGiScreen, read with giScreenField)
 //   vsProbe, psProbe  debug: the probes as spheres that show their irradiance
 //
 // Ray results: r and g, b and the distance, as halves in two uints. Distance:
@@ -30,7 +33,7 @@ import iroha.gi;
 struct GiPush {
     SceneGlobals* globals;
     uint cascade;
-    uint pad;
+    uint depth; // csScreen: sampled depth buffer
 };
 
 [[vk::push_constant]] ConstantBuffer<GiPush> gPush;
@@ -87,15 +90,6 @@ struct RayResult {
     float distance;
 };
 
-uint packHalves(float2 v) {
-    return spirv_asm { result:$$uint = OpExtInst glsl450 PackHalf2x16 $v };
-}
-
-float2 unpackHalves(uint v) {
-    return spirv_asm { result:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $v };
-}
-
-// GLSL's packing rather than f32tof16, which needs 16-bit types from the GPU.
 uint2 packRay(RayResult r) {
     return uint2(packHalves(r.radiance.rg), packHalves(float2(r.radiance.b, r.distance)));
 }
@@ -624,6 +618,118 @@ void csClassify(uint3 id: SV_DispatchThreadID) {
     if (inside || wasSolid) age = 0;
     p.probe.state = age | flags;
     gi.probes[p.index] = p.probe;
+}
+
+// -- Light on screen --------------------------------------------------------------------------
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csProbeLight(uint3 id: SV_DispatchThreadID) {
+    GpuGi* gi = gPush.globals.gi;
+    uint cascade = gPush.cascade;
+    uint3 n = gi.counts;
+    if (id.x >= n.x * n.y * n.z) return;
+    uint2 tile = uint2(id.x % (n.x * n.z), id.x / (n.x * n.z)); // probeAt
+    uint2 origin = uint2(tile.x, tile.y + cascade * n.y) * (GI_IRRADIANCE_TEXELS + 2) + 1;
+    GiProbeLight l;
+    [unroll]
+    for (int axis = 0; axis < 3; ++axis) {
+        float4 side[2];
+        [unroll]
+        for (int k = 0; k < 2; ++k) {
+            // The axes point at corners between four texels (the border's among them).
+            float3 d = float3(0.0);
+            d[axis] = k == 0 ? 1.0 : -1.0;
+            uint2 corner = origin - 1 + uint2(round(giTexel(d, GI_IRRADIANCE_TEXELS)));
+            side[k] = 0.25 * (loadImage2D(gi.irradianceOut, corner) + loadImage2D(gi.irradianceOut, corner - uint2(1, 0)) +
+                              loadImage2D(gi.irradianceOut, corner - uint2(0, 1)) + loadImage2D(gi.irradianceOut, corner - 1));
+        }
+        float4 even = 0.5 * (side[0] + side[1]), odd = 0.5 * (side[0] - side[1]);
+        l.axes[axis] = uint2(packHalves(even.rg), packHalves(even.ba));
+        l.axes[axis + 3] = uint2(packHalves(odd.rg), packHalves(odd.ba));
+    }
+    gi.probeLight[giProbeIndex(gi, cascade, loadProbe(gi, cascade, id.x).slot)] = l;
+}
+
+float3 screenPoint(SceneGlobals* g, int2 pixel, float z) {
+    float4 h = mul(g.invViewProj, float4((float2(pixel) + 0.5) * g.viewport.zw * 2.0 - 1.0, z, 1.0));
+    return h.xyz / h.w;
+}
+
+/// The surface's direction along one axis of the screen at `pixel` (depth `z`, position `P`),
+/// from the side where it goes on straight: a plane's depth values lie on a line. `sure`: how
+/// well they do (0..1).
+float3 screenTangent(SceneGlobals* g, int2 pixel, int2 axis, float z, float3 P, out float sure) {
+    int2 last = int2(g.viewport.xy) - 1;
+    float best = 1e30;
+    float3 tangent = float3(0.0);
+    [unroll]
+    for (int side = -1; side <= 1; side += 2) {
+        int2 far = pixel + axis * (2 * side);
+        if (any(far < 0) || any(far > last)) continue;
+        float z1 = loadTexture2D(gPush.depth, pixel + axis * side).r;
+        float straight = 2.0 * z1 - loadTexture2D(gPush.depth, far).r;
+        if (z1 <= 0.0 || straight <= 0.0) continue;
+        float off = abs(giViewDepth(g, straight) - giViewDepth(g, z));
+        if (off < best) {
+            best = off;
+            tangent = (screenPoint(g, pixel + axis * side, z1) - P) * float(side);
+        }
+    }
+    sure = saturate(1.5 - best / (0.25 * giPixelSize(g, giViewDepth(g, z))));
+    return tangent;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csScreen(uint3 id: SV_DispatchThreadID) {
+    SceneGlobals* g = gPush.globals;
+    GpuGiScreen* screen = g.giScreen;
+    if (any(id.xy >= screen.size)) return;
+    // One of the four pixels: the nearest and the farthest by turns, so that thin things and
+    // what is behind them both find a texel of theirs close by.
+    int2 last = int2(g.viewport.xy) - 1;
+    bool nearest = ((id.x + id.y) & 1u) != 0;
+    int2 pixel = min(int2(id.xy) * 2, last);
+    float z = loadTexture2D(gPush.depth, pixel).r;
+    [unroll]
+    for (int i = 1; i < 4; ++i) {
+        int2 p = min(int2(id.xy) * 2 + int2(i & 1, i >> 1), last);
+        float other = loadTexture2D(gPush.depth, p).r;
+        if (nearest ? other > z : other < z) {
+            z = other;
+            pixel = p;
+        }
+    }
+    GiField f = giNoField();
+    f.weight = 0.0;
+    float spacing = 1.0;
+    float depth = 60000.0;
+    float facing = -1.0;
+    if (z > 0.0) {
+        float3 P = screenPoint(g, pixel, z);
+        float3 V = towardCamera(g, P);
+        // Blades and leaves about as fine as the pixels have no normal here: their light is
+        // looked up from a little above them, from probes on all sides.
+        float sureX, sureY;
+        float3 tx = screenTangent(g, pixel, int2(1, 0), z, P, sureX);
+        float3 ty = screenTangent(g, pixel, int2(0, 1), z, P, sureY);
+        float3 N = cross(tx, ty);
+        float size = dot(N, N);
+        float sure = size > 1e-30 ? sureX * sureY : 0.0;
+        N = sure > 0.0 ? N * rsqrt(size) : float3(0.0);
+        if (dot(N, V) < 0.0) N = -N;
+        if (sure > 0.5) facing = giPackNormal(N);
+        N = lerp(float3(0.0, 0.5, 0.0), N, sure);
+        f = giFieldAt(g.gi, P, N, V, spacing);
+        depth = giViewDepth(g, z);
+    }
+    [unroll]
+    for (uint k = 0; k < 3; ++k) {
+        storeImage2D(screen.lightOut[k], id.xy, f.even[k]);
+        storeImage2D(screen.lightOut[k + 3], id.xy, f.odd[k]);
+    }
+    storeImage2D(screen.surfaceOut, id.xy, float4(depth, f.weight, spacing, facing));
 }
 
 // -- Debug: the probes as spheres -------------------------------------------------------------

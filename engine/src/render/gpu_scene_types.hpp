@@ -246,9 +246,12 @@ struct Fog {
     u32 lightGrid;            ///< sampled index: the probe grids' light, coarser (kNoIndex without them)
     u32 lightGridOut;         ///< storage index
     u64 volumes;              ///< FogVolume array
+    u64 columns;              ///< u32 per froxel column: slices in use, then per 8 x 8 columns (0 = all slices)
+    glm::vec4 depthParams;    ///< proj[2][2], proj[2][3], proj[3][2], proj[3][3]
+    u64 prevColumns;          ///< last frame's `columns` (0 = it had all slices)
     u64 pad2;
 };
-static_assert(sizeof(Fog) == 256);
+static_assert(sizeof(Fog) == 288);
 
 /// Caustics of the frame: the light-space region, its images and accumulation buffers.
 struct Caustics {
@@ -330,14 +333,33 @@ struct Gi {
     f32 intensity, hysteresis, rayDistance, normalBias, viewBias, maxRadiance;
     u32 specularOcclusion;
     u32 pad;
+    u64 probeLight;
+    u64 pad1;
 };
-static_assert(sizeof(Gi) == 80 * kGiMaxCascades + 16 * 3 + 48 + 48);
+static_assert(sizeof(Gi) == 80 * kGiMaxCascades + 16 * 3 + 48 + 48 + 16);
+constexpr u32 kGiProbeLightSize = 48;
+
+/// The grids' light on screen at half resolution (GpuGiScreen).
+struct GiScreen {
+    u32 light[6];
+    u32 surface, surfaceOut;
+    u32 lightOut[6];
+    glm::uvec2 size;
+};
+static_assert(sizeof(GiScreen) == 64);
+
+/// Push constants of passes/wind.slang.
+struct WindPush {
+    u64 globals;
+    u32 target;
+    u32 size;
+};
 
 /// Push constants of passes/gi.slang.
 struct GiPush {
     u64 globals;
     u32 cascade;
-    u32 pad;
+    u32 depth; ///< csScreen: sampled depth buffer
 };
 
 struct SceneGlobals {
@@ -405,9 +427,14 @@ struct SceneGlobals {
     f32 windDetailDistance;  ///< Wind::detailDistance, 0 = everywhere
     glm::vec4 windEye;       ///< xyz: the camera vegetation's detail is measured from (kept by probe captures)
     u64 gi;                  ///< Gi x 3: shading's, the one the rays read, one that is off
-    u64 pad3;
+    u64 giScreen;            ///< GiScreen (0 = none)
+    glm::vec4 windWindow;     ///< the wind map: world xz of its first corner, 1 / its side (m)
+    glm::vec4 prevWindWindow; ///< last frame's
+    u32 windMap;              ///< sampled, kNoIndex = none
+    u32 prevWindMap;
+    glm::uvec2 pad3;
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16 + 48);
 
 /// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
 struct Probe {

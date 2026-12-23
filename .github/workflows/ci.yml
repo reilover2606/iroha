@@ -85,6 +85,7 @@ jobs:
           ${{ matrix.sandbox }} --frames 20 --strict --no-gui --aperture 1.4 --focal-length 85 --auto-focus --shutter 0.05
           ${{ matrix.sandbox }} --frames 20 --strict --no-gui --preset night --fog-volume --lights 200
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-fog
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-fog-skip
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --no-oit --no-refraction
           # Caustics: the debug view (sun light through glass and water), then caustics off.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --debug-view 14
@@ -136,6 +137,8 @@ jobs:
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --probes --gi-probes --size 640x360
           ${{ matrix.sandbox }} --frames 8 --strict --no-gui --hall --preset night --gi --gi-grids 2 --gi-rays 32 --steadiness 3 --hall-dark 5 --timings --size 640x360
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --field 3 --gi --gi-grids 2 --gi-rays 32 --timings --size 640x360
+          ${{ matrix.sandbox }} --frames 6 --strict --no-gui --gi --gi-full --gi-grids 2 --gi-rays 32 --size 640x360
+          ${{ matrix.sandbox }} --frames 6 --strict --no-gui --field 1 --wind 12,60 --no-wind-map --size 640x360
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

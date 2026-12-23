@@ -354,6 +354,9 @@ struct VolumetricFogSettings {
     f32 temporalBlend = 0.9f;
     bool shadows = true;       ///< shadow maps darken the fog (light shafts)
     bool localLights = true;   ///< point and spot lights light the fog
+    /// Compute no fog behind the surfaces of the depth prepass (SceneView::opaqueDepthPrepass,
+    /// maskedDepthPrepass), where nothing can show it. The image is the same.
+    bool skipHidden = true;
 };
 
 enum class SkyMode : u8 {
@@ -523,6 +526,9 @@ struct Wind {
     /// second mode, sway across the wind, flutter, and the gusts' finer eddies); fading
     /// out over the last quarter, so distant vertices skip that work. 0 = everywhere.
     f32 detailDistance = 40.f;
+    /// Compute the gusts once per frame into a map around the camera (about 21 gustSize wide)
+    /// that vertices read, instead of per vertex and pass. Outside it, and off: per vertex.
+    bool map = true;
     /// Unit vector (x, z) the wind blows toward.
     [[nodiscard]] glm::vec2 vector() const;
 };
@@ -695,6 +701,10 @@ struct GlobalIlluminationSettings {
     f32 normalBias = 0.2f;     ///< how far from the surface light is looked up, in probe spacings
     f32 viewBias = 0.15f;      ///< the same, toward the camera
     bool specularOcclusion = true; ///< dim the sky's reflections where geometry hides it
+    /// Look the grids up once per 2 x 2 pixels, after the depth prepass, and share that between
+    /// everything shaded there (thin things that no such lookup hit take their own). Off:
+    /// several full lookups per pixel; slightly sharper in the shapes of the light.
+    bool halfResolution = true;
     /// Materials that bend in the wind block and bounce light too, in their rest pose (dense
     /// grass slows the rays down).
     bool vegetation = false;

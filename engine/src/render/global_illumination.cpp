@@ -19,13 +19,17 @@ constexpr u32 kSettledTurns = 48;
 GlobalIllumination::~GlobalIllumination() {
     reset();
     PipelineManager& pm = renderer_.pipelines();
-    for (PipelineHandle* p : {&tracePso_, &irradiancePso_, &distancePso_, &classifyPso_, &debugPso_}) pm.destroy(*p);
+    for (PipelineHandle* p : {&tracePso_, &irradiancePso_, &distancePso_, &classifyPso_, &probeLightPso_, &screenPso_, &debugPso_}) pm.destroy(*p);
 }
 
 void GlobalIllumination::reset() {
     device_.destroyImage(irradiance_);
     device_.destroyImage(distance_);
     device_.destroyBuffer(probes_);
+    device_.destroyBuffer(probeLight_);
+    for (Image& img : screen_) device_.destroyImage(img);
+    screenSize_ = glm::uvec2(0);
+    screenFailed_ = false;
     device_.destroyBuffer(stats_);
     device_.destroyBuffer(rays_);
     cleared_ = false;
@@ -48,6 +52,8 @@ bool GlobalIllumination::ensure() {
         const std::pair<PipelineHandle*, const char*> psos[] = {{&irradiancePso_, "csIrradiance"},
                                                                 {&distancePso_, "csDistance"},
                                                                 {&classifyPso_, "csClassify"},
+                                                                {&probeLightPso_, "csProbeLight"},
+                                                                {&screenPso_, "csScreen"},
                                                                 {&tracePso_, "csTrace"}};
         for (const auto& [pso, entry] : psos) {
             if (pso->valid()) continue;
@@ -102,6 +108,10 @@ bool GlobalIllumination::ensure() {
                                        MemoryUsage::GpuOnly, "gi probe stats"});
     if (!stats) return fail(stats.error());
     stats_ = *stats;
+    auto light = device_.createBuffer({u64(probeCount()) * gpu::kGiMaxCascades * gpu::kGiProbeLightSize,
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly, "gi probe light"});
+    if (!light) return fail(light.error());
+    probeLight_ = *light;
     return true;
 }
 
@@ -158,6 +168,7 @@ void GlobalIllumination::prepare(const FrameInput& in, gpu::Gi out[2]) {
     g.lights = in.lights;
     g.rays = rays_.address;
     g.stats = stats_.address;
+    g.probeLight = probeLight_.address;
     g.tlas = in.tlas;
     g.rayCount = rayCount_;
     g.fixedRayCount = kFixedRays;
@@ -294,7 +305,7 @@ void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals, VkBuffer rea
         });
     graph.addComputePass(
         "scene: gi update", [](PassBuilder&) {},
-        [=, updates = updates_, irradiance = irradiancePso_, distance = distancePso_, classify = classifyPso_,
+        [=, updates = updates_, irradiance = irradiancePso_, distance = distancePso_, classify = classifyPso_, light = probeLightPso_,
          counts = counts_, probes = probeCount()](PassContext& ctx) {
             const Barrier barrier{ctx.cmd(), images};
             barrier.layouts(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, kReaders, 0, kCompute,
@@ -313,6 +324,11 @@ void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals, VkBuffer rea
                 ctx.pushConstants(gpu::GiPush{globals, c, 0});
                 ctx.dispatch((probes + 63) / 64);
             }
+            ctx.bindPipeline(light); // from the irradiance alone, which the barrier above covers
+            for (u32 c : updates) {
+                ctx.pushConstants(gpu::GiPush{globals, c, 0});
+                ctx.dispatch((probes + 63) / 64);
+            }
             barrier.memory(kCompute, kStorageWrite, kReaders, kStorageRead);
             barrier.layouts(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kCompute, kStorageWrite,
                             kReaders, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -322,6 +338,58 @@ void GlobalIllumination::addPasses(RenderGraph& graph, u64 globals, VkBuffer rea
             barrier.memory(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
                            VK_ACCESS_2_HOST_READ_BIT);
         });
+}
+
+bool GlobalIllumination::ensureScreen(glm::uvec2 full) {
+    const glm::uvec2 size = glm::max((full + 1u) / 2u, glm::uvec2(1));
+    if (screenFailed_) return false;
+    if (screen_[0].valid() && screenSize_ == size) return true;
+    for (Image& img : screen_) device_.destroyImage(img);
+    for (Image& img : screen_) {
+        auto made = device_.createImage({.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                                         .width = size.x,
+                                         .height = size.y,
+                                         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                         .debugName = "gi screen light"});
+        if (!made) {
+            log::error("GpuScene: global illumination at half resolution: {}", made.error().message);
+            for (Image& other : screen_) device_.destroyImage(other);
+            screenFailed_ = true;
+            return false;
+        }
+        img = *made;
+    }
+    screenSize_ = size;
+    return true;
+}
+
+gpu::GiScreen GlobalIllumination::screen() const {
+    gpu::GiScreen s{};
+    for (usize i = 0; i < 6; ++i) {
+        s.light[i] = screen_[i].sampledIndex;
+        s.lightOut[i] = screen_[i].storageIndex;
+    }
+    s.surface = screen_[6].sampledIndex;
+    s.surfaceOut = screen_[6].storageIndex;
+    s.size = screenSize_;
+    return s;
+}
+
+std::array<GraphImage, 7> GlobalIllumination::addScreenPass(RenderGraph& graph, u64 globals, GraphImage depth) {
+    std::array<GraphImage, 7> images;
+    for (usize i = 0; i < images.size(); ++i) images[i] = graph.importImage("gi screen light", screen_[i]);
+    graph.addComputePass(
+        "scene: gi screen",
+        [&](PassBuilder& b) {
+            b.sampled(depth, ShaderStages::Compute);
+            for (GraphImage img : images) b.storageWrite(img, ShaderStages::Compute);
+        },
+        [=, pso = screenPso_, size = screenSize_](PassContext& ctx) {
+            ctx.bindPipeline(pso);
+            ctx.pushConstants(gpu::GiPush{globals, 0, ctx.sampledIndex(depth)});
+            ctx.dispatchFor(size.x, size.y);
+        });
+    return images;
 }
 
 void GlobalIllumination::addDebugPass(RenderGraph& graph, u64 globals, GraphImage color, GraphImage depth) {

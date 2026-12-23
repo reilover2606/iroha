@@ -1339,6 +1339,14 @@ front of it and adds the light the fog scatters toward the camera. Beyond `range
 height fog continues analytically, lit by the directional lights and the ambient without
 shadows, up to `maxDistance`; this is what fogs the horizon.
 
+**Hidden fog is skipped** (`skipHidden`). The fog passes run after the depth prepass, which
+says how far each part of the screen can be seen. Per 8 × 8 froxel columns, everything more
+than a few slices behind the farthest visible surface is neither lit nor integrated. It
+needs `SceneView::opaqueDepthPrepass` or `maskedDepthPrepass` (both on by default; surfaces
+that no prepass drew hide nothing). It saves most indoors and when looking at the ground,
+and nothing where the sky or anything beyond `range` is visible. Fog that comes into view
+starts without history, so with `temporalBlend` it settles over a few frames.
+
 The fog is applied in the `Lit` and `FogTransmittance` debug views only. Changing the
 fog's settings takes effect on the next frame; the temporal blend fades the change in
 over a few frames.
@@ -1359,6 +1367,7 @@ over a few frames.
 | `temporalBlend` | 0.9 | Weight of the reprojected previous frame. Higher is smoother but trails behind moving lights and objects; 0 turns the temporal filter (and the jitter) off. |
 | `shadows` | true | Shadow maps darken the fog: light shafts. |
 | `localLights` | true | Point and spot lights light the fog. |
+| `skipHidden` | true | Compute no fog behind the walls and the ground that the depth prepass drew (see below). The image is the same; turn it off if one of your own shaders reads the fog at depths behind the visible surface. |
 
 `FogVolumeDesc`:
 
@@ -1656,6 +1665,7 @@ sky. Beyond the coarsest grid the light is as without global illumination.
 | `rayDistance` | 500 | Rays end here and see the sky (meters). |
 | `normalBias`, `viewBias` | 0.2, 0.15 | How far off the surface, along its normal and toward the camera, light is looked up (in probe spacings). More hides self-shadowing blotches, less leaks less. |
 | `specularOcclusion` | true | Dim the sky's reflections where geometry hides it. |
+| `halfResolution` | true | Look the probes up once per 2 × 2 pixels and share that between everything shaded there (see Cost below). Off: several full lookups per pixel, as before it existed. |
 | `vegetation` | false | Materials that sway in the wind block and bounce light too, in their rest pose. Dense grass slows the rays down. |
 | `maxLights` | 64 | Point and spot lights the hits can pick from, in view or not: the brightest and nearest first. |
 | `showProbes` | false | Draw the probes as spheres lit by what they hold (red: inside geometry, unused). |
@@ -1680,13 +1690,19 @@ own (as they need anyway to light what is near them); large emissive surfaces ne
 
 **Cost.** The rays are the smaller part of it. In this order:
 
-- *Lookups*, inside `scene: draw`: every shaded surface reads 8 probes (16 where two grids blend),
-  whatever the settings above. On an RTX 4060 at 1080p they took 4 ms in a room and 12 ms in a
-  field of grass, where blades overlap; keep `SceneView::opaqueDepthPrepass` on, so that only what
-  is visible reads them. `specularOcclusion` off saves a third of the texture reads.
-  Vegetation with `diffuseTransmission` shares one lookup for its two sides if its material
-  has wind; other surfaces with it (curtains) take two. The fog reads on a grid of half its
-  resolution.
+- *Lookups*: every lit point reads 8 probes (16 where two grids blend) and tests whether each
+  sees it. With `halfResolution`, `scene: gi screen` does that once per 2 × 2 pixels of the
+  depth prepass and keeps the light from every direction, so that `scene: draw` and
+  `scene: reflections` take the light on both sides of a leaf, its reflections and its clear
+  coat from one read of 10 texels. It needs `SceneView::opaqueDepthPrepass` or
+  `maskedDepthPrepass` (both on by default). See-through surfaces, and the few thin things that no
+  texel hit, take full lookups. The two look the same but for the shapes of the light in
+  corners, and blades of grass, which lose dark blotches near the ground. To undo it:
+  `scene.settings.globalIllumination.halfResolution = false;`.
+- *Full lookups* (`halfResolution` off, no prepass, and see-through surfaces) cost 24 texture reads
+  or more per pixel. On an RTX 4060 at 1080p they took 4 to 5 ms of `scene: draw` and
+  `scene: reflections`, and 12 ms in a field of grass without the depth prepass.
+  `specularOcclusion` off saves a third of them. The fog reads on a grid of half its resolution.
 - *Rays*: `cascadesPerFrame` x `raysPerProbe`, about 1 ms there with the defaults. Probes in the
   open air and out of view take every fourth turn, and those with steady light every other one;
   `giRays` tells how many are left.
@@ -2546,6 +2562,14 @@ wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
 `SceneGlobals` holds them as `gustSize`, `windTurbulence`, `windDetailDistance` and
 `windEye` (the camera's position, which probe captures keep), and `prevWind` / `prevTime`
 last frame's wind and time (for motion vectors).
+
+`map` (true): the gusts are computed once per frame into a 512 × 512 map around the camera
+(`scene: wind`), 24 texels per `gustSize`, so about 21 × `gustSize` wide: 213 m each way at
+the default 20 m. Vegetation's vertices, in every pass that draws them, and the ripples on water
+read it instead of computing the noise; last frame's map gives the motion vectors. Each vertex
+still bends on its own (stem, phase, height, flutter). Outside the map, and with `map = false`,
+the noise is computed on the spot, with the same result to about 0.3 % of the gusts. The map is only
+made while something in the scene sways or ripples and the wind blows.
 
 ### Ocean
 

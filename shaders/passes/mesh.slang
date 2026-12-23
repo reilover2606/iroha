@@ -571,20 +571,21 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         color = s.albedo;
     } else {
         prepareLayers(s, V);
+        GiField field = giScreenField(g, i.position.xy, viewDepth, N, V);
         if (g.debugView == 20) {
             // What a mirror reflects from the probes and the environment.
             float3 mirror = g.ambientMode == AMBIENT_ENVIRONMENT
-                                ? ambientRadiance(g, i.worldPos, N, reflect(-V, N), 0.0, g.probeCount > 0 || giEnabled(g))
+                                ? ambientRadiance(g, i.worldPos, N, reflect(-V, N), 0.0, g.probeCount > 0 || giEnabled(g), field)
                                 : float3(0.0);
             return shaded(float4(mirror, 1.0));
         }
         if (g.debugView == 22) {
             // The light the global illumination's probe grids bring (black outside them).
             float3 light = float3(0.0);
-            if (giEnabled(g)) light = giSample(g.gi, i.worldPos, N, V, N).irradiance * g.gi.intensity;
+            if (giEnabled(g)) light = gridLight(g, field, i.worldPos, N, N).irradiance * g.gi.intensity;
             return shaded(float4(light, 1.0));
         }
-        Lighting ambient = evaluateAmbientLight(g, s, i.worldPos, V, ocean);
+        Lighting ambient = evaluateAmbientLight(g, s, i.worldPos, V, ocean, field);
         if (g.debugView == 15)
             return shaded(float4(ambient.diffuse + ambient.specular + ambient.transmitted + ambient.sheen +
                                      ambient.clearcoat, 1.0));

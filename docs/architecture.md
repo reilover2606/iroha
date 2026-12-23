@@ -449,6 +449,13 @@ Each layer may depend only on the layers below it.
   shafts near the camera stay sharp, while the far ones are a few meters. The images
   are 3D `RGBA16F` (8 bytes per froxel): two for the lit froxels (this frame's and last
   frame's, alternating) and one for the integrated result.
+- **Hidden froxels.** The fog passes come after the depth prepass. `scene: fog columns`
+  finds the farthest depth under each froxel column and turns it into a number of slices;
+  `scene: fog column tiles` takes the largest per 8 × 8 columns, plus two columns around and
+  two slices behind: one for the interpolation of the pixels, one for that of the history.
+  The light grid, scatter and integration passes stop there. Whole thread groups skip
+  together, as only that saves time on a GPU. Skipped froxels hold stale values, so the
+  history lookup checks last frame's table and starts anew where it reaches into them.
 - **Lighting.** Media are described physically, as extinction coefficients (1/m) and a
   scattering albedo, so `density` maps directly to visibility (about 3 / density
   meters). In-scattering uses the Henyey-Greenstein phase function for the lights and an
@@ -1205,6 +1212,14 @@ about joints or blend shapes.
   other component turns the local direction. Evaluated per vertex at its world xz, so a
   long object samples one smooth field and stays coherent. Gradient noise rather than
   value noise: value noise showed grid-aligned blocks in the field.
+- **Wind map.** The field takes six gradient noises, and every vertex of every pass took them, twice in
+  the draw pass (motion vectors). It hardly changes within a meter, so `passes/wind.slang`
+  computes it once per frame into a camera-centered `RGBA16F` map (fronts, finer octave, direction)
+  and keeps last frame's. The finer octave has a channel of its own because each vertex fades it by
+  distance. The map moves by whole texels, or the interpolation would make still plants
+  shiver as the camera moves. The pass orders its own barriers, like skinning: any pass that places
+  vertices may read the map. Interpolated, the push is off by 0.3 % of the gusts' strength on average
+  (2 % at worst in a thousand).
 - **Detail by distance.** The finer gust octave, the second mode, the cross sway and
   flutter fade out between 0.75 and 1 × `Wind::detailDistance` from the camera
   (`SceneGlobals.windEye`, which probe captures keep, so a probe sees the same sway) and
@@ -1431,10 +1446,14 @@ about joints or blend shapes.
    lights                  local lights near the grids (≤ maxLights, by brightness / distance²) join the list
    scene: acceleration structures   BLAS builds and refits, then the TLAS (only when something changed)
    scene: gi trace         csTrace per updated cascade: raysPerProbe turning rays per probe, 32 fixed ones now and then
-   scene: gi update        csIrradiance (followLight), csDistance (atlas tiles), csClassify (placement, age)
+   scene: gi update        csIrradiance (followLight), csDistance (atlas tiles), csClassify (placement, age),
+                           csProbeLight (each probe's light along the axes)
+   scene: gi screen        csScreen, after the depth prepass: the grids' light per 2 x 2 pixels
  gi.slang
    giSample                finest grid that covers the point, 8 probes, blending into the next
    giSamplePair            the same for two directions (normal and reflection) at once
+   giFieldAt               the same for every direction (GiField), from csProbeLight's buffer
+   giScreenField           csScreen's GiField at a pixel, or none (then giSample)
  fog.slang
    csLightGrid             the grids' light at half the froxels' resolution, before csScatter
  lighting.slang
@@ -1468,6 +1487,23 @@ about joints or blend shapes.
   version compared each texel's update with its history and followed a difference of over half at once:
   in a dark room with candles, every ray that found a flame was such a difference, and
   probes flashed up to 8 times brighter and faded over a dozen frames.
+- **Half resolution.** Which probes see a point is the costly part of a lookup and hardly
+  changes between pixels; the direction the light is wanted from changes with every normal
+  map and blade of grass. So `csScreen` settles the first at half resolution and leaves the
+  second open: a `GiField` holds the light along the six axis directions (6 `RGBA16F` images; the
+  mean and half the difference of each opposite pair) and gives that of any direction as
+  `Σ d² even + d odd`, exact on the axes. First-order harmonics were tried first: a room lit
+  from its open side got a black ceiling. The probes' own fields come from their irradiance
+  tiles, in a buffer, so `csScreen` reads no more textures than the distances.
+- **Finding the texel.** `csScreen` picks the nearest and the farthest of each 2 × 2 pixels by
+  turns, and gets the surface's normal from the depths around it, on the side where they go on
+  in a straight line. A seventh image holds depth, weight, probe spacing and that normal.
+  `giScreenField` interpolates where the four texels around a pixel lie at its depth (within
+  a quarter of a probe cell and the surface's slope) and face one way, and takes the best one
+  otherwise, so walls and ceilings do not mix in corners. Where the depths make no surface
+  (grass), the light is looked up from a little above, whatever the blade's normal is.
+  Pixels that match nothing accept a texel within one more cell: one full lookup holds up the
+  whole group of pixels a GPU shades together. In a field of grass at 720p 0.07 % still take one.
 - **Own rotation.** Each probe turns its rays its own way (a hash plus Roberts' R3 sequence).
   With one rotation for all, neighbors erred alike and whole walls pulsed.
 - **Fading in.** A probe that begins anew (it entered the window, or came out of geometry that
@@ -1502,7 +1538,7 @@ spacing), before the opaque depth prepass:
 | `scene: fog light grid` | 0.14 ms | 0.12 to 0.14 ms |
 | `scene: draw`, without and with | 9.3 → 13.6 ms | 12.3 → 23.9 ms |
 
-The rays cost little; the lookups in `scene: draw` cost most, and they multiply with the
+(Those numbers are of full lookups, before `halfResolution`.) The rays cost little; the lookups in `scene: draw` cost most, and they multiply with the
 surfaces shaded per pixel. Hence the depth prepass, and for vegetation (materials with wind) that
 lets light through, one lookup in place of two: probes do not see it, so the light in
 front of and behind a blade comes from the same probes.
