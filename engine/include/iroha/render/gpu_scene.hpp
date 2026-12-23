@@ -418,10 +418,17 @@ struct ShadowSettings {
     /// casters in a second map and draw only the moving ones over a copy of it. The engine
     /// tells them apart by what changes. Takes memory for the second maps, once needed.
     bool splitMoving = true;
-    /// While the camera rests, sun shadows follow the sun in steps of this many degrees, so
+    /// While a cascade stays in place, its shadows follow the sun in steps of this many degrees, so
     /// that a day and night cycle does not draw them anew every frame (with `reuse`). 0 =
     /// follow it exactly.
     f32 sunStepDegrees = 0.1f;
+    /// Sun cascades cover this fraction more than the camera needs and stay where they are
+    /// until it moves or turns out of that, instead of following it every frame. Their
+    /// texels grow by as much. 0 = follow the camera.
+    f32 cascadeMargin = 0.2f;
+    /// With `reuse`, the third and the fourth sun cascade follow moving casters (vegetation,
+    /// characters) every second and every fourth frame.
+    bool staggerCascades = true;
 };
 
 enum class SceneDebugView : u32 {

@@ -95,7 +95,8 @@ void ShadowCache::applyChanges() {
                     if (((map.valid | map.baseValid) & bit) == 0) break;
                     if (!(c.map && (map.valid & bit)) && !(c.base && (map.baseValid & bit))) continue;
                     if (!sees(map.views[f], {glm::vec3(c.bounds), glm::vec3(c.bounds.w), c.bounds.w})) continue;
-                    if (c.map) map.valid &= ~bit;
+                    if (c.map && c.base) map.valid &= ~bit;
+                    else if (c.map) map.stale |= bit;
                     if (c.base) map.baseValid &= ~bit;
                 }
             }
@@ -105,12 +106,8 @@ void ShadowCache::applyChanges() {
     changed_.clear();
 }
 
-bool ShadowCache::drawnFor(const Map& map, u32 face, const gpu::View& view) {
-    return ((map.valid | map.baseValid) & (1u << face)) != 0 && std::memcmp(&map.views[face], &view, sizeof(view)) == 0;
-}
-
 ShadowCache::Work ShadowCache::update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame,
-                                      bool split) {
+                                      bool split, bool holds, bool defer) {
     if (frame - map.lastUsed > kMaxIdleFrames) map.valid = 0;
     if (frame - map.baseLastUsed > kMaxIdleFrames || !split) map.baseValid = 0;
     map.lastUsed = frame;
@@ -125,7 +122,7 @@ ShadowCache::Work ShadowCache::update(Map& map, std::span<const gpu::View> views
         };
         const bool sameView = std::memcmp(&map.views[f], &view, sizeof(view)) == 0;
         if (!sameView) {
-            const bool rested = map.age[f] >= kRestedFrames && map.streak[f] >= kSplitAfter;
+            const bool rested = (holds || map.age[f] >= kRestedFrames) && map.streak[f] >= kSplitAfter;
             map.age[f] = 0;
             map.streak[f] = rested ? kSplitAfter : 0;
             map.valid &= ~bit;
@@ -133,14 +130,17 @@ ShadowCache::Work ShadowCache::update(Map& map, std::span<const gpu::View> views
             map.views[f] = view;
         }
         ++map.age[f];
-        bool keep = (map.valid & bit) != 0;
-        if (keep && windChanged && visible(vegetation_)) keep = false;
-        if (keep && visible(displaced_)) keep = false;
-        map.valid |= bit;
-        if (keep) {
-            map.streak[f] = 0;
-            continue;
+        if ((map.valid & bit) != 0) {
+            if ((map.stale & bit) == 0 && ((windChanged && visible(vegetation_)) || visible(displaced_)))
+                map.stale |= bit;
+            if ((map.stale & bit) == 0) {
+                map.streak[f] = 0;
+                continue;
+            }
+            if (defer) continue;
         }
+        map.valid |= bit;
+        map.stale &= ~bit;
         if ((map.baseValid & bit) != 0) {
             work.over |= bit;
         } else if (split && map.streak[f] >= kSplitAfter) {

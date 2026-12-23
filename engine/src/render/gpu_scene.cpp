@@ -350,9 +350,9 @@ glm::dvec3 shadowAnchor(const glm::dvec3& p) {
 
 /// Matrices of an anchored shadow view.
 struct AnchoredViewProj {
-    glm::mat4 vp;     ///< (world - anchor) to clip space (GpuShadow / GpuView viewProj)
-    glm::mat4 cullVp; ///< world to clip space, for the culling planes
-    glm::vec4 origin; ///< the anchor (w = 0)
+    glm::mat4 vp{1.f}; ///< (world - anchor) to clip space (GpuShadow / GpuView viewProj)
+    glm::mat4 cullVp{1.f}; ///< world to clip space, for the culling planes
+    glm::vec4 origin{0.f}; ///< the anchor (w = 0)
 };
 
 /// An orthographic view along `lightRot` (a rotation) covering light-space x and y in
@@ -602,7 +602,18 @@ struct GpuScene::Impl {
 
     std::vector<Image> cascadeBases, spotBases, pointBases; ///< their resting casters (ShadowCache), where split
     std::vector<InstanceHandle> movers;                     ///< instances with InstanceRecord::mover
-    std::array<glm::vec3, kMaxCascades> cascadeDirections{}; ///< the sun's, as each cascade was last fitted to it
+    /// Where a sun cascade was last placed; it stays there for as long as it serves.
+    struct CascadePlace {
+        glm::vec3 direction{0.f}; ///< the sun's
+        f32 radius = 0.f;         ///< half the side of what it covers; 0 = not placed
+        f32 texel = 0.f;
+        glm::dmat3 lightRot{1.0};
+        glm::dvec3 center{0.0};   ///< in light space (lightRot * world)
+        AnchoredViewProj matrices;
+        gpu::View view{};
+    };
+    std::array<CascadePlace, kMaxCascades> cascadePlaces;
+    u32 cascadeTurn = 0; ///< counts frames, for the cascades that take turns
 
     // What those maps hold, so that they are drawn again only when that changed.
     ShadowCache shadowCache;
@@ -3210,12 +3221,12 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     /// Add the pass of `map`, held by `image`, with the views of what is to be drawn. Its
     /// base goes to `bases[slot]`.
     auto addShadowPass = [&](ShadowCache::Map& map, const Image& image, std::vector<Image>& bases, u32 slot,
-                             std::span<const gpu::View> faceViews, const char* name) {
+                             std::span<const gpu::View> faceViews, const char* name, bool holds = false, bool defer = false) {
         ShadowPass pass;
         pass.image = image;
         pass.layers = static_cast<u32>(faceViews.size());
         pass.name = name;
-        pass.work = s.shadowCache.update(map, faceViews, windState, shadowFrame, sh.splitMoving);
+        pass.work = s.shadowCache.update(map, faceViews, windState, shadowFrame, sh.splitMoving, holds, defer);
         if (pass.work.over != 0) {
             const Image* base = s.shadowMap(bases, slot, image.extent.width, "shadow base", pass.layers > 1);
             if (base) pass.base = *base;
@@ -3262,16 +3273,23 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         // (from absolute ones, float rounding could step the radius, rescaling the whole
         // cascade), the snap in double precision, and the matrices are anchored near
         // the camera (shadowAnchor).
+        //
+        // With a margin, a cascade covers more than its slice needs and stays in place until
+        // a corner of the slice leaves it: the camera moves, the map does not change. One
+        // cascade a frame is moved early, when little of its margin is left, so that they do
+        // not all run out in the same frame.
         const u32 n = std::clamp(sh.cascadeCount, 1u, kMaxCascades);
         const f32 zNear = std::max(view.zNear, 1e-3f);
         f32 zFar = view.zFar > 0.f ? std::min(sh.distance, view.zFar) : sh.distance;
         zFar = std::max(zFar, zNear * 2.f);
         const u32 res = s.config.sunShadowResolution;
         const glm::vec3 sunDirection = lights[sunShadowLight].direction;
+        const f32 margin = std::max(sh.cascadeMargin, 0.f);
         // A sun that creeps across the sky would have every cascade drawn anew each frame:
         // they follow it in steps, one cascade a frame.
         const f32 sunStep = sh.reuse ? glm::radians(std::max(sh.sunStepDegrees, 0.f)) : 0.f;
-        bool sunStepped = false;
+        bool movedEarly = false; // one a frame, for the sun or the margin
+        const u32 turn = s.cascadeTurn++;
         const glm::mat3 cameraRot(invView);
         const glm::dvec3 cameraPosD(cameraPos);
         const glm::dvec3 anchor = shadowAnchor(cameraPosD);
@@ -3291,39 +3309,61 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             f32 radius = 0.f;
             for (const auto& p : corners) radius = std::max(radius, glm::length(p - center));
             radius = std::ceil(radius * 16.f) / 16.f;
-            const f32 texel = 2.f * radius / static_cast<f32>(res);
-            struct Fit {
-                AnchoredViewProj a;
-                gpu::View view;
-            };
-            auto fit = [&](const glm::vec3& dir) {
+            const f32 covered = margin > 0.f ? std::ceil(radius * (1.f + margin) * 16.f) / 16.f : radius;
+            auto place = [&](const glm::vec3& dir) {
+                Impl::CascadePlace p;
+                p.direction = dir;
+                p.radius = covered;
+                p.texel = 2.f * covered / static_cast<f32>(res);
                 const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
-                glm::dvec3 lc = glm::dmat3(glm::mat3(lightRot)) * (cameraPosD + glm::dvec3(center));
-                lc.x = std::floor(lc.x / texel) * texel;
-                lc.y = std::floor(lc.y / texel) * texel;
-                Fit r;
-                r.a = anchoredOrtho(lightRot, lc, radius, anchor);
-                r.view = makeView(r.a.vp, frustumPlanes(r.a.cullVp), gpu::kViewShadow | gpu::kViewNoNear,
-                                  glm::vec4(-dir, 0.f), texel, r.a.origin);
-                return r;
+                p.lightRot = glm::dmat3(glm::mat3(lightRot));
+                p.center = p.lightRot * (cameraPosD + glm::dvec3(center));
+                p.center.x = std::floor(p.center.x / p.texel) * p.texel;
+                p.center.y = std::floor(p.center.y / p.texel) * p.texel;
+                p.matrices = anchoredOrtho(lightRot, p.center, covered, anchor);
+                p.view = makeView(p.matrices.vp, frustumPlanes(p.matrices.cullVp), gpu::kViewShadow | gpu::kViewNoNear,
+                                  glm::vec4(-dir, 0.f), p.texel, p.matrices.origin);
+                return p;
             };
             const Image* img = s.shadowMap(s.cascadeMaps, c, res, "sun shadow cascade");
             if (!img) break;
             if (s.shadowCache.cascades.size() <= c) s.shadowCache.cascades.resize(c + 1);
-            ShadowCache::Map& map = s.shadowCache.cascades[c];
-            glm::vec3& held = s.cascadeDirections[c];
-            const f32 behind = glm::length(sunDirection - held);
-            bool step = behind > 2.f * sunStep;
-            if (!step && behind > sunStep && !sunStepped) step = sunStepped = true;
-            Fit f = fit(step ? sunDirection : held);
-            // Drawn anew anyway (the camera moved): then with the sun where it is.
-            if (!step && !ShadowCache::drawnFor(map, 0, f.view)) {
-                f = fit(sunDirection);
-                step = true;
+            Impl::CascadePlace& held = s.cascadePlaces[c];
+            const f32 behind = glm::length(sunDirection - held.direction);
+            const bool sunLeft = behind > 2.f * sunStep;
+            const bool sunDue = behind > sunStep;
+            if (margin > 0.f) {
+                // How far the slice reaches from the middle of the map, in light space.
+                f64 reach = 0.0;
+                for (const auto& p : corners) {
+                    const glm::dvec3 d = glm::abs(held.lightRot * (cameraPosD + glm::dvec3(p)) - held.center);
+                    reach = std::max(reach, std::max({d.x, d.y, d.z}));
+                }
+                // The filter and the normal offset look a few texels past it.
+                const f64 room = f64(held.radius) - f64(2.f + sh.filterRadius + sh.normalBias) * held.texel;
+                const bool fits = held.radius > 0.f && reach <= room &&
+                                  held.radius <= covered * 1.1f && // zoomed in: finer texels
+                                  held.texel == 2.f * held.radius / static_cast<f32>(res) &&
+                                  held.view.origin.w == sh.minCasterTexels;
+                const bool due = sunDue || reach > room - 0.15 * f64(held.radius - radius);
+                if (!fits || sunLeft || (due && !movedEarly)) {
+                    movedEarly |= fits && !sunLeft;
+                    held = place(sunDirection);
+                }
+            } else {
+                const bool step = sunLeft || (sunDue && !movedEarly);
+                movedEarly |= step && !sunLeft;
+                Impl::CascadePlace p = place(step || held.radius <= 0.f ? sunDirection : held.direction);
+                // Drawn anew anyway (the camera moved): then with the sun where it is.
+                if (!step && std::memcmp(&p.view, &held.view, sizeof(p.view)) != 0) p = place(sunDirection);
+                held = p;
             }
-            if (step) held = sunDirection;
-            shadows.push_back({f.a.vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f, f.a.origin});
-            addShadowPass(map, *img, s.cascadeBases, c, {&f.view, 1}, "scene: sun shadow cascade");
+            shadows.push_back({held.matrices.vp, img->sampledIndex, held.texel, gpu::kShadowOrthographic, 0.f,
+                               held.matrices.origin});
+            // The far cascades take turns with what moves in them, never two in one frame.
+            const bool defer = sh.staggerCascades && ((c == 2 && turn % 2 != 0) || (c == 3 && turn % 4 != 1));
+            addShadowPass(s.shadowCache.cascades[c], *img, s.cascadeBases, c, {&held.view, 1},
+                          "scene: sun shadow cascade", margin > 0.f, defer);
             splits[static_cast<int>(c)] = d1;
             ++cascadeCount;
             d0 = d1;

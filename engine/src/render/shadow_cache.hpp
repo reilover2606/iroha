@@ -40,6 +40,7 @@ public:
     struct Map {
         std::array<gpu::View, 6> views{};
         u32 valid = 0;     ///< a bit per face
+        u32 stale = 0;     ///< a bit per face: moving casters moved since it was drawn (see `defer`)
         u32 baseValid = 0; ///< a bit per face: the base holds the resting casters of `views`
         std::array<u32, 6> age{};    ///< frames since the face's view changed
         std::array<u32, 6> streak{}; ///< of which the latest ones that drew it
@@ -75,11 +76,12 @@ public:
 
     /// What must be drawn for the map to show `views`; it counts as drawn from then on.
     /// `split`: use the base. `frame`: a counter that rises at least once per rendered frame.
-    [[nodiscard]] Work update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame, bool split);
+    /// `holds`: the views stay for a while once they changed (so that a base pays off at
+    /// once). `defer`: not this map's turn: leave it as it is if only moving casters moved.
+    [[nodiscard]] Work update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame, bool split,
+                              bool holds = false, bool defer = false);
     /// The map has no base after all: draw what `work` meant to take from it whole.
     static void dropBase(Map& map, Work& work);
-    /// Whether face `face` was drawn for `view` (casters aside).
-    [[nodiscard]] static bool drawnFor(const Map& map, u32 face, const gpu::View& view);
 
     /// Give each light one of `capacity` maps: the one it had, else an unused one, else the
     /// one unused for longest. `lights` holds at most `capacity` keys, none of them 0.
