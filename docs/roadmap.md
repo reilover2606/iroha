@@ -35,8 +35,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M28** | Clear coat: a second specular layer with its own roughness and normal over the base material, for car paint, lacquer, polished stone and wet surfaces (`KHR_materials_clearcoat`) | done |
 | **M29** | Wind on vegetation: grass, shrubs and trees bend and sway with the global wind in every pass (shadows included), with fluid-like gust fronts that curl and break (turbulence), per-stem flexible sway, leaf flutter, full detail near the camera and correct motion vectors; per-material bend, flutter, frequency, height and stem size, loaded from glTF material extras | done |
 | **M30** | Wind on shallow water: the global wind drags the surface (drift) and raises ripples on the simulated water (gravity-capillary waves in the shading and the caustics, stronger in gusts, calm in shallows) | done |
-| **M31** | Sparse morph targets: store and blend only the vertices each target moves | next |
-| **M32** | glTF animation playback: joint, node and morph-weight clips, sampled and blended on the CPU, driving the scene's entities | planned |
+| **M31** | Sparse morph targets: store and blend only the vertices each target moves (a bit mask per 32 vertices and target finds them), and only targets with a weight; sparse input for meshes built in code | done |
+| **M32** | glTF animation playback: joint, node and morph-weight clips, sampled and blended on the CPU, driving the scene's entities | next |
 | **M33** | Ray-traced global illumination: acceleration structures of the scene, nested grids of light probes around the camera updated by ray queries (dynamic diffuse global illumination), many bounces, emissive surfaces, sky occlusion, lighting surfaces and fog; optional, for GPUs with ray queries | done |
 
 ## Later

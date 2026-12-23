@@ -862,6 +862,8 @@ struct GpuSceneStats {
     u32 skinnedInstances = 0;    ///< instances of skinned or morphed meshes
     u32 skinnedLastFrame = 0;    ///< of which the last frame's skinning pass posed (pose or weights changed recently)
     u64 skinnedVertices = 0;     ///< vertices posed by the last frame's skinning pass
+    u32 morphTargetsLastFrame = 0; ///< morph targets it blended, over all instances (those with a weight)
+    u64 morphBytes = 0;          ///< memory of all meshes' morph targets
     u32 subsurfaceDraws = 0;     ///< draw records whose material scatters under the surface
     bool subsurfaceLastFrame = false; ///< the last frame ran the subsurface pass
     bool opaquePrepassLastFrame = false; ///< the last frame ran the opaque depth prepass (SceneView::opaqueDepthPrepass)
@@ -893,6 +895,7 @@ struct MorphTargetInfo {
     std::string name;
     f32 defaultWeight = 0.f; ///< the weight new instances start with
     f32 maxOffset = 0.f;     ///< largest position offset (object units), for bounds
+    u32 vertices = 0;        ///< vertices it moves; only their offsets are stored and blended
 };
 
 /// @brief What uploadModel created.
@@ -929,8 +932,9 @@ public:
     /// @brief Upload a triangle list (blocking). Indices are relative to `vertices`.
     /// `skin`, when given, holds the joint influences of each vertex (one per vertex): the
     /// mesh is skinned, and each of its instances is posed by setSkinPose. `morphTargets`
-    /// (each array empty or one per vertex) make each instance blend them by its weights
-    /// (setMorphWeights), before skinning.
+    /// (each array empty or one per vertex, or per MorphTarget::vertices entry) make each
+    /// instance blend them by its weights (setMorphWeights), before skinning. Only the vertices a
+    /// target moves are kept.
     [[nodiscard]] Expected<MeshHandle> createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
                                                   std::string_view name = {},
                                                   std::span<const SkinVertex> skin = {},

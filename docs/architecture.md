@@ -1101,13 +1101,18 @@ about joints or blend shapes.
   matrix; the draw's bounding sphere encloses the moved spheres. A blended vertex lies in
   the convex hull of its joints' moved spheres, so the bound holds for any pose. Morph
   weights widen every bind-space sphere first, by Σ |w| × each target's largest offset.
-- **Morph targets.** Offsets (position, normal, tangent: a 36-byte `MorphDelta`) are
-  stored densely, target-major, in the vertex buffer. Weights live with the pose: an
-  instance's current and previous weights go to the palette buffer (four per row) and
-  change tracking, velocity and the two-frame schedule treat a weight change like a pose
-  change. The kernel adds the weighted offsets to the bind-pose vertex, then skins it;
-  a target whose current and previous weights are both 0 is skipped (a uniform branch:
-  the weights are the same for every thread). glTF target names come from the mesh's
+- **Morph targets (sparse since M31).** Per target a run of `MorphBlock`s, one per 32 vertices
+  in a row: a mask of those it moves and the index of the first one's offset; then the
+  `MorphDelta`s (position, normal, tangent: 36 bytes) of moved vertices only. A vertex tests its
+  bit and counts the bits below it to find its offset, so the kernel stays one dispatch per
+  instance without atomics (which scattering each target's vertices would need), at a quarter byte per
+  vertex and target. Weights live with the pose: the CPU writes one palette row (first block,
+  weight, last frame's weight) for each target where either is not 0, so targets at rest are not
+  even visited, and change tracking, velocity and the two-frame schedule treat a weight change
+  like a pose change. The row is read as integers: small ones look like denormal floats, which a
+  GPU may flush to 0. The offsets are summed onto the bind-pose vertex, then skinned. A head of
+  8385 vertices with 52 shapes moving 6.5 % of it on average takes 1.2 MiB instead of 15.0 MiB.
+  glTF target names come from the mesh's
   `extras.targetNames`, read with a fastgltf extras callback (simdjson, now a direct
   dependency at the version fastgltf requires).
 

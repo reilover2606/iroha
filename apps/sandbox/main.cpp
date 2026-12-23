@@ -2075,6 +2075,18 @@ private:
                 const f32 len = glm::length(away);
                 if (len > 1e-4f) target.normals[v] = away / len * (height * 4.f * x * w / (reach * 0.5f));
             }
+            if (t % 2 == 1) {
+                // Every other one names its vertices instead (MorphTarget::vertices).
+                usize kept = 0;
+                for (u32 v = 0; v < vertices.size(); ++v) {
+                    if (target.positions[v] == glm::vec3(0.f)) continue;
+                    target.vertices.push_back(v);
+                    target.positions[kept] = target.positions[v];
+                    target.normals[kept++] = target.normals[v];
+                }
+                target.positions.resize(kept);
+                target.normals.resize(kept);
+            }
         }
         auto mesh = gpu_->createMesh(vertices, indices, "face", {}, targets);
         auto material = gpu_->createMaterial({.name = "face", .baseColorFactor = {0.8f, 0.55f, 0.42f, 1.f}, .roughnessFactor = 0.45f});
@@ -2091,7 +2103,12 @@ private:
             scene_->setMorphWeights(e, std::vector<f32>(kTargets, 0.f));
             faces_.push_back(e);
         }
-        log::info("Faces: {} heads of {} vertices, {} morph targets each", n * n, vertices.size(), kTargets);
+        u64 moved = 0;
+        for (const MorphTargetInfo& t : gpu_->meshMorphTargets(*mesh)) moved += t.vertices;
+        log::info("Faces: {} heads of {} vertices, {} morph targets each moving {} of them on average; {:.2f} MiB of "
+                  "morph targets",
+                  n * n, vertices.size(), kTargets, moved / kTargets,
+                  static_cast<f64>(gpu_->stats().morphBytes) / (1024.0 * 1024.0));
     }
 
     /// --vegetation: a meadow beyond the scene (-z), swaying with the global wind: a patch of
@@ -3098,6 +3115,33 @@ private:
             check(targets.size() == 3 && targets[0].name == "squash" && targets[1].name == "spikes" &&
                       targets[2].name == "rest" && targets[2].maxOffset == 0.f && targets[1].maxOffset > 0.1f,
                   "morph targets loaded with their names");
+            const usize blobVertices = 65 * 33;
+            check(targets.size() == 3 && targets[2].vertices == 0 && targets[1].vertices > 100 &&
+                      targets[1].vertices < blobVertices * 3 / 4 && targets[0].vertices > targets[1].vertices,
+                  "morph targets keep only the vertices they move");
+            {
+                // The same target given for every vertex and for the moved ones; bad lists refused.
+                std::vector<Vertex> strip(70);
+                for (usize i = 0; i < strip.size(); ++i) strip[i].position = {static_cast<f32>(i), static_cast<f32>(i % 2), 0.f};
+                const std::vector<u32> tris{0, 1, 2, 67, 68, 69};
+                MorphTarget dense{.name = "dense", .positions = std::vector<glm::vec3>(70, glm::vec3(0.f, 1e-9f, 0.f))};
+                dense.positions[3] = dense.positions[69] = {0.f, 2.f, 0.f};
+                MorphTarget sparse{.name = "sparse", .positions = {{0.f, 2.f, 0.f}, {0.f, 2.f, 0.f}}, .vertices = {3, 69}};
+                const std::array both{dense, sparse};
+                auto made = gpu_->createMesh(strip, tris, "sparse test", {}, both);
+                if (check(made.has_value(), "mesh with a sparse morph target created")) {
+                    const auto info = gpu_->meshMorphTargets(*made);
+                    check(info.size() == 2 && info[0].vertices == 2 && info[1].vertices == 2 && info[1].maxOffset == 2.f,
+                          "dense and sparse morph targets keep the same vertices");
+                    gpu_->destroyMesh(*made);
+                }
+                sparse.vertices = {69, 3};
+                check(!gpu_->createMesh(strip, tris, "unsorted", {}, std::span(&sparse, 1)).has_value(), "unsorted morph vertices refused");
+                sparse.vertices = {3, 70};
+                check(!gpu_->createMesh(strip, tris, "outside", {}, std::span(&sparse, 1)).has_value(), "morph vertices outside the mesh refused");
+                sparse.vertices = {3};
+                check(!gpu_->createMesh(strip, tris, "uneven", {}, std::span(&sparse, 1)).has_value(), "too many morph offsets refused");
+            }
             const auto weights = gpu_->morphWeights(mrb.instance);
             check(weights.size() == 3 && weights[0] == 0.3f && weights[1] == 0.6f, "node morph weights applied");
             testMorphBounds_ = gpu_->instanceBounds(mrb.instance).value_or(Sphere(0.f));
@@ -3228,6 +3272,7 @@ private:
                 const auto& mr = scene_->registry().get<MeshRenderer>(testMorphed_);
                 const auto weights = gpu_->morphWeights(mr.instance);
                 check(weights.size() == 3 && weights[1] == 1.f, "morph weights reach the instance");
+                check(gpu_->stats().morphTargetsLastFrame >= 1 && gpu_->stats().morphBytes > 0, "morph targets with a weight blended");
                 // Less squash, more spikes: the bounds follow (0.3 x the squash's offset fewer,
                 // 0.4 x the spikes' more).
                 const auto bounds = gpu_->instanceBounds(mr.instance);
@@ -3996,6 +4041,8 @@ private:
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
+        ImGui::Text("morph targets: %.2f MiB, %u blended last frame", static_cast<f64>(st.morphBytes) / (1024.0 * 1024.0),
+                    st.morphTargetsLastFrame);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
         ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
         ImGui::Text("depth prepass: opaque %s, masked %s", st.opaquePrepassLastFrame ? "ran" : "skipped",

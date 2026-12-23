@@ -54,14 +54,17 @@ struct SkinVertex {
 static_assert(sizeof(SkinVertex) == 24, "SkinVertex must match shaders/passes/skinning.slang");
 
 /// @brief A morph target (blend shape) of a mesh: per-vertex offsets added in proportion
-/// to the target's weight (glTF `targets`). Each array holds one entry per vertex, or is
-/// empty when the target leaves that attribute alone.
+/// to the target's weight (glTF `targets`). Each array holds one entry per vertex (or per
+/// entry of `vertices`), or is empty when the target leaves that attribute alone.
 struct MorphTarget {
     std::string name;            ///< from the mesh's `extras.targetNames` (Blender's shape key names), else empty
     f32 defaultWeight = 0.f;     ///< glTF mesh.weights
     std::vector<glm::vec3> positions;
     std::vector<glm::vec3> normals;
     std::vector<glm::vec3> tangents; ///< xyz offset (the handedness does not morph)
+    /// The vertices the offsets belong to, ascending: for a target that moves few of them.
+    /// Empty = one offset per vertex of the mesh (as loadGltf makes them).
+    std::vector<u32> vertices;
 };
 
 enum class AlphaMode : u8 { Opaque, Mask, Blend };

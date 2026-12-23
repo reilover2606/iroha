@@ -139,6 +139,7 @@ jobs:
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --field 3 --gi --gi-grids 2 --gi-rays 32 --timings --size 640x360
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --gi --gi-full --gi-grids 2 --gi-rays 32 --size 640x360
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --field 1 --wind 12,60 --no-wind-map --size 640x360
+          ${{ matrix.sandbox }} --frames 6 --strict --no-gui --faces 3 --size 640x360
 
       - name: Upload captured frame
         if: matrix.sandbox != ''

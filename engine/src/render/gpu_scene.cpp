@@ -175,14 +175,27 @@ struct MeshRecord {
     u32 jointCount = 0;               ///< 1 + the largest weighted joint index; 0 = not skinned
     std::vector<Sphere> jointSpheres; ///< bind-space bounds of each joint's vertices (w < 0: none)
     Sphere unweightedSphere{-1.f};    ///< vertices without weights (they keep their bind pose)
-    // Morph targets: dense MorphDelta arrays (target-major) in the vertex buffer.
+    // Morph targets, in the vertex buffer: a run of MorphBlocks per target that moves anything,
+    // then the MorphDeltas of the vertices they move.
     u64 firstMorphSlot = 0, morphSlots = 0;
+    u32 morphBlocks = 0;                ///< in all runs
+    std::vector<u32> morphFirstBlock;   ///< per target, kNoMorph = moves nothing
     std::vector<MorphTargetInfo> morphTargets;
     // Strand meshes (createStrandMesh): ribbon widths, root and tip; 0 = not strands.
     f32 strandRootWidth = 0.f, strandTipWidth = 0.f;
 
     [[nodiscard]] bool deformable() const { return jointCount > 0 || !morphTargets.empty(); }
 };
+
+constexpr u32 kNoMorph = 0xFFFFFFFFu;
+
+/// Which of 32 vertices in a row a morph target moves, and where their offsets start. Matches
+/// MorphBlock in passes/skinning.slang.
+struct MorphBlock {
+    u32 moved = 0;
+    u32 first = 0;
+};
+static_assert(sizeof(MorphBlock) == 8);
 
 /// One vertex's offsets in one morph target. Matches MorphDelta in passes/skinning.slang.
 struct MorphDelta {
@@ -424,6 +437,7 @@ struct GpuScene::Impl {
     u32 reflectionLevels = 0;
     bool reflectionsAvailable = true; ///< enough color attachments for the reflection targets
     u64 skinnedVerticesLastFrame = 0;
+    u32 morphTargetsLastFrame = 0;
     std::optional<glm::mat4> prevViewProj;        ///< last frame's unjittered camera viewProj
     std::optional<glm::vec4> prevWind;            ///< last frame's SceneGlobals::wind (vegetation's velocity)
     f32 prevTime = 0.f;                           ///< last frame's SceneView::time
@@ -2216,10 +2230,17 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
         return makeError(ErrorCode::InvalidArgument, "createMesh('{}'): too many vertices", name);
     }
     for (const MorphTarget& t : morphTargets) {
+        const usize expected = t.vertices.empty() ? vertices.size() : t.vertices.size();
         for (usize n : {t.positions.size(), t.normals.size(), t.tangents.size()}) {
-            if (n != 0 && n != vertices.size()) {
+            if (n != 0 && n != expected) {
                 return makeError(ErrorCode::InvalidArgument, "createMesh('{}'): morph target '{}' has {} offsets for {} vertices",
-                                 name, t.name, n, vertices.size());
+                                 name, t.name, n, expected);
+            }
+        }
+        for (usize i = 0; i < t.vertices.size(); ++i) {
+            if (t.vertices[i] >= vertices.size() || (i > 0 && t.vertices[i] <= t.vertices[i - 1])) {
+                return makeError(ErrorCode::InvalidArgument,
+                                 "createMesh('{}'): morph target '{}': vertices must ascend and be in the mesh", name, t.name);
             }
         }
     }
@@ -2285,28 +2306,51 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
         }
     }
 
-    // Morph targets: every target's offsets for every vertex, target after target.
+    // Morph targets: only the vertices each moves. Exporters write rounding noise for the others,
+    // so offsets too small to see (a millionth of the mesh's size) count as none.
     if (!morphTargets.empty()) {
-        const usize n = vertices.size();
-        std::vector<MorphDelta> deltas(morphTargets.size() * n);
-        for (usize t = 0; t < morphTargets.size(); ++t) {
-            const MorphTarget& src = morphTargets[t];
-            MorphTargetInfo info{src.name, src.defaultWeight, 0.f};
-            for (usize i = 0; i < n; ++i) {
-                MorphDelta& d = deltas[t * n + i];
+        const f32 still = 1e-6f * rec.sphere.w;
+        const usize runLength = (vertices.size() + 31) / 32;
+        std::vector<MorphBlock> blocks;
+        std::vector<MorphDelta> deltas;
+        for (const MorphTarget& src : morphTargets) {
+            MorphTargetInfo info{src.name, src.defaultWeight, 0.f, 0};
+            const usize firstBlock = blocks.size();
+            blocks.resize(firstBlock + runLength);
+            const usize entries = std::max({src.positions.size(), src.normals.size(), src.tangents.size()});
+            for (usize i = 0; i < entries; ++i) {
+                MorphDelta d;
                 if (!src.positions.empty()) d.position = src.positions[i];
                 if (!src.normals.empty()) d.normal = src.normals[i];
                 if (!src.tangents.empty()) d.tangent = src.tangents[i];
+                if (glm::length(d.position) <= still && glm::length(d.normal) <= 1e-4f && glm::length(d.tangent) <= 1e-4f) continue;
+                const usize v = src.vertices.empty() ? i : src.vertices[i];
+                MorphBlock& block = blocks[firstBlock + v / 32];
+                if (block.moved == 0) block.first = static_cast<u32>(deltas.size());
+                block.moved |= 1u << (v % 32);
+                deltas.push_back(d);
                 info.maxOffset = std::max(info.maxOffset, glm::length(d.position));
+                ++info.vertices;
             }
+            if (info.vertices == 0) blocks.resize(firstBlock);
+            rec.morphFirstBlock.push_back(info.vertices > 0 ? static_cast<u32>(firstBlock) : kNoMorph);
             rec.morphTargets.push_back(std::move(info));
         }
-        rec.morphSlots = (deltas.size() * sizeof(MorphDelta) + sizeof(Vertex) - 1) / sizeof(Vertex);
+        rec.morphBlocks = static_cast<u32>(blocks.size());
+        const usize blockBytes = blocks.size() * sizeof(MorphBlock);
+        std::vector<std::byte> packed(blockBytes + deltas.size() * sizeof(MorphDelta));
+        if (!deltas.empty()) {
+            std::memcpy(packed.data(), blocks.data(), blockBytes);
+            std::memcpy(packed.data() + blockBytes, deltas.data(), deltas.size() * sizeof(MorphDelta));
+        }
+        // At least one slot: a mesh whose targets all rest stays a morphed one.
+        rec.morphSlots = std::max<u64>((packed.size() + sizeof(Vertex) - 1) / sizeof(Vertex), 1);
         auto slot = s.allocateRange(true, rec.morphSlots);
         if (slot) {
             rec.firstMorphSlot = *slot;
-            up = s.device.uploadBuffer(s.vertexBuffer, deltas.data(), deltas.size() * sizeof(MorphDelta),
-                                       *slot * sizeof(Vertex));
+            if (!packed.empty()) {
+                up = s.device.uploadBuffer(s.vertexBuffer, packed.data(), packed.size(), *slot * sizeof(Vertex));
+            }
             if (!up) s.vertexRanges.release(*slot, rec.morphSlots);
         }
         if (!slot || !up) {
@@ -3110,7 +3154,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         u64 rows = 0;
         for (InstanceHandle h : s.skinnedInstances) {
             const InstanceRecord* inst = s.instances.get(h);
-            if (inst && inst->skinFrames > 0) rows += inst->pose.size() * 6 + (inst->weights.size() + 3) / 4 * 2;
+            if (inst && inst->skinFrames > 0) rows += inst->pose.size() * 6 + inst->weights.size();
         }
         if (rows > fb.skinPaletteRows) {
             const u64 capacity = std::max<u64>(rows * 2, 6 * 256);
@@ -3125,6 +3169,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             }
         }
         s.skinnedVerticesLastFrame = 0;
+        s.morphTargetsLastFrame = 0;
         if (rows > 0 && rows <= fb.skinPaletteRows) {
             auto* out = static_cast<glm::vec4*>(fb.skinPalette.mapped);
             u32 row = 0;
@@ -3132,15 +3177,6 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 const u32 first = row;
                 for (const glm::mat4& m : pose) {
                     for (int r = 0; r < 3; ++r) out[row++] = glm::vec4(m[0][r], m[1][r], m[2][r], m[3][r]);
-                }
-                return first;
-            };
-            auto putWeights = [&](const std::vector<f32>& weights) {
-                const u32 first = row;
-                for (usize i = 0; i < weights.size(); i += 4) {
-                    glm::vec4 v(0.f);
-                    for (usize k = 0; k < 4 && i + k < weights.size(); ++k) v[static_cast<int>(k)] = weights[i + k];
-                    out[row++] = v;
                 }
                 return first;
             };
@@ -3161,10 +3197,16 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 job.pose = put(inst->pose);
                 job.prevPose = put(inst->prevPose);
                 job.jointCount = static_cast<u32>(inst->pose.size());
-                job.morph = s.vertexBuffer.address + mesh->firstMorphSlot * sizeof(Vertex);
-                job.targetCount = static_cast<u32>(inst->weights.size());
-                job.weights = putWeights(inst->weights);
-                job.prevWeights = putWeights(inst->prevWeights);
+                job.blocks = s.vertexBuffer.address + mesh->firstMorphSlot * sizeof(Vertex);
+                job.morph = job.blocks + u64(mesh->morphBlocks) * sizeof(MorphBlock);
+                job.targets = row;
+                for (usize t = 0; t < inst->weights.size(); ++t) {
+                    const f32 weight = inst->weights[t], before = inst->prevWeights[t];
+                    if (mesh->morphFirstBlock[t] == kNoMorph || (weight == 0.f && before == 0.f)) continue;
+                    out[row++] = glm::vec4(std::bit_cast<f32>(mesh->morphFirstBlock[t]), weight, before, 0.f);
+                }
+                job.targetCount = row - job.targets;
+                s.morphTargetsLastFrame += job.targetCount;
                 skinJobs.push_back(job);
                 s.skinnedVerticesLastFrame += mesh->vertexCount;
                 // From the next frame on, this pose is the previous one.
@@ -5605,6 +5647,8 @@ GpuSceneStats GpuScene::stats() const {
     st.skinnedInstances = static_cast<u32>(s.skinnedInstances.size());
     st.skinnedLastFrame = s.skinnedLastFrame;
     st.skinnedVertices = s.skinnedVerticesLastFrame;
+    st.morphTargetsLastFrame = s.morphTargetsLastFrame;
+    s.meshes.forEach([&](MeshHandle, const MeshRecord& m) { st.morphBytes += m.morphSlots * sizeof(Vertex); });
     st.subsurfaceDraws = s.subsurfaceDraws;
     st.hairDraws = s.hairDraws;
     st.strandDraws = s.strandDraws;
