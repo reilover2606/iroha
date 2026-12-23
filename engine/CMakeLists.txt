@@ -3,6 +3,8 @@ configure_file(version.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/generated/iroha/versi
 option(IROHA_SHADER_HOT_RELOAD "Link Slang into the engine for runtime shader recompilation" ON)
 
 add_library(iroha STATIC
+    src/audio/audio.cpp
+    src/audio/miniaudio_impl.cpp
     src/core/assert.cpp
     src/core/expected.cpp
     src/core/log.cpp
@@ -58,6 +60,10 @@ set_source_files_properties(
     "${IROHA_IMGUI_BINDINGS}/imgui_impl_vulkan.cpp"
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
+# miniaudio and stb_vorbis, compiled in one file.
+set_source_files_properties(src/audio/miniaudio_impl.cpp
+    PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
+
 target_include_directories(iroha
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -77,6 +83,7 @@ target_link_libraries(iroha
     PRIVATE
         vk-bootstrap::vk-bootstrap
         SDL3::SDL3
+        miniaudio::miniaudio
         fastgltf::fastgltf
         simdjson::simdjson
         stb::stb

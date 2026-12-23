@@ -7,7 +7,7 @@ iroha_add_shaders(iroha_sandbox_shaders
         shaders/sandbox/hooks.slang
 )
 
-add_executable(iroha_sandbox main.cpp fly_camera.hpp)
+add_executable(iroha_sandbox main.cpp fly_camera.hpp sound_demo.cpp sound_demo.hpp)
 target_link_libraries(iroha_sandbox PRIVATE iroha::iroha)
 target_compile_definitions(iroha_sandbox PRIVATE
     # Watched for hot reload in development builds.

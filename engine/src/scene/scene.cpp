@@ -123,6 +123,7 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_construct<ReflectionProbe>().connect<&Scene::onProbeChanged>(*this);
     registry_.on_update<ReflectionProbe>().connect<&Scene::onProbeChanged>(*this);
     registry_.on_destroy<ReflectionProbe>().connect<&Scene::onProbeDestroyed>(*this);
+    registry_.on_destroy<SoundSource>().connect<&Scene::onSoundDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -141,6 +142,8 @@ Scene::~Scene() {
     for (auto [e, p] : registry_.view<ReflectionProbe>().each()) {
         if (p.handle.valid()) gpu_.removeReflectionProbe(p.handle);
     }
+    setAudio(nullptr);
+    registry_.on_destroy<SoundSource>().disconnect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
     registry_.on_destroy<ReflectionProbe>().disconnect<&Scene::onProbeDestroyed>(*this);
     registry_.on_destroy<MeshRenderer>().disconnect<&Scene::onMeshDestroyed>(*this);
@@ -542,6 +545,81 @@ void Scene::setMorphWeights(Entity entity, std::vector<f32> weights) {
 
 // -- Frame -----------------------------------------------------------------------------------
 
+// -- Sound -------------------------------------------------------------------------------------
+
+void Scene::setAudio(Audio* audio) {
+    if (audio == audio_) return;
+    for (auto [e, s] : registry_.view<SoundSource>().each()) {
+        if (audio_) audio_->stop(s.voice);
+        s.voice = {};
+    }
+    audio_ = audio;
+}
+
+void Scene::setSoundSource(Entity entity, const SoundSource& source) {
+    if (!valid(entity)) return;
+    removeSoundSource(entity);
+    SoundSource s = source;
+    s.voice = {};
+    s.syncedSound = {};
+    registry_.emplace<SoundSource>(entity, s);
+}
+
+void Scene::removeSoundSource(Entity entity) {
+    if (valid(entity)) registry_.remove<SoundSource>(entity);
+}
+
+Entity Scene::createSoundSource(std::string_view name, const SoundSource& source, const Transform& transform, Entity parent) {
+    const Entity e = createEntity(name, parent, transform);
+    setSoundSource(e, source);
+    return e;
+}
+
+void Scene::onSoundDestroyed(entt::registry& r, Entity e) {
+    const SoundSource& s = r.get<SoundSource>(e);
+    if (audio_) audio_->stop(s.voice, s.fade);
+}
+
+void Scene::updateSounds() {
+    if (!audio_) return;
+    const Entity ears = valid(listener_) ? listener_ : activeCamera_;
+    if (valid(ears)) {
+        const glm::mat4& m = registry_.get<WorldTransform>(ears).matrix;
+        audio_->setListener({.position = glm::vec3(m[3]), .forward = -glm::vec3(m[2]), .up = glm::vec3(m[1])});
+    }
+    for (auto [e, s, world] : registry_.view<SoundSource, WorldTransform>().each()) {
+        const glm::vec3 position(world.matrix[3]);
+        const bool started = s.voice.valid();
+        bool alive = audio_->playing(s.voice);
+        if (started && (!s.playing || s.sound != s.syncedSound)) { // turned off, or another sound
+            audio_->stop(s.voice, s.fade);
+            s.voice = {};
+            alive = false;
+        } else if (started && !alive) {
+            s.voice = {};
+            if (!s.loop) s.playing = false; // it ended; a loop gave way to other voices and tries again
+        }
+        if (alive) {
+            audio_->setPosition(s.voice, position);
+            audio_->setVolume(s.voice, s.volume);
+            audio_->setPitch(s.voice, s.pitch);
+            audio_->setDistances(s.voice, s.minDistance, s.maxDistance, s.rolloff);
+        } else if (s.playing && audio_->valid(s.sound)) {
+            s.syncedSound = s.sound;
+            s.voice = audio_->play(s.sound, {.bus = s.bus,
+                                             .volume = s.volume,
+                                             .pitch = s.pitch,
+                                             .loop = s.loop,
+                                             .fadeIn = s.fade,
+                                             .position = position,
+                                             .minDistance = s.minDistance,
+                                             .maxDistance = s.maxDistance,
+                                             .rolloff = s.rolloff,
+                                             .priority = s.priority});
+        }
+    }
+}
+
 void Scene::applyMorphWeights() {
     for (auto [e, mw, mr] : registry_.view<MorphWeights, MeshRenderer>().each()) {
         if (mr.instance.valid()) gpu_.setMorphWeights(mr.instance, mw.weights); // unchanged: no work
@@ -706,6 +784,9 @@ void Scene::update() {
     // 3. Skinned meshes follow their joints; morphed meshes take their weights.
     poseSkins();
     applyMorphWeights();
+
+    // 4. Sound: the listener and the sources.
+    updateSounds();
 }
 
 SceneView Scene::view(f32 aspect) const { return view(activeCamera_, aspect); }

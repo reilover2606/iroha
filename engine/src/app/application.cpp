@@ -92,6 +92,12 @@ int Application::run() {
         renderer_ = std::move(*renderer);
     }
 
+    if (config_.audio.enabled) {
+        // A game without sound still runs.
+        if (auto audio = Audio::create(config_.audio)) audio_ = std::move(*audio);
+        else log::error("Sound is off: {}", audio.error().message);
+    }
+
     bool initialized = onInit();
     if (!initialized) {
         log::error("Application::onInit returned false; shutting down");
@@ -111,7 +117,10 @@ int Application::run() {
         const f64 rawDelta = std::min(now - previous, config_.maxFrameDelta);
         previous = now;
 
-        if (minimized_ && config_.pauseWhenMinimized) {
+        const bool asleep = minimized_ && config_.pauseWhenMinimized;
+        if (audio_ && asleep != asleep_) audio_->setSuspended(asleep);
+        asleep_ = asleep;
+        if (asleep) {
             platform::sleepMilliseconds(16);
             continue;
         }
@@ -152,6 +161,9 @@ int Application::run() {
             }
         }
 
+        // Last, so that everything has moved.
+        if (audio_) audio_->update(rawDelta);
+
         ++time_.frameIndex;
         if (config_.maxFrames != 0 && time_.frameIndex >= config_.maxFrames) {
             log::info("Reached maxFrames ({}), quitting", config_.maxFrames);
@@ -165,6 +177,7 @@ int Application::run() {
         renderer_->flushScreenshots(); // deliver screenshots of the last frames
     }
     onShutdown();
+    audio_.reset();
 
     if (renderer_ && config_.failOnValidationErrors) {
         const u32 errors = renderer_->device().validationErrorCount();

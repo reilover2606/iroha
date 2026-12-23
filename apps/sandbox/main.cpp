@@ -113,6 +113,10 @@
 //   --river         a river with rapids, rocks and a waterfall, and the camera on it
 //   --faucet        a tap running into a sink, and the camera on it
 //   --wading        a pool with a robot wading through it, balls thrown in, a floating crate
+//   --sounds        a humming ball that circles the scene, and music (made in code)
+//   --no-audio      without sound
+//   --sound-test    measure the mixer's output and exit (no window, no sound device)
+//   --sound-demo F  mix half a minute of examples into the WAV file F and exit
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -177,6 +181,7 @@
 //   --hdr-preview-stops S  scale the preview by 2^S (e.g. -2 shows 4x paper white as white)
 
 #include "fly_camera.hpp"
+#include "sound_demo.hpp"
 
 #include <iroha/iroha.hpp>
 
@@ -356,6 +361,7 @@ struct SandboxOptions {
     bool river = false;
     bool faucet = false;
     bool wading = false;
+    bool sounds = false;
     u32 waterCells = 128;
     bool waterOpen = false;
     bool waterRain = false;
@@ -730,6 +736,9 @@ protected:
             if (!options_.view) lookFrom(kPoolPosition + glm::vec3(1.f, 2.2f, 5.6f), kPoolPosition + glm::vec3(0.2f, 0.4f, 0.f));
         }
 
+        scene_->setAudio(audio());
+        if (options_.sounds) startSounds();
+
         if (options_.worldOffset != glm::vec3(0.f)) offsetWorld(options_.worldOffset);
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
@@ -777,6 +786,10 @@ protected:
         if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
         animate();
+        if (hummer_ != kNullEntity && scene_->valid(hummer_)) {
+            const auto t = static_cast<f32>(time().elapsed) * 0.7f;
+            scene_->setPosition(hummer_, {std::cos(t) * 5.f, 1.6f, std::sin(t) * 5.f});
+        }
         // After the sandbox's own motion: clips win where both move something.
         if (!options_.selfTest) {
         if (pool_) movePool(static_cast<f32>(time().delta));
@@ -807,6 +820,7 @@ protected:
         guiWater();
         guiFlowingWater();
         guiOcean();
+        guiSound();
         guiMaterials();
         guiShaders();
         ImGui::End();
@@ -2458,6 +2472,47 @@ private:
                           static_cast<f64>(t.fragments) / (static_cast<f64>(size.width) * size.height), t.name);
     }
 
+    /// Sound sources of the scene: one that loops, one that plays once.
+    void testSceneSoundStart() {
+        if (!audio()) return;
+        testSoundLoop_ = audio()->create(sandbox::makeHum(), "test loop").value_or(SoundHandle{});
+        SoundData click;
+        click.samples.assign(480, 0.1f);
+        testSoundShort_ = audio()->create(click, "test click").value_or(SoundHandle{});
+        testSpeaker_ = scene_->createSoundSource("speaker", {.sound = testSoundLoop_, .volume = 0.2f}, Transform{.position = {3.f, 0.f, 0.f}});
+        testShot_ = scene_->createSoundSource("shot", {.sound = testSoundShort_, .loop = false});
+        scene_->update();
+        const auto& speaker = scene_->registry().get<SoundSource>(testSpeaker_);
+        check(audio()->playing(speaker.voice), "a sound source plays");
+        const glm::vec3 ears = scene_->worldPosition(scene_->activeCamera());
+        check(glm::distance(audio()->listener().position, ears) < 1e-4f, "the camera listens");
+        scene_->setListener(testSpeaker_);
+        scene_->update();
+        check(audio()->listener().position == glm::vec3(3.f, 0.f, 0.f), "another entity listens");
+        audio()->update(0.0);
+        check(std::abs(audio()->audibility(speaker.voice) - 0.2f) < 1e-4f, "it hears itself in full");
+        scene_->setListener(kNullEntity);
+    }
+
+    void testSceneSoundEnd() {
+        if (!audio() || !scene_->valid(testSpeaker_)) return;
+        check(!scene_->registry().get<SoundSource>(testShot_).playing, "a sound source that played once turns itself off");
+        const VoiceHandle voice = scene_->registry().get<SoundSource>(testSpeaker_).voice;
+        check(audio()->playing(voice), "a looping one goes on");
+        scene_->patch<SoundSource>(testSpeaker_, [](SoundSource& s) { s.playing = false; });
+        scene_->update();
+        check(!audio()->playing(voice), "until it is turned off");
+        scene_->patch<SoundSource>(testSpeaker_, [](SoundSource& s) { s.playing = true; });
+        scene_->update();
+        const VoiceHandle again = scene_->registry().get<SoundSource>(testSpeaker_).voice;
+        check(audio()->playing(again) && again != voice, "and on again");
+        scene_->destroyEntity(testSpeaker_);
+        scene_->destroyEntity(testShot_);
+        check(!audio()->playing(again), "a destroyed source falls silent");
+        audio()->destroy(testSoundLoop_);
+        audio()->destroy(testSoundShort_);
+    }
+
     /// The self-test's ball: radius 0.3 m, `y` above the bed of its tank.
     static WaterBody testBallAt(f32 y, f32 speed) {
         return {.transform = glm::translate(glm::mat4(1.f), glm::vec3(50.f, 2.f + y, 0.f)), .halfExtents = glm::vec3(0.3f), .velocity = {0.f, speed, 0.f}};
@@ -3097,6 +3152,7 @@ private:
                       "GPU timings: the passes are timed");
             }
             if (!gis.enabled) check(!st.globalIllumination && st.rayBytes == 0, "global illumination: off again, memory freed");
+            testSceneSoundEnd();
             break;
         default: break;
         }
@@ -3926,6 +3982,7 @@ private:
             break;
         }
         case 38:
+            testSceneSoundStart();
             check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
             debugView_ = testDebugView_;
             scene_->settings.subsurface.enabled = testSubsurface_;
@@ -4592,6 +4649,85 @@ private:
     }
 
     /// The river and the tap.
+    void guiSound() {
+        if (!ImGui::CollapsingHeader("Sound")) return;
+        Audio* a = audio();
+        if (!a) {
+            ImGui::TextUnformatted("off (--no-audio)");
+            return;
+        }
+        const AudioStats s = a->stats();
+        ImGui::Text("%s, %u Hz", s.device.empty() ? "no device" : s.device.c_str(), s.sampleRate);
+        ImGui::Text("%u voices, %u sounds, %.1f MB", s.voices, s.sounds, static_cast<f64>(s.soundBytes) / 1e6);
+        soundPeaks_ = glm::max(glm::vec2(s.peakLeft, s.peakRight), soundPeaks_ * 0.9f);
+        ImGui::ProgressBar(soundPeaks_.x, ImVec2(-1.f, 6.f), "");
+        ImGui::ProgressBar(soundPeaks_.y, ImVec2(-1.f, 6.f), "");
+        if (s.limiterGain < 0.99f) ImGui::Text("limiter: %.1f dB", static_cast<f64>(gainToDecibels(s.limiterGain)));
+        f32 v = a->masterVolume();
+        if (ImGui::SliderFloat("master", &v, 0.f, 1.5f)) a->setMasterVolume(v);
+        for (u32 i = 0; i < kAudioBusCount; ++i) {
+            const auto bus = static_cast<AudioBus>(i);
+            const std::string name(toString(bus));
+            ImGui::PushID(static_cast<int>(i));
+            bool paused = a->busPaused(bus);
+            if (ImGui::Checkbox("##paused", &paused)) a->setBusPaused(bus, paused);
+            ImGui::SetItemTooltip("pause");
+            ImGui::SameLine();
+            f32 b = a->busVolume(bus);
+            if (ImGui::SliderFloat(name.c_str(), &b, 0.f, 1.5f)) a->setBusVolume(bus, b);
+            ImGui::PopID();
+        }
+        if (!chimeSound_.valid() && ImGui::Button("humming ball and music")) startSounds();
+        if (chimeSound_.valid()) {
+            if (ImGui::Button("chime")) a->play(chimeSound_, {.bus = AudioBus::Interface, .pitchVariation = 0.1f});
+            ImGui::SameLine();
+            if (ImGui::Button("chime at the origin")) a->play(chimeSound_, {.position = glm::vec3(0.f, 1.f, 0.f), .minDistance = 2.f});
+            if (scene_->valid(hummer_)) {
+                bool on = scene_->registry().get<SoundSource>(hummer_).playing;
+                if (ImGui::Checkbox("hum", &on)) scene_->patch<SoundSource>(hummer_, [on](SoundSource& h) { h.playing = on; });
+            }
+            bool music = a->playing(musicVoice_);
+            if (ImGui::Checkbox("music", &music)) {
+                if (music) playMusic();
+                else a->stop(musicVoice_, 1.5f);
+            }
+        }
+        static char path[512] = "";
+        static bool stream = false, loop = false;
+        ImGui::InputTextWithHint("##file", "sound file", path, sizeof(path));
+        ImGui::SameLine();
+        if (ImGui::Button("play")) {
+            a->destroy(fileSound_);
+            if (auto f = a->load(std::filesystem::path(path), {.stream = stream})) {
+                fileSound_ = *f;
+                a->play(fileSound_, {.bus = AudioBus::Music, .loop = loop});
+            } else {
+                log::error("{}", f.error().message);
+            }
+        }
+        ImGui::Checkbox("stream", &stream);
+        ImGui::SameLine();
+        ImGui::Checkbox("loop##file", &loop);
+    }
+
+    /// --sounds: a humming ball that circles the scene, and music.
+    void startSounds() {
+        Audio* a = audio();
+        if (!a || chimeSound_.valid()) return;
+        const auto make = [a](const SoundData& data, const char* name) { return a->create(data, name).value_or(SoundHandle{}); };
+        chimeSound_ = make(sandbox::makeChime(), "chime");
+        humSound_ = make(sandbox::makeHum(), "hum");
+        musicSound_ = make(sandbox::makeMusic(), "music");
+        hummer_ = scene_->createSoundSource("hummer", {.sound = humSound_, .minDistance = 1.5f, .maxDistance = 40.f},
+                                            Transform{.position = {5.f, 1.6f, 0.f}, .scale = glm::vec3(0.2f)});
+        if (auto m = gpu_->createMaterial({.name = "hummer", .baseColorFactor = {0.8f, 0.3f, 0.05f, 1.f}, .roughnessFactor = 0.4f})) {
+            scene_->setMesh(hummer_, ballMesh(), *m);
+        }
+        playMusic();
+    }
+
+    void playMusic() { musicVoice_ = audio()->play(musicSound_, {.bus = AudioBus::Music, .volume = 0.6f, .loop = true, .fadeIn = 2.f}); }
+
     void guiFlowingWater() {
         if (!ImGui::CollapsingHeader("Flowing water")) return;
         if (!river_ && ImGui::Button("create river")) createRiver();
@@ -5353,6 +5489,15 @@ private:
     std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
     GlobalIlluminationSettings testGi_;
     MeshHandle boxMesh_, ballMesh_;
+
+    // --sounds
+    SoundHandle chimeSound_, humSound_, musicSound_, fileSound_;
+    VoiceHandle musicVoice_;
+    Entity hummer_ = kNullEntity;
+    glm::vec2 soundPeaks_{0.f};
+    // self-test
+    SoundHandle testSoundLoop_, testSoundShort_;
+    Entity testSpeaker_ = kNullEntity, testShot_ = kNullEntity;
     Entity probeRoom_ = kNullEntity;
     Entity meadow_ = kNullEntity;
     glm::vec3 meadowPosition_{0.f};
@@ -5639,6 +5784,14 @@ int main(int argc, char** argv) {
             options.oklab.gamutMapping = false;
         } else if (arg == "--river") {
             options.river = true;
+        } else if (arg == "--sounds") {
+            options.sounds = true;
+        } else if (arg == "--no-audio") {
+            config.audio.enabled = false;
+        } else if (arg == "--sound-test") {
+            return sandbox::testSound() == 0 ? 0 : 4;
+        } else if (arg == "--sound-demo" && i + 1 < argc) {
+            return sandbox::renderSoundDemo(argv[++i]);
         } else if (arg == "--wading") {
             options.wading = true;
         } else if (arg == "--faucet") {

@@ -13,6 +13,8 @@
 #include "iroha/assets/image.hpp"
 #include "iroha/assets/model.hpp"
 #include "iroha/assets/palette.hpp"
+#include "iroha/assets/sound.hpp"
+#include "iroha/audio/audio.hpp"
 #include "iroha/platform/event.hpp"
 #include "iroha/platform/input.hpp"
 #include "iroha/platform/key.hpp"

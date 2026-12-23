@@ -58,7 +58,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Caustics | Light-space caustic map with photon splatting for the sun, chromatic dispersion, caustic volume for underwater shafts in the fog |
 | Errors | `Expected<T>` at API boundaries; asserts internally |
 | Style | `namespace iroha`, PascalCase types, camelCase functions, `trailingUnderscore_` members, `.clang-format` |
-| Out of scope | Audio, physics, scripting (to be added later as subsystems) |
+| Out of scope | Physics, scripting (to be added later as subsystems) |
 
 ## Engine layers
 
@@ -1598,6 +1598,36 @@ rays against the first version, and from 87 % to under 4 % with 1 grid and 32. R
 (`GpuSceneStats::giRays`): 0.52 M in the first version, 0.23 M now. The picture's mean is
 within 2 % of one with 512 rays, and after the candles go out half the bounced light is gone in
 9 frames.
+
+## Sound (M36)
+
+`Audio` (`engine/src/audio/audio.cpp`) is built on miniaudio, compiled in one file with
+stb_vorbis (`miniaudio_impl.cpp`). miniaudio provides devices, decoders, file streaming, resampling
+and the node graph; the parts that decide how it sounds are the engine's:
+
+```
+voice: samples or stream -> pitch, fade (ma_sound) -> ear gains --+
+voice: ...                                         -> ear gains --+-> bus gain --+-> master -> limiter -> device
+                                                                     bus gain ---+
+```
+
+- **Ear gains** (`EarNode`) are the last step of a voice: one gain per ear, smoothed per sample
+  with a 10 ms time constant, so changes per frame do not click. The main thread computes them in
+  `update()` from volume, distance and direction and hands them over as atomics. Panning has constant
+  power, with both ears at 1 in the middle, so a sound in front is as loud as one without a
+  position. miniaudio's own spatializer halves it there, and its distance curves never reach 0;
+  ours is inverse distance times a window that ends at `maxDistance`. Inside `minDistance` the
+  direction fades out, so that walking through a source does not flip it from ear to ear.
+- **Buses** are the same node. miniaudio's sound groups were not used: once they have
+  faded, they clip the mix at full scale, before the limiter.
+- **The limiter** drops its gain at once when a sample would exceed 0.98 and lets it recover over
+  0.2 s.
+- **Voices end on the main thread.** The mixer only marks them; `update()` frees them and
+  runs their callbacks. So a slow frame never
+  interrupts the sound, it only delays what the frame would have changed.
+
+`--sound-test` mixes without a device and measures the samples: levels, frequencies, the balance of the
+ears, and the largest step between samples, which shows clicks.
 
 ## Screenshots
 

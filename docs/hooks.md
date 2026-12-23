@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#29-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#30-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -32,8 +32,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [25. Ocean and wind](#25-ocean-and-wind)
 - [26. Skinning and morph targets](#26-skinning-and-morph-targets)
 - [27. Custom shaders: surface shaders and pass hooks](#27-custom-shaders-surface-shaders-and-pass-hooks)
-- [28. Build hooks (CMake)](#28-build-hooks-cmake)
-- [29. Planned hooks](#29-planned-hooks)
+- [28. Sound](#28-sound)
+- [29. Build hooks (CMake)](#29-build-hooks-cmake)
+- [30. Planned hooks](#30-planned-hooks)
 
 ---
 
@@ -63,6 +64,7 @@ Methods you call on the application:
 | `bool isQuitRequested() const` | |
 | `Window& window()` | The main window (valid from `onInit` to `onShutdown`). |
 | `Renderer* renderer()` | The renderer, or `nullptr` when `enableRenderer` is false. Valid from `onInit` to `onShutdown`. |
+| `Audio* audio()` | [Sound](#28-sound), or `nullptr` when it is disabled. Valid from `onInit` to `onShutdown`. |
 | `Input& input()` | Polled keyboard and mouse state. |
 | `EventBus& events()` | Subscribe callbacks to events. |
 | `const FrameTime& time() const` | Timing for the current frame. |
@@ -118,11 +120,13 @@ Each iteration of the main loop runs these steps in this order:
 11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, copy what
     requested screenshots need out of it, add the debug UI pass, execute the graph,
     submit, present.
-12. `frameIndex` increments. If `maxFrames` is reached, the app quits.
+12. `Audio::update()`: positions, volume changes, `onFinished` callbacks (on frames without a
+    swapchain image too).
+13. `frameIndex` increments. If `maxFrames` is reached, the app quits.
 
 At shutdown: `Device::waitIdle()`, `Renderer::flushScreenshots()` (screenshots of the last
-frames are written and their callbacks run), then `onShutdown()`, then the renderer and
-the window are destroyed.
+frames are written and their callbacks run), then `onShutdown()`, then the sound, the
+renderer and the window are destroyed.
 
 ## 3. ApplicationConfig
 
@@ -136,6 +140,7 @@ the window are destroyed.
 | `pauseWhenMinimized` | `true` | Skip update and render while minimized. |
 | `enableRenderer` | `true` | Create the Vulkan renderer. Without it, `onGui` and `onRender` never run. |
 | `renderer` | see below | `RendererConfig`. |
+| `audio` | see [Sound](#28-sound) | `AudioConfig`. |
 | `failOnValidationErrors` | `false` | `run()` returns 3 if the Vulkan validation layer reported an error (CI). |
 
 `RendererConfig` (`iroha/render/renderer.hpp`):
@@ -2175,6 +2180,7 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows`, `sourceRadius` (0 = no visible bulb) | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
 | `FogVolume` | `shape` (`Box`, `Ellipsoid`), `density` (0.5 /m), `albedo` (1), `emission` (0 cd/m² per m), `edgeFade` (0.25), `visible` | A `FogVolumeDesc` of size 1 m at the entity's world transform, so the entity's scale is its size in meters. `handle` is managed: the `GpuScene` fog volume, valid after `update()` while `visible`. |
@@ -3195,7 +3201,114 @@ that scroll on the painted blocks) and three hook passes of
 `sandbox/hooks.slang`: depth outlines after the opaque scene, chromatic fringes before
 tonemapping (reading `copyColor`), and a vignette after it.
 
-## 28. Build hooks (CMake)
+## 28. Sound
+
+`iroha/audio/audio.hpp` and `iroha/assets/sound.hpp`. The application owns one `Audio`
+(`audio()`), which mixes on a thread of its own. A **sound** (`SoundHandle`) is the data; a
+**voice** (`VoiceHandle`) is one playing instance of it. All methods are for the main thread.
+
+```cpp
+iroha::Audio& a = *audio();
+shot_ = *a.load("shot.wav");                              // decoded into memory
+song_ = *a.load("song.ogg", {.stream = true});            // read from disk while it plays
+
+a.play(shot_, {.pitchVariation = 0.05f});                 // heard as it is
+a.play(shot_, {.position = muzzle, .minDistance = 2.f});  // from a place in the world
+music_ = a.play(song_, {.bus = iroha::AudioBus::Music, .loop = true, .fadeIn = 2.f});
+
+// Cross-fade to another song:
+a.stop(music_, 3.f);
+music_ = a.play(other_, {.bus = iroha::AudioBus::Music, .loop = true, .fadeIn = 3.f});
+```
+
+`AudioConfig` (`ApplicationConfig::audio`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false`: `audio()` is null. It is also null if the mixer could not start (an error is logged; the application runs on). |
+| `device` | `true` | Play on the system's default device, following it when the user switches. Without a device everything runs silently (a warning is logged). `false`: call `mix()` for the samples. |
+| `sampleRate` | 48000 | Of the mix. Other sounds are converted when loaded. |
+| `maxVoices` | 128 | At once. Beyond it, the voice of lowest priority, then the quietest, gives way. |
+| `masterVolume` | 1 | |
+
+### Sounds
+
+| Function | Notes |
+|---|---|
+| `load(path, {stream, name})` | WAV, FLAC, MP3 or Ogg Vorbis. `stream` reads the file while playing: for music and long ambience. Fails with `NotFound`, `IoError` or `ParseError`. |
+| `create(SoundData, name)` | From samples of your own (1 or 2 channels, any rate; copied). |
+| `destroy(sound)` | Stops its voices. |
+| `valid(sound)`, `duration(sound)` | Seconds; 0 = unknown (some streamed files). |
+| `assets::loadSound(path)`, `assets::decodeSound(bytes)` | Decode to a `SoundData{samples, channels, sampleRate}` on any thread, e.g. in the background, then `create` it on the main thread. |
+
+In memory a sound takes 2 bytes per sample: about 100 KB per second in mono, 200 in stereo.
+
+### Voices
+
+`play(sound, SoundPlay)` returns a handle that may be ignored: a voice frees itself at its end.
+It is invalid if the sound is, or if `maxVoices` more important voices play. Handles of ended
+voices are safe to use; nothing happens.
+
+| `SoundPlay` field | Default | Meaning |
+|---|---|---|
+| `bus` | `Effects` | `Effects`, `Music`, `Ambience`, `Speech` or `Interface`. |
+| `volume`, `pitch` | 1 | Linear gain; playback speed (2 = an octave up). |
+| `pitchVariation`, `volumeVariation` | 0 | Random differences, so that repeated sounds (footsteps, shots) do not sound the same. |
+| `pan` | 0 | -1 to 1, for sounds without a position. |
+| `loop`, `fadeIn`, `delay`, `startAt`, `paused` | off | Times in seconds. |
+| `position` | none | World position. With one, the sound gets quieter with distance and comes from its direction; stereo is mixed down to one channel. |
+| `minDistance`, `maxDistance`, `rolloff` | 1, 60, 1 | Full volume up to `minDistance` (make it the size of the source), nothing from `maxDistance` on, and in between about half per doubling of the distance (`rolloff` 1; less carries further). `Audio::distanceGain` is this curve. |
+| `priority` | 0 | Higher ones are kept when voices run out. |
+| `onFinished` | none | Called on the main thread (from `update`) when it has played to its end. Not when stopped. |
+
+| Method | Notes |
+|---|---|
+| `stop(voice, fade)`, `stopAll(fade)`, `stopAll(bus, fade)` | Seconds; 0 fades just long enough (10 ms) not to click. |
+| `playing(voice)` | True while paused, false from `stop` on. |
+| `setPaused`, `setVolume(voice, v, seconds)`, `setPitch`, `setPan`, `setLoop`, `seek` | No clicks: gains follow within 10 ms. |
+| `setPosition`, `setDistances` | Call `setPosition` each frame for what moves, or use a `SoundSource`. |
+| `time(voice)`, `paused(voice)`, `audibility(voice)` | |
+
+### Mix
+
+| Method | Notes |
+|---|---|
+| `setListener({position, forward, up})` | Where the ears are. `Scene` does it (below). |
+| `setMasterVolume`, `setBusVolume(bus, v)` | Linear. For an options slider, map its 0..1 to decibels: `decibelsToGain(40 * (x - 1))`, and 0 at 0. |
+| `setBusPaused(bus, paused)` | Its voices wait where they are. For a pause menu, pause `Effects`, `Ambience` and `Speech`. |
+| `setSuspended(suspended)` | Freeze everything. The application does it while it is minimized and `pauseWhenMinimized` is set. |
+| `update(dt)` | The application calls it after `onRender`, every frame. |
+| `mix(out)` | Without a device: the next samples, interleaved stereo. |
+| `stats()` | `voices`, `sounds`, `soundBytes`, `stolen`, `peakLeft`, `peakRight`, `limiterGain`, `sampleRate`, `device`. |
+
+A limiter at the end of the mix holds it below full scale when many loud sounds meet, instead
+of letting it distort. If `limiterGain` is often well below 1, turn the sounds down.
+
+Sound ignores `setTimeScale`: in slow motion, lower the pitch of your voices yourself.
+
+### Sound sources in a scene
+
+```cpp
+scene_->setAudio(audio());                                       // once
+scene_->setSoundSource(fire, {.sound = crackle_, .bus = iroha::AudioBus::Ambience,
+                              .minDistance = 1.5f, .maxDistance = 25.f});
+```
+
+| `Scene` method | Notes |
+|---|---|
+| `setAudio(audio)` | Let `update()` play the scene's sources and move the listener. |
+| `setListener(entity)` | Who hears. Default: the active camera. |
+| `setSoundSource(e, source)`, `removeSoundSource(e)`, `createSoundSource(name, source, transform, parent)` | |
+
+`SoundSource`: `sound`, `bus`, `volume`, `pitch`, `loop` (true), `playing` (true), `fade` (0.05 s),
+`minDistance`, `maxDistance`, `rolloff`, `priority`. It follows the entity. Edit it with `patch`
+or through the registry; set `playing` to start and stop it. One that does not loop turns
+`playing` off at its end. Destroying the entity fades it out.
+
+Limits: output is stereo (on a surround system, the front speakers); sounds in front and behind
+differ only as the head turns; no reverberation, muffling by walls or Doppler effect yet.
+
+## 29. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -3221,11 +3334,13 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 29. Planned hooks
+## 30. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for animation, additive clips, root motion, masks per joint and inverse
+- **Later:** for sound, reverberation, muffling by walls and under water, the Doppler effect,
+  and sounds from the engine's own events (splashes, falling water, wind, footsteps);
+  for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
