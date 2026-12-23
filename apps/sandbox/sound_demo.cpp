@@ -7,7 +7,9 @@
 #include <fstream>
 #include <numbers>
 #include <random>
+#include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace sandbox {

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <numbers>
 #include <tuple>
 
 namespace iroha {
