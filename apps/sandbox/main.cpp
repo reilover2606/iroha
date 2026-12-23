@@ -143,6 +143,7 @@
 //   --hall-dark N   put its candles out at frame N
 //   --max-frame-delta S  a frame advances time by at most S seconds: when all take longer, runs repeat exactly
 //   --walk M,D        the camera walks M meters and turns D degrees every frame
+//   --churn N,F       N patches of ground beside the scene, replaced every frame (until frame F)
 //   --shadow-margin F  how much more than needed sun shadow maps cover, to stay in place (0 = follow the camera)
 //   --no-shadow-stagger  far sun shadows follow moving casters every frame
 //   --no-shadow-split  draw still and moving shadow casters together
@@ -310,6 +311,7 @@ struct SandboxOptions {
     bool opaquePrepass = true;
     bool shadowReuse = true;
     glm::vec2 walk{0.f}; ///< meters and degrees per frame
+    glm::ivec2 churn{0, -1}; ///< patches replaced every frame, and until which frame (-1 = always)
     bool shadowSplit = true;
     bool shadowStagger = true;
     f32 shadowMargin = -1.f; // < 0 = the default
@@ -718,6 +720,7 @@ protected:
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
         if (options_.walk != glm::vec2(0.f)) walk();
+        if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
         animate();
 
@@ -878,6 +881,7 @@ protected:
         Renderer& r = *renderer();
         reportSteadiness();
         if (options_.timings || walkViews_.x > 0) reportTimings();
+        if (options_.churn.x > 0) reportChurn();
         // run() waits for the GPU before onShutdown, so the readback is complete.
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
@@ -1923,6 +1927,44 @@ private:
         const glm::vec3 next = eye + glm::normalize(glm::vec3(look.x, 0.f, look.z)) * options_.walk.x;
         fly_.setFromTransform(glm::inverse(glm::lookAt(next, next + look, glm::vec3(0.f, 1.f, 0.f))));
         scene_->setWorldMatrix(cam, fly_.worldMatrix());
+    }
+
+    /// --churn: what an application does that streams its world around the camera. The patches
+    /// come out the same every time, so the image does not depend on it.
+    void churn() {
+        const Device::UploadStats& up = renderer()->stats().uploads; // of the last frame
+        if (churnFrame_ > 1) { // past the loading
+            churnWaits_ += up.waits;
+            churnWaitMs_ += up.waitMs;
+            churnBytes_ += up.bytes;
+        }
+        const i32 frame = churnFrame_++;
+        if (frame > 0 && options_.churn.y >= 0 && frame >= options_.churn.y) return;
+        const f64 start = monotonicSeconds();
+        for (MeshHandle m : churned_) gpu_->destroyMesh(m); // and their instances
+        churned_.clear();
+        for (i32 i = 0; i < options_.churn.x; ++i) {
+            auto mesh = gpu_->createGridMesh({65, 65}, {0.9f, 0.9f}, {0.f, 0.f}, {1.f, 1.f}, "churned patch");
+            if (!mesh) {
+                log::error("--churn: {}", mesh.error().message);
+                return;
+            }
+            churned_.push_back(*mesh);
+            const glm::vec3 at(static_cast<f32>(i % 8) - 3.5f, 0.07f, 4.f + static_cast<f32>(i / 8));
+            if (auto r = gpu_->addInstance(*mesh, {}, glm::translate(glm::mat4(1.f), at)); !r)
+                log::error("--churn: {}", r.error().message);
+        }
+        if (frame > 0) {
+            churnMs_ += (monotonicSeconds() - start) * 1000.0;
+            ++churnFrames_;
+        }
+    }
+
+    void reportChurn() {
+        log::info("Churn: {} meshes a frame took {:.2f} ms of CPU time a frame over {} frames; {:.1f} MB uploaded, {} waits for the GPU ({:.1f} ms)",
+                  options_.churn.x, churnFrames_ > 0 ? churnMs_ / churnFrames_ : 0.0, churnFrames_,
+                  static_cast<f64>(churnBytes_) / 1e6, churnWaits_, churnWaitMs_);
+        check(churnWaits_ == 0, "churn: creating meshes does not wait for the GPU");
     }
 
     /// --timings: the GPU's time per pass, averaged over the second half of the run (the first
@@ -3164,7 +3206,7 @@ private:
         const GpuInfo& gpu = r.device().info();
         const RendererStats& stats = r.stats();
         ImGui::Text("%s (%s)", gpu.name.c_str(), deviceTypeName(gpu.type));
-        ImGui::Text("%.0f fps  |  CPU record %.2f ms  |  %ux%u", fps_, stats.cpuRecordMs,
+        ImGui::Text("%.0f fps  |  CPU record %.2f ms, wait %.2f ms  |  %ux%u", fps_, stats.cpuRecordMs, stats.cpuWaitMs,
                     r.swapchain().extent().width, r.swapchain().extent().height);
         if (stats.gpuMs > 0.0 && ImGui::TreeNode("gpu", "GPU %.2f ms", stats.gpuMs)) {
             for (const auto& t : r.gpuTimings()) {
@@ -4433,6 +4475,11 @@ private:
     Entity shadowTestWall_ = kNullEntity;
     u32 shadowTestDrawn_ = 0;
     glm::u64vec3 walkViews_{0}; ///< shadow views in use, drawn and split
+    std::vector<MeshHandle> churned_; ///< --churn
+    i32 churnFrame_ = 0, churnFrames_ = 0;
+    u32 churnWaits_ = 0;
+    u64 churnBytes_ = 0;
+    f64 churnMs_ = 0.0, churnWaitMs_ = 0.0;
     u64 shadowTestFrame_ = 0; ///< frames since the test began
     std::vector<Entity> candles_; ///< flames and lights of the hall
     std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
@@ -4578,6 +4625,8 @@ int main(int argc, char** argv) {
             config.maxFrameDelta = std::clamp(static_cast<f64>(seconds), 1e-4, 1.0);
         } else if (arg == "--walk" && i + 1 < argc) {
             if (std::sscanf(argv[++i], "%f,%f", &options.walk.x, &options.walk.y) != 2) log::warn("--walk takes M,D");
+        } else if (arg == "--churn" && i + 1 < argc) {
+            if (std::sscanf(argv[++i], "%d,%d", &options.churn.x, &options.churn.y) < 1) log::warn("--churn takes N or N,F");
         } else if (arg == "--no-shadow-stagger") {
             options.shadowStagger = false;
         } else if (arg == "--shadow-margin" && i + 1 < argc) {

@@ -1,6 +1,7 @@
 #include "iroha/render/device.hpp"
 
 #include "iroha/core/log.hpp"
+#include "iroha/core/time.hpp"
 #include "iroha/platform/window.hpp"
 
 #include <SDL3/SDL_vulkan.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace iroha {
@@ -267,6 +269,8 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
 Device::~Device() {
     if (device_) {
         vkDeviceWaitIdle(device_);
+        (void)takeUploads(); // never submitted
+        destroyBuffer(staging_);
         deletionQueue_.flush();
         if (uploadFence_) vkDestroyFence(device_, uploadFence_, nullptr);
         if (uploadPool_) vkDestroyCommandPool(device_, uploadPool_, nullptr);
@@ -532,29 +536,93 @@ void Device::destroySampler(Sampler& sampler) {
 
 // -- Uploads -----------------------------------------------------------------------------------
 
-Expected<void> Device::immediateSubmit(const std::function<void(VkCommandBuffer)>& record) {
+Expected<VkCommandBuffer> Device::uploadCommands() {
+    if (uploads_) return uploads_;
     VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = uploadPool_;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = 1;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     IROHA_VK_TRY(vkAllocateCommandBuffers(device_, &ai, &cmd));
-
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
-    record(cmd);
+    IROHA_VK_TRY(vkBeginCommandBuffer(cmd, &bi));
+    // Frames in flight may still read or write what is about to be written.
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    setDebugName(VK_OBJECT_TYPE_COMMAND_BUFFER, reinterpret_cast<u64>(cmd), "uploads");
+    uploads_ = cmd;
+    return cmd;
+}
+
+VkCommandBuffer Device::takeUploads() {
+    if (!uploads_) return VK_NULL_HANDLE;
+    const VkCommandBuffer cmd = uploads_;
+    uploads_ = VK_NULL_HANDLE;
     vkEndCommandBuffer(cmd);
+    defer([this, cmd] { vkFreeCommandBuffers(device_, uploadPool_, 1, &cmd); });
+    for (Buffer& b : stagingFull_) destroyBuffer(b);
+    stagingFull_.clear();
+    stagedBytes_ = 0;
+    return cmd;
+}
+
+Device::UploadStats Device::takeUploadStats() { return std::exchange(uploadStats_, {}); }
+
+Expected<Device::Staged> Device::stage(u64 size, const std::function<void(u8*)>& fill) {
+    constexpr u64 kChunk = 8ull << 20;
+    constexpr u64 kAlign = 16; // a multiple of every texel block's size
+    if (stagedBytes_ > 0 && stagedBytes_ + size > kUploadFlushBytes) {
+        if (auto r = immediateSubmit(nullptr); !r) return Unexpected(r.error());
+    }
+    u64 offset = (stagingUsed_ + kAlign - 1) & ~(kAlign - 1);
+    if (!staging_.valid() || offset + size > staging_.size) {
+        auto made = createBuffer({std::max(size, kChunk), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
+        if (!made) return Unexpected(made.error());
+        if (staging_.valid()) stagingFull_.push_back(staging_);
+        staging_ = *made;
+        offset = 0;
+    }
+    fill(static_cast<u8*>(staging_.mapped) + offset);
+    vmaFlushAllocation(allocator_, staging_.allocation, offset, size);
+    stagingUsed_ = offset + size;
+    stagedBytes_ += size;
+    ++uploadStats_.uploads;
+    uploadStats_.bytes += size;
+    return Staged{staging_.buffer, offset};
+}
+
+Expected<void> Device::immediateSubmit(const std::function<void(VkCommandBuffer)>& record) {
+    // Behind the waiting uploads, in their command buffer.
+    auto cmd = uploadCommands();
+    if (!cmd) return Unexpected(cmd.error());
+    if (record) record(*cmd);
+    vkEndCommandBuffer(*cmd);
+    uploads_ = VK_NULL_HANDLE;
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-    cbi.commandBuffer = cmd;
+    cbi.commandBuffer = *cmd;
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
     vkResetFences(device_, 1, &uploadFence_);
+    const f64 t0 = monotonicSeconds();
     const VkResult r = vkQueueSubmit2(graphicsQueue_, 1, &si, uploadFence_);
     if (r == VK_SUCCESS) vkWaitForFences(device_, 1, &uploadFence_, VK_TRUE, UINT64_MAX);
-    vkFreeCommandBuffers(device_, uploadPool_, 1, &cmd);
+    ++uploadStats_.waits;
+    uploadStats_.waitMs += (monotonicSeconds() - t0) * 1000.0;
+    // Everything staged has been read: the memory can go (or be filled again) at once.
+    vkFreeCommandBuffers(device_, uploadPool_, 1, &*cmd);
+    for (Buffer& b : stagingFull_) vmaDestroyBuffer(allocator_, b.buffer, b.allocation);
+    stagingFull_.clear();
+    stagedBytes_ = 0;
     if (r != VK_SUCCESS) return vkError(r, "vkQueueSubmit2 (immediate)");
     return {};
 }
@@ -568,15 +636,15 @@ Expected<void> Device::uploadBuffer(const Buffer& dst, const void* data, u64 siz
         vmaFlushAllocation(allocator_, dst.allocation, dstOffset, size);
         return {};
     }
-    auto staging = createBuffer({size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
-    if (!staging) return Unexpected(staging.error());
-    std::memcpy(staging->mapped, data, size);
-    vmaFlushAllocation(allocator_, staging->allocation, 0, size);
-
-    auto r = immediateSubmit([&](VkCommandBuffer cmd) {
-        VkBufferCopy region{0, dstOffset, size};
-        vkCmdCopyBuffer(cmd, staging->buffer, dst.buffer, 1, &region);
-        // Make the copy visible to every later command on the queue (later frames).
+    const auto staged = stage(size, [&](u8* to) { std::memcpy(to, data, size); });
+    if (!staged) return Unexpected(staged.error());
+    const auto commands = uploadCommands();
+    if (!commands) return Unexpected(commands.error());
+    const VkCommandBuffer cmd = *commands;
+    {
+        VkBufferCopy region{staged->offset, dstOffset, size};
+        vkCmdCopyBuffer(cmd, staged->buffer, dst.buffer, 1, &region);
+        // Make the copy visible to every later command on the queue.
         VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
         mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -586,21 +654,19 @@ Expected<void> Device::uploadBuffer(const Buffer& dst, const void* data, u64 siz
         dep.memoryBarrierCount = 1;
         dep.pMemoryBarriers = &mb;
         vkCmdPipelineBarrier2(cmd, &dep);
-    });
-    // The copy has completed, so the staging buffer can go immediately.
-    vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
-    return r;
+    }
+    return {};
 }
 
 Expected<void> Device::uploadImage(const Image& dst, const void* data, u64 size, bool generateMips) {
     if (!dst.valid()) return makeError(ErrorCode::InvalidArgument, "uploadImage: invalid image");
-    auto staging = createBuffer({size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
-    if (!staging) return Unexpected(staging.error());
-    std::memcpy(staging->mapped, data, size);
-    vmaFlushAllocation(allocator_, staging->allocation, 0, size);
+    const auto staged = stage(size, [&](u8* to) { std::memcpy(to, data, size); });
+    if (!staged) return Unexpected(staged.error());
+    const auto commands = uploadCommands();
+    if (!commands) return Unexpected(commands.error());
 
     const bool mips = generateMips && dst.mipLevels > 1;
-    auto barrier = [&](VkCommandBuffer cmd, u32 baseMip, u32 mipCount, VkImageLayout from, VkImageLayout to,
+    auto barrier = [&](VkCommandBuffer into, u32 baseMip, u32 mipCount, VkImageLayout from, VkImageLayout to,
                        VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
                        VkAccessFlags2 dstAccess) {
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -616,18 +682,20 @@ Expected<void> Device::uploadImage(const Image& dst, const void* data, u64 size,
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.imageMemoryBarrierCount = 1;
         di.pImageMemoryBarriers = &b;
-        vkCmdPipelineBarrier2(cmd, &di);
+        vkCmdPipelineBarrier2(into, &di);
     };
 
-    auto r = immediateSubmit([&](VkCommandBuffer cmd) {
+    const VkCommandBuffer cmd = *commands;
+    {
         barrier(cmd, 0, dst.mipLevels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
         VkBufferImageCopy copy{};
         copy.imageSubresource = {dst.aspect, 0, 0, dst.arrayLayers};
         copy.imageExtent = dst.extent;
-        vkCmdCopyBufferToImage(cmd, staging->buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        copy.bufferOffset = staged->offset;
+        vkCmdCopyBufferToImage(cmd, staged->buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 
         if (mips) {
             i32 w = static_cast<i32>(dst.extent.width);
@@ -663,9 +731,8 @@ Expected<void> Device::uploadImage(const Image& dst, const void* data, u64 size,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
-    });
-    vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
-    return r;
+    }
+    return {};
 }
 
 Expected<void> Device::uploadImageLevels(const Image& dst, std::span<const ImageLevelUpload> levels) {
@@ -683,23 +750,24 @@ Expected<void> Device::uploadImageLevels(const Image& dst, std::span<const Image
         offsets[i] = total;
         total += l.size;
     }
-    auto staging = createBuffer({total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "staging"});
-    if (!staging) return Unexpected(staging.error());
-    for (usize i = 0; i < levels.size(); ++i)
-        std::memcpy(static_cast<u8*>(staging->mapped) + offsets[i], levels[i].data, levels[i].size);
-    vmaFlushAllocation(allocator_, staging->allocation, 0, total);
+    const auto staged = stage(total, [&](u8* to) {
+        for (usize i = 0; i < levels.size(); ++i) std::memcpy(to + offsets[i], levels[i].data, levels[i].size);
+    });
+    if (!staged) return Unexpected(staged.error());
+    const auto commands = uploadCommands();
+    if (!commands) return Unexpected(commands.error());
 
     std::vector<VkBufferImageCopy> copies(levels.size());
     for (usize i = 0; i < levels.size(); ++i) {
         const u32 m = levels[i].mip;
         VkBufferImageCopy& c = copies[i];
-        c.bufferOffset = offsets[i];
+        c.bufferOffset = staged->offset + offsets[i];
         c.imageSubresource = {dst.aspect, m, 0, dst.arrayLayers};
         c.imageExtent = {std::max(dst.extent.width >> m, 1u), std::max(dst.extent.height >> m, 1u),
                          std::max(dst.extent.depth >> m, 1u)};
     }
 
-    auto barrier = [&](VkCommandBuffer cmd, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 srcStage,
+    auto barrier = [&](VkCommandBuffer into, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 srcStage,
                        VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b.srcStageMask = srcStage;
@@ -714,19 +782,19 @@ Expected<void> Device::uploadImageLevels(const Image& dst, std::span<const Image
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.imageMemoryBarrierCount = 1;
         di.pImageMemoryBarriers = &b;
-        vkCmdPipelineBarrier2(cmd, &di);
+        vkCmdPipelineBarrier2(into, &di);
     };
-    auto r = immediateSubmit([&](VkCommandBuffer cmd) {
-        barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE,
-                VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        vkCmdCopyBufferToImage(cmd, staging->buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    const VkCommandBuffer cmd = *commands;
+    {
+        barrier(cmd, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(cmd, staged->buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                static_cast<u32>(copies.size()), copies.data());
         barrier(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    });
-    vmaDestroyBuffer(allocator_, staging->buffer, staging->allocation);
-    return r;
+    }
+    return {};
 }
 
 // -- Deferred destruction / timeline -------------------------------------------------------------

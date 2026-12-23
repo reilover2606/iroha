@@ -165,6 +165,10 @@ Each layer may depend only on the layers below it.
   render graph every frame, so transfer -> compute -> indirect -> transfer barriers come
   from the graph like any others. Visible-draw counts reach the CPU two frames late,
   through a host-visible buffer per frame slot.
+- **Uploads.** Copies are recorded into one command buffer that the renderer submits ahead of the
+  next frame's, on the same queue, so nothing waits; staging memory is filled front to back and
+  let go when that frame has finished. A mesh whose range does not fit makes the buffer grow
+  instead of waiting for freed ranges to come back from the frames in flight.
 - **Textures.** Uploaded with a staging buffer and a blit-generated mip chain (where the
   format supports linear blits). Base color and emissive images use an `_SRGB` format,
   normal, metallic-roughness and occlusion maps a `_UNORM` one; an image used both ways

@@ -200,7 +200,9 @@ bool Renderer::beginFrame() {
     FrameSlot& slot = slots_[slotIndex_];
     // Wait until the GPU has finished the last frame submitted from this slot; with two
     // slots, the CPU runs at most one frame ahead of the GPU.
+    const f64 waitStart = monotonicSeconds();
     device_->waitFrameValue(slot.timelineValue);
+    stats_.cpuWaitMs = (monotonicSeconds() - waitStart) * 1000.0;
     device_->collectGarbage();
     if (gui_) gui_->collect(device_->completedFrameValue());
     pipelines_->poll();
@@ -276,14 +278,20 @@ void Renderer::endFrame() {
     signals[1].value = signalValue;
     signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-    cbi.commandBuffer = slot.cmd;
+    // Uploads since the last frame run first.
+    VkCommandBufferSubmitInfo commands[2]{};
+    u32 commandCount = 0;
+    for (VkCommandBuffer cmd : {device_->takeUploads(), slot.cmd}) {
+        if (!cmd) continue;
+        commands[commandCount] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        commands[commandCount++].commandBuffer = cmd;
+    }
 
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.waitSemaphoreInfoCount = 1;
     si.pWaitSemaphoreInfos = &wait;
-    si.commandBufferInfoCount = 1;
-    si.pCommandBufferInfos = &cbi;
+    si.commandBufferInfoCount = commandCount;
+    si.pCommandBufferInfos = commands;
     si.signalSemaphoreInfoCount = 2;
     si.pSignalSemaphoreInfos = signals;
     IROHA_VK_CHECK(vkQueueSubmit2(device_->graphicsQueue(), 1, &si, VK_NULL_HANDLE));
@@ -299,6 +307,7 @@ void Renderer::endFrame() {
 
     const auto& gs = graph_->stats();
     stats_.cpuRecordMs = (monotonicSeconds() - t0) * 1000.0;
+    stats_.uploads = device_->takeUploadStats();
     stats_.gpuMs = 0.0;
     for (const auto& t : graph_->timings()) stats_.gpuMs += t.meanMs;
     stats_.passes = gs.passes;

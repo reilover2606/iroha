@@ -372,7 +372,7 @@ Application drives it; you reach it through `renderer()` and the `FrameContext`.
 | `requestScreenshot(ScreenshotRequest)` | Capture the screen after post-processing, without the debug UI: the whole screen or a region, to a PNG or PPM file and/or to memory. See [Screenshots](#screenshots). |
 | `pendingScreenshots()` / `flushScreenshots()` | Screenshots requested or in flight; wait for the GPU and deliver them all now. |
 | `gpuTimings()` / `setGpuTimings(bool)` | GPU time of every pass; measure it or not. See [GPU timings](#gpu-timings). |
-| `stats()` | `RendererStats`: CPU record time, GPU time of the frame (`gpuMs`, smoothed), passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
+| `stats()` | `RendererStats`: CPU record time, the time the CPU waited for the GPU (`cpuWaitMs`), the last frame's uploads (`uploads`: count, `bytes`, and `waits` / `waitMs` of blocking submissions), GPU time of the frame (`gpuMs`, smoothed), passes, barriers, transient images and bytes, pending deletions, bindless slots used, swapchain recreations, frames rendered. |
 
 Window resizes are handled for you: the swapchain is recreated whenever the framebuffer
 size changes, or the presentation engine reports it out of date. Size your render
@@ -681,14 +681,34 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 | `createImageView(Image, ImageViewDesc)` | An extra view of mips `[baseMip, baseMip + mipCount)` of an image, all layers, with its own bindless slot (`ImageView::index`). `ImageViewUsage::Storage` (default): a 2D-array view for cubes and arrays, 2D or 3D otherwise, layout `GENERAL`; `Sampled`: the image's default view type, layout `SHADER_READ_ONLY_OPTIMAL`. The image needs the matching usage. Use it to write a mip chain from compute, one storage view per mip. |
 | `destroyImageView(ImageView&)` | Deferred, and releases the slot. Destroy views before (or with) their image. |
 | `createSampler(SamplerDesc)` / `destroySampler(Sampler&)` | Registers a bindless sampler slot (`Sampler::index`). `SamplerDesc` has filters, mipmap mode, `addressModeU/V/W` (default `REPEAT`), anisotropy, compare op and LOD range; `SamplerDesc::withAddressMode(mode)` sets all three axes, and descriptions compare with `==`. |
-| `uploadBuffer(dst, data, size, offset)` | Blocking staging copy, followed by a barrier that makes the data visible to every later command. Load time only. |
-| `uploadImage(dst, data, size, generateMips)` | Blocking. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
-| `uploadImageLevels(dst, span<ImageLevelUpload>)` | Blocking. Uploads the listed mip levels (`ImageLevelUpload{mip, data, size}`, each tightly packed rows or blocks of every layer), e.g. a KTX2 file's pre-built, block-compressed mip chain, and leaves the whole image in `SHADER_READ_ONLY_OPTIMAL`. The format's texel block must be 1, 2, 4, 8 or 16 bytes (every 8-bit RGBA, half / float, BCn, ETC2 and ASTC format; not 3-channel 8-bit ones). |
-| `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit, wait. |
+| `uploadBuffer(dst, data, size, offset)` | Copy CPU data into a buffer. Returns at once: the data goes to staging memory, and the GPU copies it before anything of the next frame submitted. Fine to call every frame (see [Uploads while the game runs](#uploads-while-the-game-runs)). |
+| `uploadImage(dst, data, size, generateMips)` | As `uploadBuffer`, without waiting. Uploads mip 0 of every layer (tightly packed) and leaves the image in `SHADER_READ_ONLY_OPTIMAL`. |
+| `uploadImageLevels(dst, span<ImageLevelUpload>)` | As `uploadBuffer`, without waiting. Uploads the listed mip levels (`ImageLevelUpload{mip, data, size}`, each tightly packed rows or blocks of every layer), e.g. a KTX2 file's pre-built, block-compressed mip chain, and leaves the whole image in `SHADER_READ_ONLY_OPTIMAL`. The format's texel block must be 1, 2, 4, 8 or 16 bytes (every 8-bit RGBA, half / float, BCn, ETC2 and ASTC format; not 3-channel 8-bit ones). |
+| `uploadCommands()` → `Expected<VkCommandBuffer>` | The command buffer of the uploads waiting for the next submission, to record copies of your own into without waiting. Everything before it on the queue is done when it runs. End with a barrier that makes the result visible to later commands. |
+| `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit it after the uploads so far, wait. It waits for the frames in flight too: load time only. |
+| `takeUploadStats()` | Uploads since the last call. The renderer calls it every frame: read `RendererStats::uploads` instead. |
 | `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`, and the optional compressed texture families `textureCompressionBC`, `textureCompressionASTC` (LDR), `textureCompressionETC2`, each enabled when the GPU has it. |
 | `setDebugName`, `beginLabel`, `endLabel` | Debug-utils names and command labels (no-ops without the extension). |
 | `validationErrorCount()` | Validation errors seen so far. |
 | `instance()`, `physicalDevice()`, `handle()`, `graphicsQueue()`, `allocator()` | Raw handles for code that goes below the engine. Vulkan functions come from volk (`#include <volk.h>`, already done by the engine headers). |
+
+#### Uploads while the game runs
+
+`uploadBuffer`, `uploadImage`, `uploadImageLevels` and `GpuScene::createMesh` do not wait for the
+GPU, so an application may create meshes and textures as its camera moves. When the geometry
+buffers are full they grow, also without waiting; `GpuSceneConfig` sets their first size. What is
+left is the CPU's own work: building the vertices and copying them. Spread large amounts over
+several frames. More than 64 MiB (`Device::kUploadFlushBytes`) between two frames does wait once,
+to give the staging memory back: that is loading, not streaming.
+
+When a frame takes longer than its GPU time (`RendererStats::gpuMs`), the CPU holds it up:
+
+| `RendererStats` | Meaning |
+|---|---|
+| `cpuWaitMs` near the frame time | The GPU limits the frame rate; look at `gpuTimings()`. |
+| `cpuWaitMs` near 0, `cpuRecordMs` large | The engine's recording. |
+| both small | Your own `onUpdate` and what it calls: time its parts. |
+| `uploads.waits` > 0 | Something called `immediateSubmit` (or passed 64 MiB); `uploads.waitMs` is what it cost. |
 
 Format helpers in `resources.hpp`: `withColorSpace(format, srgb)` gives the `_SRGB` or
 `_UNORM` twin of an 8-bit RGBA / BGRA / RGB, BC1-3, BC7, ETC2 or ASTC format (others come
@@ -1071,7 +1091,7 @@ returns false.
 
 | Method | Notes |
 |---|---|
-| `createMesh(vertices, indices, name, skin = {}, morphTargets = {})` | Upload a triangle list into the shared buffers (blocking). Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). |
+| `createMesh(vertices, indices, name, skin = {}, morphTargets = {})` | Upload a triangle list into the shared buffers, without waiting for the GPU. Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). |
 | `createGridMesh(vertices, size, uvMin = 0, uvMax = 1, name)` | A flat grid in the XZ plane facing +Y: `vertices.x` × `vertices.y` vertices (at least 2 each) spanning `size` meters, centered on the origin, UVs from `uvMin` to `uvMax` (u along +X, v along +Z), tangents along +X. For [displacement-mapped](#displacement-maps) surfaces put `uvMin` and `uvMax` at the centers of the map's first and last texels, so every vertex samples exactly one texel. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
@@ -1262,6 +1282,16 @@ The light a lamp gives may flicker freely; its position should not. An automatic
 casters only) show what was drawn; the rest was kept. In a field of grass in the wind nearly every
 caster moves: there only `staggerCascades` saves anything, and shorter or sparser grass, or grass that
 does not cast shadows, saves most.
+
+To undo the cascades that stay in place and take turns, and get the sharper shadows back that
+follow the camera and everything that moves in every frame:
+
+```cpp
+view.shadows.cascadeMargin = 0.f;      // follow the camera, no wider than needed
+view.shadows.staggerCascades = false;  // all cascades every frame
+```
+
+Both take effect in the next frame, so they can be a setting of the game.
 
 ### Image-based lighting
 

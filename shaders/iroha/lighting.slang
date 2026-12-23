@@ -268,6 +268,9 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
                                float2 pixel, float viewDepth, bool thin = true) {
     Lighting result = lighting(float3(0.0), float3(0.0));
     bool transmits = s.diffuseTransmission > 0.0;
+    // Lamps behind such a surface add nothing: no shadow map needs to be filtered for them.
+    // (Hair, the clear coat with its own normal and diffuse transmission take light from there.)
+    bool frontOnly = !transmits && !s.hair && !hasClearcoat(s);
     for (uint i = 0; i < g.directionalCount; ++i) {
         GpuLight light = g.lights[i];
         float3 L = -light.direction;
@@ -309,7 +312,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
         float3 L = toLight * rsqrt(max(d2, 1e-8));
         float attenuation = distanceAttenuation(d2, light.range);
         if (light.type == LIGHT_SPOT) attenuation *= spotAttenuation(light, L);
-        if (attenuation <= 0.0) continue;
+        if (attenuation <= 0.0 || (frontOnly && dot(s.normal, L) <= 0.0)) continue;
         float3 radiance = light.color * attenuation;
         float shadow = light.shadow >= 0 ? localLightShadow(g, light, worldPos, geometricNormal, L) : 1.0;
         Lighting l = evaluateLight(s, V, L, radiance * shadow);

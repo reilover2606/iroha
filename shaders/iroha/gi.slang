@@ -54,10 +54,17 @@ public uint2 giTile(GpuGi* gi, uint cascade, uint3 slot) {
     return uint2(slot.x + slot.z * gi.counts.x, slot.y + cascade * gi.counts.y);
 }
 
+/// Where in its tile a probe holds what it knows about direction `d` (texels).
+float2 giTexel(float3 d, uint texels) { return (octEncode(d) * 0.5 + 0.5) * float(texels) + 1.0; }
+
+/// The atlas coordinate of texel `p` (giTexel) of a tile.
+float2 giTexelUv(uint2 tile, float2 p, uint texels, float2 atlasTexel) {
+    return (float2(tile * (texels + 2)) + p) * atlasTexel;
+}
+
 /// Where in an atlas a probe holds what it knows about direction `d`.
 public float2 giAtlasUv(uint2 tile, float3 d, uint texels, float2 atlasTexel) {
-    float2 p = (octEncode(d) * 0.5 + 0.5) * float(texels) + 1.0;
-    return (float2(tile * (texels + 2)) + p) * atlasTexel;
+    return giTexelUv(tile, giTexel(d, texels), texels, atlasTexel);
 }
 
 public struct GiLight {
@@ -92,12 +99,20 @@ GiPair giCascade(GpuGi* gi, uint c, float3 P, float3 N, float3 V, float3 dir, fl
     float3 t = saturate(rel - float3(base));
     bool surface = dot(N, N) > 0.0;
 
+    // The same for all eight probes: this runs for every pixel, and integer divisions
+    // (giSlot) are slow on GPUs.
+    uint3 baseSlot = giSlot(gi, gi.cell[c].xyz + base);
+    uint3 counts = gi.counts;
+    float2 texel = giTexel(dir, GI_IRRADIANCE_TEXELS);
+    float2 texel2 = both ? giTexel(dir2, GI_IRRADIANCE_TEXELS) : texel;
+
     float4 sum = float4(0.0), sum2 = float4(0.0);
     float total = 0.0;
     for (uint i = 0; i < 8; ++i) {
         int3 corner = int3(int(i & 1u), int((i >> 1) & 1u), int(i >> 2));
         int3 local = base + corner;
-        uint3 slot = giSlot(gi, gi.cell[c].xyz + local);
+        uint3 slot = baseSlot + uint3(corner);
+        slot = select(slot >= counts, slot - counts, slot); // giSlot of the cell `local`
         GiProbe probe = gi.probes[giProbeIndex(gi, c, slot)];
         if ((probe.state & GI_PROBE_SOLID) != 0 || (probe.state & GI_PROBE_AGE) == 0) continue;
         uint2 tile = giTile(gi, c, slot);
@@ -136,10 +151,10 @@ GiPair giCascade(GpuGi* gi, uint c, float3 P, float3 N, float3 V, float3 dir, fl
         weight *= min(float(probe.state & GI_PROBE_AGE), 8.0) * 0.125;
 
         sum += weight * sampleTexture2DLevel(gi.irradiance, SAMPLER_LINEAR_CLAMP,
-                                             giAtlasUv(tile, dir, GI_IRRADIANCE_TEXELS, gi.irradianceTexel), 0.0);
+                                             giTexelUv(tile, texel, GI_IRRADIANCE_TEXELS, gi.irradianceTexel), 0.0);
         if (both)
             sum2 += weight * sampleTexture2DLevel(gi.irradiance, SAMPLER_LINEAR_CLAMP,
-                                                  giAtlasUv(tile, dir2, GI_IRRADIANCE_TEXELS, gi.irradianceTexel), 0.0);
+                                                  giTexelUv(tile, texel2, GI_IRRADIANCE_TEXELS, gi.irradianceTexel), 0.0);
         total += weight;
     }
     GiPair r;
