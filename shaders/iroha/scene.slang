@@ -26,6 +26,8 @@ public static const uint VIEW_NO_CULL = 1u << 1; // frustum culling off
 public static const uint VIEW_NO_NEAR = 1u << 2; // ignore the near plane (depth-clamped cascades)
 public static const uint VIEW_CAUSTIC = 1u << 3; // caustic view: skips blended draws, keeps transmissive ones
 public static const uint VIEW_PROBE = 1u << 4;   // reflection probe face: skips blended and transmissive draws
+public static const uint VIEW_RESTING = 1u << 5; // shadow view: no DRAW_MOVING draws
+public static const uint VIEW_MOVING = 1u << 6;  // shadow view: DRAW_MOVING draws only
 
 public static const uint PROBE_SPHERE = 1u << 0;   // GpuProbe.flags: the unit sphere (else the cube [-1, 1]^3)
 public static const uint PROBE_PARALLAX = 1u << 1; // reflections parallax-corrected against the volume
@@ -36,6 +38,7 @@ public static const float CAUSTIC_FIXED_SCALE = 1024.0; // accumulation buffers:
 
 public static const uint DRAW_MATERIAL_MASK = 0x00FFFFFF;
 public static const uint DRAW_NO_SHADOW = 1u << 31;
+public static const uint DRAW_MOVING = 1u << 30;    // drawn over the resting casters in split shadow maps
 
 public static const uint LIGHT_DIRECTIONAL = 0;
 public static const uint LIGHT_POINT = 1;
@@ -152,7 +155,7 @@ public struct GpuDraw {
     public uint baseVertex;       // first vertex in SceneGlobals.vertices
     public uint firstIndex;
     public uint indexCount;
-    public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW
+    public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW | DRAW_MOVING
     public float4 prevModel[3];   // rows of the previous frame's object-to-world matrix
     public uint prevBaseVertex;   // the previous frame's vertices (skinned draws), else baseVertex
     public float strandRootWidth; // strand meshes: ribbon width at the root (mesh units), 0 = not strands

@@ -4,7 +4,8 @@
 // counter (read by vkCmdDrawIndexedIndirectCount) is incremented atomically.
 //
 // Views: 0 is the camera; then shadow maps (sun cascades, spot lights), which skip
-// blended and transmissive draws and draws that do not cast shadows; then, with
+// blended and transmissive draws and draws that do not cast shadows (and, in split maps,
+// the moving or the resting casters); then, with
 // caustics, the caustic view, which skips blended draws and opaque non-casters but keeps
 // transmissive draws (the photon emitters); then the faces of reflection probe captures,
 // which skip blended and transmissive draws but keep non-casters.
@@ -38,6 +39,8 @@ void csCull(uint3 id: SV_DispatchThreadID) {
     GpuMaterial* material = g.materials + materialIndex(draw);
     bool transmissive = (material.flags & MATERIAL_TRANSMISSIVE) != 0;
     if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
+    // Split shadow maps: the resting casters and the moving ones are drawn apart.
+    if ((view.flags & ((draw.material & DRAW_MOVING) != 0 ? VIEW_RESTING : VIEW_MOVING)) != 0) return;
     if ((shadowView || probeView) && (material.alphaMode == ALPHA_BLEND || transmissive)) return;
     if (causticView && (material.alphaMode == ALPHA_BLEND || (!transmissive && (draw.material & DRAW_NO_SHADOW) != 0))) {
         return;

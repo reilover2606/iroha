@@ -7,6 +7,10 @@
 // sees casters that move by themselves: vegetation in the wind, surfaces displaced by
 // textures the application writes. Tests are conservative: a reused face is what drawing
 // it again would give.
+//
+// A face drawn again and again from the same place (a character in a room) is split: the
+// casters that rest go to a second map, the base, drawn when one of them changes; each
+// frame then copies it and draws only the moving ones over it.
 
 #include "iroha/render/vulkan.hpp"
 
@@ -35,16 +39,31 @@ public:
 
     struct Map {
         std::array<gpu::View, 6> views{};
-        u32 valid = 0; ///< a bit per face
+        u32 valid = 0;     ///< a bit per face
+        u32 baseValid = 0; ///< a bit per face: the base holds the resting casters of `views`
+        std::array<u32, 6> age{};    ///< frames since the face's view changed
+        std::array<u32, 6> streak{}; ///< of which the latest ones that drew it
         WindState wind;
         u64 lastUsed = 0;
+        u64 baseLastUsed = 0;
         u64 light = 0; ///< whose map it is (spot and point lights)
     };
 
     std::vector<Map> cascades, spots, points;
 
+    /// What to draw of a map, a bit per face.
+    struct Work {
+        u32 whole = 0; ///< every caster, into the map
+        u32 base = 0;  ///< the resting casters, into the base
+        u32 over = 0;  ///< copy the base, then the moving casters over it
+        [[nodiscard]] u32 faces() const { return whole | over; }
+    };
+
     /// The bounds (world space) of a caster that changed: as it was, as it is, or both.
-    void casterChanged(const Sphere& bounds);
+    /// `resting`: it is (or was) one of the base's.
+    void casterChanged(const Sphere& bounds, bool resting);
+    /// A moving caster counts as resting from now on.
+    void casterSettled(const Sphere& bounds);
     /// Every map may be out of date.
     void invalidate();
 
@@ -54,9 +73,13 @@ public:
     /// Forget the faces that saw a changed caster. Call once before update().
     void applyChanges();
 
-    /// Which of the map's faces (bits) must be drawn for `views`; they count as drawn from
-    /// then on. `frame`: a counter that rises at least once per rendered frame.
-    [[nodiscard]] u32 update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame);
+    /// What must be drawn for the map to show `views`; it counts as drawn from then on.
+    /// `split`: use the base. `frame`: a counter that rises at least once per rendered frame.
+    [[nodiscard]] Work update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame, bool split);
+    /// The map has no base after all: draw what `work` meant to take from it whole.
+    static void dropBase(Map& map, Work& work);
+    /// Whether face `face` was drawn for `view` (casters aside).
+    [[nodiscard]] static bool drawnFor(const Map& map, u32 face, const gpu::View& view);
 
     /// Give each light one of `capacity` maps: the one it had, else an unused one, else the
     /// one unused for longest. `lights` holds at most `capacity` keys, none of them 0.
@@ -73,8 +96,14 @@ private:
     static bool sees(const gpu::View& view, const Cell& cell);
 
     std::vector<Cell> vegetation_, displaced_;
-    std::vector<Sphere> changed_;
-    bool allChanged_ = false;
+    struct Change {
+        Sphere bounds;
+        bool map, base; ///< what it makes out of date
+    };
+    void add(const Change& change);
+    std::vector<Change> changed_;
+    bool allChanged_ = false;     ///< every map
+    bool allBaseChanged_ = false; ///< every base
 };
 
 } // namespace iroha

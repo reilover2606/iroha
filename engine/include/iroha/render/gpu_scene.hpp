@@ -414,6 +414,14 @@ struct ShadowSettings {
     /// Keep each shadow map (each face of a point light's) until its light or a caster it
     /// sees changes, instead of drawing all of them every frame. The image is the same.
     bool reuse = true;
+    /// Where a map must be drawn again and again from the same place, keep its resting
+    /// casters in a second map and draw only the moving ones over a copy of it. The engine
+    /// tells them apart by what changes. Takes memory for the second maps, once needed.
+    bool splitMoving = true;
+    /// While the camera rests, sun shadows follow the sun in steps of this many degrees, so
+    /// that a day and night cycle does not draw them anew every frame (with `reuse`). 0 =
+    /// follow it exactly.
+    f32 sunStepDegrees = 0.1f;
 };
 
 enum class SceneDebugView : u32 {
@@ -824,7 +832,8 @@ struct GpuSceneStats {
     u32 shadowMaps = 0;          ///< cascades, spot maps and point-light cube maps used last frame
     u32 pointShadowMaps = 0;     ///< of which point-light cube maps (six views each)
     u32 shadowViews = 0;         ///< views of those maps: one each, six per cube map
-    u32 shadowViewsDrawn = 0;    ///< of which drawn last frame, the others being up to date (ShadowSettings::reuse)
+    u32 shadowViewsDrawn = 0;    ///< of which drawn with all their casters last frame (ShadowSettings::reuse)
+    u32 shadowViewsSplit = 0;    ///< of which drew only their moving casters (ShadowSettings::splitMoving); the rest were up to date
     u32 shadowDraws = 0;         ///< draws in the shadow views drawn (two frames late)
     u32 fogVolumes = 0;          ///< all fog volumes
     u32 visibleFogVolumes = 0;   ///< fog volumes inside the fog range of the view, last frame

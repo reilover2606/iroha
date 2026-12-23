@@ -18,20 +18,28 @@ constexpr f32 kCellSize = 8.f;
 /// The render graph forgets the layout (and with it the contents) of images it has not
 /// seen for 240 frames: let go of maps well before.
 constexpr u64 kMaxIdleFrames = 120;
+/// Split a face once it was drawn this many frames in a row from the same place,
+constexpr u32 kSplitAfter = 2;
+/// or at once when its view moves on after resting this long (the sun's steps).
+constexpr u32 kRestedFrames = 6;
 
 } // namespace
 
-void ShadowCache::casterChanged(const Sphere& bounds) {
-    if (allChanged_) return;
-    if (changed_.size() >= kMaxChanges) {
-        invalidate();
+void ShadowCache::casterChanged(const Sphere& bounds, bool resting) { add({bounds, true, resting}); }
+
+void ShadowCache::casterSettled(const Sphere& bounds) { add({bounds, false, true}); }
+
+void ShadowCache::add(const Change& change) {
+    if (changed_.size() < kMaxChanges) {
+        changed_.push_back(change);
         return;
     }
-    changed_.push_back(bounds);
+    allChanged_ |= change.map;
+    allBaseChanged_ |= change.base;
 }
 
 void ShadowCache::invalidate() {
-    allChanged_ = true;
+    allChanged_ = allBaseChanged_ = true;
     changed_.clear();
 }
 
@@ -77,46 +85,81 @@ bool ShadowCache::sees(const gpu::View& view, const Cell& cell) {
 }
 
 void ShadowCache::applyChanges() {
-    if (!allChanged_ && changed_.empty()) return;
     for (std::vector<Map>* maps : {&cascades, &spots, &points}) {
         for (Map& map : *maps) {
-            if (allChanged_) {
-                map.valid = 0;
-                continue;
-            }
+            if (allChanged_) map.valid = 0;
+            if (allBaseChanged_) map.baseValid = 0;
             for (u32 f = 0; f < 6; ++f) {
-                if ((map.valid & (1u << f)) == 0) continue;
-                const bool touched = std::any_of(changed_.begin(), changed_.end(), [&](const Sphere& s) {
-                    return sees(map.views[f], {glm::vec3(s), glm::vec3(s.w), s.w});
-                });
-                if (touched) map.valid &= ~(1u << f);
+                const u32 bit = 1u << f;
+                for (const Change& c : changed_) {
+                    if (((map.valid | map.baseValid) & bit) == 0) break;
+                    if (!(c.map && (map.valid & bit)) && !(c.base && (map.baseValid & bit))) continue;
+                    if (!sees(map.views[f], {glm::vec3(c.bounds), glm::vec3(c.bounds.w), c.bounds.w})) continue;
+                    if (c.map) map.valid &= ~bit;
+                    if (c.base) map.baseValid &= ~bit;
+                }
             }
         }
     }
-    allChanged_ = false;
+    allChanged_ = allBaseChanged_ = false;
     changed_.clear();
 }
 
-u32 ShadowCache::update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame) {
+bool ShadowCache::drawnFor(const Map& map, u32 face, const gpu::View& view) {
+    return ((map.valid | map.baseValid) & (1u << face)) != 0 && std::memcmp(&map.views[face], &view, sizeof(view)) == 0;
+}
+
+ShadowCache::Work ShadowCache::update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame,
+                                      bool split) {
     if (frame - map.lastUsed > kMaxIdleFrames) map.valid = 0;
+    if (frame - map.baseLastUsed > kMaxIdleFrames || !split) map.baseValid = 0;
     map.lastUsed = frame;
     const bool windChanged = !(map.wind == wind);
     map.wind = wind;
-    u32 draw = 0;
+    Work work;
     for (u32 f = 0; f < views.size(); ++f) {
         const u32 bit = 1u << f;
         const gpu::View& view = views[f];
         auto visible = [&](const std::vector<Cell>& cells) {
             return std::any_of(cells.begin(), cells.end(), [&](const Cell& c) { return sees(view, c); });
         };
-        bool keep = (map.valid & bit) != 0 && std::memcmp(&map.views[f], &view, sizeof(view)) == 0;
+        const bool sameView = std::memcmp(&map.views[f], &view, sizeof(view)) == 0;
+        if (!sameView) {
+            const bool rested = map.age[f] >= kRestedFrames && map.streak[f] >= kSplitAfter;
+            map.age[f] = 0;
+            map.streak[f] = rested ? kSplitAfter : 0;
+            map.valid &= ~bit;
+            map.baseValid &= ~bit;
+            map.views[f] = view;
+        }
+        ++map.age[f];
+        bool keep = (map.valid & bit) != 0;
         if (keep && windChanged && visible(vegetation_)) keep = false;
         if (keep && visible(displaced_)) keep = false;
-        if (!keep) draw |= bit;
-        map.views[f] = view;
         map.valid |= bit;
+        if (keep) {
+            map.streak[f] = 0;
+            continue;
+        }
+        if ((map.baseValid & bit) != 0) {
+            work.over |= bit;
+        } else if (split && map.streak[f] >= kSplitAfter) {
+            work.base |= bit;
+            work.over |= bit;
+            map.baseValid |= bit;
+        } else {
+            work.whole |= bit;
+        }
+        ++map.streak[f];
     }
-    return draw;
+    if (work.over != 0) map.baseLastUsed = frame;
+    return work;
+}
+
+void ShadowCache::dropBase(Map& map, Work& work) {
+    work.whole |= work.over;
+    work.over = work.base = 0;
+    map.baseValid = 0;
 }
 
 std::vector<u32> ShadowCache::assign(std::vector<Map>& maps, std::span<const u64> lights, u32 capacity) {
@@ -144,7 +187,8 @@ std::vector<u32> ShadowCache::assign(std::vector<Map>& maps, std::span<const u64
             }
         }
         maps[best].light = lights[i];
-        maps[best].valid = 0;
+        maps[best].valid = maps[best].baseValid = 0;
+        maps[best].age = maps[best].streak = {};
         out[i] = best;
         taken[best] = true;
     }
