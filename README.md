@@ -40,6 +40,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Sun shafts, image-based lens flare (ghosts, halo, chromatic aberration), lens dirt and diffraction spikes
 - Color quantization to levels or palettes (.hex, .gpl, images), with Bayer or blue-noise (void-and-cluster) dithering
 - Color grading in Oklab (lightness, contrast, chroma, vibrance, hue, split toning) with hue-preserving gamut mapping
+- Flowing water: rivers with currents, rapids and foam, and taps, jets and waterfalls that pour into them
 - 2D shallow water simulation (wetting and drying, sources and splashes, wind drift) rendered with displacement-mapped meshes, with gravity-capillary wind ripples in the shading and caustics
 - FFT ocean (Tessendorf) driven by a global wind: JONSWAP spectrum in cascades, whitecaps, a camera-following grid to the horizon
 - GPU skinning of glTF skins and sparse morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds

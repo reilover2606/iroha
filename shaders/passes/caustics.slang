@@ -85,6 +85,13 @@ EmitOutput psCausticEmit(CausticVaryings i, bool frontFace: SV_IsFrontFace) {
     float transmission = saturate(m.transmission * sampleOr(m.transmissionTexture, i.uv, float4(1.0)).r);
     float thickness = m.thickness * sampleOr(m.thicknessTexture, i.uv, float4(1.0)).g * maxScale(draw);
 
+    if (m.flowTexture != NO_TEXTURE && !isOcean(g, draw)) { // so does the current's, under its foam
+        float2 dx = ddx(i.worldPos.xz), dy = ddy(i.worldPos.xz);
+        WaterFlow flow = waterFlow(m, draw, i.uv);
+        m.windRipples *= windRippleShare(flow.velocity);
+        applyCurrentRipples(g, flow.velocity, N, i.worldPos, dx, dy, m.thicknessTexture != NO_TEXTURE ? thickness : 1e3);
+        baseColor.rgb *= 1.0 - currentFoam(g, flow, i.worldPos.xz, max(length(dx), length(dy)));
+    }
     if (m.windRipples > 0.0 && !isOcean(g, draw)) { // the ripples' light dances on the bed
         float depth = m.thicknessTexture != NO_TEXTURE ? thickness : 1e3;
         applyWindRipples(g, m, N, i.worldPos, ddx(i.worldPos.xz), ddy(i.worldPos.xz), depth);

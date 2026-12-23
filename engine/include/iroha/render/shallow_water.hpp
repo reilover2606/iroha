@@ -40,7 +40,9 @@
 
 #include <glm/vec2.hpp>
 
+#include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -82,8 +84,16 @@ struct ShallowWaterSettings {
     /// Substeps per frame at most; past that the simulation runs slower than real time.
     u32 maxSubsteps = 16;
     ShallowWaterBoundary boundary = ShallowWaterBoundary::Wall;
+    /// The same per edge, in place of `boundary` where set: -X, +X, -Z, +Z. A river: walls,
+    /// with the edge it leaves by open.
+    std::array<std::optional<ShallowWaterBoundary>, 4> edges{};
+    /// Foam: how readily it forms where fast water runs into slower water (below a drop,
+    /// against a rock) or shoots down a steep bed. 0 = none.
+    f32 foam = 1.f;
+    f32 foamDecay = 0.6f; ///< foam fades by exp(-foamDecay * t) (1/s)
     /// Cells shallower than this are dry: no water leaves them. The surface is cut away
-    /// (alpha-tested) where the water is shallower than 10 × dryDepth (at least 5 mm).
+    /// (alpha-tested) where the water is shallower than 10 × dryDepth (at least 5 mm, or a
+    /// tenth of a cell if that is less).
     f32 dryDepth = 1e-3f;
     /// Drag of the wind given to addPasses: it pushes the water downwind (drift), piles it
     /// up a little against the far shore, and gusts send out faint waves. 1 = the stress of
@@ -114,6 +124,19 @@ struct ShallowWaterSource {
     glm::vec2 position{0.f}; ///< local x, z (meters)
     f32 radius = 0.5f;       ///< meters; water is spread as a cosine bump over the disk
     f32 rate = 0.1f;         ///< m³/s
+    glm::vec2 velocity{0.f}; ///< m/s along local x and z the water arrives with (a river's inflow)
+    f32 spread = 0.f;        ///< m/s it runs outward at the rim: a jet from above, turning sideways
+    f32 foam = 0.f;          ///< density of the foam it makes there (0 to 1)
+};
+
+/// @brief The water at a point (ShallowWater::probe), a few frames old. Local space.
+struct ShallowWaterSample {
+    bool valid = false; ///< false until the first readback arrives, and outside the domain
+    bool wet = false;
+    f32 surface = 0.f;  ///< height of the water's surface (of the bed where it is dry)
+    f32 depth = 0.f;
+    f32 bed = 0.f;
+    glm::vec2 velocity{0.f}; ///< m/s along x and z
 };
 
 class ShallowWater {
@@ -144,6 +167,13 @@ public:
     void updateSource(u32 id, const ShallowWaterSource& source);
     void removeSource(u32 id);
 
+    /// @brief Follow the water at a point (local x, z), for the CPU: floating things, sounds,
+    /// swimming. Read `probe` from the next frames on. Up to 128 probes.
+    u32 addProbe(glm::vec2 position);
+    void moveProbe(u32 id, glm::vec2 position);
+    void removeProbe(u32 id);
+    [[nodiscard]] ShallowWaterSample probe(u32 id) const;
+
     /// @brief Replace the bed (resolution.x * resolution.y heights, x fastest); the water
     /// keeps its depth.
     Expected<void> setBed(std::span<const f32> heights);
@@ -171,9 +201,10 @@ public:
     /// Textures (GpuScene handles to images the simulation rewrites): surface offset
     /// (RGBA32F, (0, height, 0)), tangent-space normals, (speed m/s, depth m) in R and G
     /// (the material's thickness texture), coverage (alpha: 1 where the water shows; the
-    /// material's alpha-tested base color texture), bed offset and bed normals.
+    /// material's alpha-tested base color texture), bed offset and bed normals, and motion
+    /// (velocity x, z in m/s, foam: the material's flow texture).
     struct Textures {
-        TextureHandle displacement, normal, flow, coverage, bedDisplacement, bedNormal;
+        TextureHandle displacement, normal, flow, coverage, bedDisplacement, bedNormal, motion;
     };
     [[nodiscard]] const Textures& textures() const;
 

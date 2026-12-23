@@ -242,6 +242,11 @@ struct Material {
     /// fine for a pixel widen the reflections instead. Scales their steepness: 1 = as wind
     /// does on a pond, 0 = none (the default). Not for the ocean, whose waves have their own.
     f32 windRipples = 0.f;
+    /// Water: how it flows, from a linear texture over the surface: R, G = velocity along
+    /// the object's +X and +Z (m/s), B = density of foam (0 to 1). Small ripples and lace of
+    /// foam are then carried along by the current, in the shading and in the caustics, and
+    /// wind ripples fade where it runs fast. ShallowWater writes one for its surface.
+    TextureBinding flowTexture;
     /// Hair: shade with a hair fiber model instead (Marschner's three lobes in the
     /// approximation of Karis 2016): a white primary highlight shifted toward the root, a
     /// secondary highlight tinted by the base color shifted toward the tip, light through

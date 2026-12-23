@@ -123,6 +123,9 @@ jobs:
           # Shallow water: the pond with rain, then a coarse pond with open edges.
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shallow-water --water-rain --wind 9,45
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --water-cells 64 --water-open
+          # Flowing water: a river with a waterfall, and a tap over a sink
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --river --max-frame-delta 0.07 --size 640x360
+          ${{ matrix.sandbox }} --frames 10 --strict --no-gui --faucet --max-frame-delta 0.07 --size 640x360
           # FFT ocean: following a 10 m/s wind toward 30 degrees, then small cascades from above
           # with the hemispheric ambient (the sea's far part beyond the shadow cascades).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --ocean --wind 10,30

@@ -83,7 +83,8 @@ public float3 causticSurfaceLight(SceneGlobals* g, float3 worldPos, float3 norma
     float NoL = abs(dot(normal, c.lightDir));
     float slope = c.texelSize * min(sqrt(max(1.0 - NoL * NoL, 0.0)) / max(NoL, 1e-3), 8.0) / c.depthRange;
     float tolerance = slack + 1.5 * slope;
-    float3 light = float3(shadow * (1.0 - behindTransmissiveFiltered(c, q, tolerance)));
+    float film = 0.002 / c.depthRange; // thinner than this, nothing transmissive is there
+    float3 light = float3(0.0);
     // Photons landed on the nearest opaque surface: points behind it, and points in front
     // of it (the transmissive surfaces themselves), get none. Bilinear over the texels whose
     // opaque depth is this point's, so the light on one surface does not bleed onto another
@@ -97,9 +98,16 @@ public float3 causticSurfaceLight(SceneGlobals* g, float3 worldPos, float3 norma
         int2 o = int2(k & 1, k >> 1);
         int2 tk = clamp(b + o, int2(0), int2(last));
         float opaque = loadTexture2D(c.depthOpaque, tk).r;
-        if (abs(q.z - opaque) > tolerance) continue;
+        float front = loadTexture2D(c.depthFront, tk).r;
         float weight = (o.x == 1 ? w.x : 1.0 - w.x) * (o.y == 1 ? w.y : 1.0 - w.y);
-        light += weight * loadTexture2D(c.map, tk).rgb * c.intensity;
+        // Either in front of what is transmissive there, lit directly, or behind it, lit by what
+        // came through: never both. In water shallower than the tolerance, the nearer of its
+        // surface and its bed decides.
+        bool transmissive = front > opaque + film;
+        bool behind = transmissive && q.z < front - min(tolerance, 0.5 * (front - opaque));
+        if (!behind) light += weight * shadow;
+        if ((behind || !transmissive) && abs(q.z - opaque) <= tolerance)
+            light += weight * loadTexture2D(c.map, tk).rgb * c.intensity;
     }
     return lerp(float3(shadow), light, causticEdgeFade(q.xy));
 }

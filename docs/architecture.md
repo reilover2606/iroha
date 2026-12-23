@@ -888,6 +888,13 @@ Each layer may depend only on the layers below it.
 
 ## Shallow water (M18)
 
+`WaterStream` (`engine/src/render/water_stream.cpp`, `shaders/passes/water_stream.slang`)
+is water in the air. It is a tube (or a flat sheet) with one joint per cross-section, drawn
+as a skinned mesh, so depth, shadows, caustics, motion vectors and transparency need nothing
+of their own. The CPU keeps a short history of the nozzle; each ring is water of one age and
+flies in closed form from where and how the nozzle was then, its cross-section shrinking so
+that the flow stays the same. A compute pass writes the rings' joints, beads and textures.
+
 `ShallowWater` (`engine/src/render/shallow_water.cpp`, `shaders/passes/shallow_water.slang`)
 solves the 2D shallow water equations: depth-averaged flow, one velocity per water
 column, for water much shallower than it is wide.
