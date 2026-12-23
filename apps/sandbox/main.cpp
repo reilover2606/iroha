@@ -156,6 +156,8 @@
 //   --timings       log the GPU time of every pass at the end, and the shaders' runs
 //   --no-ray-tracing  do not use the GPU's ray queries even if it has them
 //   --field N       --vegetation with N x N patches of the grass: a stress test for overdraw
+//   --faces N       N x N heads of 8 k vertices with 52 morph targets each, all animated (up to
+//                   16): a stress test for blend shapes
 //   --vegetation    a meadow beyond the scene: grass and three trees swaying with the wind
 //                   (see --wind), and the camera looking at it
 //   --custom-shaders  start with the app's custom shaders on (sandbox/surface on the pyramid and
@@ -316,6 +318,7 @@ struct SandboxOptions {
     bool shadowStagger = true;
     f32 shadowMargin = -1.f; // < 0 = the default
     u32 field = 1;
+    u32 faces = 0;
     bool shadows = true;
     std::optional<f32> minCasterTexels;
     bool paused = false;
@@ -635,6 +638,16 @@ protected:
                 const glm::vec3 eye = hallPosition_ + glm::vec3(-5.5f, 1.7f, 3.2f);
                 const glm::vec3 target = hallPosition_ + glm::vec3(1.5f, 1.4f, -1.f);
                 fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
+        if (options_.faces > 0) {
+            createFaces();
+            if (!options_.view) {
+                const f32 back = 1.5f + 1.4f * static_cast<f32>(options_.faces);
+                const glm::vec3 eye = kFacesPosition + glm::vec3(0.f, 1.2f + 0.4f * back, back);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, kFacesPosition, glm::vec3(0.f, 1.f, 0.f))));
                 scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
                 scene_->setActiveCamera(editorCamera_);
             }
@@ -1259,6 +1272,16 @@ private:
                 const glm::quat bend = glm::angleAxis(0.3f * std::sin(phase), glm::vec3(0.f, 0.f, 1.f)) *
                                        glm::angleAxis(0.25f * std::sin(0.8f * phase + 1.f), glm::vec3(1.f, 0.f, 0.f));
                 scene_->setRotation(w.entity, w.base * bend);
+            }
+            // Faces: each shape comes and goes on its own, about a fifth of them at a time.
+            for (usize f = 0; f < faces_.size(); ++f) {
+                if (!scene_->valid(faces_[f])) continue;
+                scene_->patch<MorphWeights>(faces_[f], [&](MorphWeights& mw) {
+                    for (usize i = 0; i < mw.weights.size(); ++i) {
+                        const f32 phase = static_cast<f32>(f) * 1.7f + static_cast<f32>(i) * 2.4f;
+                        mw.weights[i] = std::max(0.f, 5.f * std::sin(t * (0.9f + 0.03f * static_cast<f32>(i)) + phase) - 4.f);
+                    }
+                });
             }
             // Morph weights: the blob squashes and grows spikes, the tentacle's tip swells.
             for (const Morpher& m : morphers_) {
@@ -2004,6 +2027,71 @@ private:
                 log::info("  {:8.3f} M vertices {:8.3f} M fragments ({:.2f} a pixel)  {}", static_cast<f64>(t.vertices) / 1e6,
                           static_cast<f64>(t.fragments) / 1e6,
                           static_cast<f64>(t.fragments) / (static_cast<f64>(size.width) * size.height), t.name);
+    }
+
+    /// --faces N: heads (spheres) with as many blend shapes as a facial capture rig, each a
+    /// bump or dent on a small part of the head.
+    void createFaces() {
+        constexpr u32 kAround = 128, kDown = 64, kTargets = 52;
+        std::vector<Vertex> vertices;
+        std::vector<u32> indices;
+        for (u32 j = 0; j <= kDown; ++j) {
+            for (u32 i = 0; i <= kAround; ++i) {
+                const glm::vec2 uv(static_cast<f32>(i) / kAround, static_cast<f32>(j) / kDown);
+                const f32 a = uv.x * 6.2831853f, b = uv.y * 3.1415927f;
+                const glm::vec3 n(std::sin(b) * std::cos(a), std::cos(b), -std::sin(b) * std::sin(a));
+                vertices.push_back({.position = 0.5f * n,
+                                    .normal = n,
+                                    .tangent = glm::vec4(-std::sin(a), 0.f, -std::cos(a), 1.f),
+                                    .uv = uv});
+            }
+        }
+        for (u32 j = 0; j < kDown; ++j) {
+            for (u32 i = 0; i < kAround; ++i) {
+                const u32 k = j * (kAround + 1) + i, below = k + kAround + 1;
+                for (u32 v : {k, below, k + 1, k + 1, below, below + 1}) indices.push_back(v);
+            }
+        }
+        std::vector<MorphTarget> targets(kTargets);
+        for (u32 t = 0; t < kTargets; ++t) {
+            // Spread evenly over the head, 0.35 to 0.65 rad wide, every third one a dent.
+            const f32 y = 1.f - 2.f * (static_cast<f32>(t) + 0.5f) / kTargets, a = 2.3999632f * static_cast<f32>(t);
+            const f32 h = std::sqrt(1.f - y * y);
+            const glm::vec3 center(h * std::cos(a), y, h * std::sin(a));
+            const f32 reach = 0.35f + 0.1f * static_cast<f32>(t % 4), height = t % 3 == 2 ? -0.06f : 0.08f;
+            MorphTarget& target = targets[t];
+            target.name = "shape " + std::to_string(t);
+            target.positions.assign(vertices.size(), glm::vec3(0.f));
+            target.normals.assign(vertices.size(), glm::vec3(0.f));
+            for (usize v = 0; v < vertices.size(); ++v) {
+                const glm::vec3 n = vertices[v].normal;
+                const f32 cosine = glm::dot(n, center);
+                const f32 x = std::acos(std::clamp(cosine, -1.f, 1.f)) / reach;
+                if (x >= 1.f) continue;
+                const f32 w = 1.f - x * x;
+                target.positions[v] = n * (height * w * w);
+                // The normal leans away from the center by the slope over the sphere's radius.
+                const glm::vec3 away = n * cosine - center;
+                const f32 len = glm::length(away);
+                if (len > 1e-4f) target.normals[v] = away / len * (height * 4.f * x * w / (reach * 0.5f));
+            }
+        }
+        auto mesh = gpu_->createMesh(vertices, indices, "face", {}, targets);
+        auto material = gpu_->createMaterial({.name = "face", .baseColorFactor = {0.8f, 0.55f, 0.42f, 1.f}, .roughnessFactor = 0.45f});
+        if (!mesh || !material) {
+            log::error("--faces: {}", !mesh ? mesh.error().message : material.error().message);
+            return;
+        }
+        const u32 n = options_.faces;
+        for (u32 k = 0; k < n * n; ++k) {
+            const glm::vec3 at(1.3f * (static_cast<f32>(k % n) - 0.5f * static_cast<f32>(n - 1)), 0.f,
+                               1.3f * (static_cast<f32>(k / n) - 0.5f * static_cast<f32>(n - 1)));
+            const Entity e = scene_->createEntity("face", kNullEntity, Transform{.position = kFacesPosition + at});
+            scene_->setMesh(e, *mesh, *material);
+            scene_->setMorphWeights(e, std::vector<f32>(kTargets, 0.f));
+            faces_.push_back(e);
+        }
+        log::info("Faces: {} heads of {} vertices, {} morph targets each", n * n, vertices.size(), kTargets);
     }
 
     /// --vegetation: a meadow beyond the scene (-z), swaying with the global wind: a patch of
@@ -4408,6 +4496,8 @@ private:
     std::vector<Drifter> drifters_;
     std::vector<Swayer> swayers_;
     std::vector<Morpher> morphers_;
+    static constexpr glm::vec3 kFacesPosition{0.f, 1.f, 40.f}; ///< --faces: clear of the test scene
+    std::vector<Entity> faces_;
     bool sway_ = true;
     f64 lastAnimated_ = -1.0;
 
@@ -4829,6 +4919,9 @@ int main(int argc, char** argv) {
             options.vegetation = true;
             parseNumber(argv[++i], options.field);
             options.field = std::clamp(options.field, 1u, 32u);
+        } else if (arg == "--faces" && i + 1 < argc) {
+            parseNumber(argv[++i], options.faces);
+            options.faces = std::min(options.faces, 16u);
         } else if (arg == "--gi") {
             options.gi = true;
         } else if (arg == "--no-wind-map") {
