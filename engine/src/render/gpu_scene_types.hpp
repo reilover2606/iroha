@@ -333,14 +333,26 @@ struct Gi {
     f32 intensity, hysteresis, rayDistance, normalBias, viewBias, maxRadiance;
     u32 specularOcclusion;
     u32 pad;
+    u64 probeLight;
+    u64 pad1;
 };
-static_assert(sizeof(Gi) == 80 * kGiMaxCascades + 16 * 3 + 48 + 48);
+static_assert(sizeof(Gi) == 80 * kGiMaxCascades + 16 * 3 + 48 + 48 + 16);
+constexpr u32 kGiProbeLightSize = 48;
+
+/// The grids' light on screen at half resolution (GpuGiScreen).
+struct GiScreen {
+    u32 light[6];
+    u32 surface, surfaceOut;
+    u32 lightOut[6];
+    glm::uvec2 size;
+};
+static_assert(sizeof(GiScreen) == 64);
 
 /// Push constants of passes/gi.slang.
 struct GiPush {
     u64 globals;
     u32 cascade;
-    u32 pad;
+    u32 depth; ///< csScreen: sampled depth buffer
 };
 
 struct SceneGlobals {
@@ -408,7 +420,7 @@ struct SceneGlobals {
     f32 windDetailDistance;  ///< Wind::detailDistance, 0 = everywhere
     glm::vec4 windEye;       ///< xyz: the camera vegetation's detail is measured from (kept by probe captures)
     u64 gi;                  ///< Gi x 3: shading's, the one the rays read, one that is off
-    u64 pad3;
+    u64 giScreen;            ///< GiScreen (0 = none)
 };
 static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16);
 

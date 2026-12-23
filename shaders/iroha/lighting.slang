@@ -431,7 +431,7 @@ public float3 probeDirection(GpuProbe p, float3 local, float3 worldPos, float3 R
 }
 
 /// Direction from a world position toward the camera.
-float3 towardCamera(SceneGlobals* g, float3 worldPos) {
+public float3 towardCamera(SceneGlobals* g, float3 worldPos) {
     if ((g.flags & SCENE_ORTHOGRAPHIC) != 0) return normalize(g.view[2].xyz);
     float3 d = g.cameraPosition.xyz - worldPos;
     return d * rsqrt(max(dot(d, d), 1e-12));
@@ -450,6 +450,13 @@ float3 occludedSky(SceneGlobals* g, GiLight l, float3 R, float3 sky) {
 
 /// Whether the sky's reflections need the probe grids' light around the reflected direction.
 bool skyIsOccluded(SceneGlobals* g) { return giEnabled(g) && g.gi.specularOcclusion != 0; }
+
+/// The probe grids' light on a surface facing `N` from the hemisphere around `dir`: from
+/// `field` where there is one (giScreenField).
+public GiLight gridLight(SceneGlobals* g, GiField field, float3 worldPos, float3 N, float3 dir) {
+    if (field.weight >= 0.0) return giFieldLight(field, dir);
+    return giSample(g.gi, worldPos, N, towardCamera(g, worldPos), dir);
+}
 
 /// ambientRadiance with the probe grids' light around R at hand (`l`, used if `occluded`).
 float3 ambientRadianceWith(SceneGlobals* g, float3 worldPos, float3 R, float roughness, bool probes, bool occluded, GiLight l) {
@@ -480,14 +487,15 @@ float3 ambientRadianceWith(SceneGlobals* g, float3 worldPos, float3 R, float rou
 /// perceptual roughness (pre-exposed): the local reflection probes around the point, each
 /// taking its weight of what the ones before it left, then the environment for the rest,
 /// as far as the global illumination's probe grids see it (occludedSky). `probes` false:
-/// the environment alone, unoccluded.
-public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float roughness, bool probes = true) {
+/// the environment alone, unoccluded. `field`: the grids' light there, if known.
+public float3 ambientRadiance(SceneGlobals* g, float3 worldPos, float3 N, float3 R, float roughness, bool probes = true,
+                              GiField field = giNoField()) {
     bool occluded = probes && skyIsOccluded(g);
     GiLight l;
     l.irradiance = float3(0.0);
     l.sky = 0.0;
     l.weight = 0.0;
-    if (occluded) l = giSample(g.gi, worldPos, N, towardCamera(g, worldPos), R);
+    if (occluded) l = gridLight(g, field, worldPos, N, R);
     return ambientRadianceWith(g, worldPos, R, roughness, probes, occluded, l);
 }
 
@@ -512,12 +520,13 @@ float3 ambientIrradianceWith(SceneGlobals* g, float3 worldPos, float3 n, bool pr
 
 /// Irradiance / pi at `worldPos` facing `n` (pre-exposed): the ray-traced global
 /// illumination where its probe grids reach, then blended like ambientRadiance.
-public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool probes = true) {
+public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool probes = true,
+                                GiField field = giNoField()) {
     GiLight l;
     l.irradiance = float3(0.0);
     l.sky = 0.0;
     l.weight = 0.0;
-    if (probes && giEnabled(g)) l = giSample(g.gi, worldPos, n, towardCamera(g, worldPos), n);
+    if (probes && giEnabled(g)) l = gridLight(g, field, worldPos, n, n);
     return ambientIrradianceWith(g, worldPos, n, probes, l);
 }
 
@@ -527,12 +536,13 @@ public float3 ambientIrradiance(SceneGlobals* g, float3 worldPos, float3 n, bool
 /// With ray-traced global illumination, its probe grids give the irradiance and dim the sky.
 /// `skyOnly`: reflections that point below the horizon are mirrored up (a water surface,
 /// whose downward reflections meet more water, which reflects the sky), and the probes
-/// are not used.
-public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worldPos, float3 V, bool skyOnly = false) {
+/// are not used. `field`: the probe grids' light at the point, if known (giScreenField).
+public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worldPos, float3 V, bool skyOnly = false,
+                                     GiField field = giNoField()) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT)
         return evaluateAmbient(s, V, g.ambientSky.rgb, skyOnly ? g.ambientSky.rgb : g.ambientGround.rgb);
     bool probes = !skyOnly && (g.probeCount > 0 || giEnabled(g));
-    if (s.hair) return evaluateHairAmbient(s, V, ambientIrradiance(g, worldPos, hairNormal(s, V), probes));
+    if (s.hair) return evaluateHairAmbient(s, V, ambientIrradiance(g, worldPos, hairNormal(s, V), probes, field));
     float3 N = s.normal;
     float NoV = max(dot(N, V), 1e-4);
     float a = s.roughness * s.roughness;
@@ -554,7 +564,11 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
     // Leaves and blades take the light behind them from the same probes, which do not see
     // them (GlobalIlluminationSettings::vegetation); a curtain's far side needs its own.
     bool back = s.foliage && s.diffuseTransmission > 0.0;
-    if (back && probes && giEnabled(g)) {
+    if (probes && giEnabled(g) && field.weight >= 0.0) {
+        grids.first = giFieldLight(field, N);
+        if (occluded) grids.second = giFieldLight(field, R);
+        if (back) behind = giFieldLight(field, -N);
+    } else if (back && probes && giEnabled(g)) {
         // Their second direction is the far side; how much sky a blade's faint reflection
         // sees is taken from the normal's hemisphere.
         GiPair sides = giSamplePair(g.gi, worldPos, N, towardCamera(g, worldPos), N, -N);
@@ -572,7 +586,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
     if (s.diffuseTransmission > 0.0) {
         // Diffuse transmission: the environment behind the surface, through it.
         float3 light = back ? ambientIrradianceWith(g, worldPos, -N, probes, behind)
-                            : ambientIrradiance(g, worldPos, -N, probes);
+                            : ambientIrradiance(g, worldPos, -N, probes, field);
         transmitted = light * s.diffuseTransmissionColor * s.backTransmittance *
                       diffuseWeight(s) * s.diffuseTransmission * (1.0 - specularAlbedo);
     }
@@ -587,7 +601,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
         float sa = s.sheenRoughness * s.sheenRoughness;
         float3 Rs = normalize(lerp(reflect(-V, N), N, sa * sa));
         if (skyOnly) Rs.y = abs(Rs.y);
-        float3 sheenLight = ambientRadiance(g, worldPos, N, Rs, s.sheenRoughness, probes);
+        float3 sheenLight = ambientRadiance(g, worldPos, N, Rs, s.sheenRoughness, probes, field);
         float keep = 1.0 - max3(s.sheenColor) * s.sheenAlbedoV;
         l.diffuse *= keep;
         l.specular *= keep;
@@ -612,7 +626,7 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
         float2 abc = sampleTexture2DLevel(g.brdfLut, SAMPLER_LINEAR_CLAMP, float2(NcV, s.clearcoatRoughness), 0.0).rg;
         float coatAO = saturate(pow(NcV + ao, exp2(-16.0 * ca - 1.0)) - 1.0 + ao);
         float3 coatReflectance = float3(s.clearcoat * (kClearcoatF0 * abc.x + abc.y) * coatAO);
-        l.clearcoat = ambientRadiance(g, worldPos, Nc, Rc, s.clearcoatRoughness, probes) * coatReflectance;
+        l.clearcoat = ambientRadiance(g, worldPos, Nc, Rc, s.clearcoatRoughness, probes, field) * coatReflectance;
         l.clearcoatReflectance = coatReflectance;
     }
     return l;
@@ -624,7 +638,8 @@ public Lighting evaluateAmbientLight(SceneGlobals* g, SurfaceData s, float3 worl
 /// coat's normal and roughness, the clear coat's). Must match evaluateAmbientLight and evaluateAmbient, which
 /// screen-space reflections rely on to swap it for what they see (and to fall back to it,
 /// the probes included, where they miss).
-public float3 ambientReflection(SceneGlobals* g, float3 worldPos, float3 N, float3 V, float roughness) {
+public float3 ambientReflection(SceneGlobals* g, float3 worldPos, float3 N, float3 V, float roughness,
+                                GiField field = giNoField()) {
     if (g.ambientMode != AMBIENT_ENVIRONMENT) {
         float3 R = reflect(-V, N);
         float3 irradiance = lerp(g.ambientGround.rgb, g.ambientSky.rgb, N.y * 0.5 + 0.5);
@@ -632,5 +647,5 @@ public float3 ambientReflection(SceneGlobals* g, float3 worldPos, float3 N, floa
     }
     float a = roughness * roughness;
     float3 R = normalize(lerp(reflect(-V, N), N, a * a));
-    return ambientRadiance(g, worldPos, N, R, roughness, g.probeCount > 0 || giEnabled(g));
+    return ambientRadiance(g, worldPos, N, R, roughness, g.probeCount > 0 || giEnabled(g), field);
 }

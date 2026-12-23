@@ -31,6 +31,7 @@ import iroha.common;
 import iroha.bindless;
 import iroha.scene;
 import iroha.lighting;
+import iroha.gi;
 
 struct DepthPyramidPush {
     uint source;      // sampled: the depth buffer (level 1) or the level above
@@ -308,6 +309,8 @@ float4 psComposite(float4 position: SV_Position) : SV_Target0 {
     }
     float4 reflected = total > 1e-4 ? sum / total : nearest;
     if (debug) return float4(reflected.rgb, 1.0);
-    float3 environment = ambientReflection(g, P, N, viewDirection(g, P), w.a);
+    float3 V = viewDirection(g, P);
+    GiField field = giScreenField(g, position.xy, z, N, V); // as the draw pass had it
+    float3 environment = ambientReflection(g, P, N, V, w.a, field);
     return float4(w.rgb * (reflected.rgb - reflected.a * environment), 0.0);
 }

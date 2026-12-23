@@ -358,6 +358,7 @@ struct SandboxOptions {
     std::optional<TextureCompression> textureCompression;
     bool fogVolume = false;
     bool fogSkipHidden = true;
+    bool giHalf = true;
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
@@ -544,6 +545,7 @@ protected:
         scene_->settings.probes.enabled = options_.probesEnabled;
         scene_->settings.globalIllumination.enabled = options_.gi;
         scene_->settings.globalIllumination.showProbes = options_.giProbes;
+        scene_->settings.globalIllumination.halfResolution = options_.giHalf;
         if (options_.giGrids) scene_->settings.globalIllumination.cascades = *options_.giGrids;
         if (options_.giRays) scene_->settings.globalIllumination.raysPerProbe = *options_.giRays;
         if (options_.gi && !gpu_->globalIlluminationSupported())
@@ -2333,6 +2335,7 @@ private:
             gis.spacing = 0.5f;
             gis.cascadesPerFrame = 1;
             gis.cascades = 6;
+            gis.halfResolution = false;
             break;
         case 39:
             if (expected) {
@@ -3731,6 +3734,7 @@ private:
             ImGui::Checkbox("occlude sky reflections", &gis.specularOcclusion);
             ImGui::SameLine();
             ImGui::Checkbox("vegetation blocks light", &gis.vegetation);
+            ImGui::Checkbox("half-resolution lookup", &gis.halfResolution);
             ImGui::SliderFloat("intensity##gi", &gis.intensity, 0.f, 4.f, "%.2f");
             ImGui::SliderFloat("probe spacing (m)", &gis.spacing, 0.25f, 4.f, "%.2f");
             auto slider = [](const char* label, u32& value, int lo, int hi) {
@@ -4825,6 +4829,8 @@ int main(int argc, char** argv) {
             options.field = std::clamp(options.field, 1u, 32u);
         } else if (arg == "--gi") {
             options.gi = true;
+        } else if (arg == "--gi-full") {
+            options.giHalf = false;
         } else if (arg == "--gi-probes") {
             options.gi = true;
             options.giProbes = true;

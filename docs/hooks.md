@@ -1665,6 +1665,7 @@ sky. Beyond the coarsest grid the light is as without global illumination.
 | `rayDistance` | 500 | Rays end here and see the sky (meters). |
 | `normalBias`, `viewBias` | 0.2, 0.15 | How far off the surface, along its normal and toward the camera, light is looked up (in probe spacings). More hides self-shadowing blotches, less leaks less. |
 | `specularOcclusion` | true | Dim the sky's reflections where geometry hides it. |
+| `halfResolution` | true | Look the probes up once per 2 × 2 pixels and share that between everything shaded there (see Cost below). Off: several full lookups per pixel, as before it existed. |
 | `vegetation` | false | Materials that sway in the wind block and bounce light too, in their rest pose. Dense grass slows the rays down. |
 | `maxLights` | 64 | Point and spot lights the hits can pick from, in view or not: the brightest and nearest first. |
 | `showProbes` | false | Draw the probes as spheres lit by what they hold (red: inside geometry, unused). |
@@ -1689,13 +1690,19 @@ own (as they need anyway to light what is near them); large emissive surfaces ne
 
 **Cost.** The rays are the smaller part of it. In this order:
 
-- *Lookups*, inside `scene: draw`: every shaded surface reads 8 probes (16 where two grids blend),
-  whatever the settings above. On an RTX 4060 at 1080p they took 4 ms in a room and 12 ms in a
-  field of grass, where blades overlap; keep `SceneView::opaqueDepthPrepass` on, so that only what
-  is visible reads them. `specularOcclusion` off saves a third of the texture reads.
-  Vegetation with `diffuseTransmission` shares one lookup for its two sides if its material
-  has wind; other surfaces with it (curtains) take two. The fog reads on a grid of half its
-  resolution.
+- *Lookups*: every lit point reads 8 probes (16 where two grids blend) and tests whether each
+  sees it. With `halfResolution`, `scene: gi screen` does that once per 2 × 2 pixels of the
+  depth prepass and keeps the light from every direction, so that `scene: draw` and
+  `scene: reflections` take the light on both sides of a leaf, its reflections and its clear
+  coat from one read of 10 texels. It needs `SceneView::opaqueDepthPrepass` or
+  `maskedDepthPrepass` (both on by default). See-through surfaces, and the few thin things that no
+  texel hit, take full lookups. The two look the same but for the shapes of the light in
+  corners, and blades of grass, which lose dark blotches near the ground. To undo it:
+  `scene.settings.globalIllumination.halfResolution = false;`.
+- *Full lookups* (`halfResolution` off, no prepass, and see-through surfaces) cost 24 texture reads
+  or more per pixel. On an RTX 4060 at 1080p they took 4 to 5 ms of `scene: draw` and
+  `scene: reflections`, and 12 ms in a field of grass without the depth prepass.
+  `specularOcclusion` off saves a third of them. The fog reads on a grid of half its resolution.
 - *Rays*: `cascadesPerFrame` x `raysPerProbe`, about 1 ms there with the defaults. Probes in the
   open air and out of view take every fourth turn, and those with steady light every other one;
   `giRays` tells how many are left.

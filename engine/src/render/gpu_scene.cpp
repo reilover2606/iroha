@@ -968,7 +968,7 @@ struct GpuScene::Impl {
             auto pg = device.createBuffer({kMaxProbeCaptures * probeGlobalsStride() + sizeof(gpu::Fog),
                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
                                            "scene probe capture globals"});
-            auto gb = device.createBuffer({3 * sizeof(gpu::Gi) + u64(std::max(1u, config.maxLights)) * sizeof(u32),
+            auto gb = device.createBuffer({3 * sizeof(gpu::Gi) + sizeof(gpu::GiScreen) + u64(std::max(1u, config.maxLights)) * sizeof(u32),
                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu,
                                            "scene global illumination"});
             if (!gb || !g || !d || !m || !rb || !v || !l || !sh || !fg || !ca || !oc || !pr || !pg) {
@@ -3939,12 +3939,19 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.probeSH = s.probeImages.sh.valid() ? s.probeImages.sh.address : 0;
     g.probeCount = s.lastVisibleProbes;
 
+    // The depth prepass, below, tells where the light of the probe grids is needed and how
+    // far the fog can be seen.
+    const bool opaquePrepass = view.opaqueDepthPrepass && drawCount > 0 && s.bucketOffset[2] > s.bucketOffset[0];
+    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && s.bucketOffset[4] > s.bucketOffset[2];
+    const bool prepass = opaquePrepass || maskedPrepass;
+
     // -- Global illumination: what shading reads, what the rays read, and one that is off.
+    const bool giScreenOn = giOn && gis.halfResolution && prepass && s.gi->ensureScreen({target.width, target.height});
     {
         gpu::Gi blocks[3]{};
         if (giOn) {
-            const u64 list = fb.gi.address + sizeof(blocks);
-            std::memcpy(static_cast<u8*>(fb.gi.mapped) + sizeof(blocks), giLights.data(), giLights.size() * sizeof(u32));
+            const u64 list = fb.gi.address + sizeof(blocks) + sizeof(gpu::GiScreen);
+            std::memcpy(static_cast<u8*>(fb.gi.mapped) + sizeof(blocks) + sizeof(gpu::GiScreen), giLights.data(), giLights.size() * sizeof(u32));
             s.gi->prepare({.settings = gis,
                            .camera = glm::dvec3(cameraPos),
                            .preExposure = pre,
@@ -3961,6 +3968,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             }
         }
         std::memcpy(fb.gi.mapped, blocks, sizeof(blocks));
+        if (giScreenOn) {
+            const gpu::GiScreen screen = s.gi->screen();
+            std::memcpy(static_cast<u8*>(fb.gi.mapped) + sizeof(blocks), &screen, sizeof(screen));
+            g.giScreen = fb.gi.address + sizeof(blocks);
+        }
         vmaFlushAllocation(s.device.allocator(), fb.gi.allocation, 0, VK_WHOLE_SIZE);
         g.gi = fb.gi.address;
     }
@@ -3970,10 +3982,6 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool fogView = view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::FogTransmittance;
     const bool fogOn = fs.enabled && fogView && s.ensureFogImages();
     const bool fogGridOn = fogOn && giOn && s.ensureFogLightGrid();
-    // The depth prepass, below, tells how far the fog can be seen.
-    const bool opaquePrepass = view.opaqueDepthPrepass && drawCount > 0 && s.bucketOffset[2] > s.bucketOffset[0];
-    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && s.bucketOffset[4] > s.bucketOffset[2];
-    const bool prepass = opaquePrepass || maskedPrepass;
     const bool fogColumnsOn = fogOn && fs.skipHidden && prepass && s.ensureFogColumns();
     gpu::Fog fog{};
     const glm::uvec3 fogGrid = glm::max(s.config.fogGrid, glm::uvec3(1));
@@ -4128,6 +4136,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             cg.causticLight = -1;
             cg.probes = 0;
             cg.probeCount = 0;
+            cg.giScreen = 0;
             cg.shadows = fb.probeGlobals.address + offset + s.probeShadowsOffset();
             cg.clusterCounts = fb.probeGlobals.address + offset + s.probeClusterOffset();
             cg.clusterLights = cg.clusterCounts + sizeof(u32);
@@ -4828,6 +4837,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool clearDepth = view.clearDepth;
     auto bucketsUsed = [&](u32 first, u32 last) { return drawCount > 0 && bucketOffset[last] > bucketOffset[first]; };
     GraphImage fogIntegrated; // made after the depth prepass, below
+    std::array<GraphImage, 7> giScreen; // likewise
+    auto giScreenReads = [&](PassBuilder& b) {
+        if (giScreenOn)
+            for (GraphImage img : giScreen) b.sampled(img, ShaderStages::Fragment);
+    };
     // Fragment-stage reads every shading pass makes.
     auto shadingReads = [&](PassBuilder& b) {
         b.buffer(commands, BufferAccess::Indirect);
@@ -4836,6 +4850,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Fragment);
         for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Fragment);
         if (fogIntegrated.valid()) b.sampled(fogIntegrated, ShaderStages::Fragment);
+        giScreenReads(b);
         if (causticsOn) {
             b.sampled(causticDepthOpaque, ShaderStages::Fragment);
             b.sampled(causticDepthFront, ShaderStages::Fragment);
@@ -4860,6 +4875,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                             [&](u32 bucket) { return depthPsos[bucket]; });
             });
     }
+
+    if (giScreenOn) giScreen = s.gi->addScreenPass(graph, fb.globals.address, depth);
 
     // -- Fog: after the prepass, which tells how much of it can be seen.
     if (fogOn) {
@@ -5216,6 +5233,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             [&](PassBuilder& b) {
                 b.color(color, LoadOp::Load);
                 b.sampled(accumulated, ShaderStages::Fragment);
+                giScreenReads(b);
                 b.sampled(depth, ShaderStages::Fragment);
                 b.sampled(reflectionNormal, ShaderStages::Fragment);
                 b.sampled(reflectionWeight, ShaderStages::Fragment);

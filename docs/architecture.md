@@ -1438,10 +1438,14 @@ about joints or blend shapes.
    lights                  local lights near the grids (≤ maxLights, by brightness / distance²) join the list
    scene: acceleration structures   BLAS builds and refits, then the TLAS (only when something changed)
    scene: gi trace         csTrace per updated cascade: raysPerProbe turning rays per probe, 32 fixed ones now and then
-   scene: gi update        csIrradiance (followLight), csDistance (atlas tiles), csClassify (placement, age)
+   scene: gi update        csIrradiance (followLight), csDistance (atlas tiles), csClassify (placement, age),
+                           csProbeLight (each probe's light along the axes)
+   scene: gi screen        csScreen, after the depth prepass: the grids' light per 2 x 2 pixels
  gi.slang
    giSample                finest grid that covers the point, 8 probes, blending into the next
    giSamplePair            the same for two directions (normal and reflection) at once
+   giFieldAt               the same for every direction (GiField), from csProbeLight's buffer
+   giScreenField           csScreen's GiField at a pixel, or none (then giSample)
  fog.slang
    csLightGrid             the grids' light at half the froxels' resolution, before csScatter
  lighting.slang
@@ -1475,6 +1479,23 @@ about joints or blend shapes.
   version compared each texel's update with its history and followed a difference of over half at once:
   in a dark room with candles, every ray that found a flame was such a difference, and
   probes flashed up to 8 times brighter and faded over a dozen frames.
+- **Half resolution.** Which probes see a point is the costly part of a lookup and hardly
+  changes between pixels; the direction the light is wanted from changes with every normal
+  map and blade of grass. So `csScreen` settles the first at half resolution and leaves the
+  second open: a `GiField` holds the light along the six axis directions (6 `RGBA16F` images; the
+  mean and half the difference of each opposite pair) and gives that of any direction as
+  `Σ d² even + d odd`, exact on the axes. First-order harmonics were tried first: a room lit
+  from its open side got a black ceiling. The probes' own fields come from their irradiance
+  tiles, in a buffer, so `csScreen` reads no more textures than the distances.
+- **Finding the texel.** `csScreen` picks the nearest and the farthest of each 2 × 2 pixels by
+  turns, and gets the surface's normal from the depths around it, on the side where they go on
+  in a straight line. A seventh image holds depth, weight, probe spacing and that normal.
+  `giScreenField` interpolates where the four texels around a pixel lie at its depth (within
+  a quarter of a probe cell and the surface's slope) and face one way, and takes the best one
+  otherwise, so walls and ceilings do not mix in corners. Where the depths make no surface
+  (grass), the light is looked up from a little above, whatever the blade's normal is.
+  Pixels that match nothing accept a texel within one more cell: one full lookup holds up the
+  whole group of pixels a GPU shades together. In a field of grass at 720p 0.07 % still take one.
 - **Own rotation.** Each probe turns its rays its own way (a hash plus Roberts' R3 sequence).
   With one rotation for all, neighbors erred alike and whole walls pulsed.
 - **Fading in.** A probe that begins anew (it entered the window, or came out of geometry that
@@ -1509,7 +1530,7 @@ spacing), before the opaque depth prepass:
 | `scene: fog light grid` | 0.14 ms | 0.12 to 0.14 ms |
 | `scene: draw`, without and with | 9.3 → 13.6 ms | 12.3 → 23.9 ms |
 
-The rays cost little; the lookups in `scene: draw` cost most, and they multiply with the
+(Those numbers are of full lookups, before `halfResolution`.) The rays cost little; the lookups in `scene: draw` cost most, and they multiply with the
 surfaces shaded per pixel. Hence the depth prepass, and for vegetation (materials with wind) that
 lets light through, one lookup in place of two: probes do not see it, so the light in
 front of and behind a blade comes from the same probes.

@@ -338,6 +338,11 @@ public struct GiStats {
 /// Ray-traced global illumination (iroha/gi.slang): nested grids of probes around the
 /// camera, each a window onto a world-aligned lattice addressed toroidally.
 /// SceneGlobals.gi[0] is what shading reads.
+/// A probe's light (stored exposure) for GiField: halves, rgb and sky, of `even` and `odd`.
+public struct GiProbeLight {
+    public uint2 axes[6];
+};
+
 public struct GpuGi {
     public float4 origin[GI_MAX_CASCADES];   // xyz: world position of the window's first grid point, w: probe spacing (m)
     public int4 cell[GI_MAX_CASCADES];       // xyz: its lattice cell, w: 1 = the cascade holds light
@@ -372,6 +377,8 @@ public struct GpuGi {
     public float maxRadiance;                // pre-exposed clamp of a ray's light (fireflies)
     public uint specularOcclusion;           // the sky's reflections are dimmed by its visibility
     public uint pad;
+    public GiProbeLight* probeLight;         // per probe: its irradiance along the axes
+    public uint64_t pad1;
 };
 
 public struct SceneGlobals {
@@ -439,7 +446,17 @@ public struct SceneGlobals {
     public float windDetailDistance; // Wind::detailDistance, 0 = everywhere
     public float4 windEye;         // xyz: the camera vegetation's detail is measured from (kept by probe captures)
     public GpuGi* gi;              // ray-traced global illumination (cascadeCount 0 = off)
-    public uint64_t pad3;
+    public GpuGiScreen* giScreen;  // its light at half resolution (null = none: look it up in the grids)
+};
+
+/// The probe grids' light on the surfaces of the depth prepass at half resolution, from every
+/// direction (written by passes/gi.slang, read with giScreenField).
+public struct GpuGiScreen {
+    public uint light[6];          // sampled: GiField::even, odd
+    public uint surface;           // sampled: view depth, weight, probe spacing, giPackNormal
+    public uint surfaceOut;        // storage
+    public uint lightOut[6];
+    public uint2 size;
 };
 
 /// A local reflection probe: a prefiltered cube captured in the scene, applied inside a

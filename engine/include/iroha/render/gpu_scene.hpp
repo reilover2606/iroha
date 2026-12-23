@@ -698,6 +698,10 @@ struct GlobalIlluminationSettings {
     f32 normalBias = 0.2f;     ///< how far from the surface light is looked up, in probe spacings
     f32 viewBias = 0.15f;      ///< the same, toward the camera
     bool specularOcclusion = true; ///< dim the sky's reflections where geometry hides it
+    /// Look the grids up once per 2 x 2 pixels, after the depth prepass, and share that between
+    /// everything shaded there (thin things that no such lookup hit take their own). Off:
+    /// several full lookups per pixel; slightly sharper in the shapes of the light.
+    bool halfResolution = true;
     /// Materials that bend in the wind block and bounce light too, in their rest pose (dense
     /// grass slows the rays down).
     bool vegetation = false;
