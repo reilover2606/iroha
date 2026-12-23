@@ -29,6 +29,7 @@ add_library(iroha STATIC
     src/render/ocean.cpp
     src/render/ocean_shore.cpp
     src/render/shallow_water.cpp
+    src/render/water_stream.cpp
     src/render/render_graph.cpp
     src/render/renderer.cpp
     src/render/screenshot.cpp

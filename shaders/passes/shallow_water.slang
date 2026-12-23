@@ -4,7 +4,7 @@
 // centers, the x velocity u on the faces between cells along x, the z velocity v on the
 // faces along z. One RGBA32F state image of (N + 1) x (M + 1) texels holds them all:
 // texel (i, j) = (h of cell (i, j), u of its left face (i - 1/2, j), v of its back face
-// (i, j - 1/2), unused); the extra column and row hold the last faces. The bed is a
+// (i, j - 1/2), foam density 0..1); the extra column and row hold the last faces. The bed is a
 // separate R32F image of N x M.
 //
 // Each substep (Bridson, "Fluid Simulation for Computer Graphics", ch. 13; Chentanez
@@ -17,21 +17,25 @@
 //   csVelocity  u -= g dt grad(h + b) (water runs downhill on its own surface), bottom
 //               friction, no flow out of dry cells, the domain's walls or open edges
 // plus csSources (water added or drained in disks), csSurface and csBed (the textures the
-// meshes are drawn with) and csStats (sums for the CPU).
+// meshes are drawn with), csStats (sums for the CPU) and csQuery (the water at given points,
+// for the CPU). Foam forms where the flow piles up or shoots along, moves with it and fades.
 
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
 
-static const uint BOUNDARY_WALL = 0u;
-static const uint BOUNDARY_OPEN = 1u;
+// WaterPush.openEdges: water leaves there; the others are walls.
+static const uint EDGE_MIN_X = 1u, EDGE_MAX_X = 2u, EDGE_MIN_Z = 4u, EDGE_MAX_Z = 8u;
 
 struct WaterSource {
     float2 center;  // cells (cell (i, j) spans [i, i + 1] x [j, j + 1])
     float radius;   // cells
     float scale;    // meters of depth per unit of the cosine-bump weight
     uint once;      // 1: only in the frame's first substep (an instant addition)
-    uint pad[3];
+    float foam;     // foam density at the center (0..1)
+    float2 velocity; // m/s the water comes with
+    float spread;    // m/s it runs outward at the rim (a jet from above, turning sideways)
+    float pad[3];
 };
 
 struct WaterStats {
@@ -51,6 +55,24 @@ struct WaterWind {
     float turbulence;
     float time;
     float drag;         // ShallowWaterSettings::windDrag, 0 = no wind
+    float foam;         // how readily foam forms (ShallowWaterSettings::foam)
+    float foamDecay;    // 1/s
+};
+
+/// Water around a point, for the CPU: the mean over the wet cells whose centers lie between
+/// `inner` and `outer` cells from `center`.
+struct WaterQuery {
+    float2 center;      // cells
+    float inner;
+    float outer;
+};
+
+struct WaterAnswer {
+    float surface;      // height (m, domain space)
+    float depth;
+    float2 velocity;
+    float wet;          // share of the cells that are wet
+    float bed;          // at the center
     float2 pad;
 };
 
@@ -68,13 +90,15 @@ struct WaterPush {
     float friction;         // 1/s
     float dryDepth;         // shallower than this is dry
     float maxSpeed;         // m/s (keeps advection within half a cell per substep)
-    uint boundary;          // BOUNDARY_*
+    uint openEdges;         // EDGE_*
     uint first;             // first substep of the frame
     uint normal;            // storage: tangent-space normals (csSurface, csBed)
     uint thickness;         // storage: (speed, depth) (csSurface)
     float hideDepth;        // dry surface vertices away from water sink this far below the bed
     uint coverage;          // storage: (1, 1, 1, coverage) (csSurface)
-    WaterWind* wind;        // csVelocity
+    WaterWind* wind;        // csHeight, csVelocity
+    uint motion;            // storage: (velocity x, z, foam, 1) (csSurface)
+    uint pad;
 };
 
 [[vk::push_constant]] ConstantBuffer<WaterPush> gPush;
@@ -114,6 +138,17 @@ float sampleV(float2 p) {
     return lerp(lerp(a, b, t.x), lerp(c, d, t.x), t.y);
 }
 
+/// Bilinear foam at a point in cell units (cells' centers sit at (i + 0.5, j + 0.5)).
+float sampleFoam(float2 p) {
+    float2 f = clamp(p - 0.5, float2(0.0), float2(gPush.cells) - 1.0);
+    int2 i = int2(floor(f));
+    int2 last = int2(gPush.cells) - 1;
+    float2 t = f - float2(i);
+    float a = stateAt(i).w, b = stateAt(min(i + int2(1, 0), last)).w;
+    float c = stateAt(min(i + int2(0, 1), last)).w, d = stateAt(min(i + int2(1, 1), last)).w;
+    return lerp(lerp(a, b, t.x), lerp(c, d, t.x), t.y);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csAdvect(uint3 id: SV_DispatchThreadID) {
@@ -122,6 +157,10 @@ void csAdvect(uint3 id: SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     float4 s = stateAt(p);
     float k = pc.dt / pc.cellSize; // meters -> cells
+    if (inside(p)) {
+        float2 vel = 0.5 * float2(s.y + stateAt(p + int2(1, 0)).y, s.z + stateAt(p + int2(0, 1)).z);
+        s.w = sampleFoam(float2(p) + 0.5 - vel * k);
+    }
     // Interior faces only; the boundary faces are set by csVelocity.
     if (p.y < int(pc.cells.y) && p.x > 0 && p.x < int(pc.cells.x)) {
         float2 at = float2(p.x, p.y + 0.5);
@@ -163,6 +202,24 @@ float fluxZ(int2 f) {
     return v * depthAt(from) * outflowScale(from);
 }
 
+/// The foam of a cell after a substep: more where the water runs into slower water (it piles
+/// up and breaks) or shoots along faster than its own waves, less with time.
+float foamAfter(int2 c, float4 s, float h) {
+    WaterPush pc = gPush;
+    WaterWind w = pc.wind[0];
+    float foam = s.w * exp(-w.foamDecay * pc.dt);
+    if (h <= pc.dryDepth) return 0.0;
+    float u1 = stateAt(c + int2(1, 0)).y, v1 = stateAt(c + int2(0, 1)).z;
+    float speed = length(0.5 * float2(s.y + u1, s.z + v1));
+    if (speed < 0.3 || w.foam <= 0.0) return foam;
+    float squeeze = -(u1 - s.y + v1 - s.z) / pc.cellSize; // 1/s
+    float froude = speed / sqrt(max(pc.gravity * h, 1e-4));
+    float rate = smoothstep(1.2, 5.0, squeeze) * smoothstep(0.35, 1.3, speed) +
+                 0.35 * smoothstep(1.3, 2.6, froude) * smoothstep(0.9, 2.2, speed);
+    rate *= w.foam * smoothstep(0.01, 0.05, h);
+    return saturate(foam + pc.dt * 5.0 * rate * (1.0 - foam));
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csHeight(uint3 id: SV_DispatchThreadID) {
@@ -173,6 +230,7 @@ void csHeight(uint3 id: SV_DispatchThreadID) {
     if (inside(c)) {
         float div = fluxX(c + int2(1, 0)) - fluxX(c) + fluxZ(c + int2(0, 1)) - fluxZ(c);
         s.x = max(s.x - div * pc.dt / pc.cellSize, 0.0);
+        s.w = foamAfter(c, s, s.x);
     }
     storeImage2D(pc.target, id.xy, s);
 }
@@ -196,12 +254,13 @@ float3 windAt(int2 p) {
 }
 
 /// Updated velocity of the face between cells a and b (b = a + one step along the axis).
-/// `wind`, `drag`: the wind along that axis and its drag (windAt).
-float faceVelocity(float vel, int2 a, int2 b, float wind, float drag) {
+/// `wind`, `drag`: the wind along that axis and its drag (windAt). `minEdge`, `maxEdge`: the
+/// domain's edges the axis runs into (EDGE_*).
+float faceVelocity(float vel, int2 a, int2 b, float wind, float drag, uint minEdge, uint maxEdge) {
     WaterPush pc = gPush;
     bool inA = inside(a), inB = inside(b);
     if (!inA && !inB) return 0.0;
-    if ((!inA || !inB) && pc.boundary == BOUNDARY_WALL) return 0.0;
+    if ((!inA && (pc.openEdges & minEdge) == 0u) || (!inB && (pc.openEdges & maxEdge) == 0u)) return 0.0;
     // Open edges: outside is dry ground at the inside cell's bed height, so water leaves
     // freely and none comes in.
     float ha = inA ? stateAt(a).x : 0.0, hb = inB ? stateAt(b).x : 0.0;
@@ -224,8 +283,8 @@ void csVelocity(uint3 id: SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     float4 s = stateAt(p);
     float3 wind = windAt(p);
-    s.y = p.y < int(pc.cells.y) ? faceVelocity(s.y, p - int2(1, 0), p, wind.x, wind.z) : 0.0;
-    s.z = p.x < int(pc.cells.x) ? faceVelocity(s.z, p - int2(0, 1), p, wind.y, wind.z) : 0.0;
+    s.y = p.y < int(pc.cells.y) ? faceVelocity(s.y, p - int2(1, 0), p, wind.x, wind.z, EDGE_MIN_X, EDGE_MAX_X) : 0.0;
+    s.z = p.x < int(pc.cells.x) ? faceVelocity(s.z, p - int2(0, 1), p, wind.y, wind.z, EDGE_MIN_Z, EDGE_MAX_Z) : 0.0;
     storeImage2D(pc.target, id.xy, s);
 }
 
@@ -247,7 +306,18 @@ void csSources(uint3 id: SV_DispatchThreadID) {
     for (uint i = 0u; i < pc.sourceCount; ++i) {
         WaterSource src = pc.sources[i];
         if (src.once != 0u && pc.first == 0u) continue;
-        s.x += src.scale * sourceWeight(src, c);
+        float weight = sourceWeight(src, c);
+        if (weight <= 0.0) continue;
+        float added = src.scale * weight;
+        if (added > 0.0) { // it brings its momentum
+            float share = added / (s.x + added);
+            float2 out = (float2(c) + 0.5 - src.center) / src.radius * src.spread; // at the faces, half a cell back
+            float2 v = src.velocity + out - 0.5 * src.spread / src.radius;
+            if (c.x > 0) s.y = lerp(s.y, v.x, share);
+            if (c.y > 0) s.z = lerp(s.z, v.y, share);
+        }
+        s.x += added;
+        s.w = max(s.w, src.foam * min(1.5 * weight, 1.0));
     }
     s.x = max(s.x, 0.0);
     storeImage2D(pc.target, id.xy, s);
@@ -281,7 +351,7 @@ void csSurface(uint3 id: SV_DispatchThreadID) {
     // reaches the 0.5 cutoff at visibleDepth, and interpolated between cells it gives a
     // smooth shoreline contour (sinking such vertices under the bed instead leaves combs of
     // triangles poking through it where the film is about that thick).
-    float visibleDepth = max(10.0 * pc.dryDepth, 0.005);
+    float visibleDepth = max(10.0 * pc.dryDepth, min(0.005, 0.1 * pc.cellSize)); // finer in small basins
     bool visible = h >= visibleDepth;
     float coverage = saturate(0.5 * h / visibleDepth);
     float y = b + h;
@@ -323,6 +393,17 @@ void csSurface(uint3 id: SV_DispatchThreadID) {
     storeImage2D(pc.normal, id.xy, encodeNormal(normal));
     storeImage2D(pc.thickness, id.xy, float4(length(vel), h, 0.0, 1.0));
     storeImage2D(pc.coverage, id.xy, float4(1.0, 1.0, 1.0, coverage));
+    // What the shading carries along must bend smoothly: the flow over 3 x 3 cells.
+    float3 smooth = float3(0.0);
+    for (int j = -1; j <= 1; ++j) {
+        for (int i = -1; i <= 1; ++i) {
+            int2 n = clamp(c + int2(i, j), int2(0), int2(pc.cells) - 1);
+            float4 sn = stateAt(n);
+            float2 v = 0.5 * float2(sn.y + stateAt(n + int2(1, 0)).y, sn.z + stateAt(n + int2(0, 1)).z);
+            smooth += float3(v, sn.w) * (float((2 - abs(i)) * (2 - abs(j))) / 16.0);
+        }
+    }
+    storeImage2D(pc.motion, id.xy, float4(smooth, 1.0));
 }
 
 [shader("compute")]
@@ -336,6 +417,45 @@ void csBed(uint3 id: SV_DispatchThreadID) {
     float dz = slope(bedAt(c - int2(0, 1)), b, bedAt(c + int2(0, 1)), c.y > 0, c.y + 1 < int(pc.cells.y), pc.cellSize);
     storeImage2D(pc.target, id.xy, float4(0.0, b, 0.0, 0.0));
     storeImage2D(pc.normal, id.xy, encodeNormal(normalize(float3(-dx, 1.0, -dz))));
+}
+
+// -- Queries --------------------------------------------------------------------------
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void csQuery(uint3 id: SV_DispatchThreadID) {
+    WaterPush pc = gPush;
+    WaterQuery q = ((WaterQuery*)pc.sources)[id.x];
+    int2 lo = max(int2(floor(q.center - q.outer)), int2(0));
+    int2 hi = min(int2(ceil(q.center + q.outer)), int2(pc.cells) - 1);
+    // Large areas: every n-th cell.
+    int2 span = hi - lo + 1;
+    int step = max(max(span.x, span.y) / 24, 1);
+    float surface = 0.0, depth = 0.0, wet = 0.0, total = 0.0;
+    float2 velocity = float2(0.0);
+    for (int j = lo.y; j <= hi.y; j += step) {
+        for (int i = lo.x; i <= hi.x; i += step) {
+            int2 c = int2(i, j);
+            float d = length(float2(c) + 0.5 - q.center);
+            if (d < q.inner || d > q.outer) continue;
+            total += 1.0;
+            float4 s = stateAt(c);
+            if (s.x <= max(2.0 * pc.dryDepth, 0.002)) continue;
+            wet += 1.0;
+            surface += s.x + bedAt(c);
+            depth += s.x;
+            velocity += 0.5 * float2(s.y + stateAt(c + int2(1, 0)).y, s.z + stateAt(c + int2(0, 1)).z);
+        }
+    }
+    WaterAnswer a;
+    float n = max(wet, 1.0);
+    a.bed = bedAt(int2(floor(q.center)));
+    a.surface = wet > 0.0 ? surface / n : a.bed;
+    a.depth = depth / max(total, 1.0);
+    a.velocity = velocity / n;
+    a.wet = wet / max(total, 1.0);
+    a.pad = float2(0.0);
+    ((WaterAnswer*)pc.stats)[id.x] = a;
 }
 
 // -- Statistics -----------------------------------------------------------------------

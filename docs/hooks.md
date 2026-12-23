@@ -2471,7 +2471,10 @@ and likewise z with j.
 | `maxTimeStep` | 1/120 | Longest substep (s). Substeps also shrink so the fastest wave (√(g × depth) plus the flow) crosses at most 0.4 cells per step (from the depth and speed read back a few frames ago). |
 | `maxSubsteps` | 16 | Substeps per frame at most; past that the simulation runs slower than real time. |
 | `boundary` | `Wall` | `Wall`: water reflects at the domain's edges (a closed basin). `Open`: water flows out freely and none flows in (a river leaving the domain). |
-| `dryDepth` | 0.001 | Cells shallower than this (m) are dry: no water leaves them. The surface is cut away (alpha test) where the water is shallower than 10 × `dryDepth`, at least 5 mm. |
+| `edges` | unset | The boundary of one edge in place of `boundary`: −X, +X, −Z, +Z. A river is walled, with the edge it leaves by `Open`. |
+| `foam` | 1 | How readily foam forms: where fast water runs into slower water (below a drop, against a rock) or shoots down a steep bed. 0 = none. |
+| `foamDecay` | 0.6 | Foam fades by exp(−`foamDecay` × t) (1/s) while the current carries it. |
+| `dryDepth` | 0.001 | Cells shallower than this (m) are dry: no water leaves them. The surface is cut away (alpha test) where the water is shallower than 10 × `dryDepth`, at least 5 mm (or a tenth of a cell, if that is less: small basins). |
 | `windDrag` | 10 | Drag of the wind given to `addPasses` (see [below](#wind-on-shallow-water)). 1 = the stress of real air on the whole water column, 0 = none. |
 
 API:
@@ -2481,14 +2484,15 @@ API:
 | `create(renderer, scene, desc)` | Creates the images, the two grid meshes (one vertex per cell center), their textures (imported into `scene`) and materials. Fails with `InvalidArgument` for a resolution outside 2 to 4096, a cell size ≤ 0, or `bed` / `depth` of the wrong size. `scene` must outlive it. |
 | `addPasses(frame, deltaTime, wind = none, transform = identity)` | Advance by `deltaTime × timeScale` in substeps and update the meshes' textures. Once per frame, before `GpuScene::addPasses`. `wind` (e.g. `SceneView::wind`) drags the water along; `transform` is the meshes' object-to-world matrix, for the wind's direction in the domain and where its gusts are. |
 | `addWater(position, radius, volume)` | Add (or, negative, remove) `volume` m³ at once as a cosine bump over a disk: a splash or a dropped bucket, sending out waves. Applied in the next `addPasses`. Removal stops at empty cells. |
-| `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. Up to 256 sources and pending `addWater` calls per frame. |
+| `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. `velocity` is the momentum the water arrives with (a river's inflow), `spread` the speed it runs outward at the rim (a jet from above), `foam` the foam it brings. Up to 256 sources and pending `addWater` calls per frame. |
+| `addProbe(position)` / `moveProbe(id, position)` / `removeProbe(id)`, `probe(id)` | Follow the water at a point (local x, z) on the CPU: `ShallowWaterSample{valid, wet, surface, depth, bed, velocity}`, a few frames old. `valid` is false until the first readback and outside the domain. Up to 128. |
 | `setBed(heights)` | Replace the bed (same size); the water keeps its depth. |
 | `setDepth(depth, level = 0)` | Replace the water at rest (empty = up to `level`). Resets `simulatedTime` and `addedVolume`. |
 | `resolution()`, `cellSize()`, `size()`, `bed()` | The grid, its extent in meters, and the CPU copy of the bed. |
 | `stats()` | `ShallowWaterStats` from the GPU, a few frames old: `volume` (m³), `maxDepth`, `maxSpeed`, `wetCells`, plus `substeps` and `timeStep` of the last `addPasses`, `simulatedTime` and `addedVolume` (water added by sources and `addWater` minus drains, as asked). With walls, `volume` = initial volume + `addedVolume`. `valid` is false until the first readback. |
 | `surfaceMesh()`, `surfaceMaterial()` | The water: transmissive, `ior` 1.33, roughness 0.04, double-sided, absorbing toward green-blue by its depth (`thicknessTexture` = the simulated depth). Edit it with `GpuScene::updateMaterial`, keeping its textures and alpha mode. |
 | `bedMesh()`, `bedMaterial()` | The bed: opaque and sandy by default; give it any base color texture (UVs span the domain), keeping the displacement and normal textures. |
-| `textures()` | The imported textures: `displacement` (`RGBA32F`, (0, surface height, 0)), `normal` (tangent space, `RGBA16F`), `flow` (R speed m/s, G depth m), `coverage` (alpha: 1 where the water shows, the surface's alpha-tested base color texture), `bedDisplacement`, `bedNormal`. |
+| `textures()` | The imported textures: `displacement` (`RGBA32F`, (0, surface height, 0)), `normal` (tangent space, `RGBA16F`), `flow` (R speed m/s, G depth m), `coverage` (alpha: 1 where the water shows, the surface's alpha-tested base color texture), `bedDisplacement`, `bedNormal`, `motion` (R, G velocity along x and z in m/s, B foam: the surface's `flowTexture`). |
 
 The scheme: a staggered grid (depth at cell centers, velocity on the faces), semi-
 Lagrangian advection of the velocity, a flux-form upwind depth update whose outflow is
@@ -2506,6 +2510,7 @@ Passes (compute, 8 × 8 groups; the first four once per substep):
 | `shallow water: velocity` | Gravity, the wind's drag, friction, wet/dry and boundary handling on the faces. |
 | `shallow water: surface` | Surface height, normals, flow and coverage textures. |
 | `shallow water: bed` | Bed height and normals, when the bed changed. |
+| `shallow water: queries` | The water under the probes, into a host-visible buffer. Only when there are probes. |
 | `shallow water: stats` | Per-16 × 16 sums (volume, wet cells, max depth and speed) into a host-visible buffer, read when the frame slot comes back. |
 | `shallow water: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
 
@@ -2538,15 +2543,89 @@ iroha::Material puddle{.name = "puddle", .roughnessFactor = 0.05f, .transmission
                        .windRipples = 0.6f};
 ```
 
+Where the water flows, the current carries small ripples of its own and the wind's fade
+(see [Flowing water](#flowing-water)).
+
 Limits: ripples are a normal effect (the surface's outline and the simulated height do not
-change), are not carried by the current, and do not know about shelter: banks and objects
+change), and do not know about shelter: banks and objects
 do not shield the water from the wind.
 
 Limitations: one layer of water with a single velocity per column, so no breaking waves,
-overturning or waterfalls (water falling off a cliff arrives as a steep, fast flow);
+overturning; water running off a cliff in the bed stays a steep, fast flow (draw the fall
+with a [`WaterStream`](#water-in-the-air-waterstream) instead);
 velocity is clamped to half a cell per substep; the surface is a heightfield of the grid's
 resolution (no detail between cells beyond the normals). Objects do not push the water
 yet: add or remove water with `addWater` and sources.
+
+### Flowing water
+
+A river is a `ShallowWater` over a sloping bed with a source upstream and an open edge
+downstream:
+
+```cpp
+river_->settings.edges[1] = iroha::ShallowWaterBoundary::Open; // leaves by +X
+river_->addSource({.position = {-13.f, 0.f}, .radius = 0.8f, .rate = 0.75f, .velocity = {1.f, 0.f}});
+
+const u32 probe = river_->addProbe({2.f, 0.f});   // read back on the CPU
+const iroha::ShallowWaterSample s = river_->probe(probe);
+if (s.valid && s.wet) push(raft, s.velocity);     // surface, depth, bed, velocity
+```
+
+The surface shows the current by itself: the simulation writes velocity and foam into
+`textures().motion`, bound as the material's `Material::flowTexture`. Ripples and a lace of
+foam ride along with the water, in the shading and in the caustics on the bed, and wind
+ripples fade where the water runs fast. `flowTexture` works on any level water: a linear
+texture with the velocity along the object's +X and +Z (m/s) in R and G and foam (0 to 1) in
+B, painted by hand for a stream without a simulation.
+
+### Water in the air: WaterStream
+
+`iroha/render/water_stream.hpp`. Taps, hoses, fountains, spouts, weirs and waterfalls. Water
+leaves a nozzle and flies under gravity, each bit on its own path: a moving nozzle whips the
+stream around, and one that is turned off lets the last of it fall. The stream thins as it
+speeds up, beads and frays, and lands on a level floor or in a `ShallowWater`, adding its
+flow, momentum and foam there. It makes its own instance in the `GpuScene`; all in world space.
+
+```cpp
+tap_ = std::move(*iroha::WaterStream::create(*renderer(), *gpu_));
+tap_->settings.position = {0.f, 1.2f, 0.f};
+tap_->settings.speed = 1.f;
+tap_->settings.radius = 0.008f;
+tap_->pourInto(sink_.get(), sinkTransform); // optional
+
+// onRender, before the ShallowWater's and the GpuScene's addPasses:
+tap_->addPasses(f, time().delta);
+```
+
+`WaterStreamDesc`: `sheet` (false; flat and wide instead of round), `rings` (80, 8 to 256
+cross-sections along the stream), `name`.
+
+`WaterStreamSettings` (`settings`, read every `addPasses`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `running` | true | Off: the water in the air still falls. |
+| `position`, `direction` | (0, 1, 0), down | The nozzle and the way it points. |
+| `speed` | 1 | m/s at the nozzle. |
+| `radius` | 0.01 | Of the nozzle (m); of a sheet, half its thickness. |
+| `width`, `across` | 1, +X | Sheets: meters across, and the way the width runs. |
+| `gravity` | 9.81 | m/s². |
+| `floor` | 0 | World height it lands at where it is not over the water of `pourInto`. |
+| `turbulence` | 0.2 | Beads, ripples and frayed edges, growing as it falls. 0 = as glass, 1 = a torrent. |
+| `aeration` | 0 | White water: 0 = clear, 1 = foaming all the way. |
+| `timeScale` | 1 | |
+
+| Method | Notes |
+|---|---|
+| `create(renderer, scene, desc)` | Fails with `InvalidArgument` for a ring count outside 8 to 256. `scene` must outlive it. |
+| `addPasses(frame, deltaTime)` | Once per frame, before the `addPasses` of the water it pours into and of the scene. |
+| `pourInto(water, transform)` | Land in `water` (nullptr = none). The water must outlive the stream or be taken off first. |
+| `flowRate()` | m³/s leaving the nozzle with the current settings. |
+| `landing()` | `WaterStreamLanding{landing, position, velocity, radius, flow}`: where it meets the floor or the water now (for sounds). |
+| `instance()`, `material()` | Edit the material with `GpuScene::updateMaterial`, keeping its textures. |
+
+Limits: a stream passes through objects on its way, and lands on a floor or on the water
+only. A river's own drop does not turn into a `WaterStream` by itself: place one at the ledge.
 
 ## 25. Ocean and wind
 
@@ -3080,7 +3159,7 @@ Planned (see [roadmap.md](roadmap.md)):
   transparency) and custom vertex shading for surface shaders (displacement and wind in the
   application's own code), caustics from more than
   one light, KTX2 cube maps and texture arrays (pre-filtered environment maps from
-  files), shallow water that objects push (two-way coupling), ripples carried by the current,
-  foam and spray on shallow water, and a level of detail for large shallow water domains; for the ocean,
+  files), shallow water that objects push (two-way coupling),
+  spray on shallow water, and a level of detail for large shallow water domains; for the ocean,
   plunging breakers, wet sand, objects that float and leave wakes, spray, an underwater view, and gusts (wind that varies in space
   and time).

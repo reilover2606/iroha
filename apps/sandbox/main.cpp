@@ -110,6 +110,8 @@
 //   --water-cells N pond resolution, N x N cells (default 128)
 //   --water-open    the pond's edges let water out instead of reflecting it
 //   --water-rain    raindrops on the pond
+//   --river         a river with rapids, rocks and a waterfall, and the camera on it
+//   --faucet        a tap running into a sink, and the camera on it
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -348,6 +350,8 @@ struct SandboxOptions {
     u32 bayerSize = 8;
     OklabGradingSettings oklab;
     bool shallowWater = false;
+    bool river = false;
+    bool faucet = false;
     u32 waterCells = 128;
     bool waterOpen = false;
     bool waterRain = false;
@@ -708,6 +712,15 @@ protected:
             }
         }
 
+        if (options_.river) {
+            createRiver();
+            if (!options_.view) lookFrom(kRiverPosition + glm::vec3(2.f, 5.2f, 8.5f), kRiverPosition + glm::vec3(-1.5f, 0.8f, 0.f));
+        }
+        if (options_.faucet) {
+            createFaucet();
+            if (!options_.view) lookFrom(kFaucetPosition + glm::vec3(0.45f, 0.55f, 0.6f), kFaucetPosition + glm::vec3(0.f, 0.15f, 0.f));
+        }
+
         if (options_.worldOffset != glm::vec3(0.f)) offsetWorld(options_.worldOffset);
 
         // Shader hot-reload hook: runs on the main thread after every reload attempt.
@@ -782,6 +795,7 @@ protected:
         guiLighting();
         guiScene();
         guiWater();
+        guiFlowingWater();
         guiOcean();
         guiMaterials();
         guiShaders();
@@ -862,6 +876,15 @@ protected:
             water_->addPasses(f, static_cast<f32>(time().delta), view.wind,
                               scene_->worldMatrix(waterSurface_)); // before the scene draws its meshes
         }
+        const f32 waterDt = static_cast<f32>(time().delta);
+        if (riverFall_) riverFall_->addPasses(f, waterDt);
+        if (river_) river_->addPasses(f, waterDt, view.wind, scene_->worldMatrix(riverSurface_));
+        if (tap_) tap_->addPasses(f, waterDt);
+        if (sink_) sink_->addPasses(f, waterDt);
+        if (testJet_) {
+            testJet_->addPasses(f, 0.2f);
+        }
+        if (testChannel_) testChannel_->addPasses(f, 0.2f);
         if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
         if (testWindWater_) testWindWater_->addPasses(f, 0.1f, {.speed = 15.f, .direction = 90.f});
         if (ocean_) ocean_->addPasses(f, static_cast<f32>(time().delta), view.wind); // before the scene draws it
@@ -931,6 +954,8 @@ protected:
         post_.reset();
         testOpenWater_.reset();
         testWindWater_.reset();
+        testJet_.reset();
+        testChannel_.reset();
         if (water_ && water_->stats().valid) {
             const ShallowWaterStats& ws = water_->stats();
             log::info("Shallow water: {:.4f} m³ after {:.1f} s ({:.4f} m³ added), deepest {:.2f} m, fastest {:.2f} m/s, "
@@ -938,6 +963,13 @@ protected:
                       ws.volume, ws.simulatedTime, ws.addedVolume, ws.maxDepth, ws.maxSpeed, ws.substeps,
                       ws.timeStep * 1000.f);
         }
+        for (const ShallowWater* w : {river_.get(), sink_.get()}) {
+            if (!w || !w->stats().valid) continue;
+            const ShallowWaterStats& ws = w->stats();
+            log::info("Flowing water: {:.4f} m³ after {:.1f} s, deepest {:.3f} m, fastest {:.2f} m/s, {} substeps of {:.2f} ms",
+                      ws.volume, ws.simulatedTime, ws.maxDepth, ws.maxSpeed, ws.substeps, ws.timeStep * 1000.f);
+        }
+        destroyFlowingWater();
         destroyWater();
         if (ocean_) {
             const OceanStats& os = ocean_->stats();
@@ -1330,6 +1362,207 @@ private:
         return glm::mix(b, -0.05f, glm::smoothstep(0.93f, 1.f, d));
     }
 
+    /// Color a bed by `color` (of local x, z) with some grain and pebbles. The caller frees the texture.
+    template <typename Color>
+    TextureHandle paintBed(ShallowWater& water, Color&& color) {
+        const glm::vec2 size = water.size();
+        ImageData img;
+        img.width = 512;
+        img.height = std::max(static_cast<u32>(512.f * size.y / size.x), 1u);
+        img.name = "bed color";
+        img.pixels.resize(static_cast<usize>(img.width) * img.height * 4);
+        u32 seed = 777;
+        for (u32 j = 0; j < img.height; ++j) {
+            for (u32 i = 0; i < img.width; ++i) {
+                const f32 x = ((static_cast<f32>(i) + 0.5f) / static_cast<f32>(img.width) - 0.5f) * size.x;
+                const f32 z = ((static_cast<f32>(j) + 0.5f) / static_cast<f32>(img.height) - 0.5f) * size.y;
+                glm::vec3 c = color(x, z);
+                seed = seed * 1664525u + 1013904223u;
+                const f32 grain = 0.85f + 0.3f * static_cast<f32>(seed >> 8) / static_cast<f32>(1u << 24);
+                // Pebbles: one dark stone of random size and place in each 25 cm cell.
+                const glm::vec2 q(x * 4.f, z * 4.f);
+                const glm::ivec2 cellId(glm::floor(q));
+                u32 hsh = static_cast<u32>(cellId.x) * 73856093u ^ static_cast<u32>(cellId.y) * 19349663u;
+                auto rnd = [&] {
+                    hsh = hsh * 1664525u + 1013904223u;
+                    return static_cast<f32>(hsh >> 8) / static_cast<f32>(1u << 24);
+                };
+                const glm::vec2 stone = glm::vec2(cellId) + 0.25f + 0.5f * glm::vec2(rnd(), rnd());
+                const bool pebble = rnd() < 0.45f && glm::length(q - stone) < 0.08f + 0.17f * rnd();
+                c *= grain * (pebble ? 0.55f + 0.3f * rnd() : 1.f);
+                u8* px = img.pixels.data() + (static_cast<usize>(j) * img.width + i) * 4;
+                for (int k = 0; k < 3; ++k) px[k] = static_cast<u8>(std::clamp(std::pow(c[k], 1.f / 2.2f), 0.f, 1.f) * 255.f);
+                px[3] = 255;
+            }
+        }
+        auto tex = gpu_->createTexture(img, true);
+        if (!tex) return {};
+        Material m = *gpu_->material(water.bedMaterial());
+        m.baseColorFactor = glm::vec4(1.f);
+        m.baseColorTexture = {*tex, static_cast<BindlessIndex>(DefaultSampler::LinearClamp)};
+        gpu_->updateMaterial(water.bedMaterial(), m);
+        return *tex;
+    }
+
+    // -- Flowing water ------------------------------------------------------------------
+    /// The --river bed (local meters): a winding channel falling toward +x, with a drop half
+    /// way, rocks in the stream, a pool under the waterfall and banks.
+    static f32 riverCenter(f32 x) { return 1.6f * std::sin(0.3f * x); }
+    static f32 riverBed(f32 x, f32 z) {
+        const f32 off = std::abs(z - riverCenter(x));
+        f32 b = 1.35f - 0.03f * (x + 14.f) - 0.55f * glm::smoothstep(2.2f, 3.1f, x);
+        const f32 half = 1.7f + 0.35f * std::sin(0.55f * x + 1.f);
+        b += 0.95f * glm::smoothstep(half * 0.75f, half + 1.1f, off) + 0.10f * std::max(off - half - 1.f, 0.f);
+        const glm::vec2 fall(x + 6.f, z - riverCenter(-6.f) + 0.5f);
+        b -= 0.35f * std::exp(-glm::dot(fall, fall) / 1.4f);
+        for (const glm::vec4& rock : {glm::vec4(-1.5f, 0.3f, 0.42f, 0.75f), glm::vec4(0.3f, -0.8f, 0.3f, 0.6f),
+                                      glm::vec4(5.4f, 0.5f, 0.5f, 0.8f), glm::vec4(7.2f, -0.6f, 0.36f, 0.65f),
+                                      glm::vec4(9.5f, 0.2f, 0.45f, 0.7f), glm::vec4(-9.8f, -0.4f, 0.35f, 0.6f)}) {
+            const glm::vec2 d(x - rock.x, z - riverCenter(rock.x) - rock.y);
+            b += rock.w * (1.f - glm::smoothstep(0.55f * rock.z, 1.25f * rock.z, glm::length(d)));
+        }
+        return b + 0.03f * std::sin(3.1f * x) * std::cos(2.7f * z);
+    }
+
+    /// --river: a stream over that bed, fed at one end and by a waterfall, leaving at the other.
+    void createRiver() {
+        ShallowWaterDesc desc;
+        desc.resolution = {288, 144};
+        desc.cellSize = 0.1f;
+        desc.name = "river";
+        const glm::vec2 half = 0.5f * desc.cellSize * glm::vec2(desc.resolution);
+        for (u32 j = 0; j < desc.resolution.y; ++j) {
+            for (u32 i = 0; i < desc.resolution.x; ++i) {
+                const f32 x = (static_cast<f32>(i) + 0.5f) * desc.cellSize - half.x;
+                const f32 z = (static_cast<f32>(j) + 0.5f) * desc.cellSize - half.y;
+                desc.bed.push_back(riverBed(x, z));
+                // Start with some water in the channel.
+                desc.depth.push_back(std::max(riverBed(x, riverCenter(x)) + 0.22f - desc.bed.back(), 0.f) *
+                                     (std::abs(z - riverCenter(x)) < 3.f ? 1.f : 0.f));
+            }
+        }
+        auto water = ShallowWater::create(*renderer(), *gpu_, desc);
+        if (!water) {
+            log::error("--river: {}", water.error().message);
+            return;
+        }
+        river_ = std::move(*water);
+        river_->settings.friction = 0.35f;
+        river_->settings.edges[1] = ShallowWaterBoundary::Open; // it leaves at +x
+        // Between its banks the wind hardly reaches it.
+        Material sheltered = *gpu_->material(river_->surfaceMaterial());
+        sheltered.windRipples = 0.4f;
+        gpu_->updateMaterial(river_->surfaceMaterial(), sheltered);
+        const Transform t{.position = kRiverPosition};
+        scene_->setMesh(scene_->createEntity("river bed", kNullEntity, t), river_->bedMesh(), river_->bedMaterial());
+        riverSurface_ = scene_->createEntity("river water", kNullEntity, t);
+        scene_->setMesh(riverSurface_, river_->surfaceMesh(), river_->surfaceMaterial());
+        river_->addSource({.position = {-13.4f, riverCenter(-13.4f)}, .radius = 1.f, .rate = 0.75f, .velocity = {1.2f, 0.45f}});
+        riverBedTexture_ = paintBed(*river_, [](f32 x, f32 z) {
+            const f32 over = riverBed(x, z) - riverBed(x, riverCenter(x));
+            const glm::vec3 c = glm::mix(glm::vec3(0.27f, 0.24f, 0.19f), glm::vec3(0.42f, 0.38f, 0.30f), glm::smoothstep(0.1f, 0.4f, over));
+            return glm::mix(c, glm::vec3(0.18f, 0.29f, 0.10f), glm::smoothstep(0.7f, 1.0f, over));
+        });
+
+        // The waterfall: a sheet over the edge of a cliff on the far bank.
+        const f32 edge = riverCenter(-6.f) - 1.5f, top = 3.5f;
+        if (const MeshHandle box = boxMesh(); box.valid()) {
+            auto rock = gpu_->createMaterial({.name = "cliff", .baseColorFactor = {0.33f, 0.31f, 0.28f, 1.f}, .roughnessFactor = 0.9f});
+            const Entity e = scene_->createEntity("cliff", kNullEntity,
+                                                  Transform{.position = kRiverPosition + glm::vec3(-6.f, 0.5f * top, edge - 1.f),
+                                                            .scale = {4.5f, top, 2.f}});
+            if (rock) scene_->setMesh(e, box, *rock);
+        }
+        if (auto fall = WaterStream::create(*renderer(), *gpu_, {.sheet = true, .name = "waterfall"})) {
+            riverFall_ = std::move(*fall);
+            WaterStreamSettings& f = riverFall_->settings;
+            f.position = kRiverPosition + glm::vec3(-6.f, top + 0.03f, edge - 0.05f);
+            f.direction = {0.f, 0.f, 1.f};
+            f.speed = 1.1f;
+            f.radius = 0.035f;
+            f.width = 2.4f;
+            f.turbulence = 0.8f;
+            f.aeration = 0.2f;
+            riverFall_->pourInto(river_.get(), glm::translate(glm::mat4(1.f), kRiverPosition));
+        }
+    }
+
+    /// --faucet: a tap running into a sink with a drain.
+    void createFaucet() {
+        ShallowWaterDesc desc;
+        desc.resolution = {96, 96};
+        desc.cellSize = 0.006f;
+        desc.name = "sink";
+        const f32 half = 0.5f * desc.cellSize * 96.f;
+        for (u32 j = 0; j < 96; ++j) {
+            for (u32 i = 0; i < 96; ++i) {
+                const glm::vec2 p = (glm::vec2(i, j) + 0.5f) * desc.cellSize - half;
+                // A bowl with a flat rim, its floor falling a little toward the drain.
+                const f32 d = glm::length(glm::max(glm::abs(p) - 0.1f, glm::vec2(0.f)));
+                desc.bed.push_back(0.14f * glm::smoothstep(0.05f, 0.145f, d) + 0.05f * glm::length(p));
+            }
+        }
+        desc.level = 0.045f;
+        auto water = ShallowWater::create(*renderer(), *gpu_, desc);
+        if (!water) {
+            log::error("--faucet: {}", water.error().message);
+            return;
+        }
+        sink_ = std::move(*water);
+        sink_->settings.friction = 1.f;
+        sink_->settings.maxSubsteps = 32;
+        sink_->settings.dryDepth = 2e-4f;
+        Material porcelain = *gpu_->material(sink_->bedMaterial());
+        porcelain.baseColorFactor = {0.8f, 0.8f, 0.78f, 1.f};
+        porcelain.roughnessFactor = 0.25f;
+        gpu_->updateMaterial(sink_->bedMaterial(), porcelain);
+        const Transform t{.position = kFaucetPosition};
+        scene_->setMesh(scene_->createEntity("sink", kNullEntity, t), sink_->bedMesh(), sink_->bedMaterial());
+        sinkSurface_ = scene_->createEntity("sink water", kNullEntity, t);
+        scene_->setMesh(sinkSurface_, sink_->surfaceMesh(), sink_->surfaceMaterial());
+        sink_->addSource({.position = {0.06f, 0.05f}, .radius = 0.025f, .rate = -2.2e-4f});
+
+        const glm::vec3 nozzle = kFaucetPosition + glm::vec3(-0.03f, 0.36f, -0.03f);
+        if (const MeshHandle box = boxMesh(); box.valid()) {
+            auto steel = gpu_->createMaterial({.name = "tap", .baseColorFactor = {0.7f, 0.7f, 0.72f, 1.f}, .metallicFactor = 1.f, .roughnessFactor = 0.2f});
+            auto counter = gpu_->createMaterial({.name = "counter", .baseColorFactor = {0.25f, 0.2f, 0.16f, 1.f}, .roughnessFactor = 0.6f});
+            auto part = [&](const char* name, glm::vec3 at, glm::vec3 scale, const Expected<MaterialHandle>& m) {
+                const Entity e = scene_->createEntity(name, kNullEntity, Transform{.position = at, .scale = scale});
+                if (m) scene_->setMesh(e, box, *m);
+            };
+            part("tap spout", nozzle + glm::vec3(0.f, 0.03f, -0.1f), {0.03f, 0.03f, 0.23f}, steel);
+            part("tap mouth", nozzle + glm::vec3(0.f, 0.012f, 0.f), {0.026f, 0.024f, 0.026f}, steel);
+            part("tap post", nozzle + glm::vec3(0.f, -0.08f, -0.2f), {0.035f, 0.25f, 0.035f}, steel);
+            part("counter", kFaucetPosition + glm::vec3(0.f, 0.12f, -0.42f), {1.6f, 0.05f, 0.28f}, counter);
+        }
+        if (auto tap = WaterStream::create(*renderer(), *gpu_, {.name = "tap water"})) {
+            tap_ = std::move(*tap);
+            WaterStreamSettings& f = tap_->settings;
+            f.position = nozzle;
+            f.speed = 0.9f;
+            f.radius = 0.0095f;
+            f.turbulence = 0.25f;
+            f.aeration = 0.2f;
+            f.floor = kFaucetPosition.y;
+            tap_->pourInto(sink_.get(), glm::translate(glm::mat4(1.f), kFaucetPosition));
+        }
+    }
+
+    void destroyFlowingWater() {
+        riverFall_.reset();
+        tap_.reset();
+        river_.reset();
+        sink_.reset();
+        if (gpu_) gpu_->destroyTexture(riverBedTexture_);
+        riverBedTexture_ = {};
+    }
+
+    void lookFrom(const glm::vec3& eye, const glm::vec3& target) {
+        fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+        scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+        scene_->setActiveCamera(editorCamera_);
+    }
+
     /// A pond of cells x cells (cellSize 8 cm) at `position`, starting with a dam break:
     /// deep water on the -x side, shallow elsewhere. A spring feeds it.
     bool createWater(u32 cells, glm::vec3 position) {
@@ -1368,49 +1601,13 @@ private:
         waterSurface_ = scene_->createEntity("pond water", kNullEntity, t);
         scene_->setMesh(waterSurface_, water_->surfaceMesh(), water_->surfaceMaterial());
         waterSpring_ = water_->addSource({.position = {-0.6f * half, 0.6f * half}, .radius = 0.4f, .rate = 0.02f});
-        // Color the bed by height (wet sand, sand, grass) with some grain, so the water's
-        // refraction and depth show.
-        {
-            constexpr u32 kTex = 512;
-            ImageData img;
-            img.width = img.height = kTex;
-            img.name = "pond bed color";
-            img.pixels.resize(static_cast<usize>(kTex) * kTex * 4);
-            u32 seed = 777;
-            for (u32 j = 0; j < kTex; ++j) {
-                for (u32 i = 0; i < kTex; ++i) {
-                    const f32 x = ((static_cast<f32>(i) + 0.5f) / kTex - 0.5f) * 2.f * half;
-                    const f32 z = ((static_cast<f32>(j) + 0.5f) / kTex - 0.5f) * 2.f * half;
-                    const f32 b = pondBed(x, z, half);
-                    glm::vec3 c = glm::mix(glm::vec3(0.30f, 0.25f, 0.18f), glm::vec3(0.62f, 0.54f, 0.40f),
-                                           glm::smoothstep(0.2f, 0.55f, b));
-                    c = glm::mix(c, glm::vec3(0.20f, 0.33f, 0.11f), glm::smoothstep(0.85f, 1.05f, b));
-                    seed = seed * 1664525u + 1013904223u;
-                    const f32 grain = 0.85f + 0.3f * static_cast<f32>(seed >> 8) / static_cast<f32>(1u << 24);
-                    // Pebbles: one dark stone of random size and place in each 25 cm cell.
-                    const glm::vec2 q(x * 4.f, z * 4.f);
-                    const glm::ivec2 cellId(glm::floor(q));
-                    u32 hsh = static_cast<u32>(cellId.x) * 73856093u ^ static_cast<u32>(cellId.y) * 19349663u;
-                    auto rnd = [&] {
-                        hsh = hsh * 1664525u + 1013904223u;
-                        return static_cast<f32>(hsh >> 8) / static_cast<f32>(1u << 24);
-                    };
-                    const glm::vec2 stone = glm::vec2(cellId) + 0.25f + 0.5f * glm::vec2(rnd(), rnd());
-                    const bool pebble = rnd() < 0.45f && glm::length(q - stone) < 0.08f + 0.17f * rnd();
-                    c *= grain * (pebble ? 0.55f + 0.3f * rnd() : 1.f);
-                    u8* px = img.pixels.data() + (static_cast<usize>(j) * kTex + i) * 4;
-                    for (int k = 0; k < 3; ++k) px[k] = static_cast<u8>(std::clamp(std::pow(c[k], 1.f / 2.2f), 0.f, 1.f) * 255.f);
-                    px[3] = 255;
-                }
-            }
-            if (auto tex = gpu_->createTexture(img, true)) {
-                waterBedTexture_ = *tex;
-                Material m = *gpu_->material(water_->bedMaterial());
-                m.baseColorFactor = glm::vec4(1.f);
-                m.baseColorTexture = {waterBedTexture_, static_cast<BindlessIndex>(DefaultSampler::LinearClamp)};
-                gpu_->updateMaterial(water_->bedMaterial(), m);
-            }
-        }
+        // Color the bed by height (wet sand, sand, grass), so the water's refraction and depth show.
+        waterBedTexture_ = paintBed(*water_, [half](f32 x, f32 z) {
+            const f32 bed = pondBed(x, z, half);
+            const glm::vec3 c = glm::mix(glm::vec3(0.30f, 0.25f, 0.18f), glm::vec3(0.62f, 0.54f, 0.40f),
+                                         glm::smoothstep(0.2f, 0.55f, bed));
+            return glm::mix(c, glm::vec3(0.20f, 0.33f, 0.11f), glm::smoothstep(0.85f, 1.05f, bed));
+        });
         log::info("Shallow water: {0}x{0} cells of {1:.1f} cm, {2:.2f} m³", cells, desc.cellSize * 100.f,
                   water_->stats().volume);
         return true;
@@ -2047,6 +2244,30 @@ private:
                 log::info("  {:8.3f} M vertices {:8.3f} M fragments ({:.2f} a pixel)  {}", static_cast<f64>(t.vertices) / 1e6,
                           static_cast<f64>(t.fragments) / 1e6,
                           static_cast<f64>(t.fragments) / (static_cast<f64>(size.width) * size.height), t.name);
+    }
+
+    /// The channel and the jet of frame 31: a current, probes and where the jet lands.
+    void testFlowingWater() {
+        if (testChannel_) {
+            const ShallowWaterSample p = testChannel_->probe(testProbes_[0]);
+            log::info("Self-test: channel {:.3f} m deep, {:.3f}, {:.3f} m/s", p.depth, p.velocity.x, p.velocity.y);
+            check(p.valid && p.wet && p.velocity.x > 0.1f && std::abs(p.velocity.y) < 0.05f, "a source with a velocity makes a current");
+            check(std::abs(p.surface - p.depth) < 1e-4f && p.depth > 0.1f && p.depth < 0.6f && p.bed == 0.f, "a probe reads the water");
+            check(!testChannel_->probe(testProbes_[1]).valid, "no water outside the domain");
+            check(testChannel_->stats().volume < 0.2 * 4.8 * 1.6 + testChannel_->stats().addedVolume - 0.01, "water leaves by the open edge");
+        }
+        if (testJet_) {
+            // 2 m/s level, from 1.2 m to the water at about 0.2 m: t = sqrt(2 h / g).
+            const WaterStreamLanding& l = testJet_->landing();
+            const f32 t = std::sqrt(2.f * (1.2f - l.position.y) / 9.81f);
+            check(l.landing && std::abs(l.position.x - 30.f - 2.f * t) < 0.01f && std::abs(l.position.z - 30.f) < 1e-3f,
+                  "a jet lands where it should");
+            check(l.position.y > 0.1f && l.position.y < 0.5f, "on the water");
+            check(std::abs(l.velocity.y + 9.81f * t) < 0.05f, "as fast as it fell");
+            check(std::abs(l.flow - testJet_->flowRate()) < 1e-6f && l.radius < 0.025f, "with its flow, thinner");
+            testJet_->settings.running = false;
+            check(testJet_->flowRate() == 0.f, "a jet turned off");
+        }
     }
 
     /// glTF animations: character.glb played by hand, against poses known from its keys.
@@ -3121,6 +3342,26 @@ private:
                       "bad resolution refused");
                 check(!ShallowWater::create(*renderer(), *gpu_, {.bed = {1.f, 2.f}}).has_value(), "bad bed refused");
             }
+            // A channel with a current: a source that brings momentum, open at +x alone, and a
+            // jet pouring into its far end.
+            if (auto flow = ShallowWater::create(*renderer(), *gpu_,
+                                                 {.resolution = {48, 16}, .cellSize = 0.1f, .level = 0.2f, .name = "channel"})) {
+                testChannel_ = std::move(*flow);
+                testChannel_->settings.edges[1] = ShallowWaterBoundary::Open;
+                testChannel_->addSource({.position = {-1.6f, 0.f}, .radius = 0.4f, .rate = 0.2f, .velocity = {2.5f, 0.f}});
+                testProbes_[0] = testChannel_->addProbe({-1.05f, 0.f});
+                testProbes_[1] = testChannel_->addProbe({50.f, 0.f}); // outside
+                check(!testChannel_->probe(testProbes_[0]).valid, "a probe has no answer yet");
+                check(!WaterStream::create(*renderer(), *gpu_, {.rings = 4}).has_value(), "bad ring count refused");
+                if (auto jet = WaterStream::create(*renderer(), *gpu_, {.name = "test jet"})) {
+                    testJet_ = std::move(*jet);
+                    testJet_->settings.position = {30.f, 1.2f, 30.f};
+                    testJet_->settings.direction = {2.f, 0.f, 0.f};
+                    testJet_->settings.speed = 2.f;
+                    testJet_->settings.radius = 0.02f;
+                    testJet_->pourInto(testChannel_.get(), glm::translate(glm::mat4(1.f), glm::vec3(30.f, 0.f, 30.f)));
+                }
+            }
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
                                                   {.resolution = {16, 16}, .cellSize = 0.25f, .level = 0.5f,
@@ -3200,6 +3441,7 @@ private:
             break;
         case 35:
             testAnimation();
+            testFlowingWater();
             // Skinning (frame 36): the tentacle back in its default-scene pose.
             sway_ = false;
             for (const Swayer& w : swayers_) {
@@ -3477,6 +3719,9 @@ private:
             }
             break;
         case 37:
+            check(!testJet_ || testJet_->landing().landing, "turned off, the last of it still falls");
+            testJet_.reset();
+            testChannel_.reset();
             if (water_) {
                 const ShallowWaterStats& ws = water_->stats();
                 check(ws.addedVolume > 0.05, "water added");
@@ -4092,6 +4337,33 @@ private:
         ImGui::SliderFloat("shaft length", &shafts.length, 0.1f, 1.f);
         int samples = static_cast<int>(shafts.samples);
         if (ImGui::SliderInt("shaft samples", &samples, 4, 32)) shafts.samples = static_cast<u32>(samples);
+    }
+
+    /// The river and the tap.
+    void guiFlowingWater() {
+        if (!ImGui::CollapsingHeader("Flowing water")) return;
+        if (!river_ && ImGui::Button("create river")) createRiver();
+        if (!tap_ && ImGui::Button("create faucet")) createFaucet();
+        const auto controls = [](const char* id, WaterStream& stream, f32 fastest) {
+            WaterStreamSettings& s = stream.settings;
+            ImGui::PushID(id);
+            ImGui::SeparatorText(id);
+            ImGui::Checkbox("running", &s.running);
+            ImGui::SliderFloat("speed (m/s)", &s.speed, 0.05f, fastest, "%.2f");
+            ImGui::SliderFloat("turbulence", &s.turbulence, 0.f, 1.f, "%.2f");
+            ImGui::SliderFloat("aeration", &s.aeration, 0.f, 1.f, "%.2f");
+            ImGui::Text("%.3f l/s", stream.flowRate() * 1000.f);
+            ImGui::PopID();
+        };
+        if (riverFall_) controls("waterfall", *riverFall_, 3.f);
+        if (tap_) controls("tap", *tap_, 4.f);
+        if (river_) {
+            ImGui::SeparatorText("river");
+            const ShallowWaterStats& st = river_->stats();
+            ImGui::Text("%.1f m³, deepest %.2f m, fastest %.2f m/s", st.volume, st.maxDepth, st.maxSpeed);
+            ImGui::SliderFloat("foam##river", &river_->settings.foam, 0.f, 3.f, "%.2f");
+            ImGui::SliderFloat("foam decay (1/s)", &river_->settings.foamDecay, 0.f, 3.f, "%.2f");
+        }
     }
 
     void guiWater() {
@@ -4775,6 +5047,9 @@ private:
     f32 testMinCasterTexels_ = 0.f;
     u32 testShadowDraws_ = 0;
     std::unique_ptr<ShallowWater> testWindWater_; // simulated, not drawn
+    std::unique_ptr<ShallowWater> testChannel_;   // simulated, not drawn
+    std::unique_ptr<WaterStream> testJet_;
+    u32 testProbes_[2]{};
     std::unique_ptr<ShallowWater> testOpenWater_; // simulated, not drawn      // user lens dirt mask (self-test)
     Entity testLight_{};  // point light with a visible bulb (self-test)
     glm::mat4 testCameraMatrix_{1.f};
@@ -4830,6 +5105,12 @@ private:
     std::string lastScreenshot_;
 
     std::unique_ptr<PostProcess> post_;
+    // Flowing water (--river, --faucet).
+    static constexpr glm::vec3 kRiverPosition{0.f, 0.f, 110.f}, kFaucetPosition{40.f, 0.8f, 0.f};
+    std::unique_ptr<ShallowWater> river_, sink_;
+    std::unique_ptr<WaterStream> riverFall_, tap_;
+    Entity riverSurface_ = kNullEntity, sinkSurface_ = kNullEntity;
+    TextureHandle riverBedTexture_;
     // Shallow water pond (--shallow-water, the GUI or the self-test).
     std::unique_ptr<ShallowWater> water_;
     Entity waterSurface_ = kNullEntity, waterBed_ = kNullEntity;
@@ -5070,6 +5351,10 @@ int main(int argc, char** argv) {
             options.oklab.enabled = true;
         } else if (arg == "--no-gamut-mapping") {
             options.oklab.gamutMapping = false;
+        } else if (arg == "--river") {
+            options.river = true;
+        } else if (arg == "--faucet") {
+            options.faucet = true;
         } else if (arg == "--shallow-water") {
             options.shallowWater = true;
         } else if (arg == "--water-cells" && i + 1 < argc) {

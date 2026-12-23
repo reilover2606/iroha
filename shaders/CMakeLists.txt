@@ -24,6 +24,7 @@ set(engine_passes
     passes/ocean.slang
     passes/ocean_shore.slang
     passes/shallow_water.slang
+    passes/water_stream.slang
     passes/sun_shafts.slang
     passes/depth_copy.slang
     passes/skinning.slang

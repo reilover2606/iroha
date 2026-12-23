@@ -434,10 +434,23 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
         float3 B = cross(N, T) * (i.tangent.w < 0.0 ? -1.0 : 1.0);
         N = normalize(tn.x * T + tn.y * B + tn.z * N);
     }
-    if (m.windRipples > 0.0 && !ocean) {
+    bool flowing = m.flowTexture != NO_TEXTURE && !ocean;
+    if ((m.windRipples > 0.0 || flowing) && !ocean) {
         float depth = m.thicknessTexture != NO_TEXTURE
             ? m.thickness * sampleOr(m.thicknessTexture, i.uv, float4(1.0)).g * maxScale(draw) : 1e3;
-        float fine = applyWindRipples(g, m, N, i.worldPos, ddx(i.worldPos.xz), ddy(i.worldPos.xz), depth);
+        float2 dx = ddx(i.worldPos.xz), dy = ddy(i.worldPos.xz);
+        float fine = 0.0;
+        if (flowing) {
+            // The current: its ripples, and foam, a rough white layer over the water.
+            WaterFlow flow = waterFlow(m, draw, i.uv);
+            m.windRipples *= windRippleShare(flow.velocity);
+            fine += applyCurrentRipples(g, flow.velocity, N, i.worldPos, dx, dy, depth);
+            float foam = currentFoam(g, flow, i.worldPos.xz, max(length(dx), length(dy)));
+            s.albedo = lerp(s.albedo, float3(0.9), foam);
+            s.transmission *= 1.0 - foam;
+            s.roughness = lerp(s.roughness, 0.7, foam);
+        }
+        if (m.windRipples > 0.0) fine += applyWindRipples(g, m, N, i.worldPos, dx, dy, depth);
         // alpha^2 = roughness^4 is the mean square slope of the microfacets.
         float r2 = s.roughness * s.roughness;
         s.roughness = min(sqrt(sqrt(r2 * r2 + fine)), 1.0);

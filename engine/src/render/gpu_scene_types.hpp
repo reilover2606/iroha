@@ -123,7 +123,7 @@ struct Material {
     f32 hairSpecular;          ///< primary highlight (R lobe) scale
     u32 customShader;          ///< Material::customShader (0 = none)
     u32 customTextures[4];     ///< packed, NO_TEXTURE = none
-    u32 pad0;
+    u32 flowTexture;           ///< RG: velocity along object X, Z (m/s), B: foam
     glm::vec4 customParams[2];
     u32 clearcoatTexture;          ///< R channel
     u32 clearcoatRoughnessTexture; ///< G channel

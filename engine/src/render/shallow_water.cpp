@@ -23,9 +23,12 @@ struct WaterSource {
     f32 radius;       // cells
     f32 scale;        // meters of depth per unit weight
     u32 once;
-    u32 pad[3];
+    f32 foam;
+    glm::vec2 velocity;
+    f32 spread;
+    f32 pad[3];
 };
-static_assert(sizeof(WaterSource) == 32);
+static_assert(sizeof(WaterSource) == 48);
 
 struct WaterStats {
     f32 volume, maxDepth, maxSpeed, wetCells;
@@ -35,25 +38,43 @@ static_assert(sizeof(WaterStats) == 16);
 struct WaterWind {
     glm::vec4 wind;
     glm::vec2 origin, axisX, axisZ;
-    f32 gustSize, turbulence, time, drag;
-    glm::vec2 pad;
+    f32 gustSize, turbulence, time, drag, foam, foamDecay;
 };
 static_assert(sizeof(WaterWind) == 64);
+
+struct WaterQuery {
+    glm::vec2 center; // cells
+    f32 inner, outer;
+};
+static_assert(sizeof(WaterQuery) == 16);
+
+struct WaterAnswer {
+    f32 surface, depth;
+    glm::vec2 velocity;
+    f32 wet, bed;
+    glm::vec2 pad;
+};
+static_assert(sizeof(WaterAnswer) == 32);
 
 struct WaterPush {
     VkDeviceAddress sources, stats;
     u32 source, target, bed, sourceCount;
     glm::uvec2 cells;
     f32 dt, cellSize, gravity, friction, dryDepth, maxSpeed;
-    u32 boundary, first, normal, thickness;
+    u32 openEdges, first, normal, thickness;
     f32 hideDepth;
     u32 coverage;
     VkDeviceAddress wind;
+    u32 motion;
+    u32 pad;
 };
-static_assert(offsetof(WaterPush, cells) == 32 && offsetof(WaterPush, wind) == 88 && sizeof(WaterPush) == 96);
+static_assert(offsetof(WaterPush, cells) == 32 && offsetof(WaterPush, wind) == 88 && sizeof(WaterPush) == 104);
 
 constexpr u32 kMaxSources = 256; // entries per frame: instant additions plus continuous sources
 constexpr u64 kWindOffset = kMaxSources * sizeof(WaterSource); // the wind, after the sources
+constexpr u32 kMaxProbes = 128;
+constexpr u32 kMaxQueries = kMaxProbes;
+constexpr u64 kQueryOffset = kWindOffset + sizeof(WaterWind); // the queries, after the wind
 constexpr u32 kStatsGroup = 16;  // csStats group size
 constexpr f32 kCourant = 0.4f;   // cells a wave may cross per substep
 constexpr VkFormat kStateFormat = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -85,13 +106,15 @@ struct ShallowWater::Impl {
     Image state[2];
     u32 current = 0;
     Image bedImage;
-    Image displacement, normal, flow, coverage, bedDisplacement, bedNormal;
+    Image displacement, normal, flow, coverage, bedDisplacement, bedNormal, motion;
     bool bedDirty = true;
     Buffer sourceBuffers[Renderer::kFramesInFlight];
     Buffer statsBuffers[Renderer::kFramesInFlight];
     bool statsPending[Renderer::kFramesInFlight]{};
+    Buffer answerBuffers[Renderer::kFramesInFlight];
+    std::vector<u32> asked[Renderer::kFramesInFlight]; ///< the probe behind each query of the slot
 
-    PipelineHandle advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso;
+    PipelineHandle advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso, queryPso;
 
     struct Pending {
         glm::vec2 position;
@@ -100,6 +123,12 @@ struct ShallowWater::Impl {
     std::vector<Pending> pending;
     std::map<u32, ShallowWaterSource> sources;
     u32 nextSourceId = 1;
+    struct Probe {
+        glm::vec2 position;
+        ShallowWaterSample sample;
+    };
+    std::map<u32, Probe> probes;
+    u32 nextProbeId = 1;
 
     Textures textures;
     MeshHandle surfaceMesh, bedMesh;
@@ -115,7 +144,7 @@ struct ShallowWater::Impl {
 
     ~Impl() {
         for (TextureHandle t : {textures.displacement, textures.normal, textures.flow, textures.coverage,
-                                textures.bedDisplacement, textures.bedNormal}) {
+                                textures.bedDisplacement, textures.bedNormal, textures.motion}) {
             scene.destroyTexture(t);
         }
         scene.destroyMesh(surfaceMesh);
@@ -123,13 +152,14 @@ struct ShallowWater::Impl {
         scene.destroyMaterial(surfaceMaterial);
         scene.destroyMaterial(bedMaterial);
         for (Image* img : {&state[0], &state[1], &bedImage, &displacement, &normal, &flow, &coverage, &bedDisplacement,
-                            &bedNormal}) {
+                            &bedNormal, &motion}) {
             device.destroyImage(*img);
         }
         for (Buffer& b : sourceBuffers) device.destroyBuffer(b);
         for (Buffer& b : statsBuffers) device.destroyBuffer(b);
+        for (Buffer& b : answerBuffers) device.destroyBuffer(b);
         PipelineManager& pm = renderer.pipelines();
-        for (PipelineHandle h : {advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso}) {
+        for (PipelineHandle h : {advectPso, heightPso, velocityPso, sourcesPso, surfacePso, bedPso, statsPso, queryPso}) {
             if (h.valid()) pm.destroy(h);
         }
     }
@@ -163,13 +193,14 @@ struct ShallowWater::Impl {
         };
         for (const Entry& e : {Entry{&advectPso, "csAdvect"}, Entry{&heightPso, "csHeight"},
                                Entry{&velocityPso, "csVelocity"}, Entry{&sourcesPso, "csSources"},
-                               Entry{&surfacePso, "csSurface"}, Entry{&bedPso, "csBed"}, Entry{&statsPso, "csStats"}}) {
+                               Entry{&surfacePso, "csSurface"}, Entry{&bedPso, "csBed"}, Entry{&statsPso, "csStats"},
+                               Entry{&queryPso, "csQuery"}}) {
             auto p = pm.createCompute({.compute = {"passes/shallow_water", e.entry}, .debugName = name + " " + e.entry});
             if (!p) return Unexpected(p.error());
             *e.handle = *p;
         }
         for (u32 i = 0; i < Renderer::kFramesInFlight; ++i) {
-            auto b = device.createBuffer({kWindOffset + sizeof(WaterWind), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            auto b = device.createBuffer({kQueryOffset + kMaxQueries * sizeof(WaterQuery), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                           MemoryUsage::CpuToGpu, "shallow water sources"});
             if (!b) return Unexpected(b.error());
             sourceBuffers[i] = *b;
@@ -179,6 +210,10 @@ struct ShallowWater::Impl {
                 {statsBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuToCpu, "shallow water stats"});
             if (!r) return Unexpected(r.error());
             statsBuffers[i] = *r;
+            auto q = device.createBuffer({kMaxQueries * sizeof(WaterAnswer), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          MemoryUsage::GpuToCpu, "shallow water answers"});
+            if (!q) return Unexpected(q.error());
+            answerBuffers[i] = *q;
         }
 
         // Bed and water.
@@ -205,6 +240,8 @@ struct ShallowWater::Impl {
         if (auto r = mk(bedDisplacement, kOffsetFormat, "bed surface", zeros.data(), offsetBytes); !r) return r;
         if (auto r = mk(bedNormal, kNormalFormat, "bed normals", flat.data(), halfBytes); !r) return r;
 
+        if (auto r = mk(motion, kNormalFormat, "motion", none.data(), halfBytes); !r) return r;
+
         auto imp = [&](TextureHandle& out, const Image& img) -> Expected<void> {
             auto t = scene.importTexture(img);
             if (!t) return Unexpected(t.error());
@@ -214,7 +251,7 @@ struct ShallowWater::Impl {
         for (auto [handle, img] : {std::pair{&textures.displacement, &displacement}, std::pair{&textures.normal, &normal},
                                    std::pair{&textures.flow, &flow}, std::pair{&textures.coverage, &coverage},
                                    std::pair{&textures.bedDisplacement, &bedDisplacement},
-                                   std::pair{&textures.bedNormal, &bedNormal}}) {
+                                   std::pair{&textures.bedNormal, &bedNormal}, std::pair{&textures.motion, &motion}}) {
             if (auto r = imp(*handle, *img); !r) return r;
         }
 
@@ -248,6 +285,7 @@ struct ShallowWater::Impl {
         water.normalTexture = {textures.normal, linear};
         water.displacementTexture = {textures.displacement, nearest};
         water.windRipples = 1.f;  // SceneView::wind roughens it
+        water.flowTexture = {textures.motion, linear}; // the current carries ripples and foam
         water.doubleSided = true; // seen from under water too
         water.displacementBound = displacementBound();
         auto wm = scene.createMaterial(water);
@@ -366,6 +404,24 @@ struct ShallowWater::Impl {
         speedHint = fastest;
     }
 
+    void readAnswers(u32 slot) {
+        if (asked[slot].empty()) return;
+        Buffer& b = answerBuffers[slot];
+        vmaInvalidateAllocation(device.allocator(), b.allocation, 0, VK_WHOLE_SIZE);
+        const auto* answers = static_cast<const WaterAnswer*>(b.mapped);
+        for (usize i = 0; i < asked[slot].size(); ++i) {
+            const auto it = probes.find(asked[slot][i]);
+            if (it == probes.end()) continue;
+            const WaterAnswer& a = answers[i];
+            it->second.sample = {.valid = true, .wet = a.wet > 0.f, .surface = a.surface, .depth = a.depth, .bed = a.bed,
+                                 .velocity = a.velocity};
+        }
+        asked[slot].clear();
+    }
+
+    /// Domain meters to cells.
+    [[nodiscard]] glm::vec2 toCells(glm::vec2 position) const { return (position + 0.5f * size()) / cell; }
+
     /// One source entry: a cosine bump over a disk, scaled so its cells add `volume` m³.
     /// Returns false (and adds nothing) if the disk misses the domain.
     bool makeEntry(glm::vec2 position, f32 radius, f32 volume, bool once, WaterSource& out) const {
@@ -432,6 +488,23 @@ Expected<void> ShallowWater::setDepth(std::span<const f32> depth, f32 level) {
     return r;
 }
 
+u32 ShallowWater::addProbe(glm::vec2 position) {
+    const u32 id = impl_->nextProbeId++;
+    impl_->probes[id] = {position, {}};
+    return id;
+}
+
+void ShallowWater::moveProbe(u32 id, glm::vec2 position) {
+    if (auto it = impl_->probes.find(id); it != impl_->probes.end()) it->second.position = position;
+}
+
+void ShallowWater::removeProbe(u32 id) { impl_->probes.erase(id); }
+
+ShallowWaterSample ShallowWater::probe(u32 id) const {
+    const auto it = impl_->probes.find(id);
+    return it != impl_->probes.end() ? it->second.sample : ShallowWaterSample{};
+}
+
 glm::uvec2 ShallowWater::resolution() const { return impl_->res; }
 f32 ShallowWater::cellSize() const { return impl_->cell; }
 glm::vec2 ShallowWater::size() const { return impl_->size(); }
@@ -449,6 +522,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
     RenderGraph& graph = frame.graph;
     const u32 slot = frame.frameSlot;
     s.readStats(slot);
+    s.readAnswers(slot);
 
     // -- Substeps: as long as stability allows, as many as the frame needs.
     const f32 elapsed = st.paused ? 0.f : std::clamp(deltaTime, 0.f, 0.1f) * std::max(st.timeScale, 0.f);
@@ -482,7 +556,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
     bool continuous = false;
     if (steps > 0) {
         auto* entries = static_cast<WaterSource*>(s.sourceBuffers[slot].mapped);
-        auto push = [&](glm::vec2 position, f32 radius, f32 volume, bool once) {
+        auto push = [&](glm::vec2 position, f32 radius, f32 volume, bool once, glm::vec2 velocity = {}, f32 foam = 0.f, f32 spread = 0.f) {
             if (entryCount == kMaxSources) {
                 log::warn("ShallowWater '{}': more than {} sources and additions in one frame; the rest skipped",
                           s.name, kMaxSources);
@@ -490,6 +564,9 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
             }
             WaterSource e;
             if (!s.makeEntry(position, radius, volume, once, e)) return;
+            e.velocity = velocity;
+            e.foam = std::clamp(foam, 0.f, 1.f);
+            e.spread = spread;
             entries[entryCount++] = e;
             s.stats.addedVolume += once ? volume : static_cast<f64>(volume) * steps;
             continuous |= !once;
@@ -497,7 +574,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
         for (const Impl::Pending& p : s.pending) push(p.position, p.radius, p.volume, true);
         s.pending.clear();
         for (const auto& [id, src] : s.sources) {
-            if (src.rate != 0.f) push(src.position, src.radius, src.rate * dt, false);
+            if (src.rate != 0.f) push(src.position, src.radius, src.rate * dt, false, src.velocity, src.foam, src.spread);
         }
         s.windTime += static_cast<f64>(dt) * steps;
         const glm::vec2 to = wind.vector();
@@ -513,9 +590,25 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
         w.turbulence = std::clamp(wind.turbulence, 0.f, 1.f);
         w.time = static_cast<f32>(s.windTime);
         w.drag = level && wind.speed > 0.f ? std::max(st.windDrag, 0.f) : 0.f;
+        w.foam = std::max(st.foam, 0.f);
+        w.foamDecay = std::max(st.foamDecay, 0.f);
         std::memcpy(static_cast<u8*>(s.sourceBuffers[slot].mapped) + kWindOffset, &w, sizeof(w));
-        vmaFlushAllocation(s.device.allocator(), s.sourceBuffers[slot].allocation, 0, VK_WHOLE_SIZE);
     }
+
+    // -- What the CPU wants to know of the water.
+    u32 queryCount = 0;
+    auto* queries = reinterpret_cast<WaterQuery*>(static_cast<u8*>(s.sourceBuffers[slot].mapped) + kQueryOffset);
+    for (auto& [id, p] : s.probes) {
+        const glm::vec2 at = s.toCells(p.position);
+        if (glm::any(glm::lessThan(at, glm::vec2(0.f))) || glm::any(glm::greaterThanEqual(at, glm::vec2(s.res)))) {
+            p.sample = {};
+            continue;
+        }
+        if (queryCount == kMaxProbes) break;
+        queries[queryCount++] = {at, 0.f, 0.75f};
+        s.asked[slot].push_back(id);
+    }
+    vmaFlushAllocation(s.device.allocator(), s.sourceBuffers[slot].allocation, 0, VK_WHOLE_SIZE);
 
     WaterPush base{};
     base.sources = s.sourceBuffers[slot].address;
@@ -529,7 +622,9 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
     base.friction = std::max(st.friction, 0.f);
     base.dryDepth = std::max(st.dryDepth, 1e-6f);
     base.maxSpeed = dt > 0.f ? 0.5f * s.cell / dt : 0.f;
-    base.boundary = st.boundary == ShallowWaterBoundary::Open ? 1u : 0u;
+    for (u32 k = 0; k < 4; ++k) {
+        if (st.edges[k].value_or(st.boundary) == ShallowWaterBoundary::Open) base.openEdges |= 1u << k;
+    }
     base.hideDepth = std::max(0.05f, 0.5f * s.cell);
 
     constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -591,6 +686,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
     const GraphImage norm = graph.importImage("shallow water normals", s.normal, kRead);
     const GraphImage flow = graph.importImage("shallow water flow", s.flow, kRead);
     const GraphImage cover = graph.importImage("shallow water coverage", s.coverage, kRead);
+    const GraphImage motion = graph.importImage("shallow water motion", s.motion, kRead);
     const GraphImage bedDisp = graph.importImage("shallow water bed surface", s.bedDisplacement, kRead);
     const GraphImage bedNorm = graph.importImage("shallow water bed normals", s.bedNormal, kRead);
     graph.addComputePass(
@@ -602,6 +698,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
             b.storageWrite(norm, ShaderStages::Compute);
             b.storageWrite(flow, ShaderStages::Compute);
             b.storageWrite(cover, ShaderStages::Compute);
+            b.storageWrite(motion, ShaderStages::Compute);
         },
         [=, pso = s.surfacePso, res = s.res](PassContext& ctx) {
             WaterPush p = base;
@@ -611,6 +708,7 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
             p.normal = ctx.storageIndex(norm);
             p.thickness = ctx.storageIndex(flow);
             p.coverage = ctx.storageIndex(cover);
+            p.motion = ctx.storageIndex(motion);
             ctx.bindPipeline(pso);
             ctx.pushConstants(p);
             ctx.dispatchFor(res.x, res.y);
@@ -661,12 +759,44 @@ void ShallowWater::addPasses(FrameContext& frame, f32 deltaTime, const Wind& win
         });
     s.statsPending[slot] = true;
 
+    if (queryCount > 0) {
+        const GraphBuffer answers = graph.importBuffer("shallow water answers", s.answerBuffers[slot]);
+        graph.addComputePass(
+            "shallow water: queries",
+            [&](PassBuilder& b) {
+                b.sampled(cur, ShaderStages::Compute);
+                b.sampled(bed, ShaderStages::Compute);
+                b.buffer(sourceBuffer, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.buffer(answers, BufferAccess::StorageWrite, ShaderStages::Compute);
+            },
+            [=, pso = s.queryPso, in = s.sourceBuffers[slot].address + kQueryOffset,
+             out = s.answerBuffers[slot].address](PassContext& ctx) {
+                WaterPush p = base;
+                p.source = ctx.sampledIndex(cur);
+                p.bed = ctx.sampledIndex(bed);
+                p.sources = in;
+                p.stats = out;
+                ctx.bindPipeline(pso);
+                ctx.pushConstants(p);
+                ctx.dispatch(queryCount, 1);
+                VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                toHost.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                toHost.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &toHost;
+                vkCmdPipelineBarrier2(ctx.cmd(), &dep);
+            });
+    }
+
     // -- Hand the textures to the scene passes: their writes visible to every shader stage,
     // in SHADER_READ_ONLY_OPTIMAL (the scene samples them through the materials).
     graph.addComputePass(
         "shallow water: publish",
         [&](PassBuilder& b) {
-            for (GraphImage img : {disp, norm, flow, cover, bedDisp, bedNorm}) b.sampled(img, ShaderStages::All);
+            for (GraphImage img : {disp, norm, flow, cover, motion, bedDisp, bedNorm}) b.sampled(img, ShaderStages::All);
         },
         [](PassContext&) {});
 }

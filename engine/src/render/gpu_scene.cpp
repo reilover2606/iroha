@@ -2133,7 +2133,7 @@ struct GpuScene::Impl {
         for (u32 k = 0; k < 4; ++k) g.customTextures[k] = resolveTexture(m.customTextures[k]);
         g.customParams[0] = m.customParams[0];
         g.customParams[1] = m.customParams[1];
-        g.pad0 = 0;
+        g.flowTexture = resolveTexture(m.flowTexture);
         ++materialsVersion;
 
         auto external = [&](const TextureBinding& b) {
@@ -2555,7 +2555,7 @@ void GpuScene::destroyTexture(TextureHandle texture) {
         bool touched = false;
         for (TextureBinding* b : {&m.baseColorTexture, &m.metallicRoughnessTexture, &m.normalTexture,
                                   &m.occlusionTexture, &m.emissiveTexture, &m.transmissionTexture,
-                                  &m.thicknessTexture, &m.displacementTexture, &m.diffuseTransmissionTexture,
+                                  &m.thicknessTexture, &m.flowTexture, &m.displacementTexture, &m.diffuseTransmissionTexture,
                                   &m.diffuseTransmissionColorTexture, &m.sheenColorTexture,
                                   &m.sheenRoughnessTexture, &m.anisotropyTexture, &m.clearcoatTexture,
                                   &m.clearcoatRoughnessTexture, &m.clearcoatNormalTexture}) {

@@ -59,6 +59,7 @@ Library modules are imported by dotted path: `import iroha.common;`.
 | `passes/ocean_shore` | `csShore` (the waves at a shore from the travel time to it: shoaling, breaking, run-up, foam with history), `csShoreDerive` (their slopes): one more cascade, in a window around the camera |
 | `passes/depth_copy` | `csCopyDepth`: depth into an `R32F` image (`GpuScene`'s refraction depth: what is behind refracting surfaces) |
 | `passes/skinning` | `csSkin` (64 threads per group, one per vertex): `GpuScene`'s skinning pass; blends the morph targets of one instance that have a weight, where they move the vertex (`MorphBlock` masks), then poses the vertex (linear blend of up to four joint matrices), writing it into the instance's range of the vertex buffer and last frame's position into another |
+| `passes/water_stream` | Compute: poses the rings of a `WaterStream` (joint matrices) and writes its normals, look (transmission, thickness) and coverage. |
 | `passes/shallow_water` | `csSources`, `csAdvect`, `csHeight`, `csVelocity` (with the wind's drag) (per substep), `csSurface`, `csBed`, `csStats` (16 × 16 groups, partial sums): the `ShallowWater` simulation |
 | `passes/post_flare` | `csDownsample` (quarter resolution), `csGhosts`, `csBlur` (separable): the `PostProcess` lens flare |
 

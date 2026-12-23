@@ -132,7 +132,7 @@ public struct GpuMaterial {
     public float hairSpecular;         // primary highlight scale
     public uint customShader;          // Material::customShader, 0 = none (iroha/custom.slang)
     public uint customTextures[4];     // packed, NO_TEXTURE = none
-    public uint pad0;
+    public uint flowTexture;           // packed, RG: velocity along object X, Z (m/s), B: foam (water)
     public float4 customParams[2];
     public uint clearcoatTexture;          // packed, R channel
     public uint clearcoatRoughnessTexture; // packed, G channel
@@ -791,6 +791,91 @@ public float applyWindRipples(SceneGlobals* g, GpuMaterial m, inout float3 N, fl
     N = normalize(N - up * level * float3(r.x, 0.0, r.y));
     return r.z * level;
 }
+
+/// How water flows at a point (Material::flowTexture).
+public struct WaterFlow {
+    public float2 velocity; // world x, z (m/s)
+    public float foam;      // density, 0..1
+};
+
+public WaterFlow waterFlow(GpuMaterial m, GpuDraw draw, float2 uv) {
+    float4 t = sampleTexture2D(textureIndex(m.flowTexture), samplerIndex(m.flowTexture), uv);
+    WaterFlow f;
+    f.velocity = float2(dot(draw.model[0].xz, t.xy), dot(draw.model[2].xz, t.xy));
+    f.foam = saturate(t.z);
+    return f;
+}
+
+/// A pattern carried by a current: two copies of it, each dragged along for `period`
+/// seconds and then put back while it does not show, take turns (Vlachos 2010).
+/// k = 0 or 1: the copy's offset from the point (m) and its share.
+float3 carriedOffset(float2 velocity, float time, float period, uint k) {
+    float turns = time / period + 0.5 * float(k);
+    float turn = floor(turns);
+    float t = turns - turn;
+    // Another piece of the pattern each time.
+    float2 piece = float2(3.7, 1.9) * float(k) + 7.3 * float2(fmod(turn, 13.0), fmod(turn, 7.0));
+    return float3(piece - velocity * ((t - 0.5) * period), 1.0 - abs(2.0 * t - 1.0));
+}
+
+/// Ripples and small boils a current raises: like windRipples, its slope (world x, z) and the
+/// mean square slope of what is too fine for the pixel.
+[noinline]
+public float3 currentRipples(SceneGlobals* g, float2 velocity, float2 xz, float2 dx, float2 dy, float depth) {
+    float speed = length(velocity);
+    float slopes = 0.016 * smoothstep(0.1, 1.3, speed) * smoothstep(0.003, 0.05, depth);
+    if (slopes < 1e-6) return float3(0.0);
+    float2 slope = float2(0.0);
+    float lost = 0.0;
+    float norm = 0.0;
+    for (uint c = 0; c < 2; ++c) {
+        float3 o = carriedOffset(velocity, g.time, 1.4, c);
+        float2 p = xz + o.xy;
+        p += 0.06 * float2(windNoise(p * 2.3), windNoise(p * 2.3 + float2(17.3, 5.1)));
+        norm += o.z * o.z;
+        float k = kWindTwoPi / 0.55;
+        for (uint i = 0; i < 9; ++i) {
+            float angle = 2.39996323 * float(i) + 0.4;
+            float2 d = float2(cos(angle), sin(angle));
+            float across = k * max(abs(dot(d, dx)), abs(dot(d, dy)));
+            float shown = 1.0 - smoothstep(0.8, 2.4, across);
+            lost += o.z * o.z * (1.0 - shown * shown);
+            // They also change as they go: slow standing sways.
+            slope += d * (o.z * shown * cos(k * dot(d, p) + 2.4 * float(i * i)) *
+                          (0.75 + 0.5 * sin(2.0 * g.time + 1.9 * float(i))));
+            k *= 1.42;
+        }
+    }
+    norm = 2.0 * slopes / (9.0 * max(norm, 1e-3));
+    return float3(slope * sqrt(norm), 0.5 * lost * norm);
+}
+
+/// How much of the water at world `xz` foam covers, in a lace carried by the current.
+/// `footprint`: the pixel's size there (m).
+[noinline]
+public float currentFoam(SceneGlobals* g, WaterFlow flow, float2 xz, float footprint) {
+    if (flow.foam <= 0.01) return 0.0;
+    float foam = 0.0;
+    for (uint c = 0; c < 2; ++c) {
+        float3 o = carriedOffset(flow.velocity, g.time, 2.2, c);
+        foam += o.z * foamPattern(xz + o.xy, flow.foam, 0.16, footprint);
+    }
+    return saturate(foam);
+}
+
+/// The current's ripples (currentRipples) on the normal `N` of a water surface, as
+/// applyWindRipples; returns the mean square slope of those too fine to show.
+public float applyCurrentRipples(SceneGlobals* g, float2 velocity, inout float3 N, float3 worldPos, float2 dx,
+                                 float2 dy, float depth) {
+    float3 r = currentRipples(g, velocity, worldPos.xz, dx, dy, depth);
+    float up = N.y < 0.0 ? -1.0 : 1.0;
+    float level = saturate(2.0 * abs(N.y) - 0.5);
+    N = normalize(N - up * level * float3(r.x, 0.0, r.y));
+    return r.z * level;
+}
+
+/// Wind ripples on water that runs at `velocity`: a fast current breaks them up.
+public float windRippleShare(float2 velocity) { return 1.0 - 0.9 * smoothstep(0.1, 0.9, length(velocity)); }
 
 /// The wind's offset (world) of a vegetation vertex (Material::windBend, windFlutter): `p`
 /// its object-space position, `rest` its world position before the wind, `normal` its
