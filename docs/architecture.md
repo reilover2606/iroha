@@ -1643,6 +1643,28 @@ voice: ...                                         -> low-pass, ear gains --+-> 
 `--sound-test` mixes without a device and measures the samples: levels, frequencies, the balance of the
 ears, and the largest step between samples, which shows clicks.
 
+### World sounds (M38)
+
+`WorldSounds` (`world_sounds.cpp`) turns what the simulations know into voices; `natural_sounds.cpp`
+makes the samples. Water is mostly bubbles: each rings at about 3 / radius Hz and dies in
+milliseconds, and thousands of them over filtered noise make a trickle, a brook or rapids. The rest is
+noise through moving filters, plus damped tones for wood and metal. Loops repeat their noise and run
+the filters a second ahead, so they have no seam.
+
+- **Rivers.** `csStats` sums the speed of white water (foam x speed, and a little for clear, fast
+  water) over blocks of 16 x 16 cells into the statistics the CPU already reads back. `flow` adds up what arrives
+  at the listener from all blocks (power over distance squared) and plays it as one voice from their
+  weighted middle, whose `minDistance` is how far they spread. So a river on the right is
+  on the right, and one the listener stands in is all around.
+- **The sea** works the same way with points on rings around the listener, where
+  `Ocean::shoreAt` tells the depth: loud where the waves break. They are looked up twice a second
+  or after 2 m.
+- **Falls** go by the power of the falling water, flow x speed² / 2.
+- **Wind.** `windAt` is the CPU's copy of `windFieldAt` in `scene.slang`: change both together. They
+  agree to 0.0005.
+- Loops are named anew every frame, by source; one that is not named fades and is dropped, so nothing dangles when a
+  river is destroyed. Three layers per source (e.g. trickle, pour, waterfall) blend with equal power.
+
 ## Screenshots
 
 - **Where.** The backbuffer at the end of `endFrame`, after the application's passes and

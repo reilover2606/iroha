@@ -538,6 +538,15 @@ struct Wind {
     [[nodiscard]] glm::vec2 vector() const;
 };
 
+/// @brief The wind at a point, gusts included.
+struct WindSample {
+    f32 gust = 1.f;           ///< its push there, 1 = the mean
+    glm::vec2 direction{1.f, 0.f}; ///< unit vector (x, z) it blows toward there
+};
+/// @brief The wind that vegetation feels at world x, z, for the CPU: sounds, sails, cloth, smoke.
+/// `time`: as in SceneView::time.
+[[nodiscard]] WindSample windAt(const Wind& wind, glm::vec2 xz, f32 time);
+
 /// @brief The coast of an ocean (part of OceanWaves): what a solid seabed does to the waves.
 /// Ocean::setSeabed makes it.
 struct OceanShoreWaves {

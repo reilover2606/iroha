@@ -116,7 +116,7 @@
 //   --sounds        a humming ball that circles the scene, and music (made in code)
 //   --no-audio      without sound
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
-//   --sound-demo F  mix a minute of examples into the WAV file F and exit
+//   --sound-demo F  mix two and a half minutes of examples into the WAV file F and exit
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -737,7 +737,10 @@ protected:
         }
 
         scene_->setAudio(audio());
-        if (options_.sounds) startSounds();
+        if (options_.sounds) {
+            startSounds();
+            startWorldSounds();
+        }
 
         if (options_.worldOffset != glm::vec3(0.f)) offsetWorld(options_.worldOffset);
 
@@ -917,6 +920,7 @@ protected:
             }
             spray_->addPasses(f, waterDt, view.wind);
         }
+        if (worldSounds_) playWorldSounds(view, waterDt);
         if (testJet_) {
             testJet_->addPasses(f, 0.2f);
         }
@@ -932,6 +936,16 @@ protected:
                 testDrops_ = std::max(testDrops_, testSpray_->stats().drops);
             }
             ++testTankFrame_;
+        }
+        if (testWorldSounds_) {
+            // Heard from beside the channel.
+            const AudioListener ears = audio()->listener();
+            audio()->setListener({.position = {30.f, 1.5f, 31.f}});
+            if (testChannel_) testWorldSounds_->from(*testChannel_, glm::translate(glm::mat4(1.f), glm::vec3(30.f, 0.f, 30.f)));
+            if (testJet_) testWorldSounds_->from(*testJet_);
+            if (testTank_) testWorldSounds_->from(*testTank_, glm::translate(glm::mat4(1.f), glm::vec3(50.f, 2.f, 0.f)));
+            testWorldSounds_->update(0.1f);
+            audio()->setListener(ears);
         }
         if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
         if (testWindWater_) testWindWater_->addPasses(f, 0.1f, {.speed = 15.f, .direction = 90.f});
@@ -1006,6 +1020,13 @@ protected:
         testChannel_.reset();
         testSpray_.reset();
         testTank_.reset();
+        testWorldSounds_.reset();
+        if (worldSounds_) {
+            const WorldSoundStats& s = worldSounds_->stats();
+            log::info("World sounds: {} loops at the end, peak {:.2f}; {} splashes, {} breakers, {} steps", s.loops,
+                      std::max(soundPeak_.x, soundPeak_.y), s.splashes, s.breakers, s.steps);
+        }
+        worldSounds_.reset();
         if (water_ && water_->stats().valid) {
             const ShallowWaterStats& ws = water_->stats();
             log::info("Shallow water: {:.4f} m³ after {:.1f} s ({:.4f} m³ added), deepest {:.2f} m, fastest {:.2f} m/s, "
@@ -2559,6 +2580,10 @@ private:
             testSpray_->clear();
             check(testSpray_->stats().drops == 0, "no drops left");
         }
+        if (testWorldSounds_) {
+            check(testWorldSounds_->stats().splashes == 1, "and one is heard");
+            testWorldSounds_.reset();
+        }
         testSplashes_.clear();
         testSpray_.reset();
         testTank_.reset();
@@ -2572,6 +2597,15 @@ private:
             check(p.valid && p.wet && p.velocity.x > 0.1f && std::abs(p.velocity.y) < 0.05f, "a source with a velocity makes a current");
             check(std::abs(p.surface - p.depth) < 1e-4f && p.depth > 0.1f && p.depth < 0.6f && p.bed == 0.f, "a probe reads the water");
             check(!testChannel_->probe(testProbes_[1]).valid, "no water outside the domain");
+            f32 loud = 0.f, upstream = 0.f;
+            for (const WaterNoise& n : testChannel_->noise()) {
+                loud += n.amount;
+                if (n.position.x < -0.8f) upstream += n.amount;
+            }
+            const u32 loopsNow = testWorldSounds_ ? testWorldSounds_->stats().loops : 0;
+            log::info("Self-test: the channel's noise is {:.3f} m² m/s in {} places, {} loops play", loud, testChannel_->noise().size(), loopsNow);
+            check(testChannel_->noise().size() <= 3 && loud > 1e-3f && loud < 10.f && upstream > 0.f, "a current makes noise");
+            check(!testWorldSounds_ || loopsNow >= 2, "the channel and the jet are heard");
             check(testChannel_->stats().volume < 0.2 * 4.8 * 1.6 + testChannel_->stats().addedVolume - 0.01, "water leaves by the open edge");
         }
         if (testJet_) {
@@ -3686,6 +3720,9 @@ private:
                 testTank_ = std::move(*tank);
                 testTankFrame_ = 0;
                 testBall_ = testTank_->addBody(testBallAt(1.3f, 0.f));
+                if (audio()) {
+                    if (auto sounds = WorldSounds::create(*audio())) testWorldSounds_ = std::move(*sounds);
+                }
                 check(!testTank_->body(testBall_).valid, "a body has no state yet");
                 check(!WaterSpray::create(*renderer(), {.maxDrops = 0}).has_value(), "a spray without drops refused");
                 if (auto spray = WaterSpray::create(*renderer(), {.maxDrops = 2000})) testSpray_ = std::move(*spray);
@@ -4720,6 +4757,8 @@ private:
         if (ImGui::SliderFloat("Doppler", &dop, 0.f, 4.f)) a->setDoppler(dop);
         f32 air = a->airAbsorption();
         if (ImGui::SliderFloat("air absorption", &air, 0.f, 4.f)) a->setAirAbsorption(air);
+        ImGui::SeparatorText("the engine's sounds");
+        guiWorldSounds();
         ImGui::SeparatorText("sounds");
         if (!chimeSound_.valid() && ImGui::Button("humming ball and music")) startSounds();
         if (chimeSound_.valid()) {
@@ -4756,6 +4795,76 @@ private:
         ImGui::Checkbox("stream", &stream);
         ImGui::SameLine();
         ImGui::Checkbox("loop##file", &loop);
+    }
+
+    /// The engine's own sounds: water, wind and steps.
+    void startWorldSounds() {
+        if (!audio() || worldSounds_) return;
+        const auto begin = std::chrono::steady_clock::now();
+        auto w = WorldSounds::create(*audio());
+        if (!w) {
+            log::error("World sounds: {}", w.error().message);
+            return;
+        }
+        worldSounds_ = std::move(*w);
+        log::info("World sounds made in {:.0f} ms", std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - begin).count());
+    }
+
+    /// After the water's passes.
+    void playWorldSounds(const SceneView& view, f32 dt) {
+        WorldSounds& w = *worldSounds_;
+        if (water_) w.from(*water_, scene_->worldMatrix(waterSurface_));
+        if (river_) w.from(*river_, scene_->worldMatrix(riverSurface_));
+        if (sink_) w.from(*sink_, glm::translate(glm::mat4(1.f), kFaucetPosition));
+        if (pool_) w.from(*pool_, glm::translate(glm::mat4(1.f), kPoolPosition));
+        if (riverFall_) w.from(*riverFall_);
+        if (tap_) w.from(*tap_);
+        if (ocean_) w.from(*ocean_);
+        w.wind(view.wind, view.time);
+        if (cameraSteps_ >= 0) { // the camera walks: its feet are 1.7 m below
+            const glm::vec3 eye = scene_->worldPosition(scene_->activeCamera());
+            w.walk(0, {.position = eye - glm::vec3(0.f, 1.7f, 0.f), .surface = static_cast<StepSurface>(cameraSteps_)});
+        }
+        w.update(dt);
+        const AudioStats heard = audio()->stats();
+        soundPeak_ = glm::max(soundPeak_, glm::vec2(heard.peakLeft, heard.peakRight));
+    }
+
+    void guiWorldSounds() {
+        if (!worldSounds_) {
+            if (ImGui::Button("water, wind and steps")) startWorldSounds();
+            return;
+        }
+        WorldSounds& w = *worldSounds_;
+        const WorldSoundStats& s = w.stats();
+        ImGui::Text("%u loops; %u splashes, %u breakers, %u steps; gust %.2f", s.loops, s.splashes, s.breakers, s.steps, static_cast<f64>(s.gust));
+        ImGui::SliderFloat("splashes", &w.settings.splashes, 0.f, 2.f);
+        ImGui::SliderFloat("streams", &w.settings.water, 0.f, 2.f);
+        ImGui::SliderFloat("sea", &w.settings.sea, 0.f, 2.f);
+        ImGui::SliderFloat("wind##sound", &w.settings.wind, 0.f, 2.f);
+        ImGui::SliderFloat("leaves", &w.settings.leaves, 0.f, 1.f);
+        ImGui::SliderFloat("shelter", &w.settings.shelter, 0.f, 1.f);
+        ImGui::SliderFloat("footsteps", &w.settings.footsteps, 0.f, 2.f);
+        const std::string on(cameraSteps_ < 0 ? "nothing" : toString(static_cast<StepSurface>(cameraSteps_)));
+        if (ImGui::BeginCombo("the camera walks on", on.c_str())) {
+            if (ImGui::Selectable("nothing", cameraSteps_ < 0)) cameraSteps_ = -1;
+            for (int i = 0; i < static_cast<int>(kStepSurfaceCount); ++i) {
+                if (ImGui::Selectable(std::string(toString(static_cast<StepSurface>(i))).c_str(), cameraSteps_ == i)) cameraSteps_ = i;
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::TreeNode("listen to each")) {
+            for (u32 i = 0; i < kNaturalSoundCount; ++i) {
+                const auto kind = static_cast<NaturalSound>(i);
+                if (ImGui::Button(std::string(toString(kind)).c_str())) {
+                    const auto sounds = w.sounds(kind);
+                    audio()->stop(auditioned_, 0.2f);
+                    if (!sounds.empty()) auditioned_ = audio()->play(sounds[auditions_++ % sounds.size()], {.bus = AudioBus::Interface, .volume = 0.8f});
+                }
+                if (i % 4 != 3 && i + 1 < kNaturalSoundCount) ImGui::SameLine();
+            }
+            ImGui::TreePop();
+        }
     }
 
     /// --sounds: a humming ball that circles the scene, and music.
@@ -5565,6 +5674,11 @@ private:
     SoundHandle chimeSound_, humSound_, musicSound_, fileSound_;
     VoiceHandle musicVoice_;
     Entity hummer_ = kNullEntity, soundWall_ = kNullEntity;
+    std::unique_ptr<WorldSounds> worldSounds_, testWorldSounds_;
+    int cameraSteps_ = -1; // StepSurface, -1 = no steps
+    VoiceHandle auditioned_;
+    glm::vec2 soundPeak_{0.f};
+    usize auditions_ = 0;
     glm::vec2 soundPeaks_{0.f};
     // self-test
     SoundHandle testSoundLoop_, testSoundShort_;

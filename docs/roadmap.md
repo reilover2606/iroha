@@ -42,8 +42,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M35** | Objects in water: bodies that displace and push shallow water, buoyancy and drag for the CPU, and sprays of droplets where things fall in, wade, or streams land | done |
 | **M36** | Sound: loading (WAV, FLAC, MP3, Ogg Vorbis), streaming, mixing with volume groups, fades and a limiter, positions in the world, sound sources on entities | done |
 | **M37** | Sound in the world: echo with zones for rooms, muffling by walls (the application's ray casts) and under water, the Doppler effect, distant sounds dulled by the air | done |
+| **M38** | The engine's own sounds, synthesized and replaceable: splashes, streams, rivers, surf and breakers, wind with its gusts, footsteps on nine surfaces | done |
 
 ## Later
 
-Physics and scripting. Sounds driven by
-the engine (splashes, falling water, wind, footsteps).
+Physics and scripting.

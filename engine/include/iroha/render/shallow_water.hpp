@@ -188,6 +188,12 @@ struct WaterSplash {
     u32 body = 0;            ///< the body's id (0 = none)
 };
 
+/// @brief How noisy a stretch of water is (ShallowWater::noise): what WorldSounds plays.
+struct WaterNoise {
+    glm::vec3 position{0.f}; ///< on the surface (ShallowWater::noise: local space)
+    f32 amount = 0.f;        ///< m² of white water x its speed (m/s): 1 = a brook over stones, 100 = rapids
+};
+
 class ShallowWater {
 public:
     /// Creates the simulation's images, two grid meshes (vertices at cell centers), their
@@ -231,6 +237,10 @@ public:
     [[nodiscard]] WaterBodyState body(u32 id) const;
     /// @brief What the bodies threw up in the last addPasses.
     [[nodiscard]] std::span<const WaterSplash> splashes() const;
+
+    /// @brief Where the water is loud, a few frames old: one point for each block of 16 x 16
+    /// cells that is. Local space.
+    [[nodiscard]] std::span<const WaterNoise> noise() const;
 
     /// @brief Replace the bed (resolution.x * resolution.y heights, x fastest); the water
     /// keeps its depth.

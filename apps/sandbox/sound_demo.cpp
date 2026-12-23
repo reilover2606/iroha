@@ -173,6 +173,194 @@ bool writeWav(const std::filesystem::path& path, const SoundData& data) {
     return f.good();
 }
 
+/// Mix `seconds` in 10 ms steps, with `frame(time)` before each and the world sounds' update after it.
+template <class Frame>
+static std::vector<f32> live(Audio& audio, WorldSounds& world, f64 seconds, Frame&& frame) {
+    std::vector<f32> out;
+    const auto steps = static_cast<int>(seconds * 100.0 + 0.5);
+    for (int i = 0; i < steps; ++i) {
+        frame(static_cast<f32>(i) / 100.f);
+        world.update(0.01f);
+        const auto part = run(audio, 0.01);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+/// The engine's own sounds: how they are made, and when and how loud they play.
+template <class Check>
+static void testWorldSounds(Audio& a, Check&& check) {
+    bool sane = true, seamless = true;
+    for (u32 i = 0; i < kNaturalSoundCount; ++i) {
+        const auto kind = static_cast<NaturalSound>(i);
+        const SoundData d = synthesizeSound(kind, 1);
+        const usize c = d.channels, n = d.samples.size();
+        f32 peak = 0.f, jump = 0.f;
+        for (usize k = 0; k < n; ++k) {
+            sane = sane && std::isfinite(d.samples[k]);
+            peak = std::max(peak, std::abs(d.samples[k]));
+            if (k >= c) jump = std::max(jump, std::abs(d.samples[k] - d.samples[k - c]));
+        }
+        sane = sane && peak > 0.3f && peak <= 1.f && d.duration() > 0.3;
+        // From the end to the start it steps no further than within.
+        for (usize k = 0; k < c; ++k) seamless = seamless && std::abs(d.samples[k] - d.samples[n - c + k]) <= (loops(kind) ? jump : 0.01f);
+    }
+    check(sane, "every built-in sound is finite, audible and in range");
+    check(seamless, "loops without a seam, the others from silence to silence");
+    check(synthesizeSound(NaturalSound::StepGravel, 2).samples == synthesizeSound(NaturalSound::StepGravel, 2).samples &&
+              synthesizeSound(NaturalSound::StepGravel, 2).samples != synthesizeSound(NaturalSound::StepGravel, 3).samples,
+          "the same for the same variation, others for others");
+
+    a.setAirAbsorption(0.f);
+    auto made = WorldSounds::create(a);
+    check(made.has_value(), "world sounds");
+    if (!made) return;
+    WorldSounds& w = **made;
+    const auto nothing = [](f32) {};
+    const auto quiet = [&] {
+        w.clear();
+        a.stopAll();
+        live(a, w, 0.4, nothing);
+    };
+
+    // -- Splashes.
+    const auto splash = [&](f32 radius, f32 speed, glm::vec3 at) {
+        w.splash({.position = at, .velocity = {0.f, -speed, 0.f}, .radius = radius});
+        const Level l = measure(live(a, w, 1.0, nothing));
+        quiet();
+        return l;
+    };
+    const Level pebble = splash(0.02f, 3.f, {0.f, 0.f, -2.f}), person = splash(0.25f, 5.f, {0.f, 0.f, -2.f}), beside = splash(0.25f, 5.f, {4.f, 0.f, 0.f});
+    check(pebble.left > 1e-4f && person.left > 3.f * pebble.left, "a person splashes louder than a pebble");
+    check(beside.right > 2.f * beside.left, "from where it is");
+    check(w.stats().splashes == 3, "one sound for each splash");
+    for (int i = 0; i < 15; ++i) {
+        w.splash({.kind = WaterSplash::Kind::Wade, .position = {0.f, 0.f, -1.f}, .velocity = {1.5f, 0.f, 0.f}, .radius = 0.2f, .body = 7});
+        live(a, w, 0.07, nothing);
+    }
+    check(w.stats().splashes >= 5 && w.stats().splashes <= 7, "wading sloshes about twice a second, not fifteen times");
+    quiet();
+
+    // -- Falling water.
+    const WaterStreamLanding tap{.landing = true, .position = {0.f, 0.f, -2.f}, .velocity = {0.f, -4.f, 0.f}, .radius = 0.006f, .flow = 2e-4f};
+    const WaterStreamLanding cliff{.landing = true, .position = {0.f, 0.f, -2.f}, .velocity = {0.f, -8.f, 0.f}, .radius = 3.f, .across = {3.f, 0.f, 0.f}, .flow = 1.f};
+    const auto falling = [&](WaterStreamLanding l, glm::vec3 at) {
+        l.position = at;
+        const auto out = live(a, w, 2.0, [&](f32) { w.fall(1, l); });
+        const Level level = measure(out, 1.0);
+        quiet();
+        return level;
+    };
+    const Level small = falling(tap, {0.f, 0.f, -2.f}), great = falling(cliff, {0.f, 0.f, -2.f}), distant = falling(cliff, {0.f, 0.f, -30.f});
+    check(small.left > 1e-3f && great.left > 4.f * small.left, "a waterfall is louder than a tap");
+    check(distant.left < 0.35f * great.left && distant.left > 1e-3f, "and heard from afar, quieter");
+    check(falling(tap, {0.f, 0.f, -40.f}).peak == 0.f, "a tap is not");
+    const Level along = falling(cliff, {2.5f, 0.f, -2.f});
+    check(close(along.left / along.right, 1.f, 0.05f), "a wide fall is heard from its nearest part");
+    live(a, w, 1.0, [&](f32) { w.fall(1, tap); });
+    check(w.stats().loops >= 1, "it plays");
+    const auto off = live(a, w, 2.5, nothing);
+    check(measure(off, 2.0).peak < 1e-4f && w.stats().loops == 0, "turned off, it fades and stops");
+    check(measure(off).jump < 0.3f, "without a click");
+    live(a, w, 1.0, [&](f32) { w.fall(1, tap); });
+    for (int i = 0; i < 100; ++i) {
+        w.fall(1, tap);
+        w.update(0.f);
+        run(a, 0.01);
+    }
+    check(measure(run(a, 0.1)).peak < 2e-3f, "silent while time stands still");
+    quiet();
+
+    // -- A river.
+    const auto river = [&](f32 amount, glm::vec3 offset) {
+        std::vector<WaterNoise> points;
+        for (int i = -10; i <= 10; ++i) points.push_back({.position = offset + glm::vec3(0.f, 0.f, 2.f * static_cast<f32>(i)), .amount = amount});
+        const Level l = measure(live(a, w, 2.0, [&](f32) { w.flow(5, points); }), 1.0);
+        quiet();
+        return l;
+    };
+    const Level right = river(1.f, {6.f, 0.f, 0.f}), inside = river(1.f, {0.f, -1.f, 0.f}), wild = river(30.f, {6.f, 0.f, 0.f});
+    check(right.right > 1.5f * right.left, "a river on the right");
+    check(close(inside.left / inside.right, 1.f, 0.15f) && inside.left > right.left, "all around when one stands in it, and louder");
+    check(wild.right > 2.f * right.right && wild.peak < 1.f, "louder where it is wild");
+    check(river(1.f, {400.f, 0.f, 0.f}).peak == 0.f, "not heard from far away");
+
+    // -- Wind.
+    const auto blow = [&](f32 speed) {
+        const Wind wind{.speed = speed, .gustStrength = 0.f};
+        const Level l = measure(live(a, w, 2.5, [&](f32 t) { w.wind(wind, t); }), 1.0);
+        quiet();
+        return l;
+    };
+    const f32 breeze = blow(3.f).left, gale = blow(18.f).left;
+    check(breeze > 1e-3f && gale > 5.f * breeze, "a gale is louder than a breeze");
+    check(blow(0.f).peak < 1e-4f, "no wind, no sound");
+    w.settings.shelter = 1.f;
+    check(blow(18.f).left < 0.2f * gale, "indoors it is outside");
+    w.settings.shelter = 0.f;
+    w.settings.leaves = 1.f;
+    check(blow(3.f).left > 1.5f * breeze, "leaves rustle");
+    w.settings.leaves = 0.f;
+    f32 calmest = 9.f, strongest = 0.f, mean = 0.f, turned = 0.f;
+    const Wind gusty{.speed = 8.f, .direction = 30.f};
+    for (int i = 0; i < 2000; ++i) {
+        const WindSample s = windAt(gusty, {3.f, 5.f}, static_cast<f32>(i) * 0.1f);
+        calmest = std::min(calmest, s.gust);
+        strongest = std::max(strongest, s.gust);
+        mean += s.gust / 2000.f;
+        turned = std::max(turned, std::acos(std::min(glm::dot(s.direction, gusty.vector()), 1.f)));
+        if (std::abs(glm::length(s.direction) - 1.f) > 1e-4f) strongest = 99.f;
+    }
+    check(calmest > 0.2f && calmest < 0.85f && strongest > 1.15f && strongest < 2.f && close(mean, 1.f, 0.1f), "gusts around the mean wind");
+    check(turned > 0.02f && turned < 0.8f, "that turn it a little");
+
+    // -- Footsteps.
+    const auto steps = [&] { return w.stats().steps; };
+    u32 before = steps();
+    live(a, w, 10.0, [&](f32 t) { w.walk(0, {.position = {1.4f * t, -1.7f, 0.f}, .surface = StepSurface::Gravel}); });
+    check(steps() - before >= 16 && steps() - before <= 19, "a walk of 14 m takes some 18 steps");
+    quiet();
+    before = steps();
+    live(a, w, 1.0, [&](f32) { w.walk(0, {.position = {0.f, -1.7f, 0.f}}); });
+    live(a, w, 1.0, [&](f32) { w.walk(0, {.position = {50.f, -1.7f, 0.f}}); });
+    check(steps() == before, "none while standing, or for a teleport");
+    a.setListener({.position = {50.f, 0.f, 0.f}});
+    live(a, w, 0.6, [&](f32 t) { w.walk(0, {.position = {50.f, -1.7f + 3.f * t - 4.9f * t * t, 0.f}, .onGround = false}); });
+    live(a, w, 0.3, [&](f32) { w.walk(0, {.position = {50.f, -1.7f, 0.f}}); });
+    check(steps() == before + 1, "a jump lands");
+    a.setListener({});
+    quiet();
+    const auto stepLevel = [&](f32 speed) {
+        f32 sum = 0.f;
+        for (int i = 0; i < 6; ++i) {
+            w.step({.position = {0.f, -1.7f, 0.f}, .surface = StepSurface::Stone, .speed = speed});
+            sum += measure(live(a, w, 0.5, nothing)).left;
+        }
+        return sum;
+    };
+    check(stepLevel(5.f) > 1.6f * stepLevel(1.4f), "running is louder than walking");
+
+    // -- Sounds of one's own.
+    const SoundHandle beep = *a.create(sine(1000.0, 0.5, 0.25f));
+    w.setSounds(NaturalSound::StepWood, std::span(&beep, 1));
+    w.step({.position = {0.f, 0.f, -1.f}, .surface = StepSurface::Wood});
+    check(close(measure(live(a, w, 0.4, nothing), 0.05).frequency, 1000.f, 80.f), "a sound of one's own instead");
+    quiet();
+    w.setSounds(NaturalSound::StepWood, {});
+    w.step({.position = {0.f, 0.f, -1.f}, .surface = StepSurface::Wood});
+    check(measure(live(a, w, 0.2, nothing)).peak == 0.f, "or none");
+    w.resetSounds(NaturalSound::StepWood);
+    w.step({.position = {0.f, 0.f, -1.f}, .surface = StepSurface::Wood});
+    check(measure(live(a, w, 0.2, nothing)).peak > 0.01f, "and back");
+    quiet();
+
+    live(a, w, 0.5, [&](f32) { w.fall(1, cliff); });
+    const u32 sounds = a.stats().sounds;
+    made->reset();
+    run(a, 0.1);
+    check(a.stats().voices == 0 && a.stats().sounds < sounds - 50, "it takes its sounds with it");
+}
+
 int testSound() {
     int failures = 0, checks = 0;
     const auto check = [&](bool ok, std::string_view what) {
@@ -554,6 +742,10 @@ int testSound() {
         a->setPosition(v, {0.f, 0.f, 10.f});
         check(close(measure(run(*a, 0.2)).frequency, 440.f, 6.f), "a teleport is not a motion");
     }
+    {
+        auto a = fresh();
+        testWorldSounds(*a, check);
+    }
     { // Files.
         auto a = fresh();
         const auto dir = std::filesystem::temp_directory_path();
@@ -679,6 +871,78 @@ int renderSoundDemo(const std::filesystem::path& path) {
     add(2.0);
     a.stop(m, 2.f);
     add(2.2);
+
+    // The engine's own sounds.
+    auto created2 = WorldSounds::create(a);
+    if (!created2) return 1;
+    WorldSounds& world = **created2;
+    const auto play = [&](f64 seconds, auto&& frame) {
+        const auto part = live(a, world, seconds, frame);
+        out.samples.insert(out.samples.end(), part.begin(), part.end());
+    };
+    const auto rest = [](f32) {};
+    log::info("The engine's sounds from {:.1f} s: splashes", out.duration());
+    a.setListener({.position = {0.f, 1.7f, 0.f}});
+    for (const auto& [radius, speed] : {std::pair{0.015f, 3.f}, std::pair{0.02f, 4.f}, std::pair{0.08f, 4.f}, std::pair{0.15f, 5.f}, std::pair{0.3f, 6.f}}) {
+        world.splash({.position = {-1.f + 8.f * radius, 0.f, -2.5f}, .velocity = {0.f, -speed, 0.f}, .radius = radius});
+        play(radius > 0.1f ? 1.9 : 1.1, rest);
+    }
+    log::info("{:.1f} s: wading, and out of the water", out.duration());
+    play(3.5, [&](f32 t) {
+        if (static_cast<int>(t * 100.f) % 7 == 0) {
+            world.splash({.kind = WaterSplash::Kind::Wade, .position = {0.f, 0.5f, -1.f}, .velocity = {1.1f + 0.5f * t, 0.f, 0.f}, .radius = 0.2f, .body = 1});
+        }
+    });
+    world.splash({.kind = WaterSplash::Kind::Exit, .position = {0.f, 0.5f, -1.f}, .velocity = {0.f, 1.f, 0.f}, .radius = 0.4f});
+    play(1.5, rest);
+    log::info("{:.1f} s: a tap turned up to a waterfall", out.duration());
+    play(12.0, [&](f32 t) {
+        const f32 up = std::clamp((t - 2.f) / 9.f, 0.f, 1.f);
+        world.fall(1, {.landing = true, .position = {0.f, 0.5f, -1.5f - 4.f * up}, .velocity = {0.f, -3.f - 6.f * up, 0.f}, .radius = 0.01f, .flow = 1.5e-4f * std::pow(1e4f, up)});
+    });
+    play(1.5, rest);
+    log::info("{:.1f} s: walking on grass to a river, and past its rapids", out.duration());
+    play(14.0, [&](f32 t) {
+        const glm::vec3 feet(0.f, 0.f, -1.5f * t);
+        a.setListener({.position = feet + glm::vec3(0.f, 1.7f, 0.f)});
+        world.walk(0, {.position = feet, .surface = StepSurface::Grass});
+        std::vector<WaterNoise> river;
+        for (int i = 0; i < 30; ++i) {
+            const f32 z = -4.f - static_cast<f32>(i);
+            river.push_back({.position = {3.f + 6.f * std::exp(-0.2f * static_cast<f32>(i)), 0.f, z}, .amount = 0.1f + 25.f * std::exp(-0.05f * (z + 17.f) * (z + 17.f))});
+        }
+        world.flow(2, river);
+        world.wind({.speed = 3.f}, t);
+    });
+    play(1.5, rest);
+    log::info("{:.1f} s: steps on dirt, sand, gravel, stone, wood, metal, snow, in water; then running on gravel", out.duration());
+    a.setListener({.position = {0.f, 1.7f, 0.f}});
+    for (const StepSurface s : {StepSurface::Dirt, StepSurface::Sand, StepSurface::Gravel, StepSurface::Stone, StepSurface::Wood, StepSurface::Metal,
+                                StepSurface::Snow, StepSurface::Water}) {
+        for (int i = 0; i < 4; ++i) {
+            world.step({.position = {i % 2 ? 0.15f : -0.15f, 0.f, 0.f}, .surface = s});
+            play(0.52, rest);
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        world.step({.position = {i % 2 ? 0.15f : -0.15f, 0.f, 0.f}, .surface = StepSurface::Gravel, .speed = 5.f});
+        play(0.3, rest);
+    }
+    log::info("{:.1f} s: the wind freshens to a gale; trees from the middle on", out.duration());
+    play(16.0, [&](f32 t) {
+        world.settings.leaves = glm::smoothstep(6.f, 8.f, t);
+        world.wind({.speed = 2.f + 1.1f * t, .gustStrength = 0.6f}, t);
+    });
+    play(1.5, rest);
+    log::info("{:.1f} s: on the beach", out.duration());
+    const VoiceHandle beach = a.play(world.sounds(NaturalSound::Surf)[0], {.volume = 0.6f, .loop = true, .fadeIn = 1.f});
+    for (int i = 0; i < 4; ++i) {
+        const auto breakers = world.sounds(NaturalSound::Breaker);
+        a.play(breakers[static_cast<usize>(i) % breakers.size()], {.volume = 0.8f, .position = glm::vec3(i % 2 ? 8.f : -8.f, 0.f, -6.f), .minDistance = 8.f});
+        play(3.2, rest);
+    }
+    a.stop(beach, 1.f);
+    play(1.5, rest);
     if (!writeWav(path, out)) {
         log::error("Could not write '{}'", path.string());
         return 1;

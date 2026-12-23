@@ -22,7 +22,7 @@ bool writeWav(const std::filesystem::path& path, const iroha::SoundData& data);
 
 /// --sound-test: play, mix and measure. Returns the number of failures.
 int testSound();
-/// --sound-demo: a minute of examples, mixed into a WAV file. Returns the exit code.
+/// --sound-demo: two and a half minutes of examples, mixed into a WAV file. Returns the exit code.
 int renderSoundDemo(const std::filesystem::path& path);
 
 } // namespace sandbox

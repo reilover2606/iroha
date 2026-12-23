@@ -2492,6 +2492,7 @@ API:
 | `addWater(position, radius, volume)` | Add (or, negative, remove) `volume` m³ at once as a cosine bump over a disk: a splash or a dropped bucket, sending out waves. Applied in the next `addPasses`. Removal stops at empty cells. |
 | `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. `velocity` is the momentum the water arrives with (a river's inflow), `spread` the speed it runs outward at the rim (a jet from above), `foam` the foam it brings. Up to 256 sources and pending `addWater` calls per frame. |
 | `addProbe(position)` / `moveProbe(id, position)` / `removeProbe(id)`, `probe(id)` | Follow the water at a point (local x, z) on the CPU: `ShallowWaterSample{valid, wet, surface, depth, bed, velocity}`, a few frames old. `valid` is false until the first readback and outside the domain. Up to 128. |
+| `noise()` | Where the water is loud, for sounds: a `WaterNoise{position, amount}` for each block of 16 x 16 cells with white or fast water. See [The engine's own sounds](#the-engines-own-sounds). |
 | `addBody(WaterBody)` / `updateBody(id, body)` / `removeBody(id)`, `body(id)`, `splashes()` | Objects in the water: see [Objects in water](#objects-in-water). Up to 64. |
 | `setBed(heights)` | Replace the bed (same size); the water keeps its depth. |
 | `setDepth(depth, level = 0)` | Replace the water at rest (empty = up to `level`). Resets `simulatedTime` and `addedVolume`. |
@@ -2743,6 +2744,9 @@ wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
 `SceneGlobals` holds them as `gustSize`, `windTurbulence`, `windDetailDistance` and
 `windEye` (the camera's position, which probe captures keep), and `prevWind` / `prevTime`
 last frame's wind and time (for motion vectors).
+
+On the CPU, `windAt(wind, xz, time)` gives the `WindSample{gust, direction}` at a point as the shaders
+see it, with `time` as in `SceneView::time`.
 
 `map` (true): the gusts are computed once per frame into a 512 × 512 map around the camera
 (`scene: wind`), 24 texels per `gustSize`, so about 21 × `gustSize` wide: 213 m each way at
@@ -3356,6 +3360,58 @@ scene_->setSoundSource(fire, {.sound = crackle_, .bus = iroha::AudioBus::Ambienc
 or through the registry; set `playing` to start and stop it. One that does not loop turns
 `playing` off at its end. Destroying the entity fades it out.
 
+### The engine's own sounds
+
+`iroha/audio/world_sounds.hpp`. `WorldSounds` plays splashes, streams, rivers, the sea, the wind and
+footsteps where they happen and as loud as they are. It makes the sounds itself, so there is nothing
+to load.
+
+```cpp
+sounds_ = std::move(*iroha::WorldSounds::create(*audio()));   // once; takes up to a second, 16 MB
+
+// Each frame in onRender, after the addPasses of the water:
+sounds_->from(*river_, riverTransform);                        // white water, and what falls into it
+sounds_->from(*waterfall_);                                    // a WaterStream, where it lands
+sounds_->from(*ocean_);                                        // the surf
+sounds_->wind(scene_->settings.wind, view.time);
+sounds_->walk(0, {.position = feet, .surface = iroha::StepSurface::Grass, .onGround = grounded});
+sounds_->update(deltaTime);                                    // last
+```
+
+Call only what you have. What is not mentioned in a frame fades out, and everything does while
+`deltaTime` is 0.
+
+| Method | Notes |
+|---|---|
+| `from(shallowWater, transform)` | Its splashes (`WaterBody`s falling in, wading, coming out), and a brook, rapids or a roar by its white water. Include it for a pool without a current too: for the splashes. |
+| `from(waterStream)` | A trickle, a pour or a waterfall, by the power of the fall. |
+| `from(ocean)` | With a seabed (`Ocean::setSeabed`): surf along the shores near the listener, and single waves breaking there. Elsewhere open water. |
+| `flow(id, points)` | A river of your own that is only a mesh: `WaterNoise{position, amount}` along it, in world space, every few meters. `amount` 1 = a brook over stones, 100 = rapids. |
+| `fall(id, landing)` | A waterfall of your own: a `WaterStreamLanding` with `landing` true, `position`, `velocity`, `flow` (m³/s) and, if it is wide, `across`. |
+| `wind(wind, time)` | With the time you give to `SceneView::time`, a gust is heard as it passes over the grass around you. |
+| `walk(id, Walker)` | Someone on foot, every frame, with a number of its own: a step for each stride, and one on landing. `position` of the feet, `surface`, `onGround`, `stride` (0 = by the speed), `weight` (1 = a person). |
+| `step(Footstep)` | One step now, for example from an animation. Use this or `walk` for the same feet, not both. |
+| `splash(WaterSplash)` | A splash of your own. |
+| `setSounds(kind, handles)`, `resetSounds(kind)`, `sounds(kind)` | Your recordings in place of a built-in sound, one or several (a random one plays each time). An empty list silences it. The sounds stay yours: put the built-in one back before you destroy them. |
+| `clear()` | Fade out all loops, e.g. when changing the level. |
+| `stats()` | `loops`, `splashes`, `breakers`, `steps`, `gust`. |
+
+`WorldSoundSettings` (`settings`): volumes `splashes`, `water`, `sea`, `wind`, `footsteps` (1);
+`leaves` (0): how many leaves around the listener the wind can rustle, 1 = in a forest; `shelter`
+(0): 1 = behind closed doors, where the wind is dull and quiet; `reach` (1): how far sounds carry.
+
+`StepSurface`: `Grass`, `Dirt`, `Sand`, `Gravel`, `Stone`, `Wood`, `Metal`, `Snow`, `Water`.
+`NaturalSound` lists all kinds. `synthesizeSound(kind, variation)` returns the samples of one, for a
+`SoundSource` of your own or to save.
+
+Loops play on the `Ambience` bus, the rest on `Effects`; echo, muffling by walls and the
+underwater effect apply as to any sound (for the wind it is `shelter` instead of the occlusion
+query).
+
+What they are made from is there for your own use too: `ShallowWater::noise()` (where the water is
+loud) and `windAt(wind, xz, time)` (the gust and the direction of the wind at a point, as vegetation
+feels it: for sails, smoke or cloth).
+
 Limits: output is stereo (on a surround system, the front speakers); sounds in front and behind
 differ only as the head turns; one echo at a time, without the shape of the room (no single
 echoes from a far wall); sound does not bend around corners or come through a door by itself.
@@ -3390,8 +3446,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for sound, sounds from the engine's own events (splashes, falling water, wind,
-  footsteps);
+- **Later:** for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the

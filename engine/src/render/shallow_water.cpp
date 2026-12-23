@@ -31,9 +31,9 @@ struct WaterSource {
 static_assert(sizeof(WaterSource) == 48);
 
 struct WaterStats {
-    f32 volume, maxDepth, maxSpeed, wetCells;
+    f32 volume, maxDepth, maxSpeed, wetCells, noise;
 };
-static_assert(sizeof(WaterStats) == 16);
+static_assert(sizeof(WaterStats) == 20);
 
 struct WaterWind {
     glm::vec4 wind;
@@ -204,6 +204,7 @@ struct ShallowWater::Impl {
     u32 nextBodyId = 1;
     static constexpr u32 kBodyQuery = 0x80000000u; ///< in `asked`: a body's, not a probe's
     std::vector<WaterSplash> splashes;
+    std::vector<WaterNoise> noise;
 
     Textures textures;
     MeshHandle surfaceMesh, bedMesh;
@@ -456,6 +457,7 @@ struct ShallowWater::Impl {
         speedHint = 0.f;
         stats = {};
         stats.volume = volume * cell * cell;
+        noise.clear();
         for (bool& p : statsPending) p = false; // readbacks of the old water are stale
         return {};
     }
@@ -469,7 +471,17 @@ struct ShallowWater::Impl {
         const auto* groupStats = static_cast<const WaterStats*>(b.mapped);
         f64 volume = 0.0, wet = 0.0;
         f32 deepest = 0.f, fastest = 0.f;
+        noise.clear();
         for (usize i = 0; i < count; ++i) {
+            const WaterStats& g = groupStats[i];
+            if (g.noise > 0.f && g.wetCells > 0.f) {
+                const u32 across = groups(res.x, kStatsGroup);
+                const glm::uvec2 first(static_cast<u32>(i) % across * kStatsGroup, static_cast<u32>(i) / across * kStatsGroup);
+                const glm::uvec2 middle = (first + glm::min(first + kStatsGroup, res)) / 2u;
+                const glm::vec2 at = glm::vec2(middle) * cell - 0.5f * size();
+                noise.push_back({.position = {at.x, bedCpu[static_cast<usize>(middle.y) * res.x + middle.x] + g.volume / g.wetCells, at.y},
+                                 .amount = g.noise * cell * cell});
+            }
             volume += groupStats[i].volume;
             deepest = std::max(deepest, groupStats[i].maxDepth);
             fastest = std::max(fastest, groupStats[i].maxSpeed);
@@ -725,6 +737,8 @@ glm::uvec2 ShallowWater::resolution() const { return impl_->res; }
 f32 ShallowWater::cellSize() const { return impl_->cell; }
 glm::vec2 ShallowWater::size() const { return impl_->size(); }
 std::span<const f32> ShallowWater::bed() const { return impl_->bedCpu; }
+std::span<const WaterNoise> ShallowWater::noise() const { return impl_->noise; }
+
 const ShallowWaterStats& ShallowWater::stats() const { return impl_->stats; }
 MeshHandle ShallowWater::surfaceMesh() const { return impl_->surfaceMesh; }
 MaterialHandle ShallowWater::surfaceMaterial() const { return impl_->surfaceMaterial; }

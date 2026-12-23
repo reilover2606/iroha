@@ -5,7 +5,9 @@ option(IROHA_SHADER_HOT_RELOAD "Link Slang into the engine for runtime shader re
 add_library(iroha STATIC
     src/audio/audio.cpp
     src/audio/miniaudio_impl.cpp
+    src/audio/natural_sounds.cpp
     src/audio/reverb.cpp
+    src/audio/world_sounds.cpp
     src/core/assert.cpp
     src/core/expected.cpp
     src/core/log.cpp

@@ -207,10 +207,10 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--water-cells N` | The pond's resolution, N × N cells (default 128; 2 to 4096). Implies `--shallow-water`. |
 | `--water-open` | The pond's edges let water out instead of reflecting it. Implies `--shallow-water`. |
 | `--river` | Add a river (`ShallowWater` with an inflow, an open edge and foam): banks, rocks, a drop with rapids and a cliff with a waterfall (`WaterStream`). The camera starts there. |
-| `--sounds` | A humming ball that circles the scene and passes behind a wall, and music (made in code). The "Sound" panel has the volumes, the echo, underwater and Doppler, and plays files. |
+| `--sounds` | A humming ball that circles the scene and passes behind a wall, and music (made in code); the sounds of water and wind in scenes that have them (try it with `--river`, `--faucet`, `--wading` or `--ocean --shore`). The "Sound" panel has the volumes, the echo, underwater and Doppler, plays each of the engine's sounds, lets the camera walk on a surface, and plays files. |
 | `--no-audio` | Without sound. |
 | `--sound-test` | Play, mix and measure without a window or a sound device, then exit (4 if a check fails). Takes a few seconds. |
-| `--sound-demo F` | Mix a minute of examples into the WAV file `F`, then exit. |
+| `--sound-demo F` | Mix two and a half minutes of examples into the WAV file `F`, then exit. |
 | `--wading` | Add a pool with a robot wading through it, balls thrown in and a floating crate (`WaterBody`, `WaterSpray`). The camera starts there. |
 | `--faucet` | Add a tap running into a sink (`WaterStream` pouring into a `ShallowWater` with a drain). The camera starts there. |
 | `--water-rain` | Raindrops on the pond (40 per second). Implies `--shallow-water`. |

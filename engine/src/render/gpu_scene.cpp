@@ -5638,6 +5638,48 @@ glm::vec2 Wind::vector() const {
     return {std::cos(a), std::sin(a)};
 }
 
+// The CPU's copy of windFieldAt in shaders/iroha/scene.slang: keep them alike.
+namespace {
+
+f32 windHash(glm::vec3 p) {
+    p = glm::fract(p * glm::vec3(0.1031f, 0.1030f, 0.0973f));
+    p += glm::dot(p, glm::vec3(p.y, p.x, p.z) + 33.33f);
+    return glm::fract((p.x + p.y) * p.z);
+}
+
+f32 windNoise(glm::vec2 x) {
+    const glm::vec2 i = glm::floor(x), f = x - i;
+    const glm::vec2 u = f * f * f * (f * (f * 6.f - 15.f) + 10.f);
+    f32 r[4];
+    for (int k = 0; k < 4; ++k) {
+        const glm::vec2 c(static_cast<f32>(k & 1), static_cast<f32>(k >> 1));
+        const glm::vec2 grad = glm::vec2(windHash(glm::vec3(i + c, 0.f)), windHash(glm::vec3(i + c, 7.31f))) * 2.f - 1.f;
+        r[k] = glm::dot(grad, f - c);
+    }
+    return 1.4f * glm::mix(glm::mix(r[0], r[1], u.x), glm::mix(r[2], r[3], u.x), u.y);
+}
+
+} // namespace
+
+WindSample windAt(const Wind& wind, glm::vec2 xz, f32 time) {
+    constexpr f32 kTurn = 2.f * std::numbers::pi_v<f32>;
+    const glm::vec2 dir = wind.vector(), side(-dir.y, dir.x);
+    const f32 size = std::max(wind.gustSize, 0.1f);
+    const f32 travel = std::max(wind.speed, 0.f) * time / size;
+    const glm::vec2 q(glm::dot(xz, dir) / size - travel, glm::dot(xz, side) / (2.f * size));
+    const f32 region = std::clamp(0.5f + 0.6f * windNoise(q * 0.19f + glm::vec2(17.3f, 5.1f + 0.05f * travel)), 0.f, 1.f);
+    const f32 curl = std::clamp(wind.turbulence, 0.f, 1.f) * (0.25f + 1.5f * region);
+    const glm::vec2 e(q.x * 0.5f + 3.7f + 0.3f * travel, q.y * 1.3f + 9.2f - 0.15f * travel);
+    const glm::vec2 warp(windNoise(e), windNoise(e + glm::vec2(11.7f, 4.3f)));
+    const glm::vec2 r = q + curl * 0.7f * warp;
+    const f32 strength = std::clamp(0.55f + 1.1f * windNoise({r.x * 0.45f + 31.f, r.y * 0.9f + 3.f}), 0.05f, 1.5f);
+    const f32 front = 0.7f * std::sin(kTurn * r.x) + 0.3f * std::sin(kTurn * (2.1f * r.x + 0.8f * r.y));
+    const f32 fine = 0.3f * windNoise(glm::vec2(0.8f * r.x - 0.6f * r.y, 0.6f * r.x + 0.8f * r.y) * 2.9f + glm::vec2(7.f, 61.f));
+    const f32 angle = curl * 0.35f * std::clamp(warp.y, -1.f, 1.f);
+    return {.gust = std::clamp(1.f + std::clamp(wind.gustStrength, 0.f, 1.f) * (0.85f * strength * front + fine), 0.05f, 3.f),
+            .direction = dir * std::cos(angle) + side * std::sin(angle)};
+}
+
 void GpuScene::setOceanWaves(const OceanWaves& waves) { impl_->oceanWaves = waves; }
 
 const OceanWaves& GpuScene::oceanWaves() const { return impl_->oceanWaves; }
