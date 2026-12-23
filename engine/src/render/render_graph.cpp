@@ -635,7 +635,7 @@ void RenderGraph::addTransferPass(std::string_view name, const PassSetup& setup,
     if (setup) setup(b);
 }
 
-const GraphImageDesc& RenderGraph::desc(GraphImage image) const { return impl_->images[image.index].desc; }
+GraphImageDesc RenderGraph::desc(GraphImage image) const { return impl_->images[image.index].desc; }
 
 bool RenderGraph::isWritten(GraphImage image) const {
     return image.valid() && image.index < impl_->images.size() && impl_->images[image.index].written;
