@@ -449,6 +449,13 @@ Each layer may depend only on the layers below it.
   shafts near the camera stay sharp, while the far ones are a few meters. The images
   are 3D `RGBA16F` (8 bytes per froxel): two for the lit froxels (this frame's and last
   frame's, alternating) and one for the integrated result.
+- **Hidden froxels.** The fog passes come after the depth prepass. `scene: fog columns`
+  finds the farthest depth under each froxel column and turns it into a number of slices;
+  `scene: fog column tiles` takes the largest per 8 × 8 columns, plus two columns around and
+  two slices behind: one for the interpolation of the pixels, one for that of the history.
+  The light grid, scatter and integration passes stop there. Whole thread groups skip
+  together, as only that saves time on a GPU. Skipped froxels hold stale values, so the
+  history lookup checks last frame's table and starts anew where it reaches into them.
 - **Lighting.** Media are described physically, as extinction coefficients (1/m) and a
   scattering albedo, so `density` maps directly to visibility (about 3 / density
   meters). In-scattering uses the Henyey-Greenstein phase function for the lights and an

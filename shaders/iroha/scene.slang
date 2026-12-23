@@ -258,6 +258,10 @@ public struct GpuFog {
     public uint lightGrid;         // sampled: the probe grids' light on a coarser grid (NO_TEXTURE without them)
     public uint lightGridOut;      // storage
     public GpuFogVolume* volumes;
+    public uint* columns;          // slices in use per froxel column (behind them, geometry hides the fog), then
+                                   // the same per 8 x 8 columns, see passes/fog.slang (null = all slices)
+    public float4 depthParams;     // proj[2][2], proj[2][3], proj[3][2], proj[3][3]: depth buffer to view depth, see passes/fog.slang
+    public uint* prevColumns;      // last frame's `columns` (null = it had all slices)
     public uint64_t pad2;
 };
 

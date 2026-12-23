@@ -1339,6 +1339,14 @@ front of it and adds the light the fog scatters toward the camera. Beyond `range
 height fog continues analytically, lit by the directional lights and the ambient without
 shadows, up to `maxDistance`; this is what fogs the horizon.
 
+**Hidden fog is skipped** (`skipHidden`). The fog passes run after the depth prepass, which
+says how far each part of the screen can be seen. Per 8 × 8 froxel columns, everything more
+than a few slices behind the farthest visible surface is neither lit nor integrated. It
+needs `SceneView::opaqueDepthPrepass` or `maskedDepthPrepass` (both on by default; surfaces
+that no prepass drew hide nothing). It saves most indoors and when looking at the ground,
+and nothing where the sky or anything beyond `range` is visible. Fog that comes into view
+starts without history, so with `temporalBlend` it settles over a few frames.
+
 The fog is applied in the `Lit` and `FogTransmittance` debug views only. Changing the
 fog's settings takes effect on the next frame; the temporal blend fades the change in
 over a few frames.
@@ -1359,6 +1367,7 @@ over a few frames.
 | `temporalBlend` | 0.9 | Weight of the reprojected previous frame. Higher is smoother but trails behind moving lights and objects; 0 turns the temporal filter (and the jitter) off. |
 | `shadows` | true | Shadow maps darken the fog: light shafts. |
 | `localLights` | true | Point and spot lights light the fog. |
+| `skipHidden` | true | Compute no fog behind the walls and the ground that the depth prepass drew (see below). The image is the same; turn it off if one of your own shaders reads the fog at depths behind the visible surface. |
 
 `FogVolumeDesc`:
 

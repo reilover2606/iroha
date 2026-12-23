@@ -354,6 +354,9 @@ struct VolumetricFogSettings {
     f32 temporalBlend = 0.9f;
     bool shadows = true;       ///< shadow maps darken the fog (light shafts)
     bool localLights = true;   ///< point and spot lights light the fog
+    /// Compute no fog behind the surfaces of the depth prepass (SceneView::opaqueDepthPrepass,
+    /// maskedDepthPrepass), where nothing can show it. The image is the same.
+    bool skipHidden = true;
 };
 
 enum class SkyMode : u8 {

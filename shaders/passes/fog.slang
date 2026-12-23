@@ -1,6 +1,10 @@
 // Froxel volumetric fog for GpuScene (see iroha/fog.slang for the grid's layout).
 //
 // Entry points (compute, ScenePush):
+//   csColumns     one thread per froxel column: how many slices reach the farthest surface seen
+//                 through it (from the depth prepass); fog behind that is never looked up
+//   csColumnTiles the largest of each 8 x 8 columns and those around them: the passes below
+//                 skip what is behind that, by whole thread groups
 //   csScatter     one thread per froxel: participating media (height fog plus fog
 //                 volumes) at a jittered point of the froxel, lit by the directional
 //                 lights (sun cascades; the caustic volume behind transmissive
@@ -35,12 +39,77 @@ void addVolume(GpuFogVolume v, float3 p, inout float extinction, inout float3 sc
     emission += v.emission * w;
 }
 
+uint2 columnTiles(GpuFog* f) { return (f.grid.xy + 7) / 8; }
+
+/// Slices in use in a tile of 8 x 8 columns (`columns` is GpuFog's of this frame or the last;
+/// null = all of them). The same for all threads of a group, so that skipping by it does not
+/// make them diverge (which saves nothing on GPUs, and which llvmpipe mishandles).
+uint tileSlices(GpuFog* f, uint* columns, int2 tile) {
+    if (columns == nullptr) return f.grid.z;
+    uint2 tiles = columnTiles(f);
+    uint2 at = uint2(clamp(tile, int2(0), int2(tiles) - 1));
+    return columns[f.grid.x * f.grid.y + at.y * tiles.x + at.x];
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csColumns(uint3 id: SV_DispatchThreadID) {
+    SceneGlobals* g = gPush.globals;
+    GpuFog* f = g.fog;
+    if (any(id.xy >= f.grid.xy)) return;
+    // The farthest depth (reverse-Z: the smallest) among the pixels the column touches.
+    uint2 size = textureSize2D(gPush.backgroundDepth);
+    uint2 lo = id.xy * size / f.grid.xy;
+    uint2 hi = min(((id.xy + 1) * size + f.grid.xy - 1) / f.grid.xy, size);
+    float farthest = 1.0;
+    for (uint y = lo.y; y < hi.y; y += 2) {
+        for (uint x = lo.x; x < hi.x; x += 2) {
+            float4 z = gDepthTextures2D[NonUniformResourceIndex(gPush.backgroundDepth)].Gather(
+                gSamplers[SAMPLER_NEAREST_CLAMP], (float2(x, y) + 1.0) / float2(size));
+            farthest = min(farthest, min(min(z.x, z.y), min(z.z, z.w)));
+        }
+    }
+    float4 p = f.depthParams;
+    float a = p.z - farthest * p.w, b = p.x - farthest * p.y;
+    uint slices = f.grid.z;
+    if (abs(b) > 1e-12) { // else infinitely far
+        float depth = a / b;
+        // Reading at a depth touches the slices on either side of it.
+        if (depth < f.range) slices = min(uint(ceil(fogSliceCoord(f, depth) * float(f.grid.z))) + 1, f.grid.z);
+    }
+    f.columns[id.y * f.grid.x + id.x] = slices;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csColumnTiles(uint3 id: SV_DispatchThreadID) {
+    GpuFog* f = gPush.globals.fog;
+    uint2 tiles = columnTiles(f);
+    if (any(id.xy >= tiles)) return;
+    // Two columns and two slices more than the pixels need: one that they interpolate with,
+    // and one that its history interpolates with.
+    uint slices = 0;
+    for (int y = -2; y <= 9; ++y) {
+        for (int x = -2; x <= 9; ++x) {
+            uint2 c = uint2(clamp(int2(id.xy) * 8 + int2(x, y), int2(0), int2(f.grid.xy) - 1));
+            slices = max(slices, f.columns[c.y * f.grid.x + c.x]);
+        }
+    }
+    f.columns[f.grid.x * f.grid.y + id.y * tiles.x + id.x] = min(slices + 2, f.grid.z);
+}
+
 [shader("compute")]
 [numthreads(4, 4, 4)]
-void csLightGrid(uint3 id: SV_DispatchThreadID) {
+void csLightGrid(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID) {
     SceneGlobals* g = gPush.globals;
     GpuFog* f = g.fog;
     uint3 grid = (f.grid + 1) / 2;
+    // Only what csScatter interpolates for the froxels in use. A group covers a tile of
+    // columns, and is read a little beyond it.
+    uint slices = 0;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) slices = max(slices, tileSlices(f, f.columns, int2(group.xy) + int2(x, y)));
+    if (group.z * 8 > slices + 2) return;
     if (any(id >= grid)) return;
     float3 cell = (float3(id) + 0.5) / float3(grid);
     float3 p = mul(f.invView, float4(fogViewPoint(g, cell.xy * 2.0 - 1.0, fogSliceDepth(f, cell.z)), 1.0)).xyz;
@@ -54,9 +123,10 @@ void csLightGrid(uint3 id: SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csScatter(uint3 id: SV_DispatchThreadID) {
+void csScatter(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID) {
     SceneGlobals* g = gPush.globals;
     GpuFog* f = g.fog;
+    if (group.z >= tileSlices(f, f.columns, int2(group.xy))) return; // hidden behind geometry
     if (any(id >= f.grid)) return;
 
     // A jittered point inside the froxel (the jitter changes every frame; the history
@@ -115,7 +185,16 @@ void csScatter(uint3 id: SV_DispatchThreadID) {
         float prevDepth = -mul(f.prevView, float4(p, 1.0)).z;
         if (clip.w > 1e-6 && prevDepth >= 0.0 && prevDepth <= f.prevRange) {
             float3 uvw = float3(clip.xy / clip.w * 0.5 + 0.5, sqrt(prevDepth / f.prevRange));
-            if (all(uvw.xy >= 0.0) && all(uvw.xy <= 1.0)) {
+            bool known = all(uvw.xy >= 0.0) && all(uvw.xy <= 1.0);
+            if (f.prevColumns != nullptr) {
+                // What geometry hid last frame was not lit then: it starts anew.
+                float3 t = uvw * float3(f.grid) - 0.5;
+                int2 a = max(int2(floor(t.xy)), 0) / 8, b = max(int2(floor(t.xy)) + 1, 0) / 8;
+                uint slices = min(min(tileSlices(f, f.prevColumns, a), tileSlices(f, f.prevColumns, int2(b.x, a.y))),
+                                  min(tileSlices(f, f.prevColumns, int2(a.x, b.y)), tileSlices(f, f.prevColumns, b)));
+                known = known && min(int(floor(t.z)) + 1, int(f.grid.z) - 1) < int(slices);
+            }
+            if (known) {
                 float4 history = sampleTexture3DLevel(f.historyIn, SAMPLER_LINEAR_CLAMP, uvw, 0.0);
                 history.rgb *= f.historyScale;
                 result = lerp(result, history, f.historyWeight);
@@ -138,7 +217,8 @@ void csIntegrate(uint3 id: SV_DispatchThreadID) {
     float3 light = float3(0.0);
     float transmittance = 1.0;
     float d0 = 0.0;
-    for (uint z = 0; z < f.grid.z; ++z) {
+    uint slices = tileSlices(f, f.columns, int2(id.xy) / 8);
+    for (uint z = 0; z < slices; ++z) {
         float d1 = fogSliceDepth(f, float(z + 1) / float(f.grid.z));
         float4 s = loadTexture3D(f.scatterIn, int3(id.xy, z));
         float extinction = max(s.a, 1e-7);

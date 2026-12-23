@@ -476,7 +476,7 @@ struct GpuScene::Impl {
     Image sheenLut; ///< Charlie sheen directional albedo (sheen_lut.inc), R16F
     PipelineHandle shadowPso, shadowMaskedPso;
     PipelineHandle shadowLayeredPso, shadowMaskedLayeredPso; ///< cube faces (point lights)
-    PipelineHandle fogLightPso, fogScatterPso, fogIntegratePso;
+    PipelineHandle fogColumnsPso, fogTilesPso, fogLightPso, fogScatterPso, fogIntegratePso;
     PipelineHandle oitCompositePso;
     PipelineHandle sunShaftMaskPso, sunShaftBlurPso, sunShaftCompositePso;
     PipelineHandle depthCopyPso;
@@ -587,6 +587,8 @@ struct GpuScene::Impl {
     // Volumetric fog: lit froxels (ping-pong with the previous frame) and the integrated
     // result, created when fog is first enabled.
     Image fogScatter[2];
+    Buffer fogColumns[2];          ///< slices in use per column, written with the fogScatter image of the same index
+    bool fogColumnsValid = false; ///< last frame used them
     Image fogIntegrated;
     Image fogLightGrid;           ///< the probe grids' light at half the froxels' resolution
     u32 giCounts[2]{};            ///< probes lit and placed in a recent frame
@@ -680,6 +682,7 @@ struct GpuScene::Impl {
         destroyProbeImages();
         for (auto& img : probeShadowMaps) device.destroyImage(img);
         for (Image& img : fogScatter) device.destroyImage(img);
+        for (Buffer& b : fogColumns) device.destroyBuffer(b);
         device.destroyImage(fogIntegrated);
         device.destroyImage(fogLightGrid);
         device.destroyBuffer(causticAccumMap);
@@ -713,6 +716,8 @@ struct GpuScene::Impl {
         pm.destroy(shadowMaskedPso);
         pm.destroy(shadowLayeredPso);
         pm.destroy(shadowMaskedLayeredPso);
+        pm.destroy(fogColumnsPso);
+        pm.destroy(fogTilesPso);
         pm.destroy(fogScatterPso);
         pm.destroy(fogLightPso);
         pm.destroy(fogIntegratePso);
@@ -1029,6 +1034,12 @@ struct GpuScene::Impl {
                                           .debugName = "scene light clusters"});
         if (!clusters) return Unexpected(clusters.error());
         clusterPso = *clusters;
+        auto fogColumnsMade = pm.createCompute({.compute = {"passes/fog", "csColumns"}, .debugName = "scene fog columns"});
+        if (!fogColumnsMade) return Unexpected(fogColumnsMade.error());
+        fogColumnsPso = *fogColumnsMade;
+        auto fogTilesMade = pm.createCompute({.compute = {"passes/fog", "csColumnTiles"}, .debugName = "scene fog column tiles"});
+        if (!fogTilesMade) return Unexpected(fogTilesMade.error());
+        fogTilesPso = *fogTilesMade;
         auto fogScatterMade = pm.createCompute({.compute = {"passes/fog", "csScatter"}, .debugName = "scene fog scatter"});
         if (!fogScatterMade) return Unexpected(fogScatterMade.error());
         fogScatterPso = *fogScatterMade;
@@ -1584,6 +1595,22 @@ struct GpuScene::Impl {
             *targets[i] = *made;
         }
         fogHistoryValid = false;
+        return true;
+    }
+
+    /// The columns' slice counts, on first use. Without them all fog is computed.
+    bool ensureFogColumns() {
+        const glm::uvec3 grid = glm::max(config.fogGrid, glm::uvec3(1));
+        for (Buffer& b : fogColumns) {
+            if (b.valid()) continue;
+            auto made = device.createBuffer({(u64(grid.x) * grid.y + u64((grid.x + 7) / 8) * ((grid.y + 7) / 8)) * sizeof(u32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                             MemoryUsage::GpuOnly, "fog columns"});
+            if (!made) {
+                log::error("GpuScene: fog columns: {}", made.error().message);
+                return false;
+            }
+            b = *made;
+        }
         return true;
     }
 
@@ -3943,6 +3970,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool fogView = view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::FogTransmittance;
     const bool fogOn = fs.enabled && fogView && s.ensureFogImages();
     const bool fogGridOn = fogOn && giOn && s.ensureFogLightGrid();
+    // The depth prepass, below, tells how far the fog can be seen.
+    const bool opaquePrepass = view.opaqueDepthPrepass && drawCount > 0 && s.bucketOffset[2] > s.bucketOffset[0];
+    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && s.bucketOffset[4] > s.bucketOffset[2];
+    const bool prepass = opaquePrepass || maskedPrepass;
+    const bool fogColumnsOn = fogOn && fs.skipHidden && prepass && s.ensureFogColumns();
     gpu::Fog fog{};
     const glm::uvec3 fogGrid = glm::max(s.config.fogGrid, glm::uvec3(1));
     s.lastFogVolumes = 0;
@@ -3999,6 +4031,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         fog.lightGrid = fogGridOn ? s.fogLightGrid.sampledIndex : gpu::kNoIndex;
         fog.lightGridOut = fogGridOn ? s.fogLightGrid.storageIndex : gpu::kNoIndex;
         fog.volumes = fb.fog.address + sizeof(gpu::Fog);
+        fog.columns = fogColumnsOn ? s.fogColumns[write].address : 0;
+        fog.prevColumns = s.fogColumnsValid ? s.fogColumns[read].address : 0;
+        fog.depthParams = {view.proj[2][2], view.proj[2][3], view.proj[3][2], view.proj[3][3]};
+        s.fogColumnsValid = fogColumnsOn;
 
         s.fogPrevView = view.view;
         s.fogPrevRange = range;
@@ -4740,59 +4776,6 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
-    GraphImage fogIntegrated;
-    if (fogOn) {
-        const u32 write = s.fogWrite;
-        s.fogWrite ^= 1u;
-        const GraphImage scatter = graph.importImage("fog scatter", s.fogScatter[write]);
-        const GraphImage history = graph.importImage("fog history", s.fogScatter[write ^ 1u]);
-        fogIntegrated = graph.importImage("fog integrated", s.fogIntegrated);
-        const PipelineHandle scatterPso = s.fogScatterPso;
-        const PipelineHandle integratePso = s.fogIntegratePso;
-        GraphImage lightGrid;
-        if (fogGridOn) {
-            lightGrid = graph.importImage("fog light grid", s.fogLightGrid);
-            graph.addComputePass(
-                "scene: fog light grid", [&](PassBuilder& b) { b.storageWrite(lightGrid, ShaderStages::Compute); },
-                [pso = s.fogLightPso, basePush, grid = s.fogLightGridSize()](PassContext& ctx) {
-                    ctx.bindPipeline(pso);
-                    ctx.pushConstants(basePush);
-                    ctx.dispatchFor(grid.x, grid.y, grid.z, 4, 4, 4);
-                });
-        }
-        graph.addComputePass(
-            "scene: fog scatter",
-            [&](PassBuilder& b) {
-                b.storageWrite(scatter, ShaderStages::Compute);
-                b.sampled(history, ShaderStages::Compute);
-                if (lightGrid.valid()) b.sampled(lightGrid, ShaderStages::Compute);
-                b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Compute);
-                b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Compute);
-                for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Compute);
-                if (causticsOn) {
-                    b.sampled(causticDepthOpaque, ShaderStages::Compute);
-                    b.sampled(causticDepthFront, ShaderStages::Compute);
-                    b.sampled(causticVolume, ShaderStages::Compute);
-                }
-            },
-            [scatterPso, basePush, fogGrid](PassContext& ctx) {
-                ctx.bindPipeline(scatterPso);
-                ctx.pushConstants(basePush);
-                ctx.dispatchFor(fogGrid.x, fogGrid.y, fogGrid.z, 8, 8, 1);
-            });
-        graph.addComputePass(
-            "scene: fog integrate",
-            [&](PassBuilder& b) {
-                b.sampled(scatter, ShaderStages::Compute);
-                b.storageWrite(fogIntegrated, ShaderStages::Compute);
-            },
-            [integratePso, basePush, fogGrid](PassContext& ctx) {
-                ctx.bindPipeline(integratePso);
-                ctx.pushConstants(basePush);
-                ctx.dispatchFor(fogGrid.x, fogGrid.y, 1, 8, 8, 1);
-            });
-    }
-
     // Subsurface scattering: opaque and masked subsurface materials write the light they
     // scatter (and their draw index) to two more targets, spread by the subsurface pass.
     // Debug views other than Lit and Subsurface show no scattered light.
@@ -4830,9 +4813,6 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (opaqueVariant) std::copy(opaqueVariant, opaqueVariant + 4, opaquePsos.begin());
     // The depth prepass: the vertex shader (and the masked buckets' alpha test) only, then
     // shading at depth EQUAL without discard, so hidden layers are rejected before shading.
-    const bool opaquePrepass = view.opaqueDepthPrepass && drawCount > 0 && bucketOffset[2] > bucketOffset[0];
-    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && bucketOffset[4] > bucketOffset[2];
-    const bool prepass = opaquePrepass || maskedPrepass;
     {
         const u32 variant = subsurfaceOn && reflectionsOn ? 3 : reflectionsOn ? 2 : subsurfaceOn ? 1 : 0;
         const auto& equal = s.meshPsos.equalPso[variant];
@@ -4847,6 +4827,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const std::optional<glm::vec4> clearColor = view.clearColor;
     const bool clearDepth = view.clearDepth;
     auto bucketsUsed = [&](u32 first, u32 last) { return drawCount > 0 && bucketOffset[last] > bucketOffset[first]; };
+    GraphImage fogIntegrated; // made after the depth prepass, below
     // Fragment-stage reads every shading pass makes.
     auto shadingReads = [&](PassBuilder& b) {
         b.buffer(commands, BufferAccess::Indirect);
@@ -4877,6 +4858,92 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 drawBuckets(ctx, 0, opaquePrepass ? 0 : 2, maskedPrepass ? 4 : 2,
                             [&](u32 bucket) { return depthPsos[bucket]; });
+            });
+    }
+
+    // -- Fog: after the prepass, which tells how much of it can be seen.
+    if (fogOn) {
+        const u32 write = s.fogWrite;
+        s.fogWrite ^= 1u;
+        const GraphImage scatter = graph.importImage("fog scatter", s.fogScatter[write]);
+        const GraphImage history = graph.importImage("fog history", s.fogScatter[write ^ 1u]);
+        fogIntegrated = graph.importImage("fog integrated", s.fogIntegrated);
+        // How far each column of froxels is seen: the fog behind that is left out.
+        GraphBuffer columns, prevColumns;
+        if (fogColumnsOn) {
+            columns = graph.importBuffer("fog columns", s.fogColumns[write]);
+            graph.addComputePass(
+                "scene: fog columns",
+                [&](PassBuilder& b) {
+                    b.sampled(depth, ShaderStages::Compute);
+                    b.buffer(columns, BufferAccess::StorageWrite, ShaderStages::Compute);
+                },
+                [pso = s.fogColumnsPso, basePush, fogGrid, depth](PassContext& ctx) {
+                    gpu::ScenePush push = basePush;
+                    push.backgroundDepth = ctx.sampledIndex(depth);
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(push);
+                    ctx.dispatchFor(fogGrid.x, fogGrid.y, 1, 8, 8, 1);
+                });
+            graph.addComputePass(
+                "scene: fog column tiles",
+                [&](PassBuilder& b) { b.buffer(columns, BufferAccess::StorageReadWrite, ShaderStages::Compute); },
+                [tiles = s.fogTilesPso, basePush, fogGrid](PassContext& ctx) {
+                    ctx.bindPipeline(tiles);
+                    ctx.pushConstants(basePush);
+                    ctx.dispatchFor((fogGrid.x + 7) / 8, (fogGrid.y + 7) / 8, 1, 8, 8, 1);
+                });
+        }
+        if (fog.prevColumns != 0) prevColumns = graph.importBuffer("fog columns before", s.fogColumns[write ^ 1u]);
+        const PipelineHandle scatterPso = s.fogScatterPso;
+        const PipelineHandle integratePso = s.fogIntegratePso;
+        GraphImage lightGrid;
+        if (fogGridOn) {
+            lightGrid = graph.importImage("fog light grid", s.fogLightGrid);
+            graph.addComputePass(
+                "scene: fog light grid", [&](PassBuilder& b) {
+                    b.storageWrite(lightGrid, ShaderStages::Compute);
+                    if (columns.valid()) b.buffer(columns, BufferAccess::StorageRead, ShaderStages::Compute);
+                },
+                [pso = s.fogLightPso, basePush, grid = s.fogLightGridSize()](PassContext& ctx) {
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(basePush);
+                    ctx.dispatchFor(grid.x, grid.y, grid.z, 4, 4, 4);
+                });
+        }
+        graph.addComputePass(
+            "scene: fog scatter",
+            [&](PassBuilder& b) {
+                b.storageWrite(scatter, ShaderStages::Compute);
+                b.sampled(history, ShaderStages::Compute);
+                if (columns.valid()) b.buffer(columns, BufferAccess::StorageRead, ShaderStages::Compute);
+                if (prevColumns.valid()) b.buffer(prevColumns, BufferAccess::StorageRead, ShaderStages::Compute);
+                if (lightGrid.valid()) b.sampled(lightGrid, ShaderStages::Compute);
+                b.buffer(clusterLights, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.buffer(clusterCounts, BufferAccess::StorageRead, ShaderStages::Compute);
+                for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Compute);
+                if (causticsOn) {
+                    b.sampled(causticDepthOpaque, ShaderStages::Compute);
+                    b.sampled(causticDepthFront, ShaderStages::Compute);
+                    b.sampled(causticVolume, ShaderStages::Compute);
+                }
+            },
+            [scatterPso, basePush, fogGrid](PassContext& ctx) {
+                ctx.bindPipeline(scatterPso);
+                ctx.pushConstants(basePush);
+                ctx.dispatchFor(fogGrid.x, fogGrid.y, fogGrid.z, 8, 8, 1);
+            });
+        graph.addComputePass(
+            "scene: fog integrate",
+            [&](PassBuilder& b) {
+                b.sampled(scatter, ShaderStages::Compute);
+                if (columns.valid()) b.buffer(columns, BufferAccess::StorageRead, ShaderStages::Compute);
+                b.storageWrite(fogIntegrated, ShaderStages::Compute);
+            },
+            [integratePso, basePush, fogGrid](PassContext& ctx) {
+                ctx.bindPipeline(integratePso);
+                ctx.pushConstants(basePush);
+                ctx.dispatchFor(fogGrid.x, fogGrid.y, 1, 8, 8, 1);
             });
     }
     graph.addGraphicsPass(

@@ -357,6 +357,7 @@ struct SandboxOptions {
     std::optional<f32> fogDensity;
     std::optional<TextureCompression> textureCompression;
     bool fogVolume = false;
+    bool fogSkipHidden = true;
     bool oit = true;
     bool refraction = true;
     bool caustics = true;
@@ -531,6 +532,7 @@ protected:
         scene_->settings.shadows.reuse = options_.shadowReuse;
         scene_->settings.shadows.splitMoving = options_.shadowSplit;
         scene_->settings.shadows.staggerCascades = options_.shadowStagger;
+        scene_->settings.fog.skipHidden = options_.fogSkipHidden;
         if (options_.shadowMargin >= 0.f) scene_->settings.shadows.cascadeMargin = options_.shadowMargin;
         if (options_.minCasterTexels) scene_->settings.shadows.minCasterTexels = *options_.minCasterTexels;
         scene_->settings.fog.enabled = options_.fog;
@@ -3672,6 +3674,7 @@ private:
         ImGui::SliderFloat("range", &fog.range, 5.f, 500.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("max distance", &fog.maxDistance, 10.f, 100000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("temporal blend", &fog.temporalBlend, 0.f, 0.98f);
+        ImGui::Checkbox("skip hidden fog", &fog.skipHidden);
         const GpuSceneStats gst = gpu_->stats();
         ImGui::Text("%u fog volumes, %u in range", gst.fogVolumes, gst.visibleFogVolumes);
         ImGui::SameLine();
@@ -4798,6 +4801,8 @@ int main(int argc, char** argv) {
             options.fogDensity = v;
         } else if (arg == "--fog-volume") {
             options.fogVolume = true;
+        } else if (arg == "--no-fog-skip") {
+            options.fogSkipHidden = false;
         } else if (arg == "--no-oit") {
             options.oit = false;
         } else if (arg == "--no-caustics") {

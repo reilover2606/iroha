@@ -150,6 +150,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--auto-focus` | Focus on whatever is at the center of the image. |
 | `--no-dof`, `--no-motion-blur`, `--no-bloom` | Start with that effect off. |
 | `--no-fog` | Start with volumetric fog off (it is on by default in the sandbox). |
+| `--no-fog-skip` | Compute the fog hidden behind geometry too (`VolumetricFogSettings::skipHidden` off), to compare. |
 | `--fog-density D` | Height fog extinction in 1/m, instead of the preset's (day 0.004, sunset 0.01, night 0.015). Visibility is about 3 / D meters. |
 | `--fog-volume` | Add a box of fog over the loaded models, glowing faintly blue. |
 | `--no-oit` | Alpha blend blended materials in draw order instead of weighted blended order-independent transparency. |

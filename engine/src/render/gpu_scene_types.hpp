@@ -246,9 +246,12 @@ struct Fog {
     u32 lightGrid;            ///< sampled index: the probe grids' light, coarser (kNoIndex without them)
     u32 lightGridOut;         ///< storage index
     u64 volumes;              ///< FogVolume array
+    u64 columns;              ///< u32 per froxel column: slices in use, then per 8 x 8 columns (0 = all slices)
+    glm::vec4 depthParams;    ///< proj[2][2], proj[2][3], proj[3][2], proj[3][3]
+    u64 prevColumns;          ///< last frame's `columns` (0 = it had all slices)
     u64 pad2;
 };
-static_assert(sizeof(Fog) == 256);
+static_assert(sizeof(Fog) == 288);
 
 /// Caustics of the frame: the light-space region, its images and accumulation buffers.
 struct Caustics {
