@@ -191,7 +191,8 @@ public:
     void addComputePass(std::string_view name, const PassSetup& setup, PassExecute execute);
     void addTransferPass(std::string_view name, const PassSetup& setup, PassExecute execute);
 
-    [[nodiscard]] const GraphImageDesc& desc(GraphImage image) const;
+    /// By value: images created later move the graph's own.
+    [[nodiscard]] GraphImageDesc desc(GraphImage image) const;
     /// @brief True if any pass added so far writes `image`.
     [[nodiscard]] bool isWritten(GraphImage image) const;
 

@@ -931,7 +931,8 @@ Supported: triangle primitives (indexed or not), `POSITION`, `NORMAL`, `TANGENT`
 skins (joints, inverse bind matrices, skeleton) and morph targets (`POSITION`, `NORMAL` and
 `TANGENT` offsets, the mesh's default `weights`, node `weights`, and target names from the
 mesh's `extras.targetNames`, as Blender writes them; see [Skinning and morph
-targets](#26-skinning-and-morph-targets)), sparse accessors, PNG and
+targets](#26-skinning-and-morph-targets)), animations (positions, rotations, scales and morph
+weights with step, linear or cubic spline keys; see [Animations](#animations)), sparse accessors, PNG and
 JPEG images, KTX2 images through `KHR_texture_basisu` (preferred over the texture's PNG /
 JPEG `source`, which is then not decoded; if the KTX2 image fails, the `source` is used
 instead), samplers, the metallic-roughness model, node hierarchies with TRS or
@@ -946,7 +947,7 @@ Warnings also flag a skinned mesh whose node has no skin (drawn in the bind pose
 joint indices the node's skin does not have (those influences are ignored).
 
 Skipped with a warning (logged once and listed in `ModelData::warnings`): non-triangle
-primitives, animations, `KHR_texture_transform`, texture coordinate
+primitives, `KHR_texture_transform`, texture coordinate
 sets other than 0, vertex colors, WebP and DDS images, Draco and meshopt compression.
 An image that fails to decode is replaced by a magenta placeholder. Images no texture
 uses are not decoded (they stay empty in `ModelData::images`).
@@ -958,12 +959,13 @@ uses are not decoded (they stay empty in `ModelData::images`).
 | `images` | `ImageData`, decoded (empty for images no texture uses). |
 | `textures` | `TextureData{image, sampler (SamplerDesc), name}`. |
 | `materials` | `MaterialData`: base color, metallic, roughness, normal (+scale), occlusion (+strength), emissive (+strength) factors and `TextureRef`s; `alphaMode`, `alphaCutoff`, `doubleSided`, `unlit`; `ior` (`KHR_materials_ior`), `transmissionFactor` + `transmissionTexture` (R) (`KHR_materials_transmission`), `thicknessFactor` + `thicknessTexture` (G), `attenuationColor`, `attenuationDistance` (`KHR_materials_volume`; an infinite distance becomes 0), `dispersion` (`KHR_materials_dispersion`, 20 / Abbe number), `diffuseTransmissionFactor` + `diffuseTransmissionTexture` (A), `diffuseTransmissionColorFactor` + `diffuseTransmissionColorTexture` (sRGB) (`KHR_materials_diffuse_transmission`), and `subsurface` + `subsurfaceRadius`: glTF has no published subsurface extension, so the loader sets `subsurface = 1` for thick translucent materials (diffuse transmission with a `KHR_materials_volume` thickness), each channel's scatter distance being the volume's mean free path, `attenuationDistance / -ln(attenuationColor)` (at most 10 × `attenuationDistance`; without an attenuation distance the default radius stays). See [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). `sheenColorFactor` + `sheenColorTexture` (sRGB RGB), `sheenRoughnessFactor` + `sheenRoughnessTexture` (A) (`KHR_materials_sheen`; one texture may serve both, uploaded once per color space). See [Sheen](#sheen-cloth). `anisotropyStrength`, `anisotropyRotation`, `anisotropyTexture` (linear: RG direction, B strength) (`KHR_materials_anisotropy`). `hair`, `hairShift`, `hairScatter`, `hairSpecular`: glTF has no hair extension, so the loader reads them from the material's `extras`, `"iroha_hair": {"shift": 0.035, "scatter": 0.5, "specular": 1}` (any key may be left out; the object's presence turns hair on), which Blender writes from a material's custom properties. See [Anisotropy and hair](#anisotropy-and-hair). |
-| `meshes` | `MeshData{name, vertices, indices, material, bounds, skin, morphTargets}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. `morphTargets` holds `MorphTarget{name, defaultWeight, positions, normals, tangents}`, each array one offset per vertex or empty when the target leaves that attribute alone. |
+| `meshes` | `MeshData{name, vertices, indices, material, bounds, skin, morphTargets}`, one per glTF primitive. `skin` holds one `SkinVertex{joints (u16 × 4), weights (float × 4)}` per vertex, or is empty for an unskinned mesh. `morphTargets` holds `MorphTarget{name, defaultWeight, positions, normals, tangents, vertices}`, each array one offset per vertex or empty when the target leaves that attribute alone. |
 | `nodes` | `NodeData{name, parent, children, local, world, meshes, light, camera, skin, morphWeights, inScene}`. `world` is computed for the default scene; `skin` indexes `skins` (-1 = none) and deforms the node's skinned meshes; `morphWeights` (glTF node `weights`, empty = none) override its meshes' default weights. |
 | `skins` | `SkinData{name, joints (node indices), inverseBindMatrices (one per joint, identity when the file has none), skeleton (-1 = none)}`. |
 | `roots` | Root nodes of the default scene. |
 | `lights` | `LightData{name, type, color, intensity, range, innerConeAngle, outerConeAngle}` (used from M3). |
 | `cameras` | `CameraData{name, perspective, yfov, aspectRatio, xmag, ymag, znear, zfar}` (used from M3). |
+| `animations` | `AnimationClip{name, duration, channels}` per glTF animation; see [Animations](#animations). |
 | `bounds` | World-space bounds of the default scene (skinned meshes in their bind pose). |
 | `warnings` | Features that were skipped. |
 
@@ -1096,7 +1098,7 @@ returns false.
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
-| `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset}` per morph target (empty if none). |
+| `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset, vertices}` per morph target (empty if none). |
 | `createStrandMesh(StrandMeshDesc)` | Hair, fur or grass strands as camera-facing ribbons; see [Anisotropy and hair](#anisotropy-and-hair). Fails on a strand of fewer than 2 points, point counts that do not add up to the points given, or a root width that is not positive. |
 | `meshStrandWidth(mesh)` | A strand mesh's (root, tip) widths; nullopt for other meshes. |
 | `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
@@ -1116,7 +1118,7 @@ returns false.
 | `addFogVolume(FogVolumeDesc)` / `updateFogVolume(handle, FogVolumeDesc)` / `fogVolume(handle)` / `removeFogVolume(handle)` / `fogVolumes()` | Local boxes and ellipsoids of fog, edited by value. Drawn while `SceneView::fog` is enabled. See [Volumetric fog](#volumetric-fog). |
 | `addReflectionProbe(ReflectionProbeDesc)` / `updateReflectionProbe(handle, desc)` / `reflectionProbe(handle)` / `removeReflectionProbe(handle)` / `reflectionProbes()` | Local reflection probes, edited by value. `addReflectionProbe` fails when `maxReflectionProbes` are in the scene. See [Reflection probes](#reflection-probes). |
 | `captureReflectionProbe(handle)`, `captureReflectionProbes()`, `reflectionProbeReady(handle)` | Capture one probe or all of them again in coming frames; whether a probe has been captured at least once. |
-| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). A texture whose format the GPU cannot sample (e.g. a pre-compressed ASTC KTX2 on a desktop GPU) is skipped with a warning. Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights and cameras for `Scene::instantiate`). |
+| `uploadModel(ModelData)` | Upload every mesh, texture and material of a loaded model. Images used as base color or emissive go up as sRGB, others as linear (an image used both ways is uploaded twice). A texture whose format the GPU cannot sample (e.g. a pre-compressed ASTC KTX2 on a desktop GPU) is skipped with a warning. Returns a `ModelHandle`; `model(handle)` gives `ModelInfo` (created handles, instances, bounds, triangle count, and the model's nodes, roots, lights, cameras and animations for `Scene::instantiate`). |
 | `instantiate(model, transform)` | One instance per mesh of every node in the default scene, at `transform * node.world`. Skinned meshes are posed once by their joints' default-scene transforms, and morphed meshes take their node's weights (else the mesh's defaults). Returns the instances; call it as often as you like. Lights and cameras are not created, and poses do not follow anything afterwards: use `Scene::instantiate` for those. |
 | `destroyModel(model)` | Removes the instances `instantiate` made and frees its meshes, materials and textures. Destroy the entities `Scene::instantiate` made first. |
 | `models()` | Every live model. |
@@ -2075,7 +2077,8 @@ lights), `shadowMaps` (cascades, spot maps and point cube maps in use), `pointSh
 `environmentLighting`, `environmentUpdates`, `sunShafts`, `lightSources` (point and spot
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
-`skinnedVertices` (the vertices it posed), `subsurfaceDraws` (draw records with subsurface
+`skinnedVertices` (the vertices it posed), `morphTargetsLastFrame` and `morphBytes` (morph
+targets it blended, and the memory of all of them), `subsurfaceDraws` (draw records with subsurface
 materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `opaquePrepassLastFrame` and `maskedPrepassLastFrame` (the last frame ran the depth prepass for opaque and for masked draws), `hairDraws`
 (draw records with hair materials), `strandDraws` (draw records of strand meshes),
 `reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
@@ -2203,7 +2206,8 @@ components can live in the same registry (`scene.registry()`).
 | `setReflectionProbe(e, ReflectionProbe)`, `removeReflectionProbe(e)`, `createReflectionProbe(name, ReflectionProbe, transform, parent)` | Add, change or remove a reflection probe. |
 | `createCamera(name, Camera, transform, parent)` | The first camera created becomes the active one. |
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
-| `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). Returns the root. |
+| `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
+| `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
@@ -2750,10 +2754,25 @@ passes each mesh's stream to `createMesh(vertices, indices, name, skin)`, which 
 in the vertex buffer next to the bind-pose vertices (two 24-byte `SkinVertex` per 48-byte
 vertex slot) and computes, per joint, a bounding sphere of the vertices it influences.
 
-Morph targets go to `createMesh(..., morphTargets)` the same way: their offsets are stored
-densely in the vertex buffer (a 36-byte `MorphDelta` of position, normal and tangent
-offsets per target and vertex, target after target), and each target's largest position
-offset is kept for bounds.
+Morph targets go to `createMesh(..., morphTargets)` the same way. Only the vertices a target
+moves are kept: 36 bytes each (position, normal and tangent offsets), plus 8 bytes per 32 vertices
+of the mesh and target to find them, in the vertex buffer. A vertex counts as moved if its
+position shifts by more than a millionth of the mesh's radius, or its normal or tangent by more than
+0.0001 (exporters write rounding noise for the others). Each target's largest position offset is
+kept for bounds.
+
+For meshes you build yourself, `MorphTarget::vertices` may name the vertices the offsets belong to
+(ascending), so that the arrays need no zeros:
+
+```cpp
+iroha::MorphTarget blink{.name = "blink",
+                         .positions = {{0.f, -0.01f, 0.f}, {0.f, -0.012f, 0.f}},
+                         .vertices = {118, 119}};   // two vertices of the mesh; empty = one offset per vertex
+auto face = gpu.createMesh(vertices, indices, "face", {}, std::span(&blink, 1));
+```
+
+`createMesh` returns an error if the list does not ascend, leaves the mesh, or differs in length from
+the offsets. `loadGltf` still gives one offset per vertex, sparse accessors included.
 
 **Instances.** `addInstance` on a skinned or morphed mesh gives the instance two vertex
 ranges of its own: the posed vertices, which its draw reads instead of the mesh's, and
@@ -2771,7 +2790,8 @@ bind pose with the targets' default weights.
 | `GpuScene::instanceBounds(instance)` | The culling sphere. Morphing moves a vertex by at most Σ \|weight\| × the target's largest offset, which widens every bind-space sphere; each joint's widened sphere is moved by its matrix (center transformed, radius times the matrix's largest scale), and the result is the sphere around those. A blended vertex lies in the convex hull of its joints' moved spheres, so the bounds hold for any pose and weights. |
 | `Skin` component, `Scene::setSkin` / `removeSkin` | `Scene::update` recomputes every skinned entity's pose from its joint entities' world transforms and calls `setSkinPose`. `Scene::instantiate` adds the `Skin`s of a glTF model; animate it by setting the joints' `Transform`s (the sandbox sways the test scene's tentacle this way). |
 | `GpuScene::setMorphWeights(instance, weights)` / `morphWeights(instance)` | One weight per target, usually 0 to 1 (other values extrapolate). Extra weights are ignored, missing ones keep their value; an unchanged set is ignored. Returns false for an instance of a mesh without targets. |
-| `GpuScene::meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset}` per target. |
+| `GpuScene::meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset, vertices}` per target (`vertices`: how many it moves). |
+| `GpuSceneStats::morphTargetsLastFrame`, `morphBytes` | Targets blended last frame over all instances, and the memory of all meshes' targets. |
 | `MorphWeights` component, `Scene::setMorphWeights` | `Scene::update` hands each entity's weights to its instance. `Scene::instantiate` adds them for a glTF model's morphed meshes (the node's weights, else the mesh's defaults); the sandbox animates the test scene's blob and the tentacle's swell this way. |
 
 **GPU work.** A pose or weight change re-skins the instance on the next two frames: the
@@ -2780,16 +2800,71 @@ the one after (the previous positions catch up, so a still pose ends with zero
 velocity). After that a still instance costs nothing. The pass, `scene: skinning`, runs
 before culling: one compute dispatch per instance, reading the bind-pose vertices, the
 morph offsets, the joint influences and this slot's palette buffer (both poses as 3 × 4
-rows and both weight sets, four per row). Targets whose current and previous weights are
-both 0 are skipped. Normal offsets are added before skinning; normals and tangents are
+rows, and a row per morph target in use). Targets whose current and previous weights are
+both 0 are left out, so a rig may have as many as it likes; the others cost a vertex they do not
+move one 8-byte read. Normal offsets are added before skinning; normals and tangents are
 then transformed by the blended 3 × 3 and renormalized (exact for rotations and uniform
 scale). `shaders/passes/skinning.slang` holds the kernel.
 
 **Limits.** Four influences per vertex (more are folded in by the loader), joint indices
-up to 65535, linear blending (no dual quaternions: strong twists lose volume). Morph
-offsets are stored densely (36 bytes per target and vertex, even where a target leaves a
-vertex alone) and every target is visited per vertex. Animation clips (glTF
-`animations`) are not played yet: drive the joints and weights yourself.
+up to 65535, linear blending (no dual quaternions: strong twists lose volume). To drive the joints and
+weights from glTF animations, see [Animations](#animations).
+
+### Animations
+
+glTF animations play on the entities `Scene::instantiate` makes (`iroha/scene/animation.hpp`).
+`loadGltf` reads them into `ModelData::animations`; if a model has any, its root entity gets an
+`Animator`, which plays nothing until told to.
+
+```cpp
+iroha::Entity hero = scene_->instantiate(model);
+scene_->playAnimation(hero, "walk");
+// Later: cross-fade over 0.3 s, starting as far through as the walk is, so the feet stay in step.
+scene_->playAnimation(hero, "run", {.fade = 0.3f, .matchPhase = true});
+// Over it, once, on the joints the clip moves; then back to the run.
+scene_->playAnimation(hero, "wave", {.loop = false, .layer = 1, .stopAtEnd = true});
+
+// Each frame (onUpdate(dt)): before scene_->update(). Nothing moves without this call.
+scene_->animate(static_cast<iroha::f32>(dt));
+```
+
+| Hook | Notes |
+|---|---|
+| `Scene::animate(dt)` | Advances every `Animator` by `dt` seconds and writes the pose to the nodes' `Transform`s and `MorphWeights`; `update()` then poses the skins. Pass a `dt` of 0 for a paused game. Unchanged states cost nothing. |
+| `Scene::playAnimation(root, name, AnimationPlay)` | Play a clip, fading the others of its layer out. If it is already playing it goes on (with the new loop, speed and weight). Returns false if the entity has no `Animator` or the model no such clip. Another overload takes a `std::shared_ptr<const AnimationClip>`: a clip you built, or one of another model with the same nodes in the same order. |
+| `Scene::stopAnimation(root, name = {}, fade = 0.2)` | Fade one clip (or all) out, back to the layers below or the rest pose. |
+| `Scene::animation(root, name)` | The playing clip's `AnimationState{clip, time, speed, weight, loop, paused, layer, ...}` to read or edit, or `nullptr`. `finished()`: it does not loop and has ended; `phase()`: how far through it is, 0 to 1. The pointer is valid until the next call that plays, stops or animates. |
+| `Animator` component | `clips`, `states`, `speed`, `paused`, and `nodes` (the entity, rest `Transform` and rest weights of every node of the model). Read and edit it through `registry()`. |
+| `sampleAnimation(channel, time, out)` | One channel's value, for your own use. |
+| `ModelData::animations`, `ModelInfo::animations` | `AnimationClip{name, duration, channels}`; `AnimationChannel{node, path, interpolation, width, times, values}`. Nameless animations are called `"animation <index>"`. |
+
+`AnimationPlay`:
+
+| Field | Default | Effect |
+|---|---|---|
+| `fade` | 0.2 | Seconds to fade in while the layer's others fade out. The first clip on an idle `Animator` starts at once. |
+| `loop`, `speed`, `weight` | true, 1, 1 | A negative speed plays backward (give `time` the clip's duration to start at its end). |
+| `time` | 0 | Seconds into the clip to start at. |
+| `layer` | 0 | Clips of one layer replace each other; a higher layer covers the lower ones where its clips animate something. |
+| `stopAtEnd` | false | Without `loop`: fade out while it ends. Otherwise it holds its last frame until replaced or stopped. |
+| `matchPhase` | false | Start as far through as the layer's strongest clip. |
+| `restart` | false | Start again even if it is playing. |
+
+**Blending.** Each property (a node's position, rotation, scale or weights) starts from the rest
+pose. Each layer covers it with the average, by weight, of its clips that animate the property;
+if their weights add up to less than 1, what is below shows through. To blend clips yourself (walk
+and run by speed, say), push several `AnimationState`s of one layer into `Animator::states` and set
+their `weight`s every frame.
+
+**Your own changes.** Properties no playing clip animates are yours; one that is no longer animated
+goes back to the rest pose once. To add to an animated joint (a head that looks at something), change it
+after `animate()` and before `update()`, every frame.
+
+**Limits.** Clips are averaged, not added (no additive clips). Movement stays in the model: a clip
+that walks forward moves its nodes, not the root entity (no root motion). `KHR_animation_pointer`
+(animated materials, lights, cameras) is not read. `GpuScene::instantiate`, without a `Scene`, does not
+animate. In the sandbox, `--characters N` shows it, a model given with `--model` plays its first
+clip, and the Scene section lists the clips.
 
 ## 27. Custom shaders: surface shaders and pass hooks
 
@@ -2977,9 +3052,8 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next (M31 and M32):** sparse morph targets (only the vertices a target moves), and glTF animation playback
-  (joint, node and morph-weight clips, with blending between clips).
-- **Later:** for reflections, stochastic rays (importance-sampled lobes with a denoiser,
+- **Later:** for animation, additive clips, root motion, masks per joint and inverse
+  kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
   for vegetation, bent normals, branches that bend on their own (a hierarchy of bends, from

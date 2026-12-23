@@ -538,8 +538,9 @@ static_assert(sizeof(ReflectionPush) == 128);
 struct SkinPush {
     u64 vertices;   ///< the scene vertex buffer
     u64 skin;       ///< the mesh's SkinVertex stream (unused without joints)
-    u64 morph;      ///< the mesh's MorphDelta arrays, target after target (unused without targets)
-    u64 palette;    ///< this frame's joint matrices (three vec4 rows each) and morph weights (vec4 rows)
+    u64 blocks;     ///< the mesh's MorphBlock runs, one per target (unused without targets)
+    u64 morph;      ///< its MorphDeltas: offsets of the vertices the targets move
+    u64 palette;    ///< this frame's joint matrices (three vec4 rows each) and morph targets in use (a row each)
     u32 source;     ///< first bind-pose vertex
     u32 target;     ///< first posed vertex
     u32 prevTarget; ///< first previous-frame vertex (positions only)
@@ -547,10 +548,9 @@ struct SkinPush {
     u32 pose;       ///< first row of this frame's joint matrices
     u32 prevPose;   ///< first row of last frame's
     u32 jointCount; ///< 0 = not skinned
-    u32 targetCount;///< 0 = no morph targets
-    u32 weights;    ///< first row of this frame's morph weights (four per row)
-    u32 prevWeights;///< first row of last frame's
-    u32 pad0, pad1;
+    u32 targetCount;///< morph targets with a weight, this frame or last
+    u32 targets;    ///< first row of theirs: (first block as uint bits, weight, last frame's weight, 0)
+    u32 pad0;
 };
 static_assert(sizeof(SkinPush) == 80);
 

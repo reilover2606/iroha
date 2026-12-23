@@ -24,11 +24,17 @@ struct MorphDelta {     // GpuScene's MorphDelta: one vertex's offsets in one ta
     float3 tangent;
 };
 
+struct MorphBlock {     // GpuScene's MorphBlock: which of 32 vertices in a row a target moves
+    uint moved;         // bit i: the block's vertex i
+    uint first;         // the MorphDelta of the first of them; the others follow
+};
+
 struct SkinPush {
     Vertex* vertices;   // the scene vertex buffer
     SkinVertex* skin;   // the mesh's joint influences, one per bind-pose vertex
-    MorphDelta* morph;  // the mesh's morph offsets: target t of vertex i at t * count + i
-    float4* palette;    // joint matrices, three rows each (3x4, row-major), and morph weights
+    MorphBlock* blocks; // the mesh's morph targets: a run of blocks each
+    MorphDelta* morph;  // offsets of the vertices they move
+    float4* palette;    // joint matrices, three rows each (3x4, row-major), and MorphUse rows
     uint source;        // first bind-pose vertex
     uint target;        // first posed vertex
     uint prevTarget;    // first previous-frame vertex (positions only)
@@ -36,11 +42,10 @@ struct SkinPush {
     uint pose;          // first row of this frame's joint matrices in `palette`
     uint prevPose;      // first row of last frame's
     uint jointCount;    // 0 = not skinned
-    uint targetCount;   // 0 = no morph targets
-    uint weights;       // first row of this frame's morph weights (four per row)
-    uint prevWeights;   // first row of last frame's
+    uint targetCount;   // morph targets with a weight, this frame or last
+    uint targets;       // first row of theirs in `palette`: the target's first block (uint bits),
+                        // this frame's weight, last frame's
     uint pad0;
-    uint pad1;
 };
 
 [[vk::push_constant]] ConstantBuffer<SkinPush> gPush;
@@ -95,19 +100,22 @@ void csSkin(uint3 id: SV_DispatchThreadID) {
     if (id.x >= pc.count) return;
     Vertex v = pc.vertices[pc.source + id.x];
 
-    // Morph targets: this frame's and last frame's weighted offsets. The weights are the
-    // same for every thread, so whole targets are skipped uniformly.
+    // Morph targets: this frame's and last frame's weighted offsets, of the targets that move
+    // this vertex.
     float3 position = v.position, normal = v.normal, tangent = v.tangent.xyz;
     float3 prevPosition = v.position;
     for (uint t = 0; t < pc.targetCount; ++t) {
-        float w = pc.palette[pc.weights + t / 4][t % 4];
-        float pw = pc.palette[pc.prevWeights + t / 4][t % 4];
-        if (w == 0.0 && pw == 0.0) continue;
-        MorphDelta d = pc.morph[t * pc.count + id.x];
-        position += w * d.position;
-        normal += w * d.normal;
-        tangent += w * d.tangent;
-        prevPosition += pw * d.position;
+        uint4 use = ((uint4*)(pc.palette + pc.targets))[t]; // not as floats: the first is an index
+        MorphBlock block = pc.blocks[use.x + id.x / 32];
+        float w = asfloat(use.y), pw = asfloat(use.z);
+        uint bit = 1u << (id.x % 32);
+        if ((block.moved & bit) != 0) {
+            MorphDelta d = pc.morph[block.first + countbits(block.moved & (bit - 1))];
+            position += w * d.position;
+            normal += w * d.normal;
+            tangent += w * d.tangent;
+            prevPosition += pw * d.position;
+        }
     }
 
     // Skinning (identity without joints). The blended 3x3 rather than its inverse

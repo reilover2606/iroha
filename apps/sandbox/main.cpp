@@ -156,6 +156,8 @@
 //   --timings       log the GPU time of every pass at the end, and the shaders' runs
 //   --no-ray-tracing  do not use the GPU's ray queries even if it has them
 //   --field N       --vegetation with N x N patches of the grass: a stress test for overdraw
+//   --characters N  N x N robots (up to 32) playing glTF animations: idle, walk and run in turns,
+//                   some of them waving, all of them blinking
 //   --faces N       N x N heads of 8 k vertices with 52 morph targets each, all animated (up to
 //                   16): a stress test for blend shapes
 //   --vegetation    a meadow beyond the scene: grass and three trees swaying with the wind
@@ -319,6 +321,7 @@ struct SandboxOptions {
     f32 shadowMargin = -1.f; // < 0 = the default
     u32 field = 1;
     u32 faces = 0;
+    u32 characters = 0;
     bool shadows = true;
     std::optional<f32> minCasterTexels;
     bool paused = false;
@@ -642,6 +645,16 @@ protected:
                 scene_->setActiveCamera(editorCamera_);
             }
         }
+        if (options_.characters > 0) {
+            createCharacters();
+            if (!options_.view) {
+                const f32 back = 1.6f + 1.4f * static_cast<f32>(options_.characters);
+                const glm::vec3 eye = kCharactersPosition + glm::vec3(0.35f * back, 1.f + 0.35f * back, back);
+                fly_.setFromTransform(glm::inverse(glm::lookAt(eye, kCharactersPosition + glm::vec3(0.f, 0.8f, 0.f), glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
         if (options_.faces > 0) {
             createFaces();
             if (!options_.view) {
@@ -734,7 +747,7 @@ protected:
 
     void onFixedUpdate(f64 dt) override { simulatedSeconds_ += dt; }
 
-    void onUpdate(f64) override {
+    void onUpdate(f64 dt) override {
         pollPendingLoads();
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
@@ -742,6 +755,11 @@ protected:
         if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
         animate();
+        // After the sandbox's own motion: clips win where both move something.
+        if (!options_.selfTest) {
+            cueCharacters();
+            scene_->animate(static_cast<f32>(dt));
+        }
 
         fpsAccum_ += time().unscaledDelta;
         ++fpsFrames_;
@@ -1014,6 +1032,8 @@ private:
                 if (root == kNullEntity) continue;
                 m.roots.push_back(root);
                 collectSpinners(root);
+                // A model of its own: show its first animation.
+                if (const auto* a = scene_->registry().try_get<Animator>(root)) scene_->playAnimation(root, a->clips.front());
             }
         }
     }
@@ -2029,6 +2049,159 @@ private:
                           static_cast<f64>(t.fragments) / (static_cast<f64>(size.width) * size.height), t.name);
     }
 
+    /// glTF animations: character.glb played by hand, against poses known from its keys.
+    void testAnimation() {
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        if (!check(data.has_value() && data->warnings.empty(), "character loaded")) return;
+        const auto model = gpu_->uploadModel(*data);
+        if (!check(model.has_value(), "character uploaded")) return;
+        const Entity root = scene_->instantiate(*model, Transform{.position = {0.f, 0.f, 70.f}});
+        const auto* a = scene_->registry().try_get<Animator>(root);
+        if (!check(a && a->clips.size() == 5 && a->states.empty(), "a model with animations gets an Animator, playing nothing")) return;
+        auto node = [&](std::string_view name) {
+            for (usize n = 0; n < data->nodes.size(); ++n)
+                if (data->nodes[n].name == name) return a->nodes[n].entity;
+            return kNullEntity;
+        };
+        const Entity thigh = node("thigh.L"), armL = node("arm.L"), armR = node("arm.R"), hips = node("hips"),
+                     bulb = node("bulb"), head = node("head"), body = node("robot body");
+        auto turned = [&](Entity e, const glm::vec3& axis, f32 degrees) {
+            return std::abs(glm::dot(scene_->transform(e).rotation, glm::angleAxis(glm::radians(degrees), axis))) > 0.99999f;
+        };
+        const glm::vec3 x(1.f, 0.f, 0.f), z(0.f, 0.f, 1.f);
+        const auto walk = a->find("walk"), idle = a->find("idle");
+        check(walk && std::abs(walk->duration - 1.f) < 1e-5f && walk->channels.size() == 10, "walk loaded with its channels");
+
+        // Linear keys, looping. The first clip starts at once.
+        check(scene_->playAnimation(root, "walk"), "a clip plays");
+        scene_->animate(0.25f);
+        check(turned(thigh, x, -28.f), "linear rotation keys");
+        scene_->animate(1.f);
+        check(turned(thigh, x, -28.f), "a looping clip starts over");
+        scene_->update();
+        const auto pose = gpu_->skinPose(scene_->registry().get<MeshRenderer>(body).instance);
+        check(pose.size() == 11 && pose[7] != glm::mat4(1.f), "animated joints pose the skin");
+
+        // Cross-fade in step; a second layer over it, once.
+        scene_->playAnimation(root, "run", {.fade = 0.4f, .matchPhase = true});
+        check(std::abs(scene_->animation(root, "run")->phase() - 0.25f) < 1e-4f, "a clip starts in step");
+        scene_->animate(0.2f);
+        const AnimationState *from = scene_->animation(root, "walk"), *to = scene_->animation(root, "run");
+        check(from && to && std::abs(from->weight - 0.5f) < 1e-4f && std::abs(to->weight - 0.5f) < 1e-4f, "clips cross-fade");
+        scene_->animate(0.3f);
+        check(!scene_->animation(root, "walk") && a->states.size() == 1, "a faded clip is gone");
+        scene_->playAnimation(root, "wave", {.fade = 0.2f, .loop = false, .layer = 1, .stopAtEnd = true});
+        scene_->animate(0.7f);
+        check(turned(armR, z, -150.f) && !turned(armL, z, -150.f) && a->states.size() == 2, "a layer covers only what it animates");
+        for (int k = 0; k < 13; ++k) scene_->animate(0.1f);
+        check(!scene_->animation(root, "wave") && scene_->animation(root, "run"), "a clip that stops at its end fades out");
+
+        // Morph weights, on every mesh of the node.
+        scene_->playAnimation(root, "face", {.fade = 0.f, .time = 1.08f, .layer = 2});
+        scene_->animate(0.f);
+        usize blinking = 0;
+        for (Entity e : {head, scene_->children(head).front(), scene_->find("head#1")}) {
+            const auto* mw = scene_->valid(e) ? scene_->registry().try_get<MorphWeights>(e) : nullptr;
+            if (mw && mw->weights.size() == 2 && std::abs(mw->weights[0] - 1.f) < 1e-3f && mw->weights[1] == 0.f) ++blinking;
+        }
+        check(blinking >= 2, "morph weight keys reach every mesh of the node");
+
+        // Cubic spline and step keys, set by hand.
+        scene_->playAnimation(root, "idle", {.fade = 0.f});
+        AnimationState* still = scene_->animation(root, "idle");
+        still->paused = true;
+        still->time = 0.49f;
+        scene_->animate(0.1f);
+        check(scene_->transform(bulb).scale == glm::vec3(1.f), "step keys hold");
+        scene_->animation(root, "idle")->time = 0.5f;
+        scene_->animate(0.1f);
+        check(std::abs(scene_->transform(bulb).scale.x - 1.6f) < 1e-5f, "step keys jump");
+        check(std::abs(scene_->transform(hips).position.y - 0.855f) < 1e-5f, "cubic spline keys");
+
+        // Stopped: back to rest once, then the application's own.
+        check(scene_->stopAnimation(root, {}, 0.f), "all clips stop");
+        scene_->animate(0.1f);
+        check(scene_->transform(thigh).rotation == glm::quat(1.f, 0.f, 0.f, 0.f) && scene_->transform(bulb).scale == glm::vec3(1.f) &&
+                  std::abs(scene_->transform(hips).position.y - 0.86f) < 1e-5f,
+              "stopped, the rest pose returns");
+        scene_->setRotation(thigh, glm::angleAxis(1.f, x));
+        scene_->animate(0.1f);
+        check(turned(thigh, x, glm::degrees(1.f)), "what no clip animates is left alone");
+        check(!scene_->playAnimation(root, "fly") && !scene_->playAnimation(thigh, "walk") && !scene_->stopAnimation(root),
+              "unknown clips and entities without an Animator refused");
+        scene_->destroyEntity(root);
+        gpu_->destroyModel(*model);
+    }
+
+    /// --characters N: robots from assets/character.glb on a floor of their own.
+    void createCharacters() {
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto model = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!model) {
+            log::error("--characters: {}", model.error().message);
+            return;
+        }
+        const u32 n = options_.characters;
+        const f32 side = 1.4f * static_cast<f32>(n);
+        if (const MeshHandle box = boxMesh(); box.valid()) {
+            auto floor = gpu_->createMaterial({.name = "stage", .baseColorFactor = {0.45f, 0.47f, 0.5f, 1.f}, .roughnessFactor = 0.8f});
+            const Entity e = scene_->createEntity("stage", kNullEntity,
+                                                  Transform{.position = kCharactersPosition - glm::vec3(0.f, 0.05f, 0.f),
+                                                            .scale = {side + 1.f, 0.1f, side + 1.f}});
+            if (floor) scene_->setMesh(e, box, *floor);
+        }
+        for (u32 k = 0; k < n * n; ++k) {
+            const glm::vec3 at(1.4f * (static_cast<f32>(k % n) - 0.5f * static_cast<f32>(n - 1)), 0.f,
+                               1.4f * (static_cast<f32>(k / n) - 0.5f * static_cast<f32>(n - 1)));
+            const Entity e = scene_->instantiate(*model, Transform{.position = kCharactersPosition + at});
+            characters_.push_back({e, -1});
+            const f32 offset = 0.37f * static_cast<f32>(k);
+            scene_->playAnimation(e, "face", {.time = std::fmod(offset, 3.f), .layer = 2});
+        }
+        log::info("Characters: {}, with {} animations", n * n, data->animations.size());
+    }
+
+    /// The clips of every animated model: click to play, drag to scrub.
+    void animationGui() {
+        for (auto [e, a] : scene_->registry().view<Animator>().each()) {
+            if (!characters_.empty() && e != characters_.front().root) continue; // they cue themselves; show one
+            ImGui::PushID(static_cast<int>(entt::to_integral(e)));
+            if (ImGui::TreeNode("animations", "animations: %s", scene_->name(e).c_str())) {
+                ImGui::Checkbox("paused", &a.paused);
+                ImGui::SameLine();
+                ImGui::SliderFloat("speed", &a.speed, 0.f, 3.f);
+                for (const auto& clip : a.clips) {
+                    ImGui::PushID(clip.get());
+                    if (ImGui::SmallButton(clip->name.c_str())) scene_->playAnimation(e, clip, {.matchPhase = true});
+                    if (AnimationState* s = scene_->animation(e, clip->name)) {
+                        ImGui::SameLine();
+                        ImGui::SliderFloat("##time", &s->time, 0.f, clip->duration, "%.2f s");
+                        ImGui::SameLine();
+                        ImGui::Text("%.0f %%", static_cast<f64>(s->weight) * 100.0);
+                    }
+                    ImGui::PopID();
+                }
+                if (ImGui::SmallButton("stop")) scene_->stopAnimation(e);
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+
+    /// Every 3 s each character goes on to its next gait, and every third one waves.
+    void cueCharacters() {
+        static constexpr std::string_view kGaits[] = {"idle", "walk", "run", "walk"};
+        for (usize k = 0; k < characters_.size(); ++k) {
+            Character& c = characters_[k];
+            const i32 step = static_cast<i32>(simulatedSeconds_ / 3.0 + 0.3 * static_cast<f64>(k));
+            if (step == c.step || !scene_->valid(c.root)) continue;
+            c.step = step;
+            scene_->playAnimation(c.root, kGaits[(static_cast<usize>(step) + k) % 4], {.fade = 0.4f, .matchPhase = true});
+            if ((static_cast<usize>(step) + k) % 3 == 0)
+                scene_->playAnimation(c.root, "wave", {.fade = 0.25f, .loop = false, .layer = 1, .stopAtEnd = true, .restart = true});
+        }
+    }
+
     /// --faces N: heads (spheres) with as many blend shapes as a facial capture rig, each a
     /// bump or dent on a small part of the head.
     void createFaces() {
@@ -2075,6 +2248,18 @@ private:
                 const f32 len = glm::length(away);
                 if (len > 1e-4f) target.normals[v] = away / len * (height * 4.f * x * w / (reach * 0.5f));
             }
+            if (t % 2 == 1) {
+                // Every other one names its vertices instead (MorphTarget::vertices).
+                usize kept = 0;
+                for (u32 v = 0; v < vertices.size(); ++v) {
+                    if (target.positions[v] == glm::vec3(0.f)) continue;
+                    target.vertices.push_back(v);
+                    target.positions[kept] = target.positions[v];
+                    target.normals[kept++] = target.normals[v];
+                }
+                target.positions.resize(kept);
+                target.normals.resize(kept);
+            }
         }
         auto mesh = gpu_->createMesh(vertices, indices, "face", {}, targets);
         auto material = gpu_->createMaterial({.name = "face", .baseColorFactor = {0.8f, 0.55f, 0.42f, 1.f}, .roughnessFactor = 0.45f});
@@ -2091,7 +2276,12 @@ private:
             scene_->setMorphWeights(e, std::vector<f32>(kTargets, 0.f));
             faces_.push_back(e);
         }
-        log::info("Faces: {} heads of {} vertices, {} morph targets each", n * n, vertices.size(), kTargets);
+        u64 moved = 0;
+        for (const MorphTargetInfo& t : gpu_->meshMorphTargets(*mesh)) moved += t.vertices;
+        log::info("Faces: {} heads of {} vertices, {} morph targets each moving {} of them on average; {:.2f} MiB of "
+                  "morph targets",
+                  n * n, vertices.size(), kTargets, moved / kTargets,
+                  static_cast<f64>(gpu_->stats().morphBytes) / (1024.0 * 1024.0));
     }
 
     /// --vegetation: a meadow beyond the scene (-z), swaying with the global wind: a patch of
@@ -3009,6 +3199,7 @@ private:
             }
             break;
         case 35:
+            testAnimation();
             // Skinning (frame 36): the tentacle back in its default-scene pose.
             sway_ = false;
             for (const Swayer& w : swayers_) {
@@ -3098,6 +3289,33 @@ private:
             check(targets.size() == 3 && targets[0].name == "squash" && targets[1].name == "spikes" &&
                       targets[2].name == "rest" && targets[2].maxOffset == 0.f && targets[1].maxOffset > 0.1f,
                   "morph targets loaded with their names");
+            const usize blobVertices = 65 * 33;
+            check(targets.size() == 3 && targets[2].vertices == 0 && targets[1].vertices > 100 &&
+                      targets[1].vertices < blobVertices * 3 / 4 && targets[0].vertices > targets[1].vertices,
+                  "morph targets keep only the vertices they move");
+            {
+                // The same target given for every vertex and for the moved ones; bad lists refused.
+                std::vector<Vertex> strip(70);
+                for (usize i = 0; i < strip.size(); ++i) strip[i].position = {static_cast<f32>(i), static_cast<f32>(i % 2), 0.f};
+                const std::vector<u32> tris{0, 1, 2, 67, 68, 69};
+                MorphTarget dense{.name = "dense", .positions = std::vector<glm::vec3>(70, glm::vec3(0.f, 1e-9f, 0.f))};
+                dense.positions[3] = dense.positions[69] = {0.f, 2.f, 0.f};
+                MorphTarget sparse{.name = "sparse", .positions = {{0.f, 2.f, 0.f}, {0.f, 2.f, 0.f}}, .vertices = {3, 69}};
+                const std::array both{dense, sparse};
+                auto made = gpu_->createMesh(strip, tris, "sparse test", {}, both);
+                if (check(made.has_value(), "mesh with a sparse morph target created")) {
+                    const auto info = gpu_->meshMorphTargets(*made);
+                    check(info.size() == 2 && info[0].vertices == 2 && info[1].vertices == 2 && info[1].maxOffset == 2.f,
+                          "dense and sparse morph targets keep the same vertices");
+                    gpu_->destroyMesh(*made);
+                }
+                sparse.vertices = {69, 3};
+                check(!gpu_->createMesh(strip, tris, "unsorted", {}, std::span(&sparse, 1)).has_value(), "unsorted morph vertices refused");
+                sparse.vertices = {3, 70};
+                check(!gpu_->createMesh(strip, tris, "outside", {}, std::span(&sparse, 1)).has_value(), "morph vertices outside the mesh refused");
+                sparse.vertices = {3};
+                check(!gpu_->createMesh(strip, tris, "uneven", {}, std::span(&sparse, 1)).has_value(), "too many morph offsets refused");
+            }
             const auto weights = gpu_->morphWeights(mrb.instance);
             check(weights.size() == 3 && weights[0] == 0.3f && weights[1] == 0.6f, "node morph weights applied");
             testMorphBounds_ = gpu_->instanceBounds(mrb.instance).value_or(Sphere(0.f));
@@ -3228,6 +3446,7 @@ private:
                 const auto& mr = scene_->registry().get<MeshRenderer>(testMorphed_);
                 const auto weights = gpu_->morphWeights(mr.instance);
                 check(weights.size() == 3 && weights[1] == 1.f, "morph weights reach the instance");
+                check(gpu_->stats().morphTargetsLastFrame >= 1 && gpu_->stats().morphBytes > 0, "morph targets with a weight blended");
                 // Less squash, more spikes: the bounds follow (0.3 x the squash's offset fewer,
                 // 0.4 x the spikes' more).
                 const auto bounds = gpu_->instanceBounds(mr.instance);
@@ -3996,7 +4215,10 @@ private:
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
+        ImGui::Text("morph targets: %.2f MiB, %u blended last frame", static_cast<f64>(st.morphBytes) / (1024.0 * 1024.0),
+                    st.morphTargetsLastFrame);
         ImGui::Checkbox("animate the tentacle (joints, swell) and the blob (morph targets)", &sway_);
+        animationGui();
         ImGui::Text("subsurface: %u draws, pass %s", st.subsurfaceDraws, st.subsurfaceLastFrame ? "ran" : "skipped");
         ImGui::Text("depth prepass: opaque %s, masked %s", st.opaquePrepassLastFrame ? "ran" : "skipped",
                     st.maskedPrepassLastFrame ? "ran" : "skipped");
@@ -4498,6 +4720,12 @@ private:
     std::vector<Morpher> morphers_;
     static constexpr glm::vec3 kFacesPosition{0.f, 1.f, 40.f}; ///< --faces: clear of the test scene
     std::vector<Entity> faces_;
+    static constexpr glm::vec3 kCharactersPosition{0.f, 0.f, 70.f}; ///< --characters
+    struct Character {
+        Entity root;
+        i32 step;
+    };
+    std::vector<Character> characters_;
     bool sway_ = true;
     f64 lastAnimated_ = -1.0;
 
@@ -4919,6 +5147,9 @@ int main(int argc, char** argv) {
             options.vegetation = true;
             parseNumber(argv[++i], options.field);
             options.field = std::clamp(options.field, 1u, 32u);
+        } else if (arg == "--characters" && i + 1 < argc) {
+            parseNumber(argv[++i], options.characters);
+            options.characters = std::min(options.characters, 32u);
         } else if (arg == "--faces" && i + 1 < argc) {
             parseNumber(argv[++i], options.faces);
             options.faces = std::min(options.faces, 16u);

@@ -18,6 +18,7 @@
 /// scene.setActiveCamera(cam);
 ///
 /// // Each frame:
+/// scene.animate(dt); // if animations play
 /// scene.update();
 /// iroha::SceneView view = scene.view(aspect);
 /// gpuScene->addPasses(frame, view, hdr, depth);
@@ -27,6 +28,7 @@
 /// Main thread only.
 
 #include "iroha/render/gpu_scene.hpp"
+#include "iroha/scene/animation.hpp"
 #include "iroha/scene/components.hpp"
 
 #include <entt/entity/registry.hpp>
@@ -148,9 +150,27 @@ public:
     /// @brief Create entities for a model uploaded with GpuScene::uploadModel: a root
     /// entity (named after the model, with `transform`) and one child per glTF node, with
     /// MeshRenderer, Skin, MorphWeights, Light and Camera components (joints are the
-    /// entities of the skin's joint nodes). Returns the root. Destroy the root
+    /// entities of the skin's joint nodes). If the model has animations, the root gets an
+    /// Animator (see playAnimation). Returns the root. Destroy the root
     /// before calling GpuScene::destroyModel.
     Entity instantiate(ModelHandle model, const Transform& transform = {}, Entity parent = kNullEntity);
+
+    // -- Animation (see animation.hpp) ----------------------------------------------------
+    /// @brief Play a clip on an instance of a model (the root `instantiate` returned),
+    /// cross-fading from what plays now. Already playing: it goes on, taking over loop, speed and
+    /// weight. False if the entity has no Animator or the model no such clip.
+    bool playAnimation(Entity entity, std::string_view clip, const AnimationPlay& how = {});
+    /// @brief The same with a clip of your own (channels name the model's nodes by index).
+    bool playAnimation(Entity entity, std::shared_ptr<const AnimationClip> clip, const AnimationPlay& how = {});
+    /// @brief Fade a clip (empty = all) out, back to the others or the rest pose. False if it
+    /// was not playing.
+    bool stopAnimation(Entity entity, std::string_view clip = {}, f32 fadeSeconds = 0.2f);
+    /// @brief A playing clip's state, to read or edit (time, speed, weight), or nullptr. Valid until
+    /// the next call that plays, stops or animates.
+    [[nodiscard]] AnimationState* animation(Entity entity, std::string_view clip);
+    /// @brief Advance every Animator by `dt` seconds and pose its entities. Call before
+    /// update(), after your own changes to the same transforms. With 0, edits of the states show.
+    void animate(f32 dt);
 
     // -- Frame ------------------------------------------------------------------------
     /// @brief Propagate changed transforms, push changed meshes, lights and fog volumes to
@@ -184,6 +204,7 @@ private:
     void syncReflectionProbe(Entity e);
     void poseSkins();
     void applyMorphWeights();
+    void applyAnimator(Animator& animator);
 
     GpuScene& gpu_;
     entt::registry registry_;

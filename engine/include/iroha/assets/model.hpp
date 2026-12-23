@@ -54,14 +54,17 @@ struct SkinVertex {
 static_assert(sizeof(SkinVertex) == 24, "SkinVertex must match shaders/passes/skinning.slang");
 
 /// @brief A morph target (blend shape) of a mesh: per-vertex offsets added in proportion
-/// to the target's weight (glTF `targets`). Each array holds one entry per vertex, or is
-/// empty when the target leaves that attribute alone.
+/// to the target's weight (glTF `targets`). Each array holds one entry per vertex (or per
+/// entry of `vertices`), or is empty when the target leaves that attribute alone.
 struct MorphTarget {
     std::string name;            ///< from the mesh's `extras.targetNames` (Blender's shape key names), else empty
     f32 defaultWeight = 0.f;     ///< glTF mesh.weights
     std::vector<glm::vec3> positions;
     std::vector<glm::vec3> normals;
     std::vector<glm::vec3> tangents; ///< xyz offset (the handedness does not morph)
+    /// The vertices the offsets belong to, ascending: for a target that moves few of them.
+    /// Empty = one offset per vertex of the mesh (as loadGltf makes them).
+    std::vector<u32> vertices;
 };
 
 enum class AlphaMode : u8 { Opaque, Mask, Blend };
@@ -86,6 +89,30 @@ struct SkinData {
     std::vector<u32> joints;                    ///< node indices
     std::vector<glm::mat4> inverseBindMatrices; ///< one per joint: mesh space to the joint's bind space
     i32 skeleton = -1;                          ///< optional common root node, -1 = none
+};
+
+/// @brief What an AnimationChannel drives.
+enum class AnimationPath : u8 { Translation, Rotation, Scale, Weights };
+
+/// @brief How values between two keys are found (glTF's; Linear turns rotations along the
+/// shortest arc).
+enum class AnimationInterpolation : u8 { Linear, Step, CubicSpline };
+
+/// @brief One animated property of one node over time.
+struct AnimationChannel {
+    u32 node = 0; ///< index into ModelData::nodes
+    AnimationPath path = AnimationPath::Translation;
+    AnimationInterpolation interpolation = AnimationInterpolation::Linear;
+    u32 width = 3;            ///< floats per value: 3, 4 for a rotation (x, y, z, w), or the number of weights
+    std::vector<f32> times;   ///< s, ascending
+    std::vector<f32> values;  ///< `width` per key; CubicSpline: in-tangent, value, out-tangent (3 x width)
+};
+
+/// @brief A glTF animation: channels that play together. Scene::playAnimation plays it.
+struct AnimationClip {
+    std::string name;
+    f32 duration = 0.f; ///< s: the last key of any channel
+    std::vector<AnimationChannel> channels;
 };
 
 /// @brief A texture: an image plus how it is sampled.
@@ -218,6 +245,7 @@ struct ModelData {
     std::vector<LightData> lights;
     std::vector<CameraData> cameras;
     std::vector<SkinData> skins;
+    std::vector<AnimationClip> animations;
     Aabb bounds;                ///< world-space bounds of every mesh in the default scene (bind pose)
     std::vector<std::string> warnings; ///< unsupported features that were skipped
 
@@ -243,13 +271,14 @@ struct GltfLoadOptions {
 /// TEXCOORD_0 / JOINTS_0 / WEIGHTS_0 in any accessor type (normalized, quantized), skins
 /// (joints and inverse bind matrices; JOINTS_1 / WEIGHTS_1 are folded in by keeping the
 /// four largest weights), morph targets (POSITION / NORMAL / TANGENT offsets, default
-/// mesh weights, node weights, `extras.targetNames`), sparse accessors, PNG and
+/// mesh weights, node weights, `extras.targetNames`), animations (joints, nodes and morph weights;
+/// step, linear and cubic spline keys), sparse accessors, PNG and
 /// JPEG images (embedded, data URI or external), KTX2 images through KHR_texture_basisu
 /// (preferred over the PNG / JPEG fallback, which is then not decoded; Basis Universal is
 /// transcoded to `options.textureCompression`), samplers, the metallic-roughness model,
 /// node hierarchies with TRS or matrices, KHR_lights_punctual, KHR_materials_emissive_strength,
 /// _unlit, _ior, _transmission, _volume, KHR_mesh_quantization.
-/// Skipped with a warning: non-triangle primitives, animations,
+/// Skipped with a warning: non-triangle primitives,
 /// KHR_texture_transform, texture coordinate sets other than 0, vertex colors,
 /// WebP and DDS images, Draco and meshopt compression.
 [[nodiscard]] Expected<ModelData> loadGltf(const std::filesystem::path& path, const GltfLoadOptions& options = {});

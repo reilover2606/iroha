@@ -26,7 +26,8 @@ and rooms reflect themselves: local reflection probes captured in the scene, par
 against their box or ellipsoid and blended by priority, under screen-space reflections (M27),
 and materials can wear a clear coat: a second GGX layer with its own roughness and normal over
 car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and grass and trees
-sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29), and shallow water drifts and ripples in the same gusts (M30).
+sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29), and shallow water drifts and ripples in the same gusts (M30),
+and glTF animations play on the entities, blended in cross-fades and layers (M32).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -41,7 +42,8 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Color grading in Oklab (lightness, contrast, chroma, vibrance, hue, split toning) with hue-preserving gamut mapping
 - 2D shallow water simulation (wetting and drying, sources and splashes, wind drift) rendered with displacement-mapped meshes, with gravity-capillary wind ripples in the shading and caustics
 - FFT ocean (Tessendorf) driven by a global wind: JONSWAP spectrum in cascades, whitecaps, a camera-following grid to the horizon
-- GPU skinning of glTF skins and morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds
+- GPU skinning of glTF skins and sparse morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds
+- glTF animation playback (joints, nodes, morph weights): cross-fades, layers and one-shot clips on the scene's entities
 - Subsurface scattering (Burley diffusion profiles, screen space) and diffuse transmission (`KHR_materials_diffuse_transmission`), thin or thick
 - Cloth sheen (`KHR_materials_sheen`): Charlie distribution with energy compensation, lit by lights and the environment
 - Screen-space reflections: Hi-Z ray marching at half resolution, roughness-aware cone filtering, temporal accumulation, falling back to the image-based environment
