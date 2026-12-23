@@ -179,6 +179,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-ray-tracing` | Do not use the GPU's ray queries even if it has them. |
 | `--size WxH` | Window size (default 1600x900). |
 | `--no-probes` | Start with reflection probes off (the sky lights everything). |
+| `--faces N` | N × N heads (N up to 16) of 8 k vertices with 52 morph targets each, all animated: a stress test for blend shapes. |
 | `--field N` | `--vegetation` with N × N patches of the grass (N up to 32, 6000 blades each): a stress test for overlapping surfaces and vertex work. |
 | `--vegetation` | Add a meadow beyond the scene (toward -z): 6000 grass blades on a dirt slab, each swaying as a stem of its own (`windGroup` 7), and three trees (trunk and leaf-card canopy) swaying with the wind (`--wind` sets it), and start the camera looking at it. Also in the GUI (Wind and ocean). |
 | `--custom-shaders` | Start with the sandbox's custom shaders on: its surface shader (`sandbox/surface.slang`: toon bands on the pyramid, scrolling glowing stripes on the painted blocks) and its hook passes (`sandbox/hooks.slang`: depth outlines after the opaque scene, chromatic fringes before tonemapping, a vignette after it). Also in the GUI. |
