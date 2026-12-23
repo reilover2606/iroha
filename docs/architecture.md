@@ -888,6 +888,20 @@ Each layer may depend only on the layers below it.
 
 ## Shallow water (M18)
 
+Objects in `ShallowWater` (`WaterBody`) enter the simulation as volume. Once per frame
+`csBodies` writes, per cell, how thick a slice of water each body displaces (columns through
+spheres, boxes and capsules, cut at the waterline read back from a ring around the body). The
+velocity step then treats the water as standing on top of that slice, so pressure pushes it
+aside until the level is even again: waves and wakes come out by themselves, and no water is
+added or lost. The slices move from last frame's to this frame's over the substeps, and the
+water inside takes on the body's velocity by the share of the depth it fills. Submerged
+volume, buoyancy and drag are computed on the CPU from the same columns.
+
+`WaterSpray` (`engine/src/render/water_spray.cpp`, `shaders/passes/water_spray.slang`) keeps
+only a list of bursts. The vertex shader derives each drop from (burst seed, drop index, time)
+in closed form (gravity, linear drag, wind), so there is no particle state. It draws through
+the pass hook `AfterTransparency`.
+
 `WaterStream` (`engine/src/render/water_stream.cpp`, `shaders/passes/water_stream.slang`)
 is water in the air. It is a tube (or a flat sheet) with one joint per cross-section, drawn
 as a skinned mesh, so depth, shadows, caustics, motion vectors and transparency need nothing

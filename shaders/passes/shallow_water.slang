@@ -91,15 +91,27 @@ struct WaterPush {
     float dryDepth;         // shallower than this is dry
     float maxSpeed;         // m/s (keeps advection within half a cell per substep)
     uint openEdges;         // EDGE_*
-    uint first;             // first substep of the frame
+    uint first;             // first substep of the frame (csHeight: how many there are)
     uint normal;            // storage: tangent-space normals (csSurface, csBed)
     uint thickness;         // storage: (speed, depth) (csSurface)
     float hideDepth;        // dry surface vertices away from water sink this far below the bed
     uint coverage;          // storage: (1, 1, 1, coverage) (csSurface)
     WaterWind* wind;        // csHeight, csVelocity
-    uint motion;            // storage: (velocity x, z, foam, 1) (csSurface)
-    uint pad;
+    uint motion;            // storage: (velocity x, z, foam, 1) (csSurface); csBodies: their count
+    uint bodiesBefore;      // sampled: what the bodies displaced last frame, and now (csBodies);
+    uint bodies;            //          NO_INDEX = no bodies
+    float bodyBlend;        // from the first to the second at the end of this substep
 };
+
+/// A solid object in the water (WaterBody), in the domain's space.
+struct WaterSolid {
+    float4 rows[3];         // domain space to the body's own (meters, its axes)
+    float4 shape;           // half extents, WATER_BALL / BOX / CAPSULE
+    float4 velocity;        // m/s, height of the water's surface around it
+    float4 cells;           // the cells it may reach: first x, z, last x, z
+};
+
+static const uint WATER_BALL = 0u, WATER_BOX = 1u, WATER_CAPSULE = 2u;
 
 [[vk::push_constant]] ConstantBuffer<WaterPush> gPush;
 
@@ -109,6 +121,14 @@ float4 stateAt(int2 p) {
 
 float bedAt(int2 p) {
     return loadTexture2D(gPush.bed, clamp(p, int2(0), int2(gPush.cells) - 1)).r;
+}
+
+/// What the bodies displace over a cell: thickness (m of water), their velocity along x and z
+/// (m/s) and the height of the water around them.
+float4 bodyAt(int2 p) {
+    if (gPush.bodies == NO_INDEX) return float4(0.0);
+    int2 c = clamp(p, int2(0), int2(gPush.cells) - 1);
+    return lerp(loadTexture2D(gPush.bodiesBefore, c), loadTexture2D(gPush.bodies, c), gPush.bodyBlend);
 }
 
 bool inside(int2 c) { return all(c >= 0) && all(c < int2(gPush.cells)); }
@@ -210,7 +230,15 @@ float foamAfter(int2 c, float4 s, float h) {
     float foam = s.w * exp(-w.foamDecay * pc.dt);
     if (h <= pc.dryDepth) return 0.0;
     float u1 = stateAt(c + int2(1, 0)).y, v1 = stateAt(c + int2(0, 1)).z;
-    float speed = length(0.5 * float2(s.y + u1, s.z + v1));
+    float2 vel = 0.5 * float2(s.y + u1, s.z + v1);
+    float speed = length(vel);
+    // Where a body falls in or ploughs through.
+    float4 body = bodyAt(c);
+    if (body.x > 0.0) {
+        float sink = abs(loadTexture2D(pc.bodies, c).x - loadTexture2D(pc.bodiesBefore, c).x) / (pc.dt * float(pc.first));
+        float rush = max(sink, 1.3 * length(body.yz - vel));
+        foam += pc.dt * 4.0 * w.foam * smoothstep(0.7, 3.0, rush) * (1.0 - foam);
+    }
     if (speed < 0.3 || w.foam <= 0.0) return foam;
     float squeeze = -(u1 - s.y + v1 - s.z) / pc.cellSize; // 1/s
     float froude = speed / sqrt(max(pc.gravity * h, 1e-4));
@@ -264,12 +292,22 @@ float faceVelocity(float vel, int2 a, int2 b, float wind, float drag, uint minEd
     // Open edges: outside is dry ground at the inside cell's bed height, so water leaves
     // freely and none comes in.
     float ha = inA ? stateAt(a).x : 0.0, hb = inB ? stateAt(b).x : 0.0;
-    float ba = bedAt(inA ? a : b), bb = bedAt(inB ? b : a);
+    // Water with a body in it stands as if on top of what the body displaces, so it runs off
+    // to the sides until the level is even: none is lost.
+    float4 bodyA = bodyAt(inA ? a : b), bodyB = bodyAt(inB ? b : a);
+    float ba = bedAt(inA ? a : b) + bodyA.x, bb = bedAt(inB ? b : a) + bodyB.x;
     vel -= pc.gravity * pc.dt / pc.cellSize * ((hb + bb) - (ha + ba));
     // The wind pulls the whole column toward its own velocity, the harder the shallower it
     // is (never as if under 2 cm: films stick to the ground); implicit, like friction.
     float pull = pc.dt * drag / max(0.5 * (ha + hb), 0.02);
     vel = (vel + pull * wind) / (1.0 + pull + pc.dt * pc.friction);
+    // A body takes the water along with it, by the share of the depth it fills.
+    float filled = bodyA.x + bodyB.x;
+    if (filled > 0.0) {
+        bool alongX = minEdge == EDGE_MIN_X;
+        float speed = (bodyA.x * (alongX ? bodyA.y : bodyA.z) + bodyB.x * (alongX ? bodyB.y : bodyB.z)) / filled;
+        vel = lerp(vel, speed, 1.0 - exp(-12.0 * pc.dt * filled / (filled + ha + hb + 1e-4)));
+    }
     // No flow out of a dry cell (or in from outside).
     if ((vel > 0.0 && ha <= pc.dryDepth) || (vel < 0.0 && hb <= pc.dryDepth)) vel = 0.0;
     return clamp(vel, -pc.maxSpeed, pc.maxSpeed);
@@ -345,8 +383,12 @@ void csSurface(uint3 id: SV_DispatchThreadID) {
     if (any(id.xy >= pc.cells)) return;
     int2 c = int2(id.xy);
     float4 s = stateAt(c);
-    float h = s.x;
     float b = bedAt(c);
+    // The water's level goes on through a body. Where one has just moved in, the water it
+    // displaces is still running off: that must not show as a spike around it.
+    float4 body = bodyAt(c);
+    float h = s.x + body.x;
+    if (body.x > 0.0) h = min(h, max(body.w + 0.2 * body.x - b, 0.0));
     // Films thinner than visibleDepth are cut away by the material's alpha test: coverage
     // reaches the 0.5 cutoff at visibleDepth, and interpolated between cells it gives a
     // smooth shoreline contour (sinking such vertices under the bed instead leaves combs of
@@ -363,7 +405,7 @@ void csSurface(uint3 id: SV_DispatchThreadID) {
         for (int dz = -1; dz <= 1; ++dz) {
             for (int dx = -1; dx <= 1; ++dx) {
                 int2 n = c + int2(dx, dz);
-                float hn = depthAt(n);
+                float hn = depthAt(n) + bodyAt(n).x;
                 if (inside(n) && hn >= visibleDepth) {
                     sum += hn + bedAt(n);
                     count += 1.0;
@@ -377,7 +419,7 @@ void csSurface(uint3 id: SV_DispatchThreadID) {
     const int2 offsets[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
     for (int k = 0; k < 4; ++k) {
         int2 n = c + offsets[k];
-        float hn = depthAt(n);
+        float hn = depthAt(n) + bodyAt(n).x;
         ok[k] = inside(n) && hn >= visibleDepth;
         eta[k] = hn + bedAt(n);
     }
@@ -419,6 +461,91 @@ void csBed(uint3 id: SV_DispatchThreadID) {
     storeImage2D(pc.normal, id.xy, encodeNormal(normalize(float3(-dx, 1.0, -dz))));
 }
 
+// -- Bodies ---------------------------------------------------------------------------
+
+/// Where the vertical line through a point (domain x, z) runs through a body: lowest and
+/// highest height; empty if x > y. Must match solidColumn in shallow_water.cpp.
+float2 solidColumn(WaterSolid s, float2 p) {
+    float3 o = float3(dot(s.rows[0], float4(p.x, 0.0, p.y, 1.0)), dot(s.rows[1], float4(p.x, 0.0, p.y, 1.0)),
+                      dot(s.rows[2], float4(p.x, 0.0, p.y, 1.0)));
+    float3 d = float3(s.rows[0].y, s.rows[1].y, s.rows[2].y);
+    float2 none = float2(1.0, 0.0);
+    uint shape = uint(s.shape.w);
+    if (shape == WATER_BOX) {
+        float2 r = float2(-1e9, 1e9);
+        for (int k = 0; k < 3; ++k) {
+            if (abs(d[k]) < 1e-6) {
+                if (abs(o[k]) > s.shape[k]) return none;
+                continue;
+            }
+            float a = (-s.shape[k] - o[k]) / d[k], b = (s.shape[k] - o[k]) / d[k];
+            r = float2(max(r.x, min(a, b)), min(r.y, max(a, b)));
+        }
+        return r;
+    }
+    float radius = s.shape.x;
+    float dd = dot(d, d);
+    float2 r = none;
+    float half = shape == WATER_CAPSULE ? s.shape.y : 0.0;
+    // The balls at both ends (the same one for a sphere).
+    for (int k = -1; k <= 1; k += 2) {
+        float3 q = o - float3(0.0, half * float(k), 0.0);
+        float b = dot(q, d);
+        float det = b * b - dd * (dot(q, q) - radius * radius);
+        if (det < 0.0) continue;
+        float root = sqrt(det);
+        float2 hit = float2(-b - root, -b + root) / dd;
+        r = r.x > r.y ? hit : float2(min(r.x, hit.x), max(r.y, hit.y));
+    }
+    if (half <= 0.0) return r;
+    // The cylinder between them.
+    float2 c = float2(-1e9, 1e9);
+    float a = d.x * d.x + d.z * d.z;
+    float b = o.x * d.x + o.z * d.z;
+    float e = o.x * o.x + o.z * o.z - radius * radius;
+    if (a < 1e-8) {
+        if (e > 0.0) return r;
+    } else {
+        float det = b * b - a * e;
+        if (det < 0.0) return r;
+        float root = sqrt(det);
+        c = float2(-b - root, -b + root) / a;
+    }
+    if (abs(d.y) < 1e-6) {
+        if (abs(o.y) > half) return r;
+    } else {
+        float lo = (-half - o.y) / d.y, hi = (half - o.y) / d.y;
+        c = float2(max(c.x, min(lo, hi)), min(c.y, max(lo, hi)));
+    }
+    if (c.x > c.y) return r;
+    return r.x > r.y ? c : float2(min(r.x, c.x), max(r.y, c.y));
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csBodies(uint3 id: SV_DispatchThreadID) {
+    WaterPush pc = gPush;
+    if (any(id.xy >= pc.cells)) return;
+    WaterSolid* solids = (WaterSolid*)pc.sources;
+    float bed = bedAt(int2(id.xy));
+    float thickness = 0.0;
+    float3 carried = float3(0.0);
+    for (uint i = 0u; i < pc.motion; ++i) {
+        WaterSolid s = solids[i];
+        float2 c = float2(id.xy);
+        if (any(c < s.cells.xy) || any(c > s.cells.zw)) continue;
+        float sum = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            float2 at = (c + 0.25 + 0.5 * float2(float(k & 1u), float(k >> 1u)) - 0.5 * float2(pc.cells)) * pc.cellSize;
+            float2 column = solidColumn(s, at);
+            if (column.x < column.y) sum += max(min(column.y, s.velocity.w) - max(column.x, bed), 0.0);
+        }
+        thickness += 0.25 * sum;
+        carried += 0.25 * sum * float3(s.velocity.x, s.velocity.z, s.velocity.w);
+    }
+    storeImage2D(pc.target, id.xy, float4(thickness, thickness > 0.0 ? carried / thickness : float3(0.0)));
+}
+
 // -- Queries --------------------------------------------------------------------------
 
 [shader("compute")]
@@ -442,7 +569,7 @@ void csQuery(uint3 id: SV_DispatchThreadID) {
             float4 s = stateAt(c);
             if (s.x <= max(2.0 * pc.dryDepth, 0.002)) continue;
             wet += 1.0;
-            surface += s.x + bedAt(c);
+            surface += s.x + bedAt(c) + bodyAt(c).x;
             depth += s.x;
             velocity += 0.5 * float2(s.y + stateAt(c + int2(1, 0)).y, s.z + stateAt(c + int2(0, 1)).z);
         }

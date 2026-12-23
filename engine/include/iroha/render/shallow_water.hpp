@@ -38,7 +38,9 @@
 #include "iroha/core/types.hpp"
 #include "iroha/render/gpu_scene.hpp"
 
+#include <glm/mat4x4.hpp>
 #include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
 
 #include <array>
 #include <memory>
@@ -139,6 +141,53 @@ struct ShallowWaterSample {
     glm::vec2 velocity{0.f}; ///< m/s along x and z
 };
 
+enum class WaterBodyShape : u8 { Ball, Box, Capsule };
+
+/// @brief A solid object in or over the water: a ball, a boat's hull, a leg. World space. It
+/// displaces the water, pushes it along and throws up splashes; what the water does to it is
+/// in WaterBodyState, for the app's own physics.
+struct WaterBody {
+    WaterBodyShape shape = WaterBodyShape::Ball;
+    glm::mat4 transform{1.f};     ///< the body's axes and center in the world
+    /// Ball: x = radius. Box: half its sides. Capsule: x = radius, y = half the length of
+    /// its axis (local Y) without the round ends.
+    glm::vec3 halfExtents{0.5f};
+    glm::vec3 velocity{0.f};      ///< m/s
+    f32 drag = 0.6f;              ///< drag coefficient, for WaterBodyState::force
+};
+
+/// @brief How a body lies in the water now (ShallowWater::body), from the water around it a
+/// few frames ago. World space.
+struct WaterBodyState {
+    bool valid = false;        ///< false until the first readback, and away from the domain
+    bool inWater = false;
+    f32 surface = 0.f;         ///< height of the water's surface around it
+    f32 submergedVolume = 0.f; ///< m³ under the surface
+    f32 submergedFraction = 0.f;
+    glm::vec3 centerOfBuoyancy{0.f};
+    glm::vec3 flow{0.f};       ///< velocity of the water around it (m/s)
+    /// Buoyancy and drag (N), at centerOfBuoyancy. Add it to the body's weight and integrate.
+    glm::vec3 force{0.f};
+};
+
+/// @brief Water thrown up: what a WaterSpray draws, and the moment to play a sound.
+struct WaterSplash {
+    enum class Kind : u8 {
+        Entry, ///< something fell or stepped in
+        Wade,  ///< something ploughs through (several times a second)
+        Exit,  ///< it came out, dripping
+        Pour,  ///< a WaterStream landed (WaterSpray::from)
+    };
+    Kind kind = Kind::Entry;
+    glm::vec3 position{0.f}; ///< on the water's surface (Exit: under the body)
+    glm::vec3 velocity{0.f}; ///< of the body, relative to the water (m/s)
+    f32 radius = 0.1f;       ///< of the body at the surface (m)
+    glm::vec3 across{0.f};   ///< half the width of a wide one, as a vector (0 = round)
+    f32 volume = 1e-3f;      ///< water thrown into the air (m³)
+    f32 duration = 0.05f;    ///< seconds over which it is thrown
+    u32 body = 0;            ///< the body's id (0 = none)
+};
+
 class ShallowWater {
 public:
     /// Creates the simulation's images, two grid meshes (vertices at cell centers), their
@@ -173,6 +222,15 @@ public:
     void moveProbe(u32 id, glm::vec2 position);
     void removeProbe(u32 id);
     [[nodiscard]] ShallowWaterSample probe(u32 id) const;
+
+    /// @brief Put an object into the water, and update it every frame it moves (before
+    /// addPasses). Up to 64 bodies. The transform given to addPasses places the domain.
+    u32 addBody(const WaterBody& body);
+    void updateBody(u32 id, const WaterBody& body);
+    void removeBody(u32 id);
+    [[nodiscard]] WaterBodyState body(u32 id) const;
+    /// @brief What the bodies threw up in the last addPasses.
+    [[nodiscard]] std::span<const WaterSplash> splashes() const;
 
     /// @brief Replace the bed (resolution.x * resolution.y heights, x fastest); the water
     /// keeps its depth.

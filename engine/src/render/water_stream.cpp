@@ -393,6 +393,7 @@ void WaterStream::addPasses(FrameContext& frame, f32 deltaTime) {
     s.landing.position = at(flight);
     s.landing.velocity = last.velocity + g * flight;
     s.landing.radius = rings[s.desc.rings - 1].halfWidth;
+    s.landing.across = s.desc.sheet ? side * s.landing.radius : glm::vec3(0.f);
     s.landing.flow = s.landing.landing ? area * glm::length(last.velocity) : 0.f;
     if (s.water) {
         ShallowWaterSource source{.position = local, .rate = 0.f};
