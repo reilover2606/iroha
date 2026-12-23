@@ -278,10 +278,17 @@ Each layer may depend only on the layers below it.
   draw record sorts the casters: set for wind and application-written displacement, and for
   instances whose shape changed in three frames, each at most 30 after the last, until they
   rest for 120. A change of a resting caster, or a caster changing sides, drops the bases
-  that saw it. Cascades that follow a moving camera are drawn whole: their view differs every
-  frame, and a base would be drawn as often as the map.
+  that saw it. A cascade without a margin that follows a moving camera is drawn
+  whole: its view differs every frame, and a base would be drawn as often as the map.
+- **Cascades that stay.** A cascade covers `cascadeMargin` more than its slice's bounding
+  sphere and keeps its place (direction, center, matrices, anchor) until a corner of the
+  slice, plus the filter's reach, leaves the map; then it is fitted anew around the slice.
+  One cascade a frame moves early, when 15 % of its margin is left, so that they do not all
+  run out at once. Where it is does not depend on `reuse`, so images with and without it are
+  the same. Changes of moving casters only mark a face stale: with `staggerCascades` the
+  third and the fourth cascade act on that in every second and fourth frame.
 - **Sun steps.** Each cascade keeps the sun direction it was fitted to until the sun is
-  `sunStepDegrees` away or the camera moves; one cascade steps per frame. Shading uses the
+  `sunStepDegrees` away or it is fitted anew; one cascade steps per frame. Shading uses the
   exact direction.
 - **Filtering and bias.** Shadow maps are reverse-Z `D32_SFLOAT`, sampled through a
   comparison sampler with a 3 × 3 tent of bilinear comparisons. Casters use slope-scaled

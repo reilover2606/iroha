@@ -142,6 +142,9 @@
 //                   hard case for global illumination (use with --preset night --gi), and the camera inside
 //   --hall-dark N   put its candles out at frame N
 //   --max-frame-delta S  a frame advances time by at most S seconds: when all take longer, runs repeat exactly
+//   --walk M,D        the camera walks M meters and turns D degrees every frame
+//   --shadow-margin F  how much more than needed sun shadow maps cover, to stay in place (0 = follow the camera)
+//   --no-shadow-stagger  far sun shadows follow moving casters every frame
 //   --no-shadow-split  draw still and moving shadow casters together
 //   --shadow-test   change one thing at a time in the hall (implies --hall --paused) and check
 //                   that the shadow maps it touches, and no others, are drawn again
@@ -306,7 +309,10 @@ struct SandboxOptions {
     bool maskedPrepass = true;
     bool opaquePrepass = true;
     bool shadowReuse = true;
+    glm::vec2 walk{0.f}; ///< meters and degrees per frame
     bool shadowSplit = true;
+    bool shadowStagger = true;
+    f32 shadowMargin = -1.f; // < 0 = the default
     u32 field = 1;
     bool shadows = true;
     std::optional<f32> minCasterTexels;
@@ -522,6 +528,8 @@ protected:
         scene_->settings.shadows.enabled = options_.shadows;
         scene_->settings.shadows.reuse = options_.shadowReuse;
         scene_->settings.shadows.splitMoving = options_.shadowSplit;
+        scene_->settings.shadows.staggerCascades = options_.shadowStagger;
+        if (options_.shadowMargin >= 0.f) scene_->settings.shadows.cascadeMargin = options_.shadowMargin;
         if (options_.minCasterTexels) scene_->settings.shadows.minCasterTexels = *options_.minCasterTexels;
         scene_->settings.fog.enabled = options_.fog;
         scene_->settings.fog.heightFalloff = 0.15f;
@@ -709,6 +717,7 @@ protected:
         pollPendingLoads();
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
+        if (options_.walk != glm::vec2(0.f)) walk();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
         animate();
 
@@ -868,7 +877,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
-        if (options_.timings) reportTimings();
+        if (options_.timings || walkViews_.x > 0) reportTimings();
         // run() waits for the GPU before onShutdown, so the readback is complete.
         for (auto& p : pending_) p.wait();
         r.pipelines().removeReloadListener(reloadListener_);
@@ -1711,6 +1720,7 @@ private:
         if (shadowTestFrame_ == 0) {
             if (!scene_->valid(figure_)) return;
             shadowTestProp_ = std::exchange(figure_, kNullEntity); // no longer paced by animate()
+            scene_->settings.shadows.staggerCascades = false;       // changes show in the next frame
         }
         const u64 frame = shadowTestFrame_++;
         if (frame < kFirst) return;
@@ -1722,11 +1732,16 @@ private:
             u32 atLeast, atMost; ///< views drawn
         };
         // The hall's camera sees 4 cascades and 4 cubes: 28 views.
-        static constexpr Change kChanges[] = {
+        // By day the exposure leaves the candles too short a range for maps.
+        const bool night = std::string_view(kPresets[options_.preset]) == "night";
+        // Those of the sun stay where they are for a small move, unless they have no margin;
+        // but three see plants outside, whose sway is finer near the camera.
+        const bool follows = scene_->settings.shadows.cascadeMargin <= 0.f;
+        const Change kChanges[] = {
             {"figure moved", 1, 27},        {"figure set where it is", 0, 0}, {"marble recolored", 0, 0},
             {"marble made glass", 1, 28},    {"marble solid again", 1, 28},    {"figure casts no shadow", 1, 27},
-            {"figure hidden", 0, 0},         {"figure back", 1, 27},           {"candle moved", 6, 6},
-            {"candle dimmed", 0, 0},         {"camera moved a little", 1, 4},  {"figure removed", 1, 27},
+            {"figure hidden", 0, 0},         {"figure back", 1, 27},           {"candle moved", night ? 6u : 0u, 6},
+            {"candle dimmed", 0, 0},         {"camera moved a little", follows ? 1u : 0u, follows ? 4u : 3u},  {"figure removed", 1, 27},
         };
         constexpr u64 kPacing = kFirst + 3 * std::size(kChanges);
         if (frame > kPacing) {
@@ -1791,14 +1806,19 @@ private:
         const bool split = sh.reuse && sh.splitMoving;
         auto sunCreeps = [&] { sunAzimuth_ += 0.015f; aimSun(); };
         if (frame == 1) {
+            sh.staggerCascades = options_.shadowStagger;
             shadowTestProp_ = scene_->createEntity("pacing figure", hall_, Transform{.position = {0.4f, 0.95f, 0.9f}, .scale = {0.45f, 1.8f, 0.3f}});
             scene_->setMesh(shadowTestProp_, boxMesh(), scene_->registry().get<MeshRenderer>(candles_[0]).material);
             shadowTestWall_ = scene_->createEntity("new wall", hall_, Transform{.position = {-2.f, 1.f, -1.5f}, .scale = {0.8f, 2.f, 0.2f}});
             scene_->setMesh(shadowTestWall_, boxMesh(), scene_->registry().get<MeshRenderer>(candles_[0]).material);
         }
         if (frame > 1 && frame < 34) scene_->setPosition(shadowTestProp_, {0.4f + 0.02f * static_cast<f32>(frame), 0.95f, 0.9f});
-        if (split && ((frame >= 10 && frame < 13) || (frame >= 15 && frame < 20)))
-            check(st.shadowViewsDrawn == 0 && st.shadowViewsSplit > 0, "shadow test: only the pacing figure is drawn");
+        if (split && ((frame >= 10 && frame < 13) || (frame >= 15 && frame < 20))) {
+            if (st.shadowViewsDrawn != 0) log::info("Shadow test: pacing frame {}: {} views drawn, {} split", frame, st.shadowViewsDrawn, st.shadowViewsSplit);
+            // By day other lamps have the maps: the figure walks into one of their views, drawn whole twice.
+            const bool night = std::string_view(kPresets[options_.preset]) == "night";
+            check(st.shadowViewsDrawn <= (night ? 0u : 1u) && st.shadowViewsSplit > 0, "shadow test: only the pacing figure is drawn");
+        }
         if (frame == 13) scene_->setPosition(shadowTestWall_, {-2.f, 1.f, -1.2f});
         if (frame == 14 && split) {
             log::info("Shadow test: wall moved behind the figure: {} views drawn, {} split", st.shadowViewsDrawn, st.shadowViewsSplit);
@@ -1812,7 +1832,22 @@ private:
             log::info("Shadow test: sun turned over 14 frames: {} views drawn", shadowTestDrawn_);
             check(shadowTestDrawn_ == 4, "shadow test: the cascades follow the sun in steps");
         }
-        if (frame == 37) log::info("Shadow test finished");
+        // A walk of 2 m with a turn of 20 degrees: the cascades stay in place for most of it.
+        if (frame >= 36 && frame < 76) {
+            const f32 t = static_cast<f32>(frame - 35) / 40.f;
+            const glm::vec3 eye = hallPosition_ + glm::vec3(-5.2f + 2.f * t, 1.7f, 3.f);
+            const f32 turn = glm::radians(-31.f + 20.f * t);
+            fly_.setFromTransform(glm::inverse(glm::lookAt(eye, eye + glm::vec3(std::cos(turn), -0.05f, std::sin(turn)), glm::vec3(0.f, 1.f, 0.f))));
+            scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+        }
+        if (frame == 36) shadowTestDrawn_ = 0;
+        if (frame >= 37 && frame < 77) shadowTestDrawn_ += st.shadowViewsDrawn;
+        if (frame == 77) {
+            log::info("Shadow test: walked 40 frames: {} views drawn", shadowTestDrawn_);
+            // All four every frame would be 160, before any lamp gets or loses its map.
+            check(!sh.reuse || sh.cascadeMargin <= 0.f || shadowTestDrawn_ < 80, "shadow test: the cascades stay in place");
+            log::info("Shadow test finished");
+        }
     }
 
     // -- Steadiness (--steadiness) --------------------------------------------------------------
@@ -1875,6 +1910,21 @@ private:
                   at(steps, 0.5f), at(steps, 0.95f), at(steps, 1.f));
     }
 
+    /// --walk: the same path whatever the frame rate.
+    void walk() {
+        const GpuSceneStats st = gpu_->stats(); // of the last frame
+        walkViews_ += glm::u64vec3(st.shadowViews, st.shadowViewsDrawn, st.shadowViewsSplit);
+        const Entity cam = scene_->activeCamera();
+        if (!scene_->valid(cam)) return;
+        const glm::mat4 world = scene_->worldMatrix(cam);
+        const glm::vec3 eye(world[3]);
+        const glm::mat3 turn(glm::rotate(glm::mat4(1.f), glm::radians(options_.walk.y), glm::vec3(0.f, 1.f, 0.f)));
+        const glm::vec3 look = turn * -glm::vec3(world[2]);
+        const glm::vec3 next = eye + glm::normalize(glm::vec3(look.x, 0.f, look.z)) * options_.walk.x;
+        fly_.setFromTransform(glm::inverse(glm::lookAt(next, next + look, glm::vec3(0.f, 1.f, 0.f))));
+        scene_->setWorldMatrix(cam, fly_.worldMatrix());
+    }
+
     /// --timings: the GPU's time per pass, averaged over the second half of the run (the first
     /// frames compile shaders and fill caches).
     void measureTimings(u64 frameIndex) {
@@ -1888,6 +1938,8 @@ private:
     }
 
     void reportTimings() {
+        if (walkViews_.x > 0)
+            log::info("Shadow views over the walk: {} of {} drawn, in {} more only what moves", walkViews_.y, walkViews_.x, walkViews_.z);
         if (timedFrames_ == 0) return;
         f64 total = 0.0;
         for (const auto& [name, ms] : passTimes_) total += ms / timedFrames_;
@@ -3548,6 +3600,8 @@ private:
         ImGui::SameLine();
         ImGui::Checkbox("keep while nothing moves", &sh.reuse);
         ImGui::Checkbox("draw moving casters apart", &sh.splitMoving);
+        ImGui::SliderFloat("cascade margin", &sh.cascadeMargin, 0.f, 0.5f, "%.2f");
+        ImGui::Checkbox("far cascades take turns", &sh.staggerCascades);
         ImGui::SliderFloat("sun step", &sh.sunStepDegrees, 0.f, 1.f, "%.2f deg");
         ImGui::SliderFloat("distance", &sh.distance, 5.f, 500.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         int cascades = static_cast<int>(sh.cascadeCount);
@@ -4378,6 +4432,7 @@ private:
     Entity shadowTestProp_ = kNullEntity; ///< --shadow-test: the figure
     Entity shadowTestWall_ = kNullEntity;
     u32 shadowTestDrawn_ = 0;
+    glm::u64vec3 walkViews_{0}; ///< shadow views in use, drawn and split
     u64 shadowTestFrame_ = 0; ///< frames since the test began
     std::vector<Entity> candles_; ///< flames and lights of the hall
     std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
@@ -4521,6 +4576,12 @@ int main(int argc, char** argv) {
             f32 seconds = 0.25f;
             parseNumber(argv[++i], seconds);
             config.maxFrameDelta = std::clamp(static_cast<f64>(seconds), 1e-4, 1.0);
+        } else if (arg == "--walk" && i + 1 < argc) {
+            if (std::sscanf(argv[++i], "%f,%f", &options.walk.x, &options.walk.y) != 2) log::warn("--walk takes M,D");
+        } else if (arg == "--no-shadow-stagger") {
+            options.shadowStagger = false;
+        } else if (arg == "--shadow-margin" && i + 1 < argc) {
+            parseNumber(argv[++i], options.shadowMargin);
         } else if (arg == "--no-shadow-split") {
             options.shadowSplit = false;
         } else if (arg == "--paused") {

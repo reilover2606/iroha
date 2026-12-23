@@ -1227,7 +1227,9 @@ Per-frame input to `addPasses`:
 | `minCasterTexels` | 2 | Casters whose bounding sphere is less than this many shadow-map texels across are left out of that map (each cascade, spot map and cube face judges by its own texel size; for spot and point lights at the caster's distance from the light). They would leave a speck at most, and the far cascades are full of them. `GpuSceneStats::shadowDraws` shows the saving. 0 = draw every caster; raise it in scenes full of small props. |
 | `reuse` | true | Keep each shadow map until something it shows changes, instead of drawing all of them every frame. The image is the same. See below. |
 | `splitMoving` | true | Where a map keeps being drawn from the same place, keep its still casters in a second map and draw only the moving ones over a copy of it. The image is the same. See below. |
-| `sunStepDegrees` | 0.1 | With `reuse`, while the camera rests: sun shadows follow the sun (or the moon) in steps of this many degrees, one cascade a frame, so that a day and night cycle does not redraw them all the time. A step moves the shadow of something 10 m up by 2 cm. 0 = follow it exactly, every frame. |
+| `sunStepDegrees` | 0.1 | With `reuse`: while a cascade stays in place, its shadows follow the sun (or the moon) in steps of this many degrees, one cascade a frame, so that a day and night cycle does not redraw them all the time. A step moves the shadow of something 10 m up by 2 cm. 0 = follow it exactly, every frame. |
+| `cascadeMargin` | 0.2 | Sun cascades cover this fraction more than the camera needs, and stay where they are until it walks or turns out of that, instead of following it every frame. Their texels, and the softness of sun shadows, grow by as much. 0 = follow the camera, for the sharpest shadows. |
+| `staggerCascades` | true | With `reuse`: the third and the fourth sun cascade follow what moves in them (vegetation, characters) every second and every fourth frame, never both in the same one. Far shadows lag by up to three frames. Changes of still casters show at once in every cascade. |
 
 With `reuse`, a map (for a point light, each of the six faces) is drawn again only when:
 
@@ -1237,8 +1239,8 @@ With `reuse`, a map (for a point light, each of the six faces) is drawn again on
   of masked materials, transmission, displacement, wind);
 - it sees vegetation and the wind blows, or a caster whose displacement (or masked base color)
   comes from an imported texture (`importTexture`), which the application may write at any time;
-- for sun cascades, the camera moved (they follow it; spot and point maps do not) or the
-  sun turned by `sunStepDegrees`.
+- for sun cascades, the camera left what the cascade covers (`cascadeMargin`) or the sun
+  turned by `sunStepDegrees`. Spot and point maps do not depend on the camera.
 
 With `splitMoving`, a character pacing in a room does not have the room drawn again: from the
 third frame in a row that a face is drawn from the same place, the still casters are kept apart
@@ -1250,13 +1252,16 @@ drawn anew in that same frame, once. The second maps take as much memory as the
 first ones (16 MB per cascade, 4 MB per spot, 6 MB per point light at the default resolutions)
 and are created when first needed.
 
-So a still room costs no shadow drawing, a walk through it the cascades and the walker, and setting an
+So a still room costs no shadow drawing, a walk through it the walker and now and
+then a cascade, and setting an
 instance to the transform it already has costs nothing. To profit, leave static objects with
 `castShadows` near lights alone, and turn `castShadows` off for small things that always move.
 The light a lamp gives may flicker freely; its position should not. An automatic light range
 (`LightDesc::range` = 0) follows the exposure, so the maps use it rounded up in steps of 19 %.
 `GpuSceneStats::shadowViews`, `shadowViewsDrawn` (with all casters) and `shadowViewsSplit` (moving
-casters only) show what was drawn; the rest was kept.
+casters only) show what was drawn; the rest was kept. In a field of grass in the wind nearly every
+caster moves: there only `staggerCascades` saves anything, and shorter or sparser grass, or grass that
+does not cast shadows, saves most.
 
 ### Image-based lighting
 
