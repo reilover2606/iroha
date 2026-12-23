@@ -31,6 +31,8 @@ inline constexpr u32 kViewNoCull = 1u << 1;  ///< frustum culling off
 inline constexpr u32 kViewNoNear = 1u << 2;  ///< ignore the near plane (depth-clamped shadow cascades)
 inline constexpr u32 kViewCaustic = 1u << 3; ///< caustic view: no blended draws, transmissive draws kept
 inline constexpr u32 kViewProbe = 1u << 4;   ///< reflection probe face: no blended or transmissive draws
+inline constexpr u32 kViewResting = 1u << 5; ///< shadow view: no kDrawMoving draws
+inline constexpr u32 kViewMoving = 1u << 6;  ///< shadow view: kDrawMoving draws only
 
 // Probe::flags
 inline constexpr u32 kProbeSphere = 1u << 0;   ///< the unit sphere of the transform (else the cube [-1, 1]^3)
@@ -44,6 +46,7 @@ inline constexpr u32 kCausticFixedScale = 1024; ///< accumulation buffers hold i
 // Draw::material
 inline constexpr u32 kDrawMaterialMask = 0x00FFFFFFu;
 inline constexpr u32 kDrawNoShadow = 1u << 31;
+inline constexpr u32 kDrawMoving = 1u << 30; ///< drawn over the resting casters in split shadow maps
 
 inline constexpr u32 kLightDirectional = 0;
 inline constexpr u32 kLightPoint = 1;
@@ -144,7 +147,7 @@ struct Draw {
     u32 baseVertex;
     u32 firstIndex;
     u32 indexCount;
-    u32 material; ///< material index | kDrawNoShadow
+    u32 material; ///< material index | kDrawNoShadow | kDrawMoving
     glm::vec4 prevModel[3]; ///< model matrix rows of the previous frame (velocity)
     u32 prevBaseVertex;     ///< vertices of the previous frame (skinned draws), else baseVertex
     f32 strandRootWidth;    ///< strand meshes: ribbon width at the root (mesh units), 0 = not strands

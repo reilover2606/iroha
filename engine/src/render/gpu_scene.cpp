@@ -217,6 +217,9 @@ struct InstanceRecord {
     u32 skinFrames = 0; ///< frames left to skin: 2 after a change (the change, then prev = current)
     bool posed = false; ///< pose or weights changed since the last rendered frame
     bool rayPosed = false; ///< the last frame's skinning pass posed it (its acceleration structure follows)
+    u64 shapeFrame = 0;     ///< when its shape or place in the shadow maps last changed (frame value)
+    u32 shapeChanges = 0;   ///< frames with such a change, one soon after another
+    bool mover = false;     ///< it keeps changing: drawn over the resting casters (ShadowCache)
     bool drawnPose = false; ///< a skinning pass has run (until then there is no previous pose)
 
     static constexpr u64 kNoSkin = ~u64{0};
@@ -597,6 +600,10 @@ struct GpuScene::Impl {
     std::vector<Image> spotMaps;
     std::vector<Image> pointMaps; ///< cube depth maps
 
+    std::vector<Image> cascadeBases, spotBases, pointBases; ///< their resting casters (ShadowCache), where split
+    std::vector<InstanceHandle> movers;                     ///< instances with InstanceRecord::mover
+    std::array<glm::vec3, kMaxCascades> cascadeDirections{}; ///< the sun's, as each cascade was last fitted to it
+
     // What those maps hold, so that they are drawn again only when that changed.
     ShadowCache shadowCache;
     bool animatedCastersChanged = true; ///< the casters that move by themselves must be gathered again
@@ -613,6 +620,7 @@ struct GpuScene::Impl {
     u32 lastShadowMaps = 0;
     u32 lastShadowViews = 0;
     u32 lastShadowViewsDrawn = 0;
+    u32 lastShadowViewsSplit = 0;
     u32 lastPointShadowMaps = 0;
     u32 lastVisibleLights = 0;
     u64 textureBytes = 0;
@@ -621,7 +629,8 @@ struct GpuScene::Impl {
     /// The camera, the sun cascades, the spot shadows, six faces per point shadow and the
     /// caustic view.
     [[nodiscard]] u32 maxViews() const {
-        return 1 + kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows + 1 + 7 * kMaxProbeCaptures;
+        // Twice the shadow views: a face can draw its resting and its moving casters.
+        return 1 + 2 * (kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows) + 1 + 7 * kMaxProbeCaptures;
     }
 
     /// One capture's block of FrameBuffers::probeGlobals: its globals, its shadows, then
@@ -673,6 +682,9 @@ struct GpuScene::Impl {
         device.destroyBuffer(clusterLights);
         device.destroyBuffer(clusterCounts);
         for (auto& img : cascadeMaps) device.destroyImage(img);
+        for (auto* maps : {&cascadeBases, &spotBases, &pointBases}) {
+            for (auto& img : *maps) device.destroyImage(img);
+        }
         for (auto& img : spotMaps) device.destroyImage(img);
         for (auto& img : pointMaps) device.destroyImage(img);
         device.destroySampler(shadowSampler);
@@ -1526,7 +1538,8 @@ struct GpuScene::Impl {
                                             .width = resolution,
                                             .height = resolution,
                                             .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                                     VK_IMAGE_USAGE_SAMPLED_BIT,
+                                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                             .debugName = name});
             if (!made) {
                 log::error("GpuScene: shadow map: {}", made.error().message);
@@ -1730,7 +1743,9 @@ struct GpuScene::Impl {
         d.strandTipWidth = mesh.strandTipWidth;
         d.pad = 0;
         const Material* mat = materials.get(inst.material);
-        d.material = (mat ? inst.material.index : defaultMaterialIndex) | (inst.castShadows ? 0u : gpu::kDrawNoShadow);
+        const u32 material = mat ? inst.material.index : defaultMaterialIndex;
+        d.material = material | (inst.castShadows ? 0u : gpu::kDrawNoShadow) |
+                     (inst.mover || materialMoves(material) ? gpu::kDrawMoving : 0u);
     }
 
     // -- Shadow casters (ShadowCache) ------------------------------------------------
@@ -1741,6 +1756,14 @@ struct GpuScene::Impl {
                (m.flags & gpu::kMaterialTransmissive) == 0;
     }
     static bool swaysInWind(const gpu::Material& m) { return m.windBend > 0.f || m.windFlutter > 0.f; }
+
+    /// The material's surfaces move without anyone changing them.
+    [[nodiscard]] bool materialMoves(u32 index) const {
+        if (index >= gpuMaterials.size()) return false;
+        const gpu::Material& m = gpuMaterials[index];
+        return swaysInWind(m) || (m.flags & gpu::kMaterialOcean) != 0 ||
+               (index < materialExternal.size() && materialExternal[index] != 0);
+    }
 
     /// World-space bounds, widened as passes/cull.slang does (iroha.scene windBound).
     static Sphere casterBounds(const gpu::Draw& d, const gpu::Material& m) {
@@ -1768,7 +1791,7 @@ struct GpuScene::Impl {
     /// The shape of draw `d` under material `m` appears in, or leaves, the shadow maps.
     void casterChanged(const gpu::Draw& d, const gpu::Material& m) {
         if (!drawCastsShadows(d, m)) return;
-        shadowCache.casterChanged(casterBounds(d, m));
+        shadowCache.casterChanged(casterBounds(d, m), (d.material & gpu::kDrawMoving) == 0);
         animatedCastersChanged = true;
     }
     void casterChanged(const gpu::Draw& d) { casterChanged(d, drawMaterial(d)); }
@@ -1777,7 +1800,7 @@ struct GpuScene::Impl {
     static bool sameShape(const gpu::Draw& a, const gpu::Draw& b) {
         return a.model[0] == b.model[0] && a.model[1] == b.model[1] && a.model[2] == b.model[2] &&
                a.boundsSphere == b.boundsSphere && a.baseVertex == b.baseVertex && a.firstIndex == b.firstIndex &&
-               a.indexCount == b.indexCount && a.material == b.material && a.strandRootWidth == b.strandRootWidth &&
+               a.indexCount == b.indexCount && ((a.material ^ b.material) & ~gpu::kDrawMoving) == 0 && a.strandRootWidth == b.strandRootWidth &&
                a.strandTipWidth == b.strandTipWidth;
     }
     /// Whether the two give the shadow passes the same shape.
@@ -1804,6 +1827,42 @@ struct GpuScene::Impl {
             (written ? displaced : vegetation).push_back(casterBounds(d, m));
         }
         shadowCache.setAnimated(vegetation, displaced);
+    }
+
+    /// The shape or place of a drawn instance changes this frame. One that keeps changing
+    /// becomes a mover; a single change (a wall is built, a chair pushed) does not make one.
+    void noteShapeChange(InstanceHandle h, InstanceRecord& inst) {
+        constexpr u64 kSoon = 30;
+        const u64 now = device.currentFrameValue();
+        if (inst.shapeFrame == now) return;
+        inst.shapeChanges = inst.shapeFrame != 0 && now - inst.shapeFrame <= kSoon ? inst.shapeChanges + 1 : 1;
+        inst.shapeFrame = now;
+        if (inst.mover || inst.shapeChanges < 3) return;
+        inst.mover = true;
+        movers.push_back(h);
+    }
+
+    /// Movers that have not changed for a while rest again. Before the draws are uploaded.
+    void settleMovers() {
+        constexpr u64 kRest = 120;
+        const u64 now = device.currentFrameValue();
+        std::erase_if(movers, [&](InstanceHandle h) {
+            InstanceRecord* inst = instances.get(h);
+            if (!inst) return true;
+            if (now - inst->shapeFrame <= kRest) return false;
+            inst->mover = false;
+            inst->shapeChanges = 0;
+            if (inst->drawSlot != 0xFFFFFFFFu) {
+                gpu::Draw& d = draws[inst->drawSlot];
+                const gpu::Material& m = drawMaterial(d);
+                if (!materialMoves(d.material & gpu::kDrawMaterialMask)) {
+                    d.material &= ~gpu::kDrawMoving;
+                    ++drawsVersion;
+                    if (drawCastsShadows(d, m)) shadowCache.casterSettled(casterBounds(d, m));
+                }
+            }
+            return true;
+        });
     }
 
     static u64 lightKey(LightHandle h) { return ((u64(h.generation) << 32) | u64(h.index)) + 1; }
@@ -1836,7 +1895,7 @@ struct GpuScene::Impl {
     }
 
     /// `posed`: the vertices change too.
-    void refreshDraw(const InstanceRecord& inst, bool posed = false) {
+    void refreshDraw(InstanceRecord& inst, bool posed = false) {
         if (inst.drawSlot == 0xFFFFFFFFu) return;
         if (const MeshRecord* mesh = meshes.get(inst.mesh)) {
             gpu::Draw& d = draws[inst.drawSlot];
@@ -1844,6 +1903,8 @@ struct GpuScene::Impl {
             writeDraw(d, inst, *mesh);
             ++drawsVersion;
             if (posed || !sameShape(before, d)) {
+                noteShapeChange(drawOwners[inst.drawSlot], inst);
+                if (inst.mover) d.material |= gpu::kDrawMoving;
                 casterChanged(before);
                 casterChanged(d);
             }
@@ -2002,11 +2063,17 @@ struct GpuScene::Impl {
         const bool wasWritten = materialExternal[index] != 0;
         materialExternal[index] = written ? 1 : 0;
         if (!unused && (written != wasWritten || !sameShape(before, g))) {
-            for (const gpu::Draw& d : draws) {
+            const bool moves = materialMoves(index);
+            for (usize i = 0; i < draws.size(); ++i) {
+                gpu::Draw& d = draws[i];
                 if ((d.material & gpu::kDrawMaterialMask) != index) continue;
                 casterChanged(d, before);
+                const InstanceRecord* owner = instances.get(drawOwners[i]);
+                d.material &= ~gpu::kDrawMoving;
+                if (moves || (owner && owner->mover)) d.material |= gpu::kDrawMoving;
                 casterChanged(d, g);
             }
+            ++drawsVersion;
         }
     }
 };
@@ -2943,6 +3010,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
     }
 
+    s.settleMovers();
     // Upload the CPU tables to this slot's copies when they changed.
     if (fb.drawsVersion != s.drawsVersion) {
         if (!s.draws.empty()) std::memcpy(fb.draws.mapped, s.draws.data(), s.draws.size() * sizeof(gpu::Draw));
@@ -3104,15 +3172,20 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     views.push_back(makeView(viewProj, view.cullViewProj ? frustumPlanes(*view.cullViewProj) : cameraPlanes,
                              view.frustumCulling ? 0u : gpu::kViewNoCull, cameraEye));
     std::vector<gpu::Shadow> shadows;
-    // One depth pass per shadow map, in view order: a cascade or spot map draws one view,
-    // a point light's cube map six (one per face, layered).
+    // One entry per shadow map: a cascade or spot map has one view, a point light's cube
+    // map six (one per face, layered).
     struct ShadowPass {
+        struct Face {
+            u32 view = 0;
+            u32 layer = 0;
+        };
         Image image;
-        u32 firstView = 0;
-        u32 viewCount = 1;
+        Image base;              ///< the resting casters, where the map is split
+        u32 layers = 1;
         const char* name = "";
-        u32 faces = 1;                   ///< to draw (bits); their views follow each other from firstView
-        [[nodiscard]] bool layered() const { return viewCount > 1; }
+        ShadowCache::Work work;
+        std::vector<Face> baseFaces; ///< to draw into the base
+        std::vector<Face> faces;     ///< to draw into the map
     };
     std::vector<ShadowPass> shadowPasses;
     // Maps are drawn again only when what they show changed (ShadowCache).
@@ -3133,16 +3206,35 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const u64 shadowFrame = s.device.currentFrameValue();
     u32 shadowViews = 0;
     u32 shadowViewsDrawn = 0;
-    /// Add the pass of `map`, held by `image`, with the views of the faces to draw.
-    auto addShadowPass = [&](ShadowCache::Map& map, const Image& image, std::span<const gpu::View> faceViews, const char* name) {
-        const u32 faces = s.shadowCache.update(map, faceViews, windState, shadowFrame);
-        const u32 count = static_cast<u32>(faceViews.size());
-        shadowPasses.push_back({image, static_cast<u32>(views.size()), count, name, faces});
-        for (u32 f = 0; f < count; ++f) {
-            if ((faces >> f) & 1u) views.push_back(faceViews[f]);
+    u32 shadowViewsSplit = 0;
+    /// Add the pass of `map`, held by `image`, with the views of what is to be drawn. Its
+    /// base goes to `bases[slot]`.
+    auto addShadowPass = [&](ShadowCache::Map& map, const Image& image, std::vector<Image>& bases, u32 slot,
+                             std::span<const gpu::View> faceViews, const char* name) {
+        ShadowPass pass;
+        pass.image = image;
+        pass.layers = static_cast<u32>(faceViews.size());
+        pass.name = name;
+        pass.work = s.shadowCache.update(map, faceViews, windState, shadowFrame, sh.splitMoving);
+        if (pass.work.over != 0) {
+            const Image* base = s.shadowMap(bases, slot, image.extent.width, "shadow base", pass.layers > 1);
+            if (base) pass.base = *base;
+            else ShadowCache::dropBase(map, pass.work);
         }
-        shadowViews += count;
-        shadowViewsDrawn += static_cast<u32>(std::popcount(faces));
+        auto addView = [&](std::vector<ShadowPass::Face>& to, u32 face, u32 flags) {
+            to.push_back({static_cast<u32>(views.size()), face});
+            views.push_back(faceViews[face]);
+            views.back().flags |= flags;
+        };
+        for (u32 f = 0; f < pass.layers; ++f) {
+            if ((pass.work.base >> f) & 1u) addView(pass.baseFaces, f, gpu::kViewResting);
+            if ((pass.work.over >> f) & 1u) addView(pass.faces, f, gpu::kViewMoving);
+            else if ((pass.work.whole >> f) & 1u) addView(pass.faces, f, 0);
+        }
+        shadowViews += pass.layers;
+        shadowViewsDrawn += static_cast<u32>(std::popcount(pass.work.whole | pass.work.base));
+        shadowViewsSplit += static_cast<u32>(std::popcount(pass.work.over & ~pass.work.base));
+        shadowPasses.push_back(std::move(pass));
     };
     // The far plane of a light's shadow map. An automatic range follows the exposure: in
     // steps, so that the map is not drawn anew with every small change of it.
@@ -3175,9 +3267,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         f32 zFar = view.zFar > 0.f ? std::min(sh.distance, view.zFar) : sh.distance;
         zFar = std::max(zFar, zNear * 2.f);
         const u32 res = s.config.sunShadowResolution;
-        const glm::vec3 dir = lights[sunShadowLight].direction;
-        const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
-        const glm::dmat3 lightRotD = glm::dmat3(glm::mat3(lightRot));
+        const glm::vec3 sunDirection = lights[sunShadowLight].direction;
+        // A sun that creeps across the sky would have every cascade drawn anew each frame:
+        // they follow it in steps, one cascade a frame.
+        const f32 sunStep = sh.reuse ? glm::radians(std::max(sh.sunStepDegrees, 0.f)) : 0.f;
+        bool sunStepped = false;
         const glm::mat3 cameraRot(invView);
         const glm::dvec3 cameraPosD(cameraPos);
         const glm::dvec3 anchor = shadowAnchor(cameraPosD);
@@ -3198,17 +3292,38 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             for (const auto& p : corners) radius = std::max(radius, glm::length(p - center));
             radius = std::ceil(radius * 16.f) / 16.f;
             const f32 texel = 2.f * radius / static_cast<f32>(res);
-            glm::dvec3 lc = lightRotD * (cameraPosD + glm::dvec3(center));
-            lc.x = std::floor(lc.x / texel) * texel;
-            lc.y = std::floor(lc.y / texel) * texel;
+            struct Fit {
+                AnchoredViewProj a;
+                gpu::View view;
+            };
+            auto fit = [&](const glm::vec3& dir) {
+                const glm::mat4 lightRot = glm::lookAt(glm::vec3(0.f), dir, upFor(dir));
+                glm::dvec3 lc = glm::dmat3(glm::mat3(lightRot)) * (cameraPosD + glm::dvec3(center));
+                lc.x = std::floor(lc.x / texel) * texel;
+                lc.y = std::floor(lc.y / texel) * texel;
+                Fit r;
+                r.a = anchoredOrtho(lightRot, lc, radius, anchor);
+                r.view = makeView(r.a.vp, frustumPlanes(r.a.cullVp), gpu::kViewShadow | gpu::kViewNoNear,
+                                  glm::vec4(-dir, 0.f), texel, r.a.origin);
+                return r;
+            };
             const Image* img = s.shadowMap(s.cascadeMaps, c, res, "sun shadow cascade");
             if (!img) break;
-            const AnchoredViewProj a = anchoredOrtho(lightRot, lc, radius, anchor);
-            shadows.push_back({a.vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f, a.origin});
             if (s.shadowCache.cascades.size() <= c) s.shadowCache.cascades.resize(c + 1);
-            const gpu::View cascadeView = makeView(a.vp, frustumPlanes(a.cullVp), gpu::kViewShadow | gpu::kViewNoNear,
-                                                   glm::vec4(-dir, 0.f), texel, a.origin);
-            addShadowPass(s.shadowCache.cascades[c], *img, {&cascadeView, 1}, "scene: sun shadow cascade");
+            ShadowCache::Map& map = s.shadowCache.cascades[c];
+            glm::vec3& held = s.cascadeDirections[c];
+            const f32 behind = glm::length(sunDirection - held);
+            bool step = behind > 2.f * sunStep;
+            if (!step && behind > sunStep && !sunStepped) step = sunStepped = true;
+            Fit f = fit(step ? sunDirection : held);
+            // Drawn anew anyway (the camera moved): then with the sun where it is.
+            if (!step && !ShadowCache::drawnFor(map, 0, f.view)) {
+                f = fit(sunDirection);
+                step = true;
+            }
+            if (step) held = sunDirection;
+            shadows.push_back({f.a.vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f, f.a.origin});
+            addShadowPass(map, *img, s.cascadeBases, c, {&f.view, 1}, "scene: sun shadow cascade");
             splits[static_cast<int>(c)] = d1;
             ++cascadeCount;
             d0 = d1;
@@ -3253,7 +3368,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                                                 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res), origin);
             shadows.push_back({vp, img->sampledIndex, 2.f * std::tan(fov * 0.5f) / static_cast<f32>(res),
                                gpu::kShadowPerspective, 0.f, origin});
-            addShadowPass(s.shadowCache.spots[slots[k]], *img, {&spotView, 1}, "scene: spot shadow");
+            addShadowPass(s.shadowCache.spots[slots[k]], *img, s.spotBases, slots[k], {&spotView, 1}, "scene: spot shadow");
             l.shadow = static_cast<i32>(shadows.size() - 1);
         }
     }
@@ -3293,7 +3408,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             params[0] = glm::vec4(-proj[2][2], proj[3][2], zNear, zFar);
             shadows.push_back(
                 {params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f, glm::vec4(0.f)});
-            addShadowPass(s.shadowCache.points[slots[k]], *img, faceViews, "scene: point shadow");
+            addShadowPass(s.shadowCache.points[slots[k]], *img, s.pointBases, slots[k], faceViews, "scene: point shadow");
             l.shadow = static_cast<i32>(shadows.size() - 1);
             ++pointShadowMaps;
         }
@@ -3483,7 +3598,12 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                                      glm::vec4(-dir, 0.f), texel, a.origin));
             c.shadow = {a.vp, img->sampledIndex, texel, gpu::kShadowOrthographic, 0.f, a.origin};
             c.hasShadow = true;
-            shadowPasses.push_back({*img, static_cast<u32>(views.size() - 1), 1, "scene: probe sun shadow"});
+            ShadowPass pass;
+            pass.image = *img;
+            pass.name = "scene: probe sun shadow";
+            pass.work.whole = 1;
+            pass.faces.push_back({static_cast<u32>(views.size() - 1), 0});
+            shadowPasses.push_back(std::move(pass));
         }
     }
 
@@ -3583,6 +3703,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     s.lastPointShadowMaps = pointShadowMaps;
     s.lastShadowViews = shadowViews;
     s.lastShadowViewsDrawn = shadowViewsDrawn;
+    s.lastShadowViewsSplit = shadowViewsSplit;
     s.lastVisibleLights = cameraLightCount;
 
     auto upload = [&](Buffer& dst, const void* src, usize bytes) {
@@ -4213,32 +4334,29 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
     };
 
-    for (usize p = 0; p < shadowPasses.size(); ++p) {
-        const GraphImage shadowTarget = shadowTargets[p];
-        const u32 firstView = shadowPasses[p].firstView;
-        const u32 faces = shadowPasses[p].faces;
-        if (faces == 0) continue; // what it holds is up to date
-        const bool layered = shadowPasses[p].layered();
-        const bool wholeMap = faces == (1u << shadowPasses[p].viewCount) - 1u;
-        const VkExtent2D extent{shadowPasses[p].image.extent.width, shadowPasses[p].image.extent.height};
+    // Draw `faces` of a shadow map into `into`; those in `cleared` start empty, the others
+    // keep what they hold.
+    auto drawShadowFaces = [&](const ShadowPass& pass, GraphImage into, const std::vector<ShadowPass::Face>& faces, u32 cleared) {
+        const bool layered = pass.layers > 1;
+        const bool clearAll = cleared == (1u << pass.layers) - 1u;
+        const VkExtent2D extent{pass.image.extent.width, pass.image.extent.height};
         const PipelineHandle pso = layered ? s.shadowLayeredPso : s.shadowPso;
         const PipelineHandle maskedPso = layered ? s.shadowMaskedLayeredPso : s.shadowMaskedPso;
         graph.addGraphicsPass(
-            shadowPasses[p].name,
+            pass.name,
             [&](PassBuilder& b) {
-                b.depth(shadowTarget, wholeMap ? LoadOp::Clear : LoadOp::Load, 0.f, true);
+                b.depth(into, clearAll ? LoadOp::Clear : LoadOp::Load, 0.f, true);
                 b.buffer(commands, BufferAccess::Indirect);
                 b.buffer(counts, BufferAccess::Indirect);
             },
             [=](PassContext& ctx) {
-                if (!wholeMap) {
-                    // The other faces of the cube stay.
+                if (!clearAll && cleared != 0) {
                     VkClearAttachment clear{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}};
                     clear.clearValue.depthStencil = {0.f, 0};
                     std::array<VkClearRect, 6> rects;
                     u32 count = 0;
                     for (u32 f = 0; f < 6; ++f) {
-                        if ((faces >> f) & 1u) rects[count++] = {{{0, 0}, extent}, f, 1};
+                        if ((cleared >> f) & 1u) rects[count++] = {{{0, 0}, extent}, f, 1};
                     }
                     vkCmdClearAttachments(ctx.cmd(), 1, &clear, count, rects.data());
                 }
@@ -4246,13 +4364,40 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 // Opaque and masked buckets only; the cull pass skipped blended and
                 // transmissive draws. A cube map draws each face's view into its layer.
-                u32 faceView = firstView;
-                for (u32 f = 0; f < 6; ++f) {
-                    if (((faces >> f) & 1u) == 0) continue;
-                    drawBuckets(ctx, faceView++, 0, 4, [&](u32 bucket) { return bucket < 2 ? pso : maskedPso; },
-                                gpu::kNoIndex, f);
+                for (const ShadowPass::Face& face : faces) {
+                    drawBuckets(ctx, face.view, 0, 4, [&](u32 bucket) { return bucket < 2 ? pso : maskedPso; },
+                                gpu::kNoIndex, face.layer);
                 }
             });
+    };
+    for (usize p = 0; p < shadowPasses.size(); ++p) {
+        const ShadowPass& pass = shadowPasses[p];
+        if (pass.faces.empty()) continue; // what it holds is up to date
+        if (pass.work.over != 0) {
+            const GraphImage base = graph.importImage("shadow base", pass.base);
+            if (!pass.baseFaces.empty()) drawShadowFaces(pass, base, pass.baseFaces, pass.work.base);
+            graph.addTransferPass(
+                pass.name,
+                [&](PassBuilder& b) {
+                    b.transferSrc(base);
+                    b.transferDst(shadowTargets[p]);
+                },
+                [from = pass.base.image, to = pass.image.image, over = pass.work.over,
+                 extent = pass.image.extent](PassContext& ctx) {
+                    std::array<VkImageCopy, 6> regions{};
+                    u32 count = 0;
+                    for (u32 f = 0; f < 6; ++f) {
+                        if (((over >> f) & 1u) == 0) continue;
+                        VkImageCopy& r = regions[count++];
+                        r.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, f, 1};
+                        r.dstSubresource = r.srcSubresource;
+                        r.extent = extent;
+                    }
+                    vkCmdCopyImage(ctx.cmd(), from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+                });
+        }
+        drawShadowFaces(pass, shadowTargets[p], pass.faces, pass.work.whole);
     }
 
     // Reflection probe captures, after the shadow maps they read: the six faces in one
@@ -5292,6 +5437,7 @@ GpuSceneStats GpuScene::stats() const {
     st.pointShadowMaps = s.lastPointShadowMaps;
     st.shadowViews = s.lastShadowViews;
     st.shadowViewsDrawn = s.lastShadowViewsDrawn;
+    st.shadowViewsSplit = s.lastShadowViewsSplit;
     st.shadowDraws = s.shadowDraws;
     st.fogVolumes = s.fogPool.size();
     st.visibleFogVolumes = s.lastFogVolumes;

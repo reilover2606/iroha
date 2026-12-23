@@ -271,6 +271,18 @@ Each layer may depend only on the layers below it.
   no view to the cull pass; a cube drawn in part loads its image and clears only the stale
   layers. Lights keep their map while others come and go (least recently used first when all
   are taken). Hot-reloaded shaders and maps not used for 120 frames are drawn anew.
+- **Still and moving casters.** A face drawn for the third frame in a row from the same
+  place gets a base: a second map with its resting casters, drawn by a view with
+  `kViewResting`. From then on a frame copies the base and draws a `kViewMoving` view over it
+  (depth-only, so the order does not matter and the result is the same). `kDrawMoving` on the
+  draw record sorts the casters: set for wind and application-written displacement, and for
+  instances whose shape changed in three frames, each at most 30 after the last, until they
+  rest for 120. A change of a resting caster, or a caster changing sides, drops the bases
+  that saw it. Cascades that follow a moving camera are drawn whole: their view differs every
+  frame, and a base would be drawn as often as the map.
+- **Sun steps.** Each cascade keeps the sun direction it was fitted to until the sun is
+  `sunStepDegrees` away or the camera moves; one cascade steps per frame. Shading uses the
+  exact direction.
 - **Filtering and bias.** Shadow maps are reverse-Z `D32_SFLOAT`, sampled through a
   comparison sampler with a 3 × 3 tent of bilinear comparisons. Casters use slope-scaled
   depth bias; receivers move along their geometric normal by `normalBias` texels (scaled

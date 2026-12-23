@@ -129,7 +129,7 @@ jobs:
           # A coast in the ocean: shore waves, a beach, cliffs and a dry hollow
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shore --ocean-resolution 64 --wind 8,0
           # Shadow maps drawn again only where something changed
-          ${{ matrix.sandbox }} --frames 48 --strict --no-gui --shadow-test --preset night --no-fog --no-caustics --no-reflections --size 320x180
+          ${{ matrix.sandbox }} --frames 88 --strict --no-gui --shadow-test --preset night --no-fog --no-caustics --no-reflections --size 320x180
           # Ray-traced global illumination (the sky alone where lavapipe has no ray queries)
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --probes --gi-probes --size 640x360
           ${{ matrix.sandbox }} --frames 8 --strict --no-gui --hall --preset night --gi --gi-grids 2 --gi-rays 32 --steadiness 3 --hall-dark 5 --timings --size 640x360
