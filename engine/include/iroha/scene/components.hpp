@@ -139,11 +139,26 @@ struct SoundSource {
     f32 minDistance = 1.f;    ///< as in SoundPlay
     f32 maxDistance = 60.f;
     f32 rolloff = 1.f;
+    f32 reverb = 1.f;
+    f32 doppler = 1.f;
     i32 priority = 0;
 
     // Managed by Scene.
     VoiceHandle voice;
     SoundHandle syncedSound;
+};
+
+enum class ReverbZoneShape : u8 { Box, Ellipsoid };
+
+/// @brief A space with an echo of its own, for a scene with an Audio: a box or ellipsoid of size
+/// 1 m at the entity's world transform, so the entity's scale is its size in meters. Heard while
+/// the listener is inside; outside all zones, SceneSettings::reverb is.
+struct ReverbZone {
+    ReverbSettings reverb = ReverbSettings::hall();
+    ReverbZoneShape shape = ReverbZoneShape::Box;
+    f32 blendDistance = 1.f; ///< meters outside it over which it fades
+    i32 priority = 0;        ///< higher over lower; equal: smaller over larger
+    bool enabled = true;
 };
 
 /// @brief A local reflection probe (see ReflectionProbeDesc): a box or ellipsoid of size

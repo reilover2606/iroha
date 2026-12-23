@@ -52,6 +52,7 @@ struct SceneSettings {
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
+    ReverbSettings reverb; ///< the echo outside every ReverbZone
 };
 
 class Scene {
@@ -152,6 +153,15 @@ public:
     /// @brief New entity with a SoundSource.
     Entity createSoundSource(std::string_view name, const SoundSource& source, const Transform& transform = {},
                              Entity parent = kNullEntity);
+
+    /// @brief Add or replace the entity's ReverbZone.
+    void setReverbZone(Entity entity, const ReverbZone& zone);
+    void removeReverbZone(Entity entity);
+    /// @brief New entity with a ReverbZone; the transform's scale is its size in meters.
+    Entity createReverbZone(std::string_view name, const ReverbZone& zone, const Transform& transform = {},
+                            Entity parent = kNullEntity);
+    /// @brief The echo at a point (world space), blended from the zones there.
+    [[nodiscard]] ReverbSettings reverbAt(const glm::vec3& position) const;
 
     // -- Cameras --------------------------------------------------------------------
     Entity createCamera(std::string_view name, const Camera& camera = {}, const Transform& transform = {},

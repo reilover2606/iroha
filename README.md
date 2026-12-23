@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M36 (sound). On top of the Vulkan core from M1,
+**Status:** milestone M37 (sound in the world). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -28,7 +28,7 @@ and materials can wear a clear coat: a second GGX layer with its own roughness a
 car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and grass and trees
 sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29), and shallow water drifts and ripples in the same gusts (M30),
 and glTF animations play on the entities, blended in cross-fades and layers (M32),
-water flows and splashes (M34, M35), and the world can be heard (M36).
+water flows and splashes (M34, M35), and the world can be heard, with the echo of its rooms and the walls in between (M36, M37).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set

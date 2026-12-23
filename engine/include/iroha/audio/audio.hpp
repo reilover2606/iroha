@@ -55,6 +55,31 @@ enum class AudioBus : u8 { Effects, Music, Ambience, Speech, Interface };
 inline constexpr u32 kAudioBusCount = 5;
 [[nodiscard]] std::string_view toString(AudioBus bus);
 
+/// @brief The echo of the space around the listener.
+struct ReverbSettings {
+    f32 level = 0.f;     ///< loudness of the echo next to the sound itself; 0 = none
+    f32 decay = 1.f;     ///< seconds until it has died away (-60 dB)
+    f32 damping = 0.5f;  ///< how much faster high frequencies go: 0 = tiles, 1 = curtains and carpets
+    f32 preDelay = 0.f;  ///< seconds before it starts: the way to the walls and back (up to 0.2)
+
+    [[nodiscard]] static ReverbSettings none() { return {}; }
+    [[nodiscard]] static ReverbSettings room() { return {0.18f, 0.5f, 0.65f, 0.004f}; }
+    [[nodiscard]] static ReverbSettings bathroom() { return {0.4f, 0.9f, 0.1f, 0.002f}; }
+    [[nodiscard]] static ReverbSettings hall() { return {0.35f, 1.9f, 0.45f, 0.02f}; }
+    [[nodiscard]] static ReverbSettings cathedral() { return {0.5f, 6.f, 0.5f, 0.04f}; }
+    [[nodiscard]] static ReverbSettings cave() { return {0.55f, 3.2f, 0.3f, 0.03f}; }
+    [[nodiscard]] static ReverbSettings tunnel() { return {0.5f, 2.4f, 0.4f, 0.008f}; }
+    [[nodiscard]] static ReverbSettings forest() { return {0.1f, 1.2f, 0.9f, 0.05f}; }
+
+    friend bool operator==(const ReverbSettings&, const ReverbSettings&) = default;
+};
+/// @brief From `a` to `b` (t = 0..1).
+[[nodiscard]] ReverbSettings mix(const ReverbSettings& a, const ReverbSettings& b, f32 t);
+
+/// @brief How much stands between a sound and the listener: 0 = nothing, 1 = a thick wall
+/// all around. Answered by the application, usually with a ray cast in its physics.
+using OcclusionQuery = std::function<f32(const glm::vec3& sound, const glm::vec3& listener)>;
+
 struct AudioConfig {
     bool enabled = true;     ///< false: Application::audio() is null
     /// Play through the system's default sound device. false: nothing plays; call mix() for
@@ -93,6 +118,11 @@ struct SoundPlay {
     f32 minDistance = 1.f;     ///< full volume up to here, m (the size of the source)
     f32 maxDistance = 60.f;    ///< silent from here on, m
     f32 rolloff = 1.f;         ///< how fast it drops in between: 1 = natural, less = carries further
+
+    f32 reverb = 1.f;          ///< its share in the echo of the space (see setReverb)
+    f32 doppler = 1.f;         ///< how much its motion bends its pitch: 0 = not, 1 = as in nature
+    f32 occlusion = 0.f;       ///< muffled by what stands in the way: 0..1 (see setOcclusion)
+    bool occludable = true;    ///< let the occlusion query decide it
 
     i32 priority = 0;          ///< with maxVoices playing, lower ones give way first, then quieter ones
     /// Called from Audio::update when it has played to its end (not when stopped).
@@ -160,11 +190,15 @@ public:
     void setPosition(VoiceHandle voice, const glm::vec3& position);
     void setDistances(VoiceHandle voice, f32 minDistance, f32 maxDistance, f32 rolloff = 1.f);
     void setLoop(VoiceHandle voice, bool loop);
+    /// @brief How much stands in the way (0..1): it gets duller and quieter. With an
+    /// occlusion query, it replaces the query's answer for this voice for good.
+    void setOcclusion(VoiceHandle voice, f32 occlusion);
+    [[nodiscard]] f32 occlusion(VoiceHandle voice) const;
     /// @brief Jump to a time in the sound (seconds).
     void seek(VoiceHandle voice, f64 seconds);
     /// @brief Current time in the sound (seconds).
     [[nodiscard]] f64 time(VoiceHandle voice) const;
-    /// @brief How loud it is at the listener: volume x distance, without its bus.
+    /// @brief How loud it is at the listener: volume x distance x occlusion, without its bus.
     [[nodiscard]] f32 audibility(VoiceHandle voice) const;
 
     // -- Mix ------------------------------------------------------------------------------
@@ -178,6 +212,33 @@ public:
     /// pause menu).
     void setBusPaused(AudioBus bus, bool paused);
     [[nodiscard]] bool busPaused(AudioBus bus) const;
+    /// @brief Dull a bus, as if heard through a wall (0..1).
+    void setBusMuffle(AudioBus bus, f32 amount);
+    [[nodiscard]] f32 busMuffle(AudioBus bus) const;
+    /// @brief A bus's share in the echo. Default: 1, but 0 for Music and Interface.
+    void setBusReverb(AudioBus bus, f32 amount);
+    [[nodiscard]] f32 busReverb(AudioBus bus) const;
+
+    // -- World ----------------------------------------------------------------------------
+    /// @brief The echo around the listener; changes blend over a fraction of a second. With
+    /// Scene::setAudio, the scene sets it from its ReverbZones and SceneSettings::reverb.
+    void setReverb(const ReverbSettings& reverb);
+    [[nodiscard]] const ReverbSettings& reverb() const;
+    /// @brief Ask this for every sound with a position: when it starts, then in turns, at most
+    /// `perUpdate` a frame, the changes smoothed. Runs on the main thread, in play() and update(). Empty = none.
+    void setOcclusionQuery(OcclusionQuery query, u32 perUpdate = 16);
+    /// @brief The listener's head under water (0..1): the world sounds dull and distant
+    /// (Effects, Ambience, Speech). Music and Interface stay as they are.
+    void setUnderwater(f32 amount);
+    [[nodiscard]] f32 underwater() const;
+    /// @brief Scales every Doppler effect. Speeds come from the positions, frame to frame; a jump
+    /// of more than 100 m/s counts as a teleport.
+    void setDoppler(f32 factor);
+    [[nodiscard]] f32 doppler() const;
+    /// @brief How much the air dulls distant sounds: 0 = not, 1 = as in nature.
+    void setAirAbsorption(f32 factor);
+    [[nodiscard]] f32 airAbsorption() const;
+
     /// @brief Freeze everything. The Application does it while the window is minimized.
     void setSuspended(bool suspended);
     [[nodiscard]] bool suspended() const;

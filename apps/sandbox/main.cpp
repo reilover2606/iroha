@@ -116,7 +116,7 @@
 //   --sounds        a humming ball that circles the scene, and music (made in code)
 //   --no-audio      without sound
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
-//   --sound-demo F  mix half a minute of examples into the WAV file F and exit
+//   --sound-demo F  mix a minute of examples into the WAV file F and exit
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -2492,6 +2492,27 @@ private:
         audio()->update(0.0);
         check(std::abs(audio()->audibility(speaker.voice) - 0.2f) < 1e-4f, "it hears itself in full");
         scene_->setListener(kNullEntity);
+
+        // Spaces: a small one of higher priority inside a large one, turned by 90 degrees.
+        const ReverbSettings none = scene_->settings.reverb;
+        const Entity large = scene_->createReverbZone("large", {.reverb = ReverbSettings::cathedral(), .blendDistance = 2.f},
+                                                      Transform{.position = {100.f, 0.f, 0.f}, .rotation = Transform::fromEuler({0.f, glm::half_pi<f32>(), 0.f}), .scale = {10.f, 10.f, 40.f}});
+        const Entity small = scene_->createReverbZone("small", {.reverb = ReverbSettings::bathroom(), .shape = ReverbZoneShape::Ellipsoid, .blendDistance = 0.f, .priority = 1},
+                                                      Transform{.position = {110.f, 0.f, 0.f}, .scale = glm::vec3(4.f)});
+        scene_->update();
+        check(scene_->reverbAt({85.f, 0.f, 0.f}) == ReverbSettings::cathedral(), "inside a reverb zone, along its turned axis");
+        check(scene_->reverbAt({100.f, 0.f, 15.f}) == none, "outside it");
+        check(std::abs(scene_->reverbAt({100.f, 6.f, 0.f}).level - glm::mix(none.level, ReverbSettings::cathedral().level, 0.5f)) < 1e-4f, "half way out");
+        check(scene_->reverbAt({111.f, 0.f, 0.f}) == ReverbSettings::bathroom(), "a zone of higher priority inside it");
+        check(scene_->reverbAt({111.8f, 1.8f, 0.f}) == ReverbSettings::cathedral(), "which is round");
+        scene_->setListener(small);
+        scene_->update();
+        check(audio()->reverb() == ReverbSettings::bathroom(), "the listener hears the zone it is in");
+        scene_->setListener(kNullEntity);
+        scene_->destroyEntity(large);
+        scene_->destroyEntity(small);
+        scene_->update();
+        check(audio()->reverb() == none, "and nothing of zones that are gone");
     }
 
     void testSceneSoundEnd() {
@@ -4677,6 +4698,29 @@ private:
             if (ImGui::SliderFloat(name.c_str(), &b, 0.f, 1.5f)) a->setBusVolume(bus, b);
             ImGui::PopID();
         }
+        ImGui::SeparatorText("world");
+        static constexpr std::pair<const char*, ReverbSettings (*)()> kSpaces[] = {
+            {"none", &ReverbSettings::none},           {"room", &ReverbSettings::room},   {"bathroom", &ReverbSettings::bathroom},
+            {"hall", &ReverbSettings::hall},           {"cathedral", &ReverbSettings::cathedral}, {"cave", &ReverbSettings::cave},
+            {"tunnel", &ReverbSettings::tunnel},       {"forest", &ReverbSettings::forest}};
+        ReverbSettings& rv = scene_->settings.reverb;
+        if (ImGui::BeginCombo("space", "preset")) {
+            for (const auto& [name, preset] : kSpaces) {
+                if (ImGui::Selectable(name, rv == preset())) rv = preset();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SliderFloat("echo level", &rv.level, 0.f, 1.f);
+        ImGui::SliderFloat("echo decay (s)", &rv.decay, 0.1f, 10.f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("echo damping", &rv.damping, 0.f, 1.f);
+        ImGui::SliderFloat("echo pre-delay (s)", &rv.preDelay, 0.f, 0.2f, "%.3f");
+        f32 w = a->underwater();
+        if (ImGui::SliderFloat("underwater", &w, 0.f, 1.f)) a->setUnderwater(w);
+        f32 dop = a->doppler();
+        if (ImGui::SliderFloat("Doppler", &dop, 0.f, 4.f)) a->setDoppler(dop);
+        f32 air = a->airAbsorption();
+        if (ImGui::SliderFloat("air absorption", &air, 0.f, 4.f)) a->setAirAbsorption(air);
+        ImGui::SeparatorText("sounds");
         if (!chimeSound_.valid() && ImGui::Button("humming ball and music")) startSounds();
         if (chimeSound_.valid()) {
             if (ImGui::Button("chime")) a->play(chimeSound_, {.bus = AudioBus::Interface, .pitchVariation = 0.1f});
@@ -4685,6 +4729,10 @@ private:
             if (scene_->valid(hummer_)) {
                 bool on = scene_->registry().get<SoundSource>(hummer_).playing;
                 if (ImGui::Checkbox("hum", &on)) scene_->patch<SoundSource>(hummer_, [on](SoundSource& h) { h.playing = on; });
+            }
+            if (scene_->valid(hummer_)) {
+                const f32 behind = a->occlusion(scene_->registry().get<SoundSource>(hummer_).voice);
+                ImGui::Text("the ball is %s", behind > 0.5f ? "behind the wall" : "in the open");
             }
             bool music = a->playing(musicVoice_);
             if (ImGui::Checkbox("music", &music)) {
@@ -4723,6 +4771,29 @@ private:
         if (auto m = gpu_->createMaterial({.name = "hummer", .baseColorFactor = {0.8f, 0.3f, 0.05f, 1.f}, .roughnessFactor = 0.4f})) {
             scene_->setMesh(hummer_, ballMesh(), *m);
         }
+        // A wall that the ball passes behind.
+        soundWall_ = scene_->createEntity("sound wall", kNullEntity, Transform{.position = {0.f, 1.5f, 3.6f}, .scale = {4.f, 3.f, 0.3f}});
+        if (auto m = gpu_->createMaterial({.name = "sound wall", .baseColorFactor = {0.45f, 0.42f, 0.4f, 1.f}, .roughnessFactor = 0.9f})) {
+            if (const MeshHandle box = boxMesh(); box.valid()) scene_->setMesh(soundWall_, box, *m);
+        }
+        a->setOcclusionQuery([this](const glm::vec3& sound, const glm::vec3& ears) {
+            if (!scene_->valid(soundWall_)) return 0.f;
+            // A real game casts a ray in its physics here.
+            const glm::mat4 toWall = glm::inverse(scene_->worldMatrix(soundWall_));
+            const glm::vec3 from = toWall * glm::vec4(ears, 1.f), to = toWall * glm::vec4(sound, 1.f);
+            f32 enter = 0.f, leave = 1.f;
+            for (int i = 0; i < 3; ++i) {
+                const f32 along = to[i] - from[i];
+                if (std::abs(along) < 1e-6f) {
+                    if (std::abs(from[i]) > 0.5f) return 0.f;
+                    continue;
+                }
+                const f32 t0 = (-0.5f - from[i]) / along, t1 = (0.5f - from[i]) / along;
+                enter = std::max(enter, std::min(t0, t1));
+                leave = std::min(leave, std::max(t0, t1));
+            }
+            return enter < leave ? 0.8f : 0.f;
+        });
         playMusic();
     }
 
@@ -5493,7 +5564,7 @@ private:
     // --sounds
     SoundHandle chimeSound_, humSound_, musicSound_, fileSound_;
     VoiceHandle musicVoice_;
-    Entity hummer_ = kNullEntity;
+    Entity hummer_ = kNullEntity, soundWall_ = kNullEntity;
     glm::vec2 soundPeaks_{0.f};
     // self-test
     SoundHandle testSoundLoop_, testSoundShort_;

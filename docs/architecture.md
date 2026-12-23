@@ -1606,9 +1606,9 @@ stb_vorbis (`miniaudio_impl.cpp`). miniaudio provides devices, decoders, file st
 and the node graph; the parts that decide how it sounds are the engine's:
 
 ```
-voice: samples or stream -> pitch, fade (ma_sound) -> ear gains --+
-voice: ...                                         -> ear gains --+-> bus gain --+-> master -> limiter -> device
-                                                                     bus gain ---+
+voice: samples or stream -> pitch, fade (ma_sound) -> low-pass, ear gains --+
+voice: ...                                         -> low-pass, ear gains --+-> bus --+-> echo -> master -> limiter -> device
+                                                                               bus ---+
 ```
 
 - **Ear gains** (`EarNode`) are the last step of a voice: one gain per ear, smoothed per sample
@@ -1618,8 +1618,22 @@ voice: ...                                         -> ear gains --+-> bus gain -
   position. miniaudio's own spatializer halves it there, and its distance curves never reach 0;
   ours is inverse distance times a window that ends at `maxDistance`. Inside `minDistance` the
   direction fades out, so that walking through a source does not flip it from ear to ear.
-- **Buses** are the same node. miniaudio's sound groups were not used: once they have
+- **Buses** are nodes of the same kind, with one gain for both ears. miniaudio's sound groups were not used: once they have
   faded, they clip the mix at full scale, before the limiter.
+- **Echo** (M37). From the ear gains on, the mix has four channels: left, right, and what each
+  sends into the echo. A voice's send falls with the square root of its distance gain, so far
+  sounds are mostly echo. `SpaceNode` runs the sends through a feedback delay network
+  (`reverb.cpp`): a pre-delay, four all-passes per channel that smear clicks, then eight delay lines
+  of prime lengths (30 to 74 ms) that feed each other through a Householder matrix. The gain and
+  low-pass of each line follow from the decay times of low and high frequencies. The output is
+  normalized by what the lines give back, so a steady sound's echo is as loud as `level`,
+  whatever the decay. It rests when its tail has died away.
+- **Muffling** is a low-pass of two poles per voice and per bus. Occlusion, distance (air) and water set its
+  coefficient. Occlusion moves the coefficient geometrically from open to 350 Hz and the
+  gain to 0.35.
+- **Doppler** uses the speeds along the line between voice and listener, from their positions at
+  successive updates, smoothed over 60 ms so that objects moved in fixed physics steps do not
+  warble. The ratio goes into the resampler of `ma_sound`.
 - **The limiter** drops its gain at once when a sample would exceed 0.98 and lets it recover over
   0.2 s.
 - **Voices end on the main thread.** The mixer only marks them; `update()` frees them and

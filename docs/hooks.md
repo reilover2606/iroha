@@ -3258,6 +3258,9 @@ voices are safe to use; nothing happens.
 | `loop`, `fadeIn`, `delay`, `startAt`, `paused` | off | Times in seconds. |
 | `position` | none | World position. With one, the sound gets quieter with distance and comes from its direction; stereo is mixed down to one channel. |
 | `minDistance`, `maxDistance`, `rolloff` | 1, 60, 1 | Full volume up to `minDistance` (make it the size of the source), nothing from `maxDistance` on, and in between about half per doubling of the distance (`rolloff` 1; less carries further). `Audio::distanceGain` is this curve. |
+| `reverb` | 1 | Its share in the echo of the space (below). |
+| `doppler` | 1 | How much its motion bends its pitch: 0 = not, 1 = as in nature. |
+| `occlusion`, `occludable` | 0, `true` | Muffled by what stands in the way, 0 to 1; whether the occlusion query decides it. |
 | `priority` | 0 | Higher ones are kept when voices run out. |
 | `onFinished` | none | Called on the main thread (from `update`) when it has played to its end. Not when stopped. |
 
@@ -3267,6 +3270,7 @@ voices are safe to use; nothing happens.
 | `playing(voice)` | True while paused, false from `stop` on. |
 | `setPaused`, `setVolume(voice, v, seconds)`, `setPitch`, `setPan`, `setLoop`, `seek` | No clicks: gains follow within 10 ms. |
 | `setPosition`, `setDistances` | Call `setPosition` each frame for what moves, or use a `SoundSource`. |
+| `setOcclusion(voice, amount)`, `occlusion(voice)` | By hand; the occlusion query no longer counts for this voice. |
 | `time(voice)`, `paused(voice)`, `audibility(voice)` | |
 
 ### Mix
@@ -3276,6 +3280,8 @@ voices are safe to use; nothing happens.
 | `setListener({position, forward, up})` | Where the ears are. `Scene` does it (below). |
 | `setMasterVolume`, `setBusVolume(bus, v)` | Linear. For an options slider, map its 0..1 to decibels: `decibelsToGain(40 * (x - 1))`, and 0 at 0. |
 | `setBusPaused(bus, paused)` | Its voices wait where they are. For a pause menu, pause `Effects`, `Ambience` and `Speech`. |
+| `setBusMuffle(bus, amount)` | Dull it, as if heard through a wall (0 to 1): the music behind a menu, a stunned player. |
+| `setBusReverb(bus, amount)` | Its share in the echo. Default 1, but 0 for `Music` and `Interface`. |
 | `setSuspended(suspended)` | Freeze everything. The application does it while it is minimized and `pauseWhenMinimized` is set. |
 | `update(dt)` | The application calls it after `onRender`, every frame. |
 | `mix(out)` | Without a device: the next samples, interleaved stereo. |
@@ -3285,6 +3291,49 @@ A limiter at the end of the mix holds it below full scale when many loud sounds 
 of letting it distort. If `limiterGain` is often well below 1, turn the sounds down.
 
 Sound ignores `setTimeScale`: in slow motion, lower the pitch of your voices yourself.
+
+### The world around the listener
+
+```cpp
+scene_->settings.reverb = iroha::ReverbSettings::forest();       // outside every zone
+scene_->createReverbZone("great hall", {.reverb = iroha::ReverbSettings::hall(), .blendDistance = 2.f},
+                         iroha::Transform{.position = center, .scale = {20.f, 8.f, 30.f}}); // its size in meters
+
+audio()->setOcclusionQuery([this](const glm::vec3& sound, const glm::vec3& ears) {
+    return physics_.rayHits(sound, ears) ? 0.8f : 0.f;           // your own ray cast
+});
+audio()->setUnderwater(cameraIsUnderWater ? 1.f : 0.f);          // each frame
+```
+
+**Echo.** `ReverbSettings`: `level` (loudness of the echo next to the sound; 0 = none), `decay`
+(seconds until it has died away, by 60 dB), `damping` (how much faster the high frequencies go:
+0 = tiles, 1 = curtains) and `preDelay` (seconds, up to 0.2). Presets: `none`, `room`, `bathroom`,
+`hall`, `cathedral`, `cave`, `tunnel`, `forest`. `mix(a, b, t)` blends two.
+
+| `ReverbZone` field | Default | Meaning |
+|---|---|---|
+| `reverb` | `hall()` | |
+| `shape` | `Box` | `Box` or `Ellipsoid`, of size 1 m at the entity: its scale is the size in meters. |
+| `blendDistance` | 1 | Meters outside it over which it fades. |
+| `priority` | 0 | Higher over lower; of equal ones, the smaller over the larger. |
+| `enabled` | `true` | |
+
+There is one echo at a time, that of the space the listener is in. Sounds far away have more echo
+in them than near ones. `Scene::reverbAt(position)` is what a listener there would hear. Without
+`Scene::setAudio`, set it yourself with `Audio::setReverb`; with it, the scene overwrites
+that every update.
+
+**Things in the way.** The engine does not know your walls. `setOcclusionQuery(query, perUpdate)`
+asks you how much stands between a sound and the ears: 0 = nothing, 0.8 = a wall, 1 = a thick wall
+all around. It is called on the main thread for voices with a position: when they start, and then in
+turns, at most `perUpdate` (16) a frame. The changes are smoothed. Sounds behind something
+get duller and quieter, their echo less so. Do not call `Audio` from inside the query.
+
+| Method | Notes |
+|---|---|
+| `setUnderwater(amount)` | Dulls `Effects`, `Ambience` and `Speech`; music and interface stay clear. The application says when: compare the camera with the water's surface. |
+| `setDoppler(factor)` | Scales the Doppler effect of everything (1 = as in nature, 0 = off). Speeds come from the positions of voices and listener, frame to frame. A jump of more than 100 m/s is a teleport and not heard; for something faster, set `pitch` yourself. |
+| `setAirAbsorption(factor)` | How much the air dulls distant sounds (1 = as in nature, 0 = off). |
 
 ### Sound sources in a scene
 
@@ -3299,14 +3348,17 @@ scene_->setSoundSource(fire, {.sound = crackle_, .bus = iroha::AudioBus::Ambienc
 | `setAudio(audio)` | Let `update()` play the scene's sources and move the listener. |
 | `setListener(entity)` | Who hears. Default: the active camera. |
 | `setSoundSource(e, source)`, `removeSoundSource(e)`, `createSoundSource(name, source, transform, parent)` | |
+| `setReverbZone(e, zone)`, `removeReverbZone(e)`, `createReverbZone(name, zone, transform, parent)` | See above. |
+| `reverbAt(position)` | |
 
 `SoundSource`: `sound`, `bus`, `volume`, `pitch`, `loop` (true), `playing` (true), `fade` (0.05 s),
-`minDistance`, `maxDistance`, `rolloff`, `priority`. It follows the entity. Edit it with `patch`
+`minDistance`, `maxDistance`, `rolloff`, `reverb`, `doppler`, `priority`. It follows the entity. Edit it with `patch`
 or through the registry; set `playing` to start and stop it. One that does not loop turns
 `playing` off at its end. Destroying the entity fades it out.
 
 Limits: output is stereo (on a surround system, the front speakers); sounds in front and behind
-differ only as the head turns; no reverberation, muffling by walls or Doppler effect yet.
+differ only as the head turns; one echo at a time, without the shape of the room (no single
+echoes from a far wall); sound does not bend around corners or come through a door by itself.
 
 ## 29. Build hooks (CMake)
 
@@ -3338,8 +3390,8 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for sound, reverberation, muffling by walls and under water, the Doppler effect,
-  and sounds from the engine's own events (splashes, falling water, wind, footsteps);
+- **Later:** for sound, sounds from the engine's own events (splashes, falling water, wind,
+  footsteps);
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the

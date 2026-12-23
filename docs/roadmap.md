@@ -41,8 +41,9 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M34** | Flowing water, from a faucet to a river: currents that carry ripples and foam in the shading and the caustics, sources with momentum, open edges one by one, white water below drops, probes for the CPU, and water in the air (`WaterStream`: taps, jets, spouts, waterfalls) that pours into the simulation | done |
 | **M35** | Objects in water: bodies that displace and push shallow water, buoyancy and drag for the CPU, and sprays of droplets where things fall in, wade, or streams land | done |
 | **M36** | Sound: loading (WAV, FLAC, MP3, Ogg Vorbis), streaming, mixing with volume groups, fades and a limiter, positions in the world, sound sources on entities | done |
+| **M37** | Sound in the world: echo with zones for rooms, muffling by walls (the application's ray casts) and under water, the Doppler effect, distant sounds dulled by the air | done |
 
 ## Later
 
-Physics and scripting. Sound in the world (reverberation, muffling, Doppler) and sounds driven by
+Physics and scripting. Sounds driven by
 the engine (splashes, falling water, wind, footsteps).
