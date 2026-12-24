@@ -35,10 +35,11 @@ for k = 1, 6 do
 end
 
 local lamp = iroha.scene.create("lamp", {position = origin + {0, 5, 0.2}})
-lamp:setMesh("ball", "dark")
-lamp.scale = 0.15
+lamp:setMesh("ball", "green")
+lamp.scale = 0.25
 local function alarm(on)
-    lamp:setLight{type = "point", intensity = on and 60000 or 15000, range = 18, color = on and {1, 0.08, 0.04} or {1, 0.8, 0.55}}
+    lamp:setMaterial(on and "red" or "green") -- to see it by day; at night its light shows (--preset night)
+    lamp:setLight{type = "point", intensity = on and 150 or 60, range = 18, color = on and {1, 0.08, 0.04} or {1, 0.8, 0.55}}
 end
 alarm(false)
 
