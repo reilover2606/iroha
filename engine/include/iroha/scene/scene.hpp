@@ -52,6 +52,7 @@ struct SceneSettings {
     CausticSettings caustics;
     SunShaftSettings sunShafts;
     Wind wind;
+    ReverbSettings reverb; ///< the echo outside every ReverbZone
 };
 
 class Scene {
@@ -137,6 +138,31 @@ public:
     Entity createFogVolume(std::string_view name, const FogVolume& volume, const Transform& transform = {},
                            Entity parent = kNullEntity);
 
+    // -- Sound ----------------------------------------------------------------------
+    /// @brief Play the scene's SoundSources with this Audio and hear it from the listener
+    /// (nullptr: silent). It must outlive the Scene, or be taken away first.
+    void setAudio(Audio* audio);
+    [[nodiscard]] Audio* audio() const { return audio_; }
+    /// @brief The entity that hears (ears toward its -Z, like a camera). kNullEntity, the
+    /// default: the active camera.
+    void setListener(Entity entity) { listener_ = entity; }
+    [[nodiscard]] Entity listener() const { return listener_; }
+    /// @brief Add or replace the entity's SoundSource.
+    void setSoundSource(Entity entity, const SoundSource& source);
+    void removeSoundSource(Entity entity);
+    /// @brief New entity with a SoundSource.
+    Entity createSoundSource(std::string_view name, const SoundSource& source, const Transform& transform = {},
+                             Entity parent = kNullEntity);
+
+    /// @brief Add or replace the entity's ReverbZone.
+    void setReverbZone(Entity entity, const ReverbZone& zone);
+    void removeReverbZone(Entity entity);
+    /// @brief New entity with a ReverbZone; the transform's scale is its size in meters.
+    Entity createReverbZone(std::string_view name, const ReverbZone& zone, const Transform& transform = {},
+                            Entity parent = kNullEntity);
+    /// @brief The echo at a point (world space), blended from the zones there.
+    [[nodiscard]] ReverbSettings reverbAt(const glm::vec3& position) const;
+
     // -- Cameras --------------------------------------------------------------------
     Entity createCamera(std::string_view name, const Camera& camera = {}, const Transform& transform = {},
                         Entity parent = kNullEntity);
@@ -174,8 +200,8 @@ public:
 
     // -- Frame ------------------------------------------------------------------------
     /// @brief Propagate changed transforms, push changed meshes, lights and fog volumes to
-    /// the GpuScene, and pose skinned and morphed meshes from their joints and weights. Call once per frame
-    /// before rendering.
+    /// the GpuScene, pose skinned and morphed meshes from their joints and weights, and move
+    /// the listener and the sound sources. Call once per frame before rendering.
     void update();
     /// @brief A SceneView from the active camera (identity when there is none), with the
     /// scene's settings. Adjust it (debug view, culling) before GpuScene::addPasses.
@@ -202,6 +228,8 @@ private:
     void syncLight(Entity e);
     void syncFogVolume(Entity e);
     void syncReflectionProbe(Entity e);
+    void onSoundDestroyed(entt::registry& r, Entity e);
+    void updateSounds();
     void poseSkins();
     void applyMorphWeights();
     void applyAnimator(Animator& animator);
@@ -209,6 +237,8 @@ private:
     GpuScene& gpu_;
     entt::registry registry_;
     Entity activeCamera_ = kNullEntity;
+    Audio* audio_ = nullptr;
+    Entity listener_ = kNullEntity;
     std::vector<Entity> cameraOrder_;
 };
 

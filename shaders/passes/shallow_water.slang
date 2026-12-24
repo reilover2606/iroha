@@ -43,6 +43,7 @@ struct WaterStats {
     float maxDepth;
     float maxSpeed;
     float wetCells;
+    float noise;    // sum of the white water's speed (m/s), for sounds
 };
 
 /// The global wind over the domain, in world space.
@@ -588,24 +589,31 @@ void csQuery(uint3 id: SV_DispatchThreadID) {
 // -- Statistics -----------------------------------------------------------------------
 
 groupshared float4 gSums[256];
+groupshared float gNoise[256];
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void csStats(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID, uint index: SV_GroupIndex) {
     WaterPush pc = gPush;
     float4 v = float4(0.0);
+    float noise = 0.0;
     if (all(id.xy < pc.cells)) {
         int2 c = int2(id.xy);
         float4 s = stateAt(c);
         float2 vel = 0.5 * float2(s.y + stateAt(c + int2(1, 0)).y, s.z + stateAt(c + int2(0, 1)).z);
+        // Foam roars; clear water that runs fast gurgles a little.
+        float speed = length(vel);
+        if (s.x > pc.dryDepth) noise = min(speed, 10.0) * (s.w + 0.03 * smoothstep(0.3, 1.2, speed));
         v = float4(s.x, s.x, s.x > pc.dryDepth ? length(vel) : 0.0, s.x > pc.dryDepth ? 1.0 : 0.0);
     }
     gSums[index] = v;
+    gNoise[index] = noise;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (index < stride) {
             float4 a = gSums[index], b = gSums[index + stride];
             gSums[index] = float4(a.x + b.x, max(a.y, b.y), max(a.z, b.z), a.w + b.w);
+            gNoise[index] += gNoise[index + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -617,6 +625,7 @@ void csStats(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID, uint index:
         st.maxDepth = r.y;
         st.maxSpeed = r.z;
         st.wetCells = r.w;
+        st.noise = gNoise[0];
         pc.stats[group.y * groupsX + group.x] = st;
     }
 }

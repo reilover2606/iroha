@@ -3,12 +3,14 @@
 /// @file components.hpp
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
 /// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin,
-/// MorphWeights, Light, FogVolume and ReflectionProbe in sync with the GpuScene.
+/// MorphWeights, Light, FogVolume and ReflectionProbe in sync with the GpuScene, and
+/// SoundSource with the Audio.
 ///
 /// Edit Transform, MeshRenderer, Light, FogVolume, ReflectionProbe and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
 /// reference from `registry().get<T>()` bypasses change tracking.
 
+#include "iroha/audio/audio.hpp"
 #include "iroha/core/types.hpp"
 #include "iroha/render/gpu_scene.hpp"
 
@@ -120,6 +122,43 @@ struct FogVolume {
 
     // Managed by Scene.
     FogVolumeHandle handle;
+};
+
+/// @brief A sound at the entity's position, moving with it. Played by Scene::update once the
+/// scene has an Audio (Scene::setAudio). Edit it freely, through `patch` or the registry:
+/// volume, pitch and distances follow while it plays; bus and loop count from the next start.
+struct SoundSource {
+    SoundHandle sound;
+    AudioBus bus = AudioBus::Effects;
+    f32 volume = 1.f;
+    f32 pitch = 1.f;
+    bool loop = true;
+    /// Set it to start or stop. A sound that does not loop sets it back to false at its end.
+    bool playing = true;
+    f32 fade = 0.05f;         ///< seconds, at start and stop
+    f32 minDistance = 1.f;    ///< as in SoundPlay
+    f32 maxDistance = 60.f;
+    f32 rolloff = 1.f;
+    f32 reverb = 1.f;
+    f32 doppler = 1.f;
+    i32 priority = 0;
+
+    // Managed by Scene.
+    VoiceHandle voice;
+    SoundHandle syncedSound;
+};
+
+enum class ReverbZoneShape : u8 { Box, Ellipsoid };
+
+/// @brief A space with an echo of its own, for a scene with an Audio: a box or ellipsoid of size
+/// 1 m at the entity's world transform, so the entity's scale is its size in meters. Heard while
+/// the listener is inside; outside all zones, SceneSettings::reverb is.
+struct ReverbZone {
+    ReverbSettings reverb = ReverbSettings::hall();
+    ReverbZoneShape shape = ReverbZoneShape::Box;
+    f32 blendDistance = 1.f; ///< meters outside it over which it fades
+    i32 priority = 0;        ///< higher over lower; equal: smaller over larger
+    bool enabled = true;
 };
 
 /// @brief A local reflection probe (see ReflectionProbeDesc): a box or ellipsoid of size

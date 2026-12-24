@@ -29,6 +29,8 @@ class IrohaConan(ConanFile):
         # the version fastgltf requires.
         self.requires("simdjson/5.1.1")
         self.requires("stb/cci.20240531")
+        # Sound devices, decoding, mixing.
+        self.requires("miniaudio/0.11.26")
         # KTX2 textures and the Basis Universal transcoder.
         self.requires("ktx/4.4.2")
 

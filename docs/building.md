@@ -84,8 +84,10 @@ conan install . --build=missing -s compiler.cppstd=20 -s build_type=Release -s "
     -c tools.system.package_manager:mode=install -c tools.system.package_manager:sudo=True
 ```
 
-The audio backends (PulseAudio, ALSA, sndio) are disabled in `conanfile.py`, because
-audio is not in scope yet.
+SDL's audio backends (PulseAudio, ALSA, sndio) are disabled in `conanfile.py`: sound goes through
+miniaudio, a header-only package that finds the system's sound libraries at run time. Nothing to
+install. On a Linux machine without a sound card, those libraries print a few harmless lines
+(`ALSA lib ...`, `jack server is not running`) at startup; `--no-audio` avoids them.
 
 ### Ninja
 
@@ -205,6 +207,10 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--water-cells N` | The pond's resolution, N × N cells (default 128; 2 to 4096). Implies `--shallow-water`. |
 | `--water-open` | The pond's edges let water out instead of reflecting it. Implies `--shallow-water`. |
 | `--river` | Add a river (`ShallowWater` with an inflow, an open edge and foam): banks, rocks, a drop with rapids and a cliff with a waterfall (`WaterStream`). The camera starts there. |
+| `--sounds` | A humming ball that circles the scene and passes behind a wall, and music (made in code); the sounds of water and wind in scenes that have them (try it with `--river`, `--faucet`, `--wading` or `--ocean --shore`). The "Sound" panel has the volumes, the echo, underwater and Doppler, plays each of the engine's sounds, lets the camera walk on a surface, and plays files. |
+| `--no-audio` | Without sound. |
+| `--sound-test` | Play, mix and measure without a window or a sound device, then exit (4 if a check fails). Takes a few seconds. |
+| `--sound-demo F` | Mix two and a half minutes of examples into the WAV file `F`, then exit. |
 | `--wading` | Add a pool with a robot wading through it, balls thrown in and a floating crate (`WaterBody`, `WaterSpray`). The camera starts there. |
 | `--faucet` | Add a tap running into a sink (`WaterStream` pouring into a `ShallowWater` with a drain). The camera starts there. |
 | `--water-rain` | Raindrops on the pond (40 per second). Implies `--shallow-water`. |
@@ -327,7 +333,7 @@ On Windows it ships with the Vulkan SDK.
 auto-exposure runs, a lens run (85 mm f/1.4, auto focus, 1/20 s shutter), and a
 night fog run with a fog volume and 200 lights, and a run with plain alpha blending and
 no refraction (`--no-oit --no-refraction`), the caustics debug view and a run without
-caustics, the ambient debug view and a run with the hemispheric ambient, quantization and Oklab grading runs, two shallow water runs, a river, a faucet, a pool with bodies and spray, and three ocean runs (`--ocean --wind 10,30`, small cascades seen from above, and `--shore`). Volumetric fog is on in every run but the `--no-fog` one; order-independent
+caustics, the ambient debug view and a run with the hemispheric ambient, quantization and Oklab grading runs, two shallow water runs, the sound test (on Windows too), a run with sound sources, a river, a faucet, a pool with bodies and spray, and three ocean runs (`--ocean --wind 10,30`, small cascades seen from above, and `--shore`). Volumetric fog is on in every run but the `--no-fog` one; order-independent
 transparency, refraction and caustics are on in every run but their own. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.

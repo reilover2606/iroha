@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#29-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#30-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -32,8 +32,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [25. Ocean and wind](#25-ocean-and-wind)
 - [26. Skinning and morph targets](#26-skinning-and-morph-targets)
 - [27. Custom shaders: surface shaders and pass hooks](#27-custom-shaders-surface-shaders-and-pass-hooks)
-- [28. Build hooks (CMake)](#28-build-hooks-cmake)
-- [29. Planned hooks](#29-planned-hooks)
+- [28. Sound](#28-sound)
+- [29. Build hooks (CMake)](#29-build-hooks-cmake)
+- [30. Planned hooks](#30-planned-hooks)
 
 ---
 
@@ -63,6 +64,7 @@ Methods you call on the application:
 | `bool isQuitRequested() const` | |
 | `Window& window()` | The main window (valid from `onInit` to `onShutdown`). |
 | `Renderer* renderer()` | The renderer, or `nullptr` when `enableRenderer` is false. Valid from `onInit` to `onShutdown`. |
+| `Audio* audio()` | [Sound](#28-sound), or `nullptr` when it is disabled. Valid from `onInit` to `onShutdown`. |
 | `Input& input()` | Polled keyboard and mouse state. |
 | `EventBus& events()` | Subscribe callbacks to events. |
 | `const FrameTime& time() const` | Timing for the current frame. |
@@ -118,11 +120,13 @@ Each iteration of the main loop runs these steps in this order:
 11. `Renderer::endFrame()`: clear the backbuffer if no pass wrote it, copy what
     requested screenshots need out of it, add the debug UI pass, execute the graph,
     submit, present.
-12. `frameIndex` increments. If `maxFrames` is reached, the app quits.
+12. `Audio::update()`: positions, volume changes, `onFinished` callbacks (on frames without a
+    swapchain image too).
+13. `frameIndex` increments. If `maxFrames` is reached, the app quits.
 
 At shutdown: `Device::waitIdle()`, `Renderer::flushScreenshots()` (screenshots of the last
-frames are written and their callbacks run), then `onShutdown()`, then the renderer and
-the window are destroyed.
+frames are written and their callbacks run), then `onShutdown()`, then the sound, the
+renderer and the window are destroyed.
 
 ## 3. ApplicationConfig
 
@@ -136,6 +140,7 @@ the window are destroyed.
 | `pauseWhenMinimized` | `true` | Skip update and render while minimized. |
 | `enableRenderer` | `true` | Create the Vulkan renderer. Without it, `onGui` and `onRender` never run. |
 | `renderer` | see below | `RendererConfig`. |
+| `audio` | see [Sound](#28-sound) | `AudioConfig`. |
 | `failOnValidationErrors` | `false` | `run()` returns 3 if the Vulkan validation layer reported an error (CI). |
 
 `RendererConfig` (`iroha/render/renderer.hpp`):
@@ -2175,6 +2180,7 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows`, `sourceRadius` (0 = no visible bulb) | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
 | `FogVolume` | `shape` (`Box`, `Ellipsoid`), `density` (0.5 /m), `albedo` (1), `emission` (0 cd/m² per m), `edgeFade` (0.25), `visible` | A `FogVolumeDesc` of size 1 m at the entity's world transform, so the entity's scale is its size in meters. `handle` is managed: the `GpuScene` fog volume, valid after `update()` while `visible`. |
@@ -2486,6 +2492,7 @@ API:
 | `addWater(position, radius, volume)` | Add (or, negative, remove) `volume` m³ at once as a cosine bump over a disk: a splash or a dropped bucket, sending out waves. Applied in the next `addPasses`. Removal stops at empty cells. |
 | `addSource(ShallowWaterSource)` / `updateSource(id, source)` / `removeSource(id)` | Continuous sources (`rate` > 0, m³/s) and drains (`rate` < 0) over a disk (`position`, `radius`), applied every substep. `velocity` is the momentum the water arrives with (a river's inflow), `spread` the speed it runs outward at the rim (a jet from above), `foam` the foam it brings. Up to 256 sources and pending `addWater` calls per frame. |
 | `addProbe(position)` / `moveProbe(id, position)` / `removeProbe(id)`, `probe(id)` | Follow the water at a point (local x, z) on the CPU: `ShallowWaterSample{valid, wet, surface, depth, bed, velocity}`, a few frames old. `valid` is false until the first readback and outside the domain. Up to 128. |
+| `noise()` | Where the water is loud, for sounds: a `WaterNoise{position, amount}` for each block of 16 x 16 cells with white or fast water. See [The engine's own sounds](#the-engines-own-sounds). |
 | `addBody(WaterBody)` / `updateBody(id, body)` / `removeBody(id)`, `body(id)`, `splashes()` | Objects in the water: see [Objects in water](#objects-in-water). Up to 64. |
 | `setBed(heights)` | Replace the bed (same size); the water keeps its depth. |
 | `setDepth(depth, level = 0)` | Replace the water at rest (empty = up to `level`). Resets `simulatedTime` and `addedVolume`. |
@@ -2737,6 +2744,9 @@ wind's speed, `turbulence` (0.5) how much they curl and break like a fluid, and
 `SceneGlobals` holds them as `gustSize`, `windTurbulence`, `windDetailDistance` and
 `windEye` (the camera's position, which probe captures keep), and `prevWind` / `prevTime`
 last frame's wind and time (for motion vectors).
+
+On the CPU, `windAt(wind, xz, time)` gives the `WindSample{gust, direction}` at a point as the shaders
+see it, with `time` as in `SceneView::time`.
 
 `map` (true): the gusts are computed once per frame into a 512 × 512 map around the camera
 (`scene: wind`), 24 texels per `gustSize`, so about 21 × `gustSize` wide: 213 m each way at
@@ -3195,7 +3205,218 @@ that scroll on the painted blocks) and three hook passes of
 `sandbox/hooks.slang`: depth outlines after the opaque scene, chromatic fringes before
 tonemapping (reading `copyColor`), and a vignette after it.
 
-## 28. Build hooks (CMake)
+## 28. Sound
+
+`iroha/audio/audio.hpp` and `iroha/assets/sound.hpp`. The application owns one `Audio`
+(`audio()`), which mixes on a thread of its own. A **sound** (`SoundHandle`) is the data; a
+**voice** (`VoiceHandle`) is one playing instance of it. All methods are for the main thread.
+
+```cpp
+iroha::Audio& a = *audio();
+shot_ = *a.load("shot.wav");                              // decoded into memory
+song_ = *a.load("song.ogg", {.stream = true});            // read from disk while it plays
+
+a.play(shot_, {.pitchVariation = 0.05f});                 // heard as it is
+a.play(shot_, {.position = muzzle, .minDistance = 2.f});  // from a place in the world
+music_ = a.play(song_, {.bus = iroha::AudioBus::Music, .loop = true, .fadeIn = 2.f});
+
+// Cross-fade to another song:
+a.stop(music_, 3.f);
+music_ = a.play(other_, {.bus = iroha::AudioBus::Music, .loop = true, .fadeIn = 3.f});
+```
+
+`AudioConfig` (`ApplicationConfig::audio`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false`: `audio()` is null. It is also null if the mixer could not start (an error is logged; the application runs on). |
+| `device` | `true` | Play on the system's default device, following it when the user switches. Without a device everything runs silently (a warning is logged). `false`: call `mix()` for the samples. |
+| `sampleRate` | 48000 | Of the mix. Other sounds are converted when loaded. |
+| `maxVoices` | 128 | At once. Beyond it, the voice of lowest priority, then the quietest, gives way. |
+| `masterVolume` | 1 | |
+
+### Sounds
+
+| Function | Notes |
+|---|---|
+| `load(path, {stream, name})` | WAV, FLAC, MP3 or Ogg Vorbis. `stream` reads the file while playing: for music and long ambience. Fails with `NotFound`, `IoError` or `ParseError`. |
+| `create(SoundData, name)` | From samples of your own (1 or 2 channels, any rate; copied). |
+| `destroy(sound)` | Stops its voices. |
+| `valid(sound)`, `duration(sound)` | Seconds; 0 = unknown (some streamed files). |
+| `assets::loadSound(path)`, `assets::decodeSound(bytes)` | Decode to a `SoundData{samples, channels, sampleRate}` on any thread, e.g. in the background, then `create` it on the main thread. |
+
+In memory a sound takes 2 bytes per sample: about 100 KB per second in mono, 200 in stereo.
+
+### Voices
+
+`play(sound, SoundPlay)` returns a handle that may be ignored: a voice frees itself at its end.
+It is invalid if the sound is, or if `maxVoices` more important voices play. Handles of ended
+voices are safe to use; nothing happens.
+
+| `SoundPlay` field | Default | Meaning |
+|---|---|---|
+| `bus` | `Effects` | `Effects`, `Music`, `Ambience`, `Speech` or `Interface`. |
+| `volume`, `pitch` | 1 | Linear gain; playback speed (2 = an octave up). |
+| `pitchVariation`, `volumeVariation` | 0 | Random differences, so that repeated sounds (footsteps, shots) do not sound the same. |
+| `pan` | 0 | -1 to 1, for sounds without a position. |
+| `loop`, `fadeIn`, `delay`, `startAt`, `paused` | off | Times in seconds. |
+| `position` | none | World position. With one, the sound gets quieter with distance and comes from its direction; stereo is mixed down to one channel. |
+| `minDistance`, `maxDistance`, `rolloff` | 1, 60, 1 | Full volume up to `minDistance` (make it the size of the source), nothing from `maxDistance` on, and in between about half per doubling of the distance (`rolloff` 1; less carries further). `Audio::distanceGain` is this curve. |
+| `reverb` | 1 | Its share in the echo of the space (below). |
+| `doppler` | 1 | How much its motion bends its pitch: 0 = not, 1 = as in nature. |
+| `occlusion`, `occludable` | 0, `true` | Muffled by what stands in the way, 0 to 1; whether the occlusion query decides it. |
+| `priority` | 0 | Higher ones are kept when voices run out. |
+| `onFinished` | none | Called on the main thread (from `update`) when it has played to its end. Not when stopped. |
+
+| Method | Notes |
+|---|---|
+| `stop(voice, fade)`, `stopAll(fade)`, `stopAll(bus, fade)` | Seconds; 0 fades just long enough (10 ms) not to click. |
+| `playing(voice)` | True while paused, false from `stop` on. |
+| `setPaused`, `setVolume(voice, v, seconds)`, `setPitch`, `setPan`, `setLoop`, `seek` | No clicks: gains follow within 10 ms. |
+| `setPosition`, `setDistances` | Call `setPosition` each frame for what moves, or use a `SoundSource`. |
+| `setOcclusion(voice, amount)`, `occlusion(voice)` | By hand; the occlusion query no longer counts for this voice. |
+| `time(voice)`, `paused(voice)`, `audibility(voice)` | |
+
+### Mix
+
+| Method | Notes |
+|---|---|
+| `setListener({position, forward, up})` | Where the ears are. `Scene` does it (below). |
+| `setMasterVolume`, `setBusVolume(bus, v)` | Linear. For an options slider, map its 0..1 to decibels: `decibelsToGain(40 * (x - 1))`, and 0 at 0. |
+| `setBusPaused(bus, paused)` | Its voices wait where they are. For a pause menu, pause `Effects`, `Ambience` and `Speech`. |
+| `setBusMuffle(bus, amount)` | Dull it, as if heard through a wall (0 to 1): the music behind a menu, a stunned player. |
+| `setBusReverb(bus, amount)` | Its share in the echo. Default 1, but 0 for `Music` and `Interface`. |
+| `setSuspended(suspended)` | Freeze everything. The application does it while it is minimized and `pauseWhenMinimized` is set. |
+| `update(dt)` | The application calls it after `onRender`, every frame. |
+| `mix(out)` | Without a device: the next samples, interleaved stereo. |
+| `stats()` | `voices`, `sounds`, `soundBytes`, `stolen`, `peakLeft`, `peakRight`, `limiterGain`, `sampleRate`, `device`. |
+
+A limiter at the end of the mix holds it below full scale when many loud sounds meet, instead
+of letting it distort. If `limiterGain` is often well below 1, turn the sounds down.
+
+Sound ignores `setTimeScale`: in slow motion, lower the pitch of your voices yourself.
+
+### The world around the listener
+
+```cpp
+scene_->settings.reverb = iroha::ReverbSettings::forest();       // outside every zone
+scene_->createReverbZone("great hall", {.reverb = iroha::ReverbSettings::hall(), .blendDistance = 2.f},
+                         iroha::Transform{.position = center, .scale = {20.f, 8.f, 30.f}}); // its size in meters
+
+audio()->setOcclusionQuery([this](const glm::vec3& sound, const glm::vec3& ears) {
+    return physics_.rayHits(sound, ears) ? 0.8f : 0.f;           // your own ray cast
+});
+audio()->setUnderwater(cameraIsUnderWater ? 1.f : 0.f);          // each frame
+```
+
+**Echo.** `ReverbSettings`: `level` (loudness of the echo next to the sound; 0 = none), `decay`
+(seconds until it has died away, by 60 dB), `damping` (how much faster the high frequencies go:
+0 = tiles, 1 = curtains) and `preDelay` (seconds, up to 0.2). Presets: `none`, `room`, `bathroom`,
+`hall`, `cathedral`, `cave`, `tunnel`, `forest`. `mix(a, b, t)` blends two.
+
+| `ReverbZone` field | Default | Meaning |
+|---|---|---|
+| `reverb` | `hall()` | |
+| `shape` | `Box` | `Box` or `Ellipsoid`, of size 1 m at the entity: its scale is the size in meters. |
+| `blendDistance` | 1 | Meters outside it over which it fades. |
+| `priority` | 0 | Higher over lower; of equal ones, the smaller over the larger. |
+| `enabled` | `true` | |
+
+There is one echo at a time, that of the space the listener is in. Sounds far away have more echo
+in them than near ones. `Scene::reverbAt(position)` is what a listener there would hear. Without
+`Scene::setAudio`, set it yourself with `Audio::setReverb`; with it, the scene overwrites
+that every update.
+
+**Things in the way.** The engine does not know your walls. `setOcclusionQuery(query, perUpdate)`
+asks you how much stands between a sound and the ears: 0 = nothing, 0.8 = a wall, 1 = a thick wall
+all around. It is called on the main thread for voices with a position: when they start, and then in
+turns, at most `perUpdate` (16) a frame. The changes are smoothed. Sounds behind something
+get duller and quieter, their echo less so. Do not call `Audio` from inside the query.
+
+| Method | Notes |
+|---|---|
+| `setUnderwater(amount)` | Dulls `Effects`, `Ambience` and `Speech`; music and interface stay clear. The application says when: compare the camera with the water's surface. |
+| `setDoppler(factor)` | Scales the Doppler effect of everything (1 = as in nature, 0 = off). Speeds come from the positions of voices and listener, frame to frame. A jump of more than 100 m/s is a teleport and not heard; for something faster, set `pitch` yourself. |
+| `setAirAbsorption(factor)` | How much the air dulls distant sounds (1 = as in nature, 0 = off). |
+
+### Sound sources in a scene
+
+```cpp
+scene_->setAudio(audio());                                       // once
+scene_->setSoundSource(fire, {.sound = crackle_, .bus = iroha::AudioBus::Ambience,
+                              .minDistance = 1.5f, .maxDistance = 25.f});
+```
+
+| `Scene` method | Notes |
+|---|---|
+| `setAudio(audio)` | Let `update()` play the scene's sources and move the listener. |
+| `setListener(entity)` | Who hears. Default: the active camera. |
+| `setSoundSource(e, source)`, `removeSoundSource(e)`, `createSoundSource(name, source, transform, parent)` | |
+| `setReverbZone(e, zone)`, `removeReverbZone(e)`, `createReverbZone(name, zone, transform, parent)` | See above. |
+| `reverbAt(position)` | |
+
+`SoundSource`: `sound`, `bus`, `volume`, `pitch`, `loop` (true), `playing` (true), `fade` (0.05 s),
+`minDistance`, `maxDistance`, `rolloff`, `reverb`, `doppler`, `priority`. It follows the entity. Edit it with `patch`
+or through the registry; set `playing` to start and stop it. One that does not loop turns
+`playing` off at its end. Destroying the entity fades it out.
+
+### The engine's own sounds
+
+`iroha/audio/world_sounds.hpp`. `WorldSounds` plays splashes, streams, rivers, the sea, the wind and
+footsteps where they happen and as loud as they are. It makes the sounds itself, so there is nothing
+to load.
+
+```cpp
+sounds_ = std::move(*iroha::WorldSounds::create(*audio()));   // once; takes up to a second, 16 MB
+
+// Each frame in onRender, after the addPasses of the water:
+sounds_->from(*river_, riverTransform);                        // white water, and what falls into it
+sounds_->from(*waterfall_);                                    // a WaterStream, where it lands
+sounds_->from(*ocean_);                                        // the surf
+sounds_->wind(scene_->settings.wind, view.time);
+sounds_->walk(0, {.position = feet, .surface = iroha::StepSurface::Grass, .onGround = grounded});
+sounds_->update(deltaTime);                                    // last
+```
+
+Call only what you have. What is not mentioned in a frame fades out, and everything does while
+`deltaTime` is 0.
+
+| Method | Notes |
+|---|---|
+| `from(shallowWater, transform)` | Its splashes (`WaterBody`s falling in, wading, coming out), and a brook, rapids or a roar by its white water. Include it for a pool without a current too: for the splashes. |
+| `from(waterStream)` | A trickle, a pour or a waterfall, by the power of the fall. |
+| `from(ocean)` | With a seabed (`Ocean::setSeabed`): surf along the shores near the listener, and single waves breaking there. Elsewhere open water. |
+| `flow(id, points)` | A river of your own that is only a mesh: `WaterNoise{position, amount}` along it, in world space, every few meters. `amount` 1 = a brook over stones, 100 = rapids. |
+| `fall(id, landing)` | A waterfall of your own: a `WaterStreamLanding` with `landing` true, `position`, `velocity`, `flow` (m³/s) and, if it is wide, `across`. |
+| `wind(wind, time)` | With the time you give to `SceneView::time`, a gust is heard as it passes over the grass around you. |
+| `walk(id, Walker)` | Someone on foot, every frame, with a number of its own: a step for each stride, and one on landing. `position` of the feet, `surface`, `onGround`, `stride` (0 = by the speed), `weight` (1 = a person). |
+| `step(Footstep)` | One step now, for example from an animation. Use this or `walk` for the same feet, not both. |
+| `splash(WaterSplash)` | A splash of your own. |
+| `setSounds(kind, handles)`, `resetSounds(kind)`, `sounds(kind)` | Your recordings in place of a built-in sound, one or several (a random one plays each time). An empty list silences it. The sounds stay yours: put the built-in one back before you destroy them. |
+| `clear()` | Fade out all loops, e.g. when changing the level. |
+| `stats()` | `loops`, `splashes`, `breakers`, `steps`, `gust`. |
+
+`WorldSoundSettings` (`settings`): volumes `splashes`, `water`, `sea`, `wind`, `footsteps` (1);
+`leaves` (0): how many leaves around the listener the wind can rustle, 1 = in a forest; `shelter`
+(0): 1 = behind closed doors, where the wind is dull and quiet; `reach` (1): how far sounds carry.
+
+`StepSurface`: `Grass`, `Dirt`, `Sand`, `Gravel`, `Stone`, `Wood`, `Metal`, `Snow`, `Water`.
+`NaturalSound` lists all kinds. `synthesizeSound(kind, variation)` returns the samples of one, for a
+`SoundSource` of your own or to save.
+
+Loops play on the `Ambience` bus, the rest on `Effects`; echo, muffling by walls and the
+underwater effect apply as to any sound (for the wind it is `shelter` instead of the occlusion
+query).
+
+What they are made from is there for your own use too: `ShallowWater::noise()` (where the water is
+loud) and `windAt(wind, xz, time)` (the gust and the direction of the wind at a point, as vegetation
+feels it: for sails, smoke or cloth).
+
+Limits: output is stereo (on a surround system, the front speakers); sounds in front and behind
+differ only as the head turns; one echo at a time, without the shape of the room (no single
+echoes from a far wall); sound does not bend around corners or come through a door by itself.
+
+## 29. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
@@ -3221,11 +3442,12 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 29. Planned hooks
+## 30. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for animation, additive clips, root motion, masks per joint and inverse
+- **Later:** for sound, rain and thunder, and rustling at each tree;
+  for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
   previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;

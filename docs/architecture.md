@@ -58,7 +58,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Caustics | Light-space caustic map with photon splatting for the sun, chromatic dispersion, caustic volume for underwater shafts in the fog |
 | Errors | `Expected<T>` at API boundaries; asserts internally |
 | Style | `namespace iroha`, PascalCase types, camelCase functions, `trailingUnderscore_` members, `.clang-format` |
-| Out of scope | Audio, physics, scripting (to be added later as subsystems) |
+| Out of scope | Physics, scripting (to be added later as subsystems) |
 
 ## Engine layers
 
@@ -1598,6 +1598,72 @@ rays against the first version, and from 87 % to under 4 % with 1 grid and 32. R
 (`GpuSceneStats::giRays`): 0.52 M in the first version, 0.23 M now. The picture's mean is
 within 2 % of one with 512 rays, and after the candles go out half the bounced light is gone in
 9 frames.
+
+## Sound (M36)
+
+`Audio` (`engine/src/audio/audio.cpp`) is built on miniaudio, compiled in one file with
+stb_vorbis (`miniaudio_impl.cpp`). miniaudio provides devices, decoders, file streaming, resampling
+and the node graph; the parts that decide how it sounds are the engine's:
+
+```
+voice: samples or stream -> pitch, fade (ma_sound) -> low-pass, ear gains --+
+voice: ...                                         -> low-pass, ear gains --+-> bus --+-> echo -> master -> limiter -> device
+                                                                               bus ---+
+```
+
+- **Ear gains** (`EarNode`) are the last step of a voice: one gain per ear, smoothed per sample
+  with a 10 ms time constant, so changes per frame do not click. The main thread computes them in
+  `update()` from volume, distance and direction and hands them over as atomics. Panning has constant
+  power, with both ears at 1 in the middle, so a sound in front is as loud as one without a
+  position. miniaudio's own spatializer halves it there, and its distance curves never reach 0;
+  ours is inverse distance times a window that ends at `maxDistance`. Inside `minDistance` the
+  direction fades out, so that walking through a source does not flip it from ear to ear.
+- **Buses** are nodes of the same kind, with one gain for both ears. miniaudio's sound groups were not used: once they have
+  faded, they clip the mix at full scale, before the limiter.
+- **Echo** (M37). From the ear gains on, the mix has four channels: left, right, and what each
+  sends into the echo. A voice's send falls with the square root of its distance gain, so far
+  sounds are mostly echo. `SpaceNode` runs the sends through a feedback delay network
+  (`reverb.cpp`): a pre-delay, four all-passes per channel that smear clicks, then eight delay lines
+  of prime lengths (30 to 74 ms) that feed each other through a Householder matrix. The gain and
+  low-pass of each line follow from the decay times of low and high frequencies. The output is
+  normalized by what the lines give back, so a steady sound's echo is as loud as `level`,
+  whatever the decay. It rests when its tail has died away.
+- **Muffling** is a low-pass of two poles per voice and per bus. Occlusion, distance (air) and water set its
+  coefficient. Occlusion moves the coefficient geometrically from open to 350 Hz and the
+  gain to 0.35.
+- **Doppler** uses the speeds along the line between voice and listener, from their positions at
+  successive updates, smoothed over 60 ms so that objects moved in fixed physics steps do not
+  warble. The ratio goes into the resampler of `ma_sound`.
+- **The limiter** drops its gain at once when a sample would exceed 0.98 and lets it recover over
+  0.2 s.
+- **Voices end on the main thread.** The mixer only marks them; `update()` frees them and
+  runs their callbacks. So a slow frame never
+  interrupts the sound, it only delays what the frame would have changed.
+
+`--sound-test` mixes without a device and measures the samples: levels, frequencies, the balance of the
+ears, and the largest step between samples, which shows clicks.
+
+### World sounds (M38)
+
+`WorldSounds` (`world_sounds.cpp`) turns what the simulations know into voices; `natural_sounds.cpp`
+makes the samples. Water is mostly bubbles: each rings at about 3 / radius Hz and dies in
+milliseconds, and thousands of them over filtered noise make a trickle, a brook or rapids. The rest is
+noise through moving filters, plus damped tones for wood and metal. Loops repeat their noise and run
+the filters a second ahead, so they have no seam.
+
+- **Rivers.** `csStats` sums the speed of white water (foam x speed, and a little for clear, fast
+  water) over blocks of 16 x 16 cells into the statistics the CPU already reads back. `flow` adds up what arrives
+  at the listener from all blocks (power over distance squared) and plays it as one voice from their
+  weighted middle, whose `minDistance` is how far they spread. So a river on the right is
+  on the right, and one the listener stands in is all around.
+- **The sea** works the same way with points on rings around the listener, where
+  `Ocean::shoreAt` tells the depth: loud where the waves break. They are looked up twice a second
+  or after 2 m.
+- **Falls** go by the power of the falling water, flow x speed² / 2.
+- **Wind.** `windAt` is the CPU's copy of `windFieldAt` in `scene.slang`: change both together. They
+  agree to 0.0005.
+- Loops are named anew every frame, by source; one that is not named fades and is dropped, so nothing dangles when a
+  river is destroyed. Three layers per source (e.g. trickle, pour, waterfall) blend with equal power.
 
 ## Screenshots
 

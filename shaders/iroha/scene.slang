@@ -656,6 +656,7 @@ public struct WindParts {
     public float2 dir;
 };
 
+/// (Copied for the CPU: windAt in gpu_scene.cpp. Change both.)
 /// The global wind `w` at world `xz` and time `t`: gust fronts across the wind, a
 /// gustSize apart, carried downwind at the wind's speed (frozen turbulence), laid out in
 /// coordinates warped by a noise field that drifts more slowly, so the fronts bend, curl

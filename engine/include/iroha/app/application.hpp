@@ -24,8 +24,9 @@
 ///
 /// Frame order (see docs/hooks.md for the full contract):
 ///   poll events -> onEvent / listeners -> onFixedUpdate x N -> onUpdate -> onLateUpdate
-///   -> onGui -> onRender(FrameContext&) -> submit + present
+///   -> onGui -> onRender(FrameContext&) -> submit + present -> sound update
 
+#include "iroha/audio/audio.hpp"
 #include "iroha/core/time.hpp"
 #include "iroha/core/types.hpp"
 #include "iroha/platform/event.hpp"
@@ -55,6 +56,8 @@ struct ApplicationConfig {
     /// Create the Vulkan renderer. Without it, onGui/onRender are never called.
     bool enableRenderer = true;
     RendererConfig renderer;
+    /// Sound. A machine without a sound device plays silently.
+    AudioConfig audio;
     /// Make run() return 3 if the validation layer reported any error (for CI).
     bool failOnValidationErrors = false;
 };
@@ -78,6 +81,9 @@ public:
     [[nodiscard]] Window& window() { return *window_; }
     /// @brief The renderer, or nullptr when ApplicationConfig::enableRenderer is false.
     [[nodiscard]] Renderer* renderer() { return renderer_.get(); }
+    /// @brief Sound, or nullptr when AudioConfig::enabled is false (or the mixer could not start).
+    /// Valid from onInit to onShutdown.
+    [[nodiscard]] Audio* audio() { return audio_.get(); }
     [[nodiscard]] Input& input() { return input_; }
     [[nodiscard]] EventBus& events() { return events_; }
     [[nodiscard]] const FrameTime& time() const { return time_; }
@@ -115,12 +121,14 @@ private:
     ApplicationConfig config_;
     std::unique_ptr<Window> window_;
     std::unique_ptr<Renderer> renderer_;
+    std::unique_ptr<Audio> audio_;
     Input input_;
     EventBus events_;
     FrameTime time_;
     bool quitRequested_ = false;
     int exitCode_ = 0;
     bool minimized_ = false;
+    bool asleep_ = false; // minimized and paused, sound too
 };
 
 } // namespace iroha
