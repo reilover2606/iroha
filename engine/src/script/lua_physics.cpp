@@ -1,0 +1,648 @@
+// iroha.physics, and what entities do with it: bodies, characters, joints, touching.
+
+#include "lua_support.hpp"
+
+#include <glm/gtc/quaternion.hpp>
+
+#include <algorithm>
+#include <cmath>
+
+namespace iroha::script {
+
+namespace {
+
+constexpr std::string_view kBodyNames[] = {"static", "kinematic", "dynamic"};
+constexpr std::string_view kShapeNames[] = {"box", "ball", "capsule", "cylinder", "geometry"};
+constexpr std::string_view kJointNames[] = {"fixed", "point", "hinge", "slider", "distance", "cone"};
+
+Entity self(Call& c) { return entity(c, 1, "the entity"); }
+
+/// size, radius, height and offset for one of the shapes.
+PhysicsShape readShape(Options& o, PhysicsShapeType type) {
+    glm::vec3 size{1.f}, offset{0.f};
+    f32 radius = 0.5f, height = 2.f;
+    const bool sized = o.get("size", size), round = o.get("radius", radius), tall = o.get("height", height);
+    o.get("offset", offset);
+    if (type == PhysicsShapeType::Box) {
+        if (round || tall) fail("a box has a size, not a radius or height");
+        if (!(size.x > 0.f && size.y > 0.f && size.z > 0.f)) fail("size must be above 0");
+        return PhysicsShape::box(0.5f * size, offset);
+    }
+    if (sized) fail("size is for a box; this shape has a radius{}", type == PhysicsShapeType::Ball ? "" : " and height");
+    if (!(radius > 0.f)) fail("radius must be above 0");
+    if (type == PhysicsShapeType::Ball) {
+        if (tall) fail("a ball has no height");
+        return PhysicsShape::ball(radius, offset);
+    }
+    if (type == PhysicsShapeType::Capsule) {
+        if (!(height > 2.f * radius)) fail("a capsule's height includes its round ends: it must be more than twice the radius");
+        return PhysicsShape::capsule(radius, 0.5f * height - radius, offset);
+    }
+    if (!(height > 0.f)) fail("height must be above 0");
+    return PhysicsShape::cylinder(radius, 0.5f * height, offset);
+}
+
+// -- Bodies -------------------------------------------------------------------------------------
+
+int setBody(Call& c) {
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    if (missing(c, 2)) {
+        s.removeRigidBody(e);
+        return 0;
+    }
+    BodyDesc d;
+    Options o(c, 2, false);
+    o.choice("type", kBodyNames, d.type);
+    PhysicsShapeType shape = PhysicsShapeType::Box;
+    std::string geometry;
+    const bool shaped = o.choice("shape", kShapeNames, shape), of = o.get("geometry", geometry);
+    if (of) {
+        if (shaped && shape != PhysicsShapeType::Geometry) fail("geometry and shape '{}' do not go together", kShapeNames[static_cast<usize>(shape)]);
+        if (!c.vm.desc.geometry) fail("this application gives scripts no geometry");
+        const CollisionGeometryHandle g = c.vm.desc.geometry(geometry);
+        if (!g.valid()) fail("there is no geometry '{}'", geometry);
+        d.shapes = {PhysicsShape::of(g)};
+    } else if (shaped) {
+        if (shape == PhysicsShapeType::Geometry) fail("name the geometry: geometry = 'cliff'");
+        d.shapes = {readShape(o, shape)};
+    }
+    o.get("mass", d.mass);
+    o.get("density", d.density);
+    o.get("friction", d.friction);
+    o.get("bounce", d.bounce);
+    o.get("linearDamping", d.linearDamping);
+    o.get("angularDamping", d.angularDamping);
+    o.get("gravity", d.gravityFactor);
+    o.get("velocity", d.velocity);
+    o.get("angularVelocity", d.angularVelocity);
+    o.get("layer", d.layer);
+    o.get("sensor", d.sensor);
+    o.get("continuous", d.continuous);
+    o.get("canSleep", d.canSleep);
+    o.get("lockRotation", d.lockRotation);
+    o.choice("surface", kSurfaceNames, d.surface);
+    o.done();
+    if (d.layer >= kPhysicsLayers) fail("layer must be 0 to {}", kPhysicsLayers - 1);
+    s.setRigidBody(e, d);
+    return 0;
+}
+
+/// The physics of an entity that has any.
+struct Moving {
+    Physics* physics = nullptr;
+    BodyHandle body;               ///< not valid: the next step makes it
+    CharacterController* character = nullptr;
+    RigidBody* rigid = nullptr;
+};
+Moving moving(Call& c, Entity e) {
+    Scene& s = c.vm.scene();
+    Moving m;
+    m.physics = &c.vm.physics();
+    m.character = s.registry().try_get<CharacterController>(e);
+    m.rigid = s.registry().try_get<RigidBody>(e);
+    if (!m.character && !m.rigid) fail("'{}' has no body (see entity:setBody)", s.name(e));
+    m.body = s.body(e);
+    if (!m.physics->valid(m.body)) m.body = {};
+    return m;
+}
+
+int getVelocity(Call& c) {
+    const Entity e = self(c);
+    const Moving m = moving(c, e);
+    glm::vec3 v{0.f};
+    if (!m.rigid) v = m.body.valid() ? m.physics->state(m.character->character).velocity : glm::vec3(0.f);
+    else v = m.body.valid() ? m.physics->velocity(m.body) : m.rigid->desc.velocity;
+    pushVector(c.vm, c.L, v);
+    return 1;
+}
+int setVelocity(Call& c) {
+    const Entity e = self(c);
+    const Moving m = moving(c, e);
+    const glm::vec3 v = vector(c, 2, "velocity");
+    if (!m.rigid) {
+        if (m.body.valid()) m.physics->setVelocity(m.character->character, v);
+    } else if (m.body.valid()) {
+        m.physics->setVelocity(m.body, v);
+    } else {
+        m.rigid->desc.velocity = v;
+    }
+    return 0;
+}
+int getSpin(Call& c) {
+    const Moving m = moving(c, self(c));
+    pushVector(c.vm, c.L, !m.rigid ? glm::vec3(0.f) : m.body.valid() ? m.physics->angularVelocity(m.body) : m.rigid->desc.angularVelocity);
+    return 1;
+}
+int setSpin(Call& c) {
+    const Moving m = moving(c, self(c));
+    const glm::vec3 v = vector(c, 2, "angularVelocity");
+    if (!m.rigid) fail("a character does not turn by itself: set its rotation");
+    if (m.body.valid()) m.physics->setAngularVelocity(m.body, v);
+    else m.rigid->desc.angularVelocity = v;
+    return 0;
+}
+int getMass(Call& c) {
+    const Moving m = moving(c, self(c));
+    if (m.rigid && !m.body.valid()) return 0; // not known yet
+    lua_pushnumber(c.L, m.rigid ? m.physics->mass(m.body) : m.character->desc.mass);
+    return 1;
+}
+
+int push(Call& c) {
+    const Entity e = self(c);
+    const Moving m = moving(c, e);
+    PendingPush p{.entity = e, .impulse = vector(c, 2, "the impulse"), .point = {}};
+    if (!missing(c, 3)) p.point = vector(c, 3, "the point");
+    if (!m.rigid) fail("'{}' is a character: set its velocity", c.vm.scene().name(e));
+    if (!m.body.valid()) c.vm.pushes.push_back(p);
+    else if (p.point) m.physics->addImpulse(m.body, p.impulse, *p.point);
+    else m.physics->addImpulse(m.body, p.impulse);
+    return 0;
+}
+int addForce(Call& c) {
+    const Moving m = moving(c, self(c));
+    const glm::vec3 force = vector(c, 2, "the force");
+    if (!m.rigid) fail("a character walks: set its velocity");
+    if (!m.body.valid()) return 0; // it would act for the step that makes the body
+    if (missing(c, 3)) m.physics->addForce(m.body, force);
+    else m.physics->addForce(m.body, force, vector(c, 3, "the point"));
+    return 0;
+}
+int addTorque(Call& c) {
+    const Moving m = moving(c, self(c));
+    const glm::vec3 torque = vector(c, 2, "the torque");
+    if (!m.rigid) fail("a character does not turn by itself: set its rotation");
+    if (m.body.valid()) m.physics->addTorque(m.body, torque);
+    return 0;
+}
+
+int touching(Call& c) {
+    const Entity e = self(c);
+    const Moving m = moving(c, e);
+    lua_newtable(c.L);
+    if (!m.body.valid()) return 1;
+    std::vector<Entity> all;
+    for (const BodyHandle b : m.physics->touching(m.body)) {
+        const Entity other = c.vm.scene().entityOf(b);
+        if (other != kNullEntity && std::ranges::find(all, other) == all.end()) all.push_back(other);
+    }
+    lua_Integer k = 0;
+    for (const Entity other : all) {
+        pushEntity(c.vm, c.L, other);
+        lua_rawseti(c.L, -2, ++k);
+    }
+    return 1;
+}
+int touches(Call& c) {
+    const Moving a = moving(c, self(c)), b = moving(c, entity(c, 2, "the other entity"));
+    lua_pushboolean(c.L, a.body.valid() && b.body.valid() && a.physics->touching(a.body, b.body));
+    return 1;
+}
+
+// -- Characters -----------------------------------------------------------------------------------
+
+int setCharacter(Call& c) {
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    if (c.count() >= 2 && lua_isnil(c.L, 2)) {
+        s.removeCharacter(e);
+        return 0;
+    }
+    CharacterDesc d;
+    Options o(c, 2);
+    o.get("radius", d.radius);
+    o.get("height", d.height);
+    o.get("maxSlope", d.maxSlope);
+    o.get("stepHeight", d.stepHeight);
+    o.get("mass", d.mass);
+    o.get("strength", d.strength);
+    o.get("acceleration", d.acceleration);
+    o.get("airAcceleration", d.airAcceleration);
+    o.get("layer", d.layer);
+    o.done();
+    if (d.layer >= kPhysicsLayers) fail("layer must be 0 to {}", kPhysicsLayers - 1);
+    s.setCharacter(e, d);
+    return 0;
+}
+CharacterInput& inputOf(Call& c) {
+    const Entity e = self(c);
+    CharacterInput* in = c.vm.scene().characterInput(e);
+    if (!in) fail("'{}' is no character (see entity:setCharacter)", c.vm.scene().name(e));
+    return *in;
+}
+int walk(Call& c) {
+    CharacterInput& in = inputOf(c);
+    in.velocity = missing(c, 2) ? glm::vec3(0.f) : vector(c, 2, "the velocity");
+    return 0;
+}
+int jump(Call& c) {
+    CharacterInput& in = inputOf(c);
+    const f32 speed = numberOr(c, 2, 4.5f, "the speed");
+    if (speed < 0.f) fail("the speed cannot be below 0");
+    in.jump = speed;
+    return 0;
+}
+int swim(Call& c) {
+    CharacterInput& in = inputOf(c);
+    in.floating = missing(c, 2) || boolean(c, 2, "whether it floats");
+    return 0;
+}
+int setHeight(Call& c) {
+    (void)inputOf(c);
+    const Moving m = moving(c, self(c));
+    const f32 height = number(c, 2, "the height");
+    if (!(height > 0.f)) fail("the height must be above 0");
+    if (!m.body.valid()) {
+        m.character->desc.height = height;
+        lua_pushboolean(c.L, 1);
+    } else {
+        lua_pushboolean(c.L, m.physics->setHeight(m.character->character, height));
+    }
+    return 1;
+}
+int character(Call& c) {
+    const Entity e = self(c);
+    const CharacterController* cc = c.vm.scene().registry().try_get<CharacterController>(e);
+    if (!cc) return 0;
+    const Physics& p = c.vm.physics();
+    const CharacterState s = p.valid(cc->character) ? p.state(cc->character) : CharacterState{.height = cc->desc.height};
+    lua_newtable(c.L);
+    setField(c.vm, c.L, "velocity", s.velocity);
+    setField(c.L, "height", static_cast<f64>(s.height));
+    setField(c.L, "onGround", s.onGround);
+    setField(c.L, "sliding", s.sliding);
+    setField(c.vm, c.L, "groundNormal", s.groundNormal);
+    setField(c.vm, c.L, "ground", c.vm.scene().entityOf(s.ground));
+    setField(c.L, "surface", kSurfaceNames[static_cast<usize>(s.surface)]);
+    return 1;
+}
+
+// -- Queries --------------------------------------------------------------------------------------
+
+QueryFilter readFilter(Call& c, int index) {
+    QueryFilter f;
+    Options o(c, index);
+    o.get("sensors", f.sensors);
+    Entity ignore = kNullEntity;
+    if (o.get("ignore", ignore)) f.ignore = c.vm.scene().body(ignore);
+    if (o.field("layers")) {
+        if (!lua_istable(c.L, -1)) fail("layers must be a list of numbers, like {{0, 2}}");
+        f.layers = 0;
+        for (lua_Integer k = 1; lua_rawgeti(c.L, -1, k) != LUA_TNIL; ++k) {
+            const lua_Integer layer = lua_isinteger(c.L, -1) ? lua_tointeger(c.L, -1) : -1;
+            if (layer < 0 || layer >= static_cast<lua_Integer>(kPhysicsLayers)) fail("layers must be numbers from 0 to {}", kPhysicsLayers - 1);
+            f.layers |= 1u << static_cast<u32>(layer);
+            lua_pop(c.L, 1);
+        }
+        lua_pop(c.L, 2);
+    }
+    o.done();
+    return f;
+}
+int giveHit(Call& c, const std::optional<RayHit>& hit) {
+    if (!hit) return 0;
+    lua_newtable(c.L);
+    setField(c.vm, c.L, "entity", c.vm.scene().entityOf(hit->body));
+    setField(c.vm, c.L, "position", hit->position);
+    setField(c.vm, c.L, "normal", hit->normal);
+    setField(c.L, "distance", static_cast<f64>(hit->distance));
+    setField(c.L, "surface", kSurfaceNames[static_cast<usize>(hit->surface)]);
+    return 1;
+}
+struct Way {
+    glm::vec3 origin, direction;
+    f32 distance;
+};
+Way readWay(Call& c, int at) {
+    Way w{vector(c, 1, "the origin"), vector(c, at, "the direction"), number(c, at + 1, "the distance")};
+    if (!(glm::length(w.direction) > 1e-6f)) fail("the direction has no length");
+    if (w.distance < 0.f) fail("the distance cannot be below 0");
+    return w;
+}
+int raycast(Call& c) {
+    const Way w = readWay(c, 2);
+    const QueryFilter f = readFilter(c, 4);
+    return giveHit(c, c.vm.physics().raycast(w.origin, w.direction, w.distance, f));
+}
+int ballcast(Call& c) {
+    const f32 radius = number(c, 2, "the radius");
+    if (!(radius > 0.f)) fail("the radius must be above 0");
+    const Way w = readWay(c, 3);
+    const QueryFilter f = readFilter(c, 5);
+    return giveHit(c, c.vm.physics().sweep(PhysicsShape::ball(radius), {.position = w.origin}, w.direction, w.distance, f));
+}
+int giveEntities(Call& c, const std::vector<BodyHandle>& bodies) {
+    std::vector<Entity> all;
+    for (const BodyHandle b : bodies) {
+        const Entity e = c.vm.scene().entityOf(b);
+        if (e != kNullEntity && std::ranges::find(all, e) == all.end()) all.push_back(e);
+    }
+    lua_createtable(c.L, static_cast<int>(all.size()), 0);
+    lua_Integer k = 0;
+    for (const Entity e : all) {
+        pushEntity(c.vm, c.L, e);
+        lua_rawseti(c.L, -2, ++k);
+    }
+    return 1;
+}
+int inBall(Call& c) {
+    const glm::vec3 center = vector(c, 1, "the center");
+    const f32 radius = number(c, 2, "the radius");
+    if (!(radius > 0.f)) fail("the radius must be above 0");
+    const QueryFilter f = readFilter(c, 3);
+    return giveEntities(c, c.vm.physics().overlap(PhysicsShape::ball(radius), {.position = center}, f));
+}
+int inBox(Call& c) {
+    const glm::vec3 center = vector(c, 1, "the center"), size = vector(c, 2, "the size");
+    if (!(size.x > 0.f && size.y > 0.f && size.z > 0.f)) fail("the size must be above 0");
+    const glm::quat turn = missing(c, 3) ? glm::quat(1.f, 0.f, 0.f, 0.f) : quat(c, 3, "the rotation");
+    const QueryFilter f = readFilter(c, 4);
+    return giveEntities(c, c.vm.physics().overlap(PhysicsShape::box(0.5f * size), {center, turn}, f));
+}
+int gravity(Call& c) {
+    pushVector(c.vm, c.L, c.vm.physics().gravity());
+    return 1;
+}
+int setGravity(Call& c) {
+    c.vm.physics().setGravity(vector(c, 1, "gravity"));
+    return 0;
+}
+
+// -- Joints ----------------------------------------------------------------------------------------
+
+bool hasBody(Scene& s, Entity e) { return s.registry().any_of<RigidBody, CharacterController>(e); }
+
+/// Once both bodies are there. False: not yet.
+bool makeJoint(Vm& vm, ScriptJoint& j) {
+    Scene& s = vm.scene();
+    Physics& p = vm.physics();
+    const auto body = [&](Entity e, BodyHandle& out) {
+        if (e == kNullEntity) return true;
+        out = s.body(e);
+        return p.valid(out);
+    };
+    if (!body(j.a, j.desc.a) || !body(j.b, j.desc.b)) return false;
+    const auto made = p.createJoint(j.desc);
+    j.made = true;
+    if (!made) {
+        j.gone = true;
+        fail("no joint: {}", made.error().message);
+    }
+    j.joint = *made;
+    if (j.speed) p.setMotorSpeed(j.joint, j.speed->first, j.speed->second);
+    if (j.target) p.setMotorTarget(j.joint, j.target->first, j.target->second);
+    return true;
+}
+
+int joint(Call& c) {
+    Scene& s = c.vm.scene();
+    (void)c.vm.physics();
+    ScriptJoint j;
+    Options o(c, 1, false);
+    o.choice("type", kJointNames, j.desc.type);
+    if (!o.get("a", j.a)) fail("which entity? a = ...");
+    o.get("b", j.b);
+    j.desc.anchor = s.worldPosition(j.a);
+    o.get("anchor", j.desc.anchor);
+    o.get("anchorB", j.desc.anchorB);
+    if (j.desc.type == JointType::Distance && !j.desc.anchorB && j.b != kNullEntity) j.desc.anchorB = s.worldPosition(j.b);
+    o.get("axis", j.desc.axis);
+    o.get("min", j.desc.min);
+    o.get("max", j.desc.max);
+    o.get("coneAngle", j.desc.coneAngle);
+    o.get("springFrequency", j.desc.springFrequency);
+    o.get("springDamping", j.desc.springDamping);
+    o.get("friction", j.desc.friction);
+    o.get("breakForce", j.desc.breakForce);
+    o.get("collide", j.desc.collide);
+    o.done();
+    for (const Entity e : {j.a, j.b}) {
+        if (e != kNullEntity && !hasBody(s, e)) fail("'{}' has no body (see entity:setBody)", s.name(e));
+    }
+    (void)makeJoint(c.vm, j);
+    const u32 id = c.vm.nextId++;
+    c.vm.joints.emplace(id, std::move(j));
+    pushJoint(c.vm, c.L, id);
+    return 1;
+}
+
+/// Null once it is gone.
+ScriptJoint* jointAt(Call& c, u32* id = nullptr) {
+    if (!isObject(c.L, 1, c.vm.jointMeta)) fail("this must be a joint, not {} (joint:method())", describe(c, 1));
+    const u32 at = *static_cast<const u32*>(lua_touserdata(c.L, 1));
+    if (id) *id = at;
+    const auto it = c.vm.joints.find(at);
+    if (it == c.vm.joints.end() || it->second.gone) return nullptr;
+    ScriptJoint& j = it->second;
+    const Physics* p = c.vm.physicsOrNull();
+    return j.made && !(p && p->valid(j.joint)) ? nullptr : &j;
+}
+int jointValid(Call& c) {
+    lua_pushboolean(c.L, jointAt(c) != nullptr);
+    return 1;
+}
+int jointValue(Call& c) {
+    const ScriptJoint* j = jointAt(c);
+    if (!j) return 0;
+    lua_pushnumber(c.L, j->made ? c.vm.physics().jointValue(j->joint) : 0.f);
+    return 1;
+}
+int jointMotor(Call& c) {
+    ScriptJoint* j = jointAt(c);
+    const f32 speed = number(c, 2, "the speed"), strength = number(c, 3, "the strength");
+    if (!j) return 0;
+    j->speed = {speed, strength};
+    j->target.reset();
+    if (j->made) c.vm.physics().setMotorSpeed(j->joint, speed, strength);
+    return 0;
+}
+int jointMoveTo(Call& c) {
+    ScriptJoint* j = jointAt(c);
+    const f32 value = number(c, 2, "the value"), strength = number(c, 3, "the strength");
+    if (!j) return 0;
+    j->target = {value, strength};
+    j->speed.reset();
+    if (j->made) c.vm.physics().setMotorTarget(j->joint, value, strength);
+    return 0;
+}
+int jointRelease(Call& c) {
+    ScriptJoint* j = jointAt(c);
+    if (!j) return 0;
+    j->speed.reset();
+    j->target.reset();
+    if (j->made) c.vm.physics().motorOff(j->joint);
+    return 0;
+}
+void forgetListeners(Vm& vm, u32 joint) {
+    const auto it = vm.listeners.find(eventKey(LuaEvent::Break, static_cast<Entity>(joint)));
+    if (it == vm.listeners.end()) return;
+    const std::vector<CallbackPtr> all = std::move(it->second);
+    vm.listeners.erase(it);
+    for (const CallbackPtr& cb : all) vm.drop(cb);
+}
+int jointRemove(Call& c) {
+    u32 id = 0;
+    const ScriptJoint* j = jointAt(c, &id);
+    if (j && j->made) c.vm.physics().destroyJoint(j->joint);
+    c.vm.joints.erase(id);
+    forgetListeners(c.vm, id);
+    return 0;
+}
+int jointOnBreak(Call& c) {
+    u32 id = 0;
+    const ScriptJoint* j = jointAt(c, &id);
+    function(c, 2, "what to do");
+    const CallbackPtr cb = c.vm.keep(c.L, 2);
+    if (j) c.vm.listen(LuaEvent::Break, static_cast<Entity>(id), cb);
+    else c.vm.drop(cb);
+    pushCallback(c.vm, c.L, cb);
+    return 1;
+}
+
+} // namespace
+
+void updatePhysics(Vm& vm) {
+    Physics* p = vm.physicsOrNull();
+    if (!p) return;
+    Scene& s = vm.scene();
+    std::vector<PendingPush> pushes;
+    pushes.swap(vm.pushes);
+    for (const PendingPush& push : pushes) {
+        if (!s.valid(push.entity) || !s.registry().all_of<RigidBody>(push.entity)) continue;
+        const BodyHandle b = s.body(push.entity);
+        if (!p->valid(b)) {
+            if (!s.registry().get<RigidBody>(push.entity).failed) vm.pushes.push_back(push);
+        } else if (push.point) {
+            p->addImpulse(b, push.impulse, *push.point);
+        } else {
+            p->addImpulse(b, push.impulse);
+        }
+    }
+
+    std::vector<u32> broken;
+    for (auto it = vm.joints.begin(); it != vm.joints.end();) {
+        ScriptJoint& j = it->second;
+        const auto lost = [&](Entity e) { return e != kNullEntity && !(s.valid(e) && hasBody(s, e)); };
+        const bool alone = lost(j.a) || lost(j.b);
+        if (!alone && !j.made) {
+            try {
+                (void)makeJoint(vm, j);
+            } catch (const ScriptError& e) {
+                if (vm.desc.onError) vm.desc.onError(e.what());
+                else log::error("Lua: {}", e.what());
+            }
+        }
+        if (!alone && !j.gone && (!j.made || p->valid(j.joint))) {
+            ++it;
+            continue;
+        }
+        // Broken by force only if its bodies are still what they were.
+        const auto same = [&](Entity e, BodyHandle b) { return e == kNullEntity || s.body(e) == b; };
+        const u32 id = it->first;
+        const bool byForce = !alone && !j.gone && same(j.a, j.desc.a) && same(j.b, j.desc.b);
+        it = vm.joints.erase(it);
+        if (byForce) broken.push_back(id);
+        else forgetListeners(vm, id);
+    }
+    for (const u32 id : broken) {
+        vm.emit(LuaEvent::Break, static_cast<Entity>(id), [](lua_State*) { return 0; });
+        forgetListeners(vm, id);
+    }
+
+    // Collisions. Listeners may change anything: work on a copy.
+    const std::span<const Contact> now = p->contacts();
+    if (now.empty() || vm.listeners.empty()) return;
+    struct Meeting {
+        Contact contact;
+        Entity a, b;
+    };
+    std::vector<Meeting> all;
+    const auto heard = [&](LuaEvent event, Entity e) { return vm.listeners.contains(eventKey(event, e)); };
+    for (const Contact& c : now) {
+        const LuaEvent event = c.began ? LuaEvent::Touch : LuaEvent::TouchEnd;
+        const Entity a = s.entityOf(c.a), b = s.entityOf(c.b);
+        const bool wanted = heard(event, kNullEntity) || (a != kNullEntity && heard(event, a)) || (b != kNullEntity && heard(event, b));
+        if (wanted) all.push_back({c, a, b});
+    }
+    for (const Meeting& m : all) {
+        const Contact& c = m.contact;
+        const LuaEvent event = c.began ? LuaEvent::Touch : LuaEvent::TouchEnd;
+        // `own`, `other`: the surfaces of the listener and of what it meets.
+        const auto details = [&](lua_State* L, const glm::vec3& normal, StepSurface other) {
+            lua_newtable(L);
+            setField(L, "sensor", c.sensor);
+            if (!c.began) return;
+            setField(vm, L, "position", c.position);
+            setField(vm, L, "normal", normal);
+            setField(L, "speed", static_cast<f64>(c.speed));
+            setField(L, "mass", static_cast<f64>(c.mass));
+            setField(L, "surface", kSurfaceNames[static_cast<usize>(other)]);
+        };
+        if (m.a != kNullEntity) {
+            vm.emit(event, m.a, [&](lua_State* L) {
+                pushEntity(vm, L, m.b);
+                details(L, -c.normal, c.surfaceB);
+                return 2;
+            });
+        }
+        if (m.b != kNullEntity) {
+            vm.emit(event, m.b, [&](lua_State* L) {
+                pushEntity(vm, L, m.a);
+                details(L, c.normal, c.surfaceA);
+                return 2;
+            });
+        }
+        vm.emit(event, kNullEntity, [&](lua_State* L) {
+            pushEntity(vm, L, m.a);
+            pushEntity(vm, L, m.b);
+            details(L, c.normal, c.surfaceB);
+            return 3;
+        });
+    }
+}
+
+void installPhysics(lua_State* L, Vm& vm) {
+    static constexpr Entry kPhysics[] = {{"raycast", call<raycast>}, {"ballcast", call<ballcast>}, {"inBall", call<inBall>},       {"inBox", call<inBox>},
+                                         {"joint", call<joint>},     {"gravity", call<gravity>},   {"setGravity", call<setGravity>}};
+    static constexpr Entry kMethods[] = {{"setBody", call<setBody>},
+                                         {"push", call<push>},
+                                         {"addForce", call<addForce>},
+                                         {"addTorque", call<addTorque>},
+                                         {"touching", call<touching>},
+                                         {"touches", call<touches>},
+                                         {"setCharacter", call<setCharacter>},
+                                         {"character", call<character>},
+                                         {"walk", call<walk>},
+                                         {"jump", call<jump>},
+                                         {"swim", call<swim>},
+                                         {"setHeight", call<setHeight>}};
+    static constexpr Entry kGetters[] = {{"velocity", call<getVelocity>}, {"angularVelocity", call<getSpin>}, {"mass", call<getMass>}};
+    static constexpr Entry kSetters[] = {{"velocity", call<setVelocity>}, {"angularVelocity", call<setSpin>}};
+    static constexpr Entry kJoint[] = {{"valid", call<jointValid>},   {"value", call<jointValue>},     {"motor", call<jointMotor>},
+                                       {"moveTo", call<jointMoveTo>}, {"release", call<jointRelease>}, {"remove", call<jointRemove>},
+                                       {"onBreak", call<jointOnBreak>}};
+    pushEntityPart(L, vm, "methods");
+    addFunctions(L, vm, kMethods);
+    lua_pop(L, 1);
+    pushEntityPart(L, vm, "getters");
+    addFunctions(L, vm, kGetters);
+    lua_pop(L, 1);
+    pushEntityPart(L, vm, "setters");
+    addFunctions(L, vm, kSetters);
+    lua_pop(L, 1);
+
+    lua_newtable(L);
+    lua_newtable(L);
+    addFunctions(L, vm, kJoint);
+    lua_setfield(L, -2, "__index");
+    setField(L, "__name", std::string_view("joint"));
+    setField(L, "__metatable", false);
+    vm.jointMeta = luaL_ref(L, LUA_REGISTRYINDEX);
+
+    lua_newtable(L);
+    addFunctions(L, vm, kPhysics);
+    lua_setfield(L, -2, "physics");
+}
+
+} // namespace iroha::script

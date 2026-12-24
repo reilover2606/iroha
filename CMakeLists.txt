@@ -12,6 +12,8 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 # ---------------------------------------------------------------------------
 option(IROHA_BUILD_SANDBOX         "Build the sandbox demo application"            ON)
 option(IROHA_WARNINGS_AS_ERRORS    "Treat compiler warnings as errors"             OFF)
+option(IROHA_LUA                   "Build iroha::lua, the engine's functions for Lua scripts" ON)
+set(IROHA_LUA_TARGET "lua::lua" CACHE STRING "The CMake target of your Lua 5.4, for iroha::lua")
 option(IROHA_SHADER_DEBUG_INFO     "Embed debug info in compiled SPIR-V"           ON)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -45,6 +47,14 @@ find_package(fastgltf REQUIRED)
 find_package(simdjson REQUIRED)
 find_package(stb REQUIRED)
 find_package(Ktx REQUIRED)
+if(IROHA_LUA AND NOT TARGET ${IROHA_LUA_TARGET})
+    find_package(lua CONFIG QUIET)
+    if(NOT TARGET ${IROHA_LUA_TARGET})
+        # Not an error: an application that does not use scripts need not have Lua.
+        message(STATUS "iroha: no Lua (target ${IROHA_LUA_TARGET}), so no iroha::lua. See IROHA_LUA in docs/building.md")
+        set(IROHA_LUA OFF)
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Targets

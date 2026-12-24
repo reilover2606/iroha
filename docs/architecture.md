@@ -59,7 +59,7 @@ These were agreed before any code was written. They are listed here so later wor
 | Errors | `Expected<T>` at API boundaries; asserts internally |
 | Style | `namespace iroha`, PascalCase types, camelCase functions, `trailingUnderscore_` members, `.clang-format` |
 | Physics | Jolt Physics behind `iroha::Physics`, kept out of public headers (M40) |
-| Out of scope | Scripting (to be added later as a subsystem) |
+| Scripting | Functions for the application's own Lua 5.4 state, through Lua's C interface, in a separate library (M41) |
 
 ## Engine layers
 
@@ -1760,3 +1760,25 @@ Logging, the assert handler, `DeletionQueue::push` and `Device::defer` are threa
 `assets::loadGltf`, `assets::loadImage` and the other asset loaders touch no engine state
 and can run on any thread; upload their results on the main thread.
 Other APIs must be called from the main thread unless their documentation says otherwise.
+
+## Lua scripts (M41)
+
+`LuaApi` (`engine/src/script/`) adds functions to a Lua state; it does not own one. Applications differ in
+how they load, isolate and schedule scripts, and one that has scripts already keeps all of that. It is a library
+apart (`iroha::lua`), so an engine without scripts needs no Lua, and uses Lua's C interface alone, since a binding
+library here would force its version on applications that have another.
+
+- **Errors.** Lua, compiled as C, raises errors with `longjmp`, which skips C++ destructors. So functions throw a
+  `ScriptError`; the wrapper `call<F>` catches it, lets everything be cleaned up, and only then raises the Lua error from a plain
+  buffer. Inside a function only raw table access is used, which cannot raise errors. Foreign vectors, whose fields may run
+  code, are read in a protected call.
+- **Lifetimes.** All functions hold one *box*, a userdata with a pointer to the `Vm`. Whichever goes first, the state (through the
+  box's `__gc`) or the `LuaApi`, empties it, and the other sees that.
+- **Entities** are userdata with the entity's number, one per entity through a weak table, so that they compare and work as keys. EnTT's
+  numbers carry a version, so an old one never means a new entity.
+- **Events** are gathered first and told afterwards, from copies: a listener may destroy what it is told of, or add and remove
+  listeners. Listeners are kept by event and entity, so a collision nobody listens to costs one lookup.
+- **What needs a body** that the next physics step makes (joints, pushes) waits for it, so that scripts need not know of it.
+- **Vectors do not change**, because `e.position.x = 1` could only change a copy.
+
+`--script-test` runs without a GPU; `testSceneScripts` in `--self-test` has the rest, both mostly written in Lua.

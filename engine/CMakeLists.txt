@@ -133,3 +133,20 @@ iroha_set_target_options(iroha)
 
 # Engine shaders must be compiled before anything that runs the engine.
 add_dependencies(iroha iroha_engine_shaders)
+
+# ---------------------------------------------------------------------------
+# iroha::lua: the engine's functions for Lua scripts. A library of its own, so that an engine
+# without scripts needs no Lua.
+# ---------------------------------------------------------------------------
+if(IROHA_LUA)
+    add_library(iroha_lua STATIC
+        src/script/lua_api.cpp
+        src/script/lua_math.cpp
+        src/script/lua_physics.cpp
+        src/script/lua_scene.cpp
+        src/script/lua_sound.cpp
+        src/script/lua_support.cpp)
+    add_library(iroha::lua ALIAS iroha_lua)
+    target_link_libraries(iroha_lua PUBLIC iroha::iroha ${IROHA_LUA_TARGET})
+    iroha_set_target_options(iroha_lua)
+endif()

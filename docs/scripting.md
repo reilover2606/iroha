@@ -1,0 +1,202 @@
+# Lua scripting reference
+
+What the engine gives to Lua scripts. How an application adds it to its own Lua state is in
+[hooks.md, section 30](hooks.md#30-lua-scripts).
+
+Everything is in one global table, `iroha` (the application may name it differently). Parts the
+application did not give are missing: test with `if iroha.sound then`.
+
+```lua
+local npc = iroha.scene.spawn("robot", {position = {3, 0, 5}})
+npc:setCharacter{height = 1.7}
+npc:walk({0, 0, -1.5})
+npc:play("walk")
+
+npc:on("touch", function(other, contact)
+    if other and other.name == "player" then npc:play("wave", {loop = false}) end
+end)
+
+iroha.every(0.5, function()
+    local hit = iroha.physics.raycast(npc.position + {0, 1.5, 0}, npc.forward, 10, {ignore = npc})
+    if hit and hit.entity then iroha.log.info(npc.name, "sees", hit.entity.name) end
+end)
+```
+
+**Units** are those of the engine: meters, seconds, kilograms, radians (`math.rad(90)`). +Y is up. An
+entity's `forward` is its -Z, as for cameras and lights; many models face +Z.
+
+**Options** in braces are tables with names. All can be left out unless noted. A name that does not
+exist is an error that lists the right ones, so typing mistakes show.
+
+**Errors.** A wrong argument raises a Lua error with the line of the script; `pcall` catches it. An error
+in a function the engine called (an event, a timer) goes to the log with its traceback, once and not every
+frame, and the others go on.
+
+## Vectors and rotations
+
+Wherever a vector is wanted, `{1, 2, 3}`, `{x = 1, y = 2, z = 3}`, an `iroha.vec3` or any object with `x`, `y`
+and `z` will do, so an application's own vector type works too.
+
+| | |
+|---|---|
+| `iroha.vec3(x, y, z)`, `iroha.vec3()`, `iroha.vec3(v)` | A vector. `.x .y .z`; `+ - * /`, `==`, unary `-`; `tostring`. `v * w` multiplies each part. |
+| `v:length()`, `v:normalized()`, `v:dot(w)`, `v:cross(w)`, `v:distance(w)`, `v:lerp(w, t)` | |
+| `iroha.angles(pitch, yaw, roll)` | A rotation: about X, Y and Z, yaw first. |
+| `iroha.axisAngle(axis, angle)`, `iroha.facing(direction)`, `iroha.quat(x, y, z, w)` | Others. `facing` turns -Z to the direction. |
+| `q * r`, `q * v`, `q:inverse()`, `q:slerp(r, t)`, `q:angles()`, `.x .y .z .w` | `q * v` turns a vector. |
+
+Both are values and do not change: `e.position.x = 5` is an error. Write
+`e.position = {5, e.position.y, e.position.z}`.
+
+## iroha.scene
+
+| | |
+|---|---|
+| `find(name)`, `findAll(name)` | The first entity of that name (or nil), or a list of all. Searches the whole scene: keep the result. |
+| `entity(id)` | The entity with an `id`, or nil. |
+| `roots()` | A list of the entities without a parent. |
+| `create(name, {position, rotation, angles, scale, parent})` | A new, empty entity. `scale`: a number or a vector. |
+| `spawn(model, {position, rotation, angles, scale, parent, name})` | An instance of a model the application knows by that name. |
+| `camera()`, `setCamera(entity)` | The one the picture is taken from. |
+
+## Entities
+
+The same entity is always the same value, so it compares with `==` and works as a key:
+`mood[npc] = "angry"`. After it is destroyed, only `valid`, `id` and `destroy` still work.
+
+| Field | |
+|---|---|
+| `valid`, `id` | Whether it still exists; a number for the application or a saved game (of this run only). Read-only. |
+| `name` | |
+| `position`, `rotation`, `angles`, `scale` | Relative to the parent. `angles` is the rotation as (pitch, yaw, roll). |
+| `worldPosition` | |
+| `worldRotation`, `forward`, `right`, `up` | In the world. Read-only. |
+| `parent` | An entity or nil. Setting it keeps the entity where it is. |
+| `visible`, `castShadows` | Of its meshes and those below it: a whole model at once. |
+| `velocity`, `angularVelocity`, `mass` | With a body or as a character. `mass` is read-only, and nil before the first physics step. |
+
+| Method | |
+|---|---|
+| `destroy()` | With all its children. |
+| `children()`, `child(name)` | A list; the first of that name anywhere below it. |
+| `move(v)`, `rotate(axis, angle)`, `lookAt(target)` | `target`: a point or an entity. |
+| `distanceTo(target)`, `toWorld(point)`, `toLocal(point)` | |
+| `on(event, function)` | See [events](#events-and-time). |
+| `setMesh(mesh, material)`, `setMaterial(material)` | By the application's names. `setMesh(nil)` removes it. |
+| `setLight{type, color, intensity, range, innerAngle, outerAngle, castShadows, radius}` | Adds or changes a light: what is left out stays. `type`: `"point"`, `"spot"`, `"directional"`. `setLight(nil)` removes it, `light()` reads it. |
+| `setCamera{fov, zNear, zFar, aperture, shutter, iso, focus}` | Adds or changes a camera. |
+| `setMorph(target, weight)` | A morph target by name or number, of all meshes below it. |
+
+A name of the script's own cannot be set on an entity (`npc.mood = 1` is an error). But `iroha.Entity` holds the
+methods, and takes more of them:
+
+```lua
+function iroha.Entity:greet() iroha.log.info("I am " .. self.name) end
+```
+
+### Animation
+
+On the entity `spawn` returned, if the model has clips.
+
+| | |
+|---|---|
+| `play(clip, {fade, loop, speed, weight, time, layer, stopAtEnd, matchPhase, restart})` | Cross-fade to a clip (0.2 s). Playing it already: it goes on. `layer = 1` plays over the others, `stopAtEnd` fades it out when it ends, `matchPhase` keeps step (walk to run). |
+| `stop(clip, fade)` | Without a clip: all. |
+| `animations()` | The names of its clips. |
+| `animation(clip)` | nil, or `{time, duration, speed, weight, paused, finished}`. |
+| `setAnimation(clip, {time, speed, weight, paused})` | While it plays. |
+
+### Bodies and characters
+
+For a scene with physics. A new body is solid from the next physics step on; `push` and joints wait for it.
+
+| | |
+|---|---|
+| `setBody{...}`, `setBody(nil)` | Makes it solid. `type`: `"static"` (default), `"kinematic"` (moved by you), `"dynamic"`. `shape`: `"box"` with `size`, `"ball"` with `radius`, `"capsule"` or `"cylinder"` with `radius` and `height` (whole), or `geometry = "name"`; none: a box around the mesh. The entity's scale applies on top. Also `offset`, `mass` or `density`, `friction`, `bounce`, `gravity` (a factor), `linearDamping`, `angularDamping`, `velocity`, `angularVelocity`, `layer` (0 to 15), `sensor`, `continuous` (for fast things), `canSleep`, `lockRotation`, `surface`. |
+| `push(impulse, point)` | At once, in N·s: mass x speed. Without a point: at its center. |
+| `addForce(force, point)`, `addTorque(torque)` | For the next step only: call it in `"fixedUpdate"`. |
+| `touching()`, `touches(other)` | What it touches now. |
+| `setCharacter{radius, height, maxSlope, stepHeight, mass, strength, acceleration, airAcceleration, layer}` | Someone on foot; the entity's position is that of the feet. `setCharacter(nil)` removes it. |
+| `walk(velocity)` | Until told otherwise; `walk()` stops. |
+| `jump(speed)` | 4.5 m/s, the default, is a meter high. Only from the ground. |
+| `swim(floating)`, `setHeight(height)` | Without gravity (then `walk` also goes up and down); duck (false: no room to stand up). |
+| `character()` | nil, or `{velocity, height, onGround, sliding, groundNormal, ground, surface}`. |
+
+A `surface` is one of `"grass" "dirt" "sand" "gravel" "stone" "wood" "metal" "snow" "water"`.
+
+### Sound
+
+| | |
+|---|---|
+| `playSound(name, options)` | Once, where the entity is now. Options as for `iroha.sound.play`. |
+| `setSound{sound, volume, pitch, loop, playing, fade, bus, minDistance, maxDistance, rolloff, reverb, doppler, priority}` | A sound that stays with it. What is left out stays; `sound` is needed the first time. `setSound(nil)` removes it. |
+
+## iroha.physics
+
+| | |
+|---|---|
+| `raycast(origin, direction, distance, filter)` | nil, or the first hit: `{entity, position, normal, distance, surface}`. `entity` is nil if the application made the body without one. |
+| `ballcast(origin, radius, direction, distance, filter)` | The same with a thick ray. |
+| `inBall(center, radius, filter)`, `inBox(center, size, rotation, filter)` | A list of the entities there. |
+| `gravity()`, `setGravity(v)` | |
+| `joint{type, a, b, anchor, axis, min, max, ...}` | Joins `a` to `b`, or to the world without `b`. `type`: `"point"` (default), `"fixed"`, `"hinge"`, `"slider"`, `"distance"`, `"cone"`. `anchor` is in the world (default: at `a`). Also `anchorB`, `coneAngle`, `springFrequency`, `springDamping`, `friction`, `breakForce`, `collide`: as in `JointDesc`. |
+
+A `filter` is `{ignore = entity, layers = {0, 2}, sensors = true}`.
+
+A joint has `valid()`, `value()` (angle, position or distance; nil once it is gone), `motor(speed, strength)`,
+`moveTo(value, strength)`, `release()` (motor off), `onBreak(function)` and `remove()`.
+
+## iroha.sound
+
+| | |
+|---|---|
+| `play(name, {...})` | Returns the playing sound. Options: `volume`, `pitch`, `pitchVariation`, `volumeVariation`, `pan`, `loop`, `fadeIn`, `delay`, `startAt`, `bus`, `position`, `minDistance`, `maxDistance`, `rolloff`, `reverb`, `doppler`, `priority`, `finished` (a function: it played to its end). |
+| `volume(bus)`, `setVolume(bus, v)` | Without a bus: the master volume. Buses: `"effects" "music" "ambience" "speech" "interface"`. |
+| `stopAll(bus, fade)` | Without a bus: every sound, `stopAll(fade)`. |
+
+A playing sound has `playing()`, `stop(fade)`, `pause(paused)`, `setVolume(v, seconds)`, `setPitch(p)`,
+`setPosition(v)` and `time()`. Keeping it is not necessary.
+
+## iroha.input
+
+`down(key)`, `pressed(key)` and `released(key)`; the last two are true for one frame. `mouseDown(button)`,
+`mousePressed(button)`, `mouseReleased(button)` (`"left"`, the default, `"middle"`, `"right"`, `"x1"`, `"x2"`).
+`mousePosition()`, `mouseMotion()` and `mouseWheel()` return two numbers.
+
+Keys are named after their place on a US keyboard, in any case: `"A"` to `"Z"`, `"0"` to `"9"`, `"F1"` to `"F12"`,
+`"Space" "Return" "Escape" "Tab" "Backspace" "Up" "Down" "Left" "Right" "LeftShift" "LeftCtrl" "LeftAlt" "LeftSuper"` (and
+`Right...`), `"Insert" "Delete" "Home" "End" "PageUp" "PageDown" "CapsLock" "ScrollLock" "PrintScreen" "Pause"`, `"Minus" "Equals"
+"LeftBracket" "RightBracket" "Backslash" "Semicolon" "Apostrophe" "Grave" "Comma" "Period" "Slash"`, and `"Kp0"` to `"Kp9"`,
+`"KpEnter" "KpPlus" "KpMinus" "KpMultiply" "KpDivide" "KpPeriod"`.
+
+## iroha.world
+
+| | |
+|---|---|
+| `wind()`, `setWind{speed, direction, gusts, gustSize, turbulence}` | m/s; `direction` in degrees, as `Wind::direction`: 0 blows toward +X, 90 toward +Z. |
+| `sky()`, `setSky{zenith, horizon, ground, intensity, ambient}` | Colors and brightness of the procedural sky. |
+| `waterDepth(point)` | Meters under water, 0 = not. Only if the application gave it. |
+
+## Events and time
+
+| | |
+|---|---|
+| `iroha.on(event, function)` | See below. |
+| `iroha.after(seconds, function)`, `iroha.every(seconds, function)` | Once; again and again (0: every frame). |
+| `iroha.time()`, `iroha.delta()` | Seconds of game time since the start, and of this frame. They stand still while the game is paused. |
+| `iroha.log.debug(...)`, `.info(...)`, `.warn(...)`, `.error(...)` | Like `print`, to the engine's log. |
+
+`on`, `after`, `every` and `onBreak` return a handle with `remove()` and `active()`.
+
+| Event | On | The function gets |
+|---|---|---|
+| `"update"` | `iroha` | `dt`, once per frame |
+| `"fixedUpdate"` | `iroha` | `dt`, after each physics step |
+| `"touch"` | an entity | `other` (nil if it has no entity), `{position, normal, speed, mass, surface, sensor}`: `normal` points toward this entity, `speed` is how hard they met (m/s), `surface` is the other's |
+| | `iroha` | `a`, `b` and the same: every touch in the scene; `normal` points from `a` to `b`, `surface` is `b`'s |
+| `"touchEnd"` | both | the same without the details, only `{sensor}` |
+| `"animationEnd"` | an entity | the clip's name, when one that does not loop is over |
+| `"destroy"` | an entity | the entity, which is gone by then |
+
+A sensor (`setBody{sensor = true}`) lets things through and tells of them with `"touch"` and `"touchEnd"`: a trigger zone.
+When an entity is destroyed, its listeners go with it.

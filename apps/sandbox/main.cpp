@@ -118,6 +118,8 @@
 //   --no-audio      without sound
 //   --physics       a yard with crates, a wrecking ball, a door, stairs, a lift and a robot that walks
 //                   (arrows: walk it, Space: jump, B: throw a ball)
+//   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
+//   --script-test   check those functions as far as they need no scene, and exit (no window)
 //   --physics-test  drop, stack, walk, float and measure, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
 //   --sound-demo F  mix two and a half minutes of examples into the WAV file F and exit
@@ -192,6 +194,10 @@
 #include "physics_demo.hpp"
 #include "physics_test.hpp"
 #include "sound_demo.hpp"
+#if SANDBOX_HAS_LUA
+#include "script_demo.hpp"
+#include "script_test.hpp"
+#endif
 
 #include <iroha/iroha.hpp>
 
@@ -375,6 +381,7 @@ struct SandboxOptions {
     bool faucet = false;
     bool wading = false;
     bool physics = false;
+    std::string script;
     bool sounds = false;
     u32 waterCells = 128;
     bool waterOpen = false;
@@ -762,6 +769,10 @@ protected:
             if (!options_.view) lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
 
+#if SANDBOX_HAS_LUA
+        if (!options_.script.empty() && !startScript()) return false;
+#endif
+
         scene_->setAudio(audio());
         if (options_.sounds) {
             startSounds();
@@ -819,6 +830,9 @@ protected:
         scene_->stepPhysics(h);
         if (worldSounds_) worldSounds_->from(*physics_);
         if (yard_) yard_->afterStep(h);
+#if SANDBOX_HAS_LUA
+        if (script_) script_->fixedUpdate(h);
+#endif
     }
 
     void onUpdate(f64 dt) override {
@@ -841,6 +855,9 @@ protected:
             if (pool_) movePool(static_cast<f32>(time().delta));
             cueCharacters();
             scene_->animate(static_cast<f32>(dt));
+#if SANDBOX_HAS_LUA
+            if (script_) script_->update(static_cast<f32>(dt));
+#endif
         }
 
         fpsAccum_ += time().unscaledDelta;
@@ -1097,6 +1114,13 @@ protected:
                 log::info("Pool: a ball at {:.2f} m, {:.2f} m deep in the water", physics_->pose(b).position.y - kPoolPosition.y, waterPhysics_->depth(b));
             }
         }
+#if SANDBOX_HAS_LUA
+        if (script_) {
+            script_->report();
+            if (!script_->ok()) requestQuit(4);
+            script_.reset();
+        }
+#endif
         destroyPhysics();
         destroyFlowingWater();
         destroyWater();
@@ -1853,6 +1877,19 @@ private:
         if (!robot) log::error("--physics: {}", robot.error().message);
         yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), kYardPosition);
     }
+
+#if SANDBOX_HAS_LUA
+    bool startScript() {
+        if (!startPhysics()) return false;
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!robot) log::error("--script: {}", robot.error().message);
+        script_ = std::make_unique<sandbox::ScriptDemo>(*scene_, audio(), input(), boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), options_.script);
+        const auto eye = script_->vector("eye"), target = script_->vector("target");
+        if (!options_.view && eye && target) lookFrom(*eye, *target);
+        return script_->ok();
+    }
+#endif
 
     void guiPhysics() {
         if (!ImGui::CollapsingHeader("Physics")) return;
@@ -2769,6 +2806,17 @@ private:
     }
 
     /// Entities with bodies: made, moved both ways, parented, scaled, destroyed. In a Physics of its own.
+#if SANDBOX_HAS_LUA
+    void testSceneLua() {
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!check(robot.has_value(), "a model for scripts")) return;
+        check(sandbox::testSceneScripts(*scene_, boxMesh(), *robot) == 0, "scripts in a scene");
+        gpu_->destroyModel(*robot);
+        scene_->setPhysics(physics_.get());
+    }
+#endif
+
     void testScenePhysics() {
         auto made = Physics::create({.threads = 1});
         if (!check(made.has_value(), "physics")) return;
@@ -4368,6 +4416,9 @@ private:
         case 38:
             testSceneSoundStart();
             testScenePhysics();
+#if SANDBOX_HAS_LUA
+            testSceneLua();
+#endif
             check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
             debugView_ = testDebugView_;
             scene_->settings.subsurface.enabled = testSubsurface_;
@@ -6061,6 +6112,9 @@ private:
     std::unique_ptr<Physics> physics_; ///< of the yard and the pool
     std::unique_ptr<WaterPhysics> waterPhysics_;
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
+#if SANDBOX_HAS_LUA
+    std::unique_ptr<sandbox::ScriptDemo> script_;
+#endif
     struct Limb {
         Entity joint = kNullEntity;
         u32 body = 0;
@@ -6321,6 +6375,14 @@ int main(int argc, char** argv) {
             config.audio.enabled = false;
         } else if (arg == "--physics-test") {
             return sandbox::testPhysics() == 0 ? 0 : 4;
+        } else if (arg == "--script-test" || (arg == "--script" && i + 1 < argc)) {
+#if SANDBOX_HAS_LUA
+            if (arg == "--script-test") return sandbox::testScripts() == 0 ? 0 : 4;
+            options.script = argv[++i];
+#else
+            log::error("{}: this sandbox was built without Lua (IROHA_LUA)", arg);
+            return 1;
+#endif
         } else if (arg == "--sound-test") {
             return sandbox::testSound() == 0 ? 0 : 4;
         } else if (arg == "--sound-demo" && i + 1 < argc) {

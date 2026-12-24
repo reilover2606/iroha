@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#31-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#32-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -34,8 +34,9 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [27. Custom shaders: surface shaders and pass hooks](#27-custom-shaders-surface-shaders-and-pass-hooks)
 - [28. Sound](#28-sound)
 - [29. Physics](#29-physics)
-- [30. Build hooks (CMake)](#30-build-hooks-cmake)
-- [31. Planned hooks](#31-planned-hooks)
+- [30. Lua scripts](#30-lua-scripts)
+- [31. Build hooks (CMake)](#31-build-hooks-cmake)
+- [32. Planned hooks](#32-planned-hooks)
 
 ---
 
@@ -3701,20 +3702,95 @@ Sleeping bodies cost next to nothing, static ones only when something is near. I
 (`--physics-test` prints it for yours). The first steps after many bodies are made cost the most.
 When frames take long, several steps run per frame (`ApplicationConfig::maxFrameDelta` limits it).
 
-## 30. Build hooks (CMake)
+## 30. Lua scripts
+
+`#include <iroha/script/lua_api.hpp>` (not in `iroha.hpp`), and link `iroha::lua` beside `iroha::iroha`.
+
+The engine does not run scripts. An application that does has a Lua state; `LuaApi::install` adds one table to
+it, `iroha`, with functions for entities, animation, physics, sound, input and events. What scripts can do
+with it is in [scripting.md](scripting.md). Your loading, sandboxing, saving and scheduling of scripts stay as
+they are, and so do your own functions.
+
+```cpp
+// Once, after the scene and its Physics are there. L: Lua 5.4, from luaL_newstate, sol2 (lua.lua_state()), ...
+iroha::LuaApiDesc desc{.scene = scene_.get(), .audio = audio(), .input = &input()};
+desc.model = [this](std::string_view name) { return models_.handle(name); }; // what "oak" means in a script
+desc.sound = [this](std::string_view name) { return sounds_.handle(name); };
+auto made = iroha::LuaApi::install(L, std::move(desc));
+if (!made) return fail(made.error().message);
+lua_ = std::move(*made);
+
+void onFixedUpdate(f64 dt) override {
+    scene_->stepPhysics(h);
+    lua_->fixedUpdate(h);            // after every step: collisions
+}
+void onUpdate(f64 dt) override {
+    scene_->applyPhysics(alpha);
+    scene_->animate(h);
+    lua_->update(h);                 // timers and the other events
+    scene_->update();
+}
+```
+
+**With scripts you already have.** Nothing of theirs changes; they can use `iroha` beside your functions. To
+give an NPC its entity, push it where your code expects it. With sol2:
+
+```cpp
+lua_->push(L, npc.entity);                                   // the same value scripts get from iroha.scene
+npcTable["entity"] = sol::stack::pop<sol::object>(L);
+```
+
+If your scripts run in environments of their own (`sol::environment`, `_ENV`), put the table there as well:
+`lua_->push(L)` pushes it.
+
+| `LuaApiDesc` | |
+|---|---|
+| `scene`, `audio`, `input` | What scripts reach. Null: that part is missing. They must outlive the `LuaApi`. |
+| `physics`, `world` | false: no bodies, characters and rays; no wind and sky. |
+| `global` | The table's name, `"iroha"`. Empty: no global; use `push`. |
+| `model`, `mesh`, `material`, `sound`, `geometry` | A name in a script to a handle. An invalid handle = unknown, an error for the script. Unset: scripts cannot use these. |
+| `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. |
+| `pushVector` | Give scripts your own vector type instead of `iroha.vec3`. Taking vectors needs no hook: anything with `x`, `y`, `z` works. |
+| `onError` | Errors in functions the engine called, with traceback. Default: the log. |
+
+| `LuaApi` | |
+|---|---|
+| `install(L, desc)` | One per state. An error if the state is of another Lua version. Several states (one per NPC, say) can each have one; call the updates of each. |
+| `fixedUpdate(dt)` | After each `Scene::stepPhysics`. Without it: no `"touch"`, `"touchEnd"`, `"fixedUpdate"`, joints that wait or break. |
+| `update(dt)` | Once per frame, after `Scene::animate`. Pass game time: 0 while paused. |
+| `push(L)`, `push(L, entity)`, `push(L, vec3)` | The table; an entity; a vector. `L` may be a coroutine of the state. |
+| `toEntity(L, index)`, `toVector(L, index)` | Back: for functions of yours that scripts call with them. |
+| `callbackCount()` | Listeners and timers that wait. One that only grows is a leak in a script. |
+
+Order of destruction does not matter between the state and the `LuaApi`. Functions a script kept from a `LuaApi` that is
+gone raise an error. To reload scripts, close your state and make both anew, or destroy the `LuaApi` (which removes
+every listener and timer) and install it again. Entities the scripts made stay; destroy them yourself.
+
+**What scripts are trusted with.** The functions check their arguments, so a wrong one is a Lua error and no crash. They do not
+limit how much a script does: it can destroy any entity of the scene, make a million, or loop forever. For scripts of strangers (mods), open only safe
+libraries of Lua, and set an instruction hook (`lua_sethook`).
+
+**One Lua.** The program must contain one copy of Lua: link the same library as `iroha::lua` does
+([building.md](building.md#lua)). It must be compiled as C (the usual case), or, if it is compiled as C++, `lua.hpp` must say so.
+
+Everything runs on the main thread. A call costs a fraction of a microsecond; vectors are small objects
+for the garbage collector.
+
+## 31. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
 | Function / target | Purpose |
 |---|---|
 | `iroha::iroha` | Link this to use the engine. |
+| `iroha::lua` | Link this too for `LuaApi` (section 30). Exists if `IROHA_LUA` is on and Lua was found: `if(TARGET iroha::lua)`. |
 | `iroha_add_shaders(<name> SOURCES ... [BASE_DIR] [INCLUDE_DIRS] [OUTPUT_DIR] [DEFINES])` | Compile Slang modules to SPIR-V at build time. See [shaders.md](shaders.md). |
 | `iroha_set_target_options(<target>)` | Apply iroha's warning flags and platform defines. |
 | `iroha_copy_slang_runtime(<target>)` | On Windows, copy the Slang DLLs next to an executable. Required for executables linking iroha with `IROHA_SHADER_HOT_RELOAD` on. |
 | `iroha::slang` | Imported Slang library target. |
 
 Cache options: `IROHA_BUILD_SANDBOX`, `IROHA_WARNINGS_AS_ERRORS`, `IROHA_SHADER_DEBUG_INFO`,
-`IROHA_SHADER_HOT_RELOAD` (link Slang into the engine; default ON), `IROHA_SLANG_ROOT`,
+`IROHA_SHADER_HOT_RELOAD` (link Slang into the engine; default ON), `IROHA_LUA` (build `iroha::lua`; default ON), `IROHA_LUA_TARGET`, `IROHA_SLANG_ROOT`,
 `IROHA_SLANG_VERSION`, `IROHA_SLANG_DOWNLOAD`, `IROHA_SHADER_OUTPUT_DIR`.
 
 To hot-reload your own shaders, add their source folder to
@@ -3727,11 +3803,11 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 31. Planned hooks
+## 32. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for physics, ragdolls from a model's skeleton, vehicles, soft bodies, and
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, ragdolls from a model's skeleton, vehicles, soft bodies, and
   floating on the ocean's waves (today at its level);
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse

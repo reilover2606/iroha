@@ -45,7 +45,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M38** | The engine's own sounds, synthesized and replaceable: splashes, streams, rivers, surf and breakers, wind with its gusts, footsteps on nine surfaces | done |
 | **M39** | Occlusion culling: objects hidden behind others are not drawn, decided on the GPU in the same frame (two phases, a depth pyramid), with the same image | done |
 | **M40** | Physics (on Jolt Physics): rigid bodies, joints, motors, sensors, characters on foot, ray casts and sweeps; entities moved by it; bodies that float and drift in the engine's water; the sounds of things knocking together | done |
+| **M41** | Lua: the engine's functions for scripts, added to the Lua state an application has: entities, animation, physics, characters, sound, input, timers, collisions | done |
 
 ## Later
 
-Scripting.
+Nothing is planned in order. Ideas are listed under [planned hooks](hooks.md#32-planned-hooks).
