@@ -10,6 +10,9 @@ class IrohaConan(ConanFile):
 
     name = "iroha"
     settings = "os", "compiler", "build_type", "arch"
+    # iroha::lua, the engine's functions for Lua scripts (see IROHA_LUA in docs/building.md).
+    options = {"with_lua": [True, False]}
+    default_options = {"with_lua": True}
 
     def requirements(self):
         # Vulkan stack. Versions are kept in lock-step on the same SDK release.
@@ -31,6 +34,10 @@ class IrohaConan(ConanFile):
         self.requires("stb/cci.20240531")
         # Sound devices, decoding, mixing.
         self.requires("miniaudio/0.11.26")
+        # Rigid bodies and collisions. Built for CPUs with AVX2.
+        self.requires("joltphysics/5.6.0")
+        if self.options.with_lua:
+            self.requires("lua/5.4.8")
         # KTX2 textures and the Basis Universal transcoder.
         self.requires("ktx/4.4.2")
 

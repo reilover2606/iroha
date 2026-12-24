@@ -247,6 +247,65 @@ SoundData breaker(Random& r) {
     return finish(t);
 }
 
+/// Something solid of about 15 kg knocks once: its own tones, and the crack of the surfaces.
+SoundData impact(Random& r, NaturalSound kind) {
+    const f32 tone = r.range(0.9f, 1.12f);
+    Track t(kind == NaturalSound::ImpactMetal ? 1.4f : 0.55f, false);
+    const f32 rate = t.rate;
+    Filter a, b;
+    const auto tones = [&](const auto& modes) {
+        for (const auto& m : modes) t.ring(0.0008f, m[0] * tone * r.range(0.985f, 1.015f), m[1], m[2] * r.range(0.6f, 1.f));
+    };
+    switch (kind) {
+        case NaturalSound::ImpactStone: {
+            constexpr f32 kModes[][3] = {{105.f, 60.f, 0.55f}, {890.f, 150.f, 0.25f}, {1730.f, 210.f, 0.2f}, {3140.f, 300.f, 0.12f}};
+            tones(kModes);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 1500.f * tone, 0.8f, rate);
+                b.next(x, 4200.f, 0.7f, rate);
+                return 1.1f * a.band * burst(s, 0.0008f, 0.011f) + 0.35f * b.high * burst(s, 0.0005f, 0.004f);
+            });
+            for (u32 i = 0; i < 14; ++i) { // chips
+                const f32 loud = r.next();
+                t.ring(0.01f + 0.16f * r.next() * r.next(), r.octaves(2200.f, 6000.f), r.range(700.f, 1300.f), 0.14f * loud * loud);
+            }
+            break;
+        }
+        case NaturalSound::ImpactWood: {
+            constexpr f32 kModes[][3] = {{128.f, 30.f, 0.75f}, {236.f, 38.f, 0.6f}, {418.f, 52.f, 0.42f}, {690.f, 75.f, 0.28f}, {1130.f, 120.f, 0.16f}};
+            tones(kModes);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 1300.f * tone, 0.8f, rate);
+                return 0.7f * a.band * burst(s, 0.0008f, 0.009f);
+            });
+            break;
+        }
+        case NaturalSound::ImpactMetal: {
+            // A plate's modes are out of tune with each other; the high ones die first.
+            constexpr f32 kModes[][3] = {{183.f, 6.f, 0.3f},  {412.f, 6.5f, 0.38f}, {731.f, 8.f, 0.32f},  {1165.f, 9.f, 0.26f},
+                                         {1687.f, 12.f, 0.2f}, {2390.f, 16.f, 0.15f}, {3350.f, 24.f, 0.1f}, {4720.f, 36.f, 0.07f}};
+            tones(kModes);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 3400.f * tone, 0.8f, rate);
+                return 0.6f * a.band * burst(s, 0.0005f, 0.006f);
+            });
+            break;
+        }
+        default: // soft
+            t.ring(0.002f, 62.f * tone, 28.f, 0.9f);
+            t.ring(0.002f, 97.f * tone, 45.f, 0.35f);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 330.f * tone, 0.7f, rate);
+                b.next(x, 1900.f * tone, 0.7f, rate);
+                return 1.3f * a.low * burst(s, 0.004f, 0.04f) + 0.12f * b.band * burst(s, 0.008f, 0.05f);
+            });
+            break;
+    }
+    t.level(0.9f);
+    t.ends(0.0005f, 0.08f);
+    return finish(t);
+}
+
 /// A foot comes down heel first, then rolls onto the toes.
 SoundData footstep(Random& r, StepSurface surface) {
     const f32 toe = r.range(0.07f, 0.11f), toeGain = r.range(0.45f, 0.7f);
@@ -523,13 +582,122 @@ SoundData leaves(Random& r) {
     return finish(ears[0], ears[1]);
 }
 
+/// Four cylinders, two of which fire in each turn. Each firing knocks at the exhaust, which rings; no
+/// two cylinders sound alike, which is what makes it an engine and not a buzzer. `load`: 0 to 1.
+SoundData engine(Random& r, f32 rpm, f32 load) {
+    const f32 cycles = std::round(4.f * rpm / 120.f); // of two turns: as many as fit in 4 s
+    Track t(cycles * 120.f / rpm, true);
+    const f32 firing = 30.f / rpm; // seconds from one to the next
+    const f32 slow = std::sqrt(rpm / 3000.f);
+    f32 strength[4], late[4];
+    for (int k = 0; k < 4; ++k) {
+        strength[k] = r.range(0.78f, 1.15f);
+        late[k] = r.range(-0.05f, 0.05f);
+    }
+    const auto count = static_cast<u32>(cycles * 4.f + 0.5f);
+    for (u32 k = 0; k < count; ++k) {
+        const f32 at = firing * (static_cast<f32>(k) + 0.1f + late[k % 4] + r.range(-0.02f, 0.02f));
+        const f32 s = strength[k % 4] * r.range(0.9f, 1.1f);
+        t.ring(at, 72.f * slow, 45.f, 0.8f * s, 0.f);
+        t.ring(at, 155.f * slow, 75.f, 0.7f * s, 0.f);
+        t.ring(at, 330.f * slow, 140.f, (0.25f + 0.35f * load) * s, 0.f);
+        t.ring(at, 690.f * slow, 260.f, (0.06f + 0.4f * load) * s, 0.f);
+        t.ring(at, 1450.f * slow, 520.f, (0.02f + 0.25f * load) * s, 0.f);
+    }
+    if (load > 0.5f) { // the pipe cannot take it all
+        t.level(0.45f);
+        for (f32& s : t.samples) s = std::tanh(2.2f * s + 0.25f);
+    }
+    // Breath and valves, in the rhythm of the firings.
+    Filter breath, ticks, rumble;
+    const f32 gain = load > 0.5f ? 0.35f : 0.12f;
+    t.noise(r, [&](f32 x, f32 s) {
+        const f32 beat = 0.5f + 0.5f * std::cos(kTwoPi * s / firing);
+        breath.next(x, 900.f * slow, 0.6f, t.rate);
+        ticks.next(x, 3800.f * slow, 1.2f, t.rate);
+        return gain * (breath.band * (0.4f + 0.8f * beat) + 0.35f * ticks.band * beat * beat * beat);
+    });
+    // Without what a loudspeaker cannot play: the mean, and all below 30 Hz.
+    const usize ahead = t.samples.size() / 2;
+    const std::vector<f32> raw = t.samples;
+    for (usize i = raw.size() - ahead; i < raw.size(); ++i) rumble.next(raw[i], 30.f, 0.7f, t.rate);
+    for (usize i = 0; i < raw.size(); ++i) {
+        rumble.next(raw[i], 30.f, 0.7f, t.rate);
+        t.samples[i] = rumble.high;
+    }
+    t.level(1.3f * kLoopLevel);
+    return finish(t);
+}
+
+SoundData tireRoll(Random& r) {
+    Track t(6.f, true);
+    Filter low, tread, air;
+    const Swell swell(r, 6.f, 3.f);
+    t.noise(r, [&](f32 x, f32 s) {
+        low.next(x, 160.f, 0.7f, t.rate);
+        tread.next(x, 780.f + 60.f * swell.at(s), 0.8f, t.rate);
+        air.next(x, 2600.f, 0.5f, t.rate);
+        return 1.6f * low.low - tread.band + 0.14f * air.band;
+    });
+    t.level(kLoopLevel);
+    return finish(t);
+}
+
+SoundData tireCrunch(Random& r) {
+    Track t(6.f, true);
+    Filter low, body;
+    const Swell swell(r, 6.f, 7.f);
+    t.noise(r, [&](f32 x, f32 s) {
+        low.next(x, 190.f, 0.7f, t.rate);
+        body.next(x, 1300.f, 0.5f, t.rate);
+        return 1.3f * low.low * (1.f + 0.3f * swell.at(s)) - 0.35f * body.band;
+    });
+    // Stones pressed against each other.
+    const auto stones = static_cast<u32>(420.f * t.seconds());
+    for (u32 k = 0; k < stones; ++k) {
+        const f32 loud = r.next();
+        t.ring(r.range(0.f, t.seconds()), r.octaves(900.f, 5200.f), r.range(350.f, 900.f), 0.55f * loud * loud * loud);
+    }
+    t.level(kLoopLevel);
+    return finish(t);
+}
+
+/// Rubber that sticks and slips some hundred times a second, several patches of it at once.
+SoundData tireSqueal(Random& r) {
+    Track t(5.f, true);
+    constexpr int kPatches = 3;
+    for (int p = 0; p < kPatches; ++p) {
+        const Swell pitch(r, 5.f, 6.f), loud(r, 5.f, 5.f);
+        const f32 base = 760.f * (1.f + 0.17f * static_cast<f32>(p)) * r.range(0.97f, 1.03f);
+        const auto wobble = [&](f32 s) { return base * (1.f + 0.035f * pitch.at(s)); };
+        f64 whole = 0.0; // turns in the track, made a whole number so that it closes
+        for (usize i = 0; i < t.samples.size(); ++i) whole += static_cast<f64>(wobble(static_cast<f32>(i) / t.rate) / t.rate);
+        const f64 fit = std::round(whole) / whole;
+        f64 phase = 0.0;
+        for (usize i = 0; i < t.samples.size(); ++i) {
+            const f32 s = static_cast<f32>(i) / t.rate, a = kTwoPi * static_cast<f32>(phase);
+            t.samples[i] += (0.55f + 0.4f * loud.at(s)) * (std::sin(a) + 0.45f * std::sin(2.f * a) + 0.22f * std::sin(3.f * a) + 0.1f * std::sin(5.f * a));
+            phase += fit * static_cast<f64>(wobble(s) / t.rate);
+            phase -= std::floor(phase);
+        }
+    }
+    Filter rub;
+    t.noise(r, [&](f32 x, f32) {
+        rub.next(x, 1500.f, 0.6f, t.rate);
+        return 0.9f * rub.band;
+    });
+    t.level(0.8f * kLoopLevel);
+    return finish(t);
+}
+
 } // namespace
 
 std::string_view toString(NaturalSound sound) {
     constexpr std::string_view kNames[kNaturalSoundCount] = {
         "small splash", "splash",       "large splash", "slosh",     "drip",         "breaker", "step on grass", "step on dirt", "step on sand",
-        "step on gravel", "step on stone", "step on wood", "step on metal", "step on snow", "step in water", "trickle", "pour", "waterfall",
-        "brook", "rapids", "surf", "open sea", "wind", "howling wind", "leaves"};
+        "step on gravel", "step on stone", "step on wood", "step on metal", "step on snow", "step in water", "soft thud", "stone knock", "wood knock", "metal clang", "trickle", "pour", "waterfall",
+        "brook", "rapids", "surf", "open sea", "wind", "howling wind", "leaves",
+        "idling engine", "coasting engine", "pulling engine", "rolling tires", "crunching tires", "squealing tires"};
     const auto i = static_cast<usize>(sound);
     return i < kNaturalSoundCount ? kNames[i] : "?";
 }
@@ -541,7 +709,9 @@ std::string_view toString(StepSurface surface) {
 }
 
 SoundData synthesizeSound(NaturalSound sound, u32 variation) {
-    Random r{std::minstd_rand(1 + static_cast<u32>(sound) * 7919u + variation * 104729u)};
+    // The knocks came later: the loops keep the seeds they had.
+    const u32 seed = static_cast<u32>(sound) - (loops(sound) ? 4u : 0u) + (sound >= NaturalSound::ImpactSoft && !loops(sound) ? 100u : 0u);
+    Random r{std::minstd_rand(1 + seed * 7919u + variation * 104729u)};
     r.engine.discard(8); // near seeds start alike
     switch (sound) {
         case NaturalSound::SplashSmall: return splash(r, r.range(0.f, 0.12f));
@@ -560,6 +730,10 @@ SoundData synthesizeSound(NaturalSound sound, u32 variation) {
         case NaturalSound::StepSnow:
         case NaturalSound::StepWater:
             return footstep(r, static_cast<StepSurface>(static_cast<u32>(sound) - static_cast<u32>(NaturalSound::StepGrass)));
+        case NaturalSound::ImpactSoft:
+        case NaturalSound::ImpactStone:
+        case NaturalSound::ImpactWood:
+        case NaturalSound::ImpactMetal: return impact(r, sound);
         case NaturalSound::Trickle: return trickle(r);
         case NaturalSound::Pour: return pour(r);
         case NaturalSound::Waterfall: return waterfall(r);
@@ -570,6 +744,12 @@ SoundData synthesizeSound(NaturalSound sound, u32 variation) {
         case NaturalSound::Wind: return wind(r);
         case NaturalSound::WindHowl: return windHowl(r);
         case NaturalSound::Leaves: return leaves(r);
+        case NaturalSound::EngineIdle: return engine(r, 1000.f, 0.15f);
+        case NaturalSound::EngineCoast: return engine(r, 3000.f, 0.f);
+        case NaturalSound::EnginePull: return engine(r, 3000.f, 1.f);
+        case NaturalSound::TireRoll: return tireRoll(r);
+        case NaturalSound::TireCrunch: return tireCrunch(r);
+        case NaturalSound::TireSqueal: return tireSqueal(r);
     }
     return {};
 }

@@ -58,7 +58,8 @@ These were agreed before any code was written. They are listed here so later wor
 | Caustics | Light-space caustic map with photon splatting for the sun, chromatic dispersion, caustic volume for underwater shafts in the fog |
 | Errors | `Expected<T>` at API boundaries; asserts internally |
 | Style | `namespace iroha`, PascalCase types, camelCase functions, `trailingUnderscore_` members, `.clang-format` |
-| Out of scope | Physics, scripting (to be added later as subsystems) |
+| Physics | Jolt Physics behind `iroha::Physics`, kept out of public headers (M40) |
+| Scripting | Functions for the application's own Lua 5.4 state, through Lua's C interface, in a separate library (M41) |
 
 ## Engine layers
 
@@ -1679,6 +1680,66 @@ the filters a second ahead, so they have no seam.
 - Loops are named anew every frame, by source; one that is not named fades and is dropped, so nothing dangles when a
   river is destroyed. Three layers per source (e.g. trickle, pour, waterfall) blend with equal power.
 
+## Physics (M40)
+
+`Physics` (`engine/src/physics/physics.cpp`) wraps Jolt Physics. No header of ours names it: Jolt's
+headers must be compiled with exactly the flags of its package (no RTTI, AVX2, `JPH_NO_DEBUG` for its
+Release build even where iroha is Debug), so that one file is an object library of its own
+(`iroha_physics`) and the rest of the engine is not touched by them. `physics_geometry.cpp` (triangles
+of a `MeshData` or `ModelData`), `water_physics.cpp` and `scene_physics.cpp` only use our API.
+
+- **Contacts.** Jolt reports per pair of sub-shapes, from worker threads, and says that a contact ended
+  when a body falls asleep. We count sub-shape contacts per pair of bodies, sort what a step
+  reports (threads finish in any order) and keep pairs whose bodies sleep, so an application sees one
+  beginning and one end for each touch, in the same order every run.
+- **Interpolation.** The poses before and after the step are kept for bodies that moved. Entities get
+  the blend; `scene_physics.cpp` remembers what it wrote (`synced`), and a transform that differs is one
+  the application set: a teleport for a dynamic body, a target for a kinematic one.
+- **Transforms.** `Scene::stepPhysics` needs current world matrices without pushing them to the GPU:
+  `update()` was split, and `updateTransforms()` does the first half. A tag marks bodies whose world matrix
+  changed, so thousands of static ones cost nothing.
+- **Characters** are Jolt's `CharacterVirtual` with an inner body, which makes them visible to queries
+  and sensors. Jolt shortens a level velocity when it is turned along a slope; `moveCharacter` puts
+  that back, so that uphill is as fast as on the level. Accelerating, jumping shortly after an edge, and losing
+  speed at walls are ours too.
+- **Buoyancy** uses the exact volume under a plane, which Jolt computes for every convex shape. The water
+  tells only its height and flow around the body, a few frames old; the force is worked out at
+  every step from where the body is now. Taking the force itself from the water made light things swing.
+- **Knocks.** `WorldSounds::from(Physics)` takes the loudness from the energy, mass x speed², where the mass is
+  that of the lighter body, and the pitch from the mass. Pairs that rattle are heard at most twelve times a second.
+
+### Vehicles (M42)
+
+On Jolt's `VehicleConstraint`, with wheels that are cast as cylinders. What is ours, in `driveVehicle` (before a
+step) and `readVehicle` (after it):
+
+- **At rest as modelled.** An application says where the wheels are, not how long the springs. The weight is shared among
+  the wheels by least squares (exact for two axles, as even as possible for more), each spring's stiffness follows
+  from its load and frequency, and its length is such that it carries just that load there.
+- **Tires.** Friction along and across is limited together (an ellipse), so a locked wheel does not steer and a
+  spinning one does not hold the tail. Slip loses its meaning near standstill: below 1.5 m/s the tire just sticks,
+  or cars would creep down slopes. Grip and rolling resistance come from the surface under each wheel.
+- **Helpers** know what the tires can take from the last step's loads: drive and brake are limited to
+  that, less what the corner needs, instead of waiting for a wheel to slip. Stability control is a torque
+  about the vertical against turning faster than the steering asks for.
+- **Steering** gives each wheel its own angle about one point on the line of the axle that does not steer.
+- **Anti-roll bars.** Jolt adds the bar's impulse to a velocity, so its effect depends on the softness of the spring; we divide by it,
+  which makes `antiRoll` a true stiffness. Without that, the wheels lifted off in turn.
+- **Motorcycles.** Jolt's lean spring is scaled by the roll inertia, for any size, and steering is limited to a little more than
+  the present lean can balance: it leans first, then turns.
+- **Sleep.** Forces do not wake the body, so a parked car costs nothing; input wakes it.
+- **Wheels of a model** (`Scene::poseWheels`) turn about the wheel's center, not the node's origin, and may be
+  deeper in the hierarchy, below turned and scaled nodes.
+- **Sound.** An engine is a loop of single firings that ring in the exhaust, with unequal cylinders; three loops (idling,
+  coasting, pulling) are blended by revolutions and throttle and played at the speed of the engine.
+
+`--vehicle-test` measures without a GPU: standing, accelerating, braking distances, corners, slopes, jumps,
+leaning, trailers, and the same drive with one thread and four.
+
+`--physics-test` runs without a GPU and measures against known results: fall times, bounce heights,
+friction angles, floating depths, a jump's height, the walk on stairs and slopes, and that one thread and
+four give the same heap to the last bit.
+
 ## Screenshots
 
 - **Where.** The backbuffer at the end of `endFrame`, after the application's passes and
@@ -1727,3 +1788,25 @@ Logging, the assert handler, `DeletionQueue::push` and `Device::defer` are threa
 `assets::loadGltf`, `assets::loadImage` and the other asset loaders touch no engine state
 and can run on any thread; upload their results on the main thread.
 Other APIs must be called from the main thread unless their documentation says otherwise.
+
+## Lua scripts (M41)
+
+`LuaApi` (`engine/src/script/`) adds functions to a Lua state; it does not own one. Applications differ in
+how they load, isolate and schedule scripts, and one that has scripts already keeps all of that. It is a library
+apart (`iroha::lua`), so an engine without scripts needs no Lua, and uses Lua's C interface alone, since a binding
+library here would force its version on applications that have another.
+
+- **Errors.** Lua, compiled as C, raises errors with `longjmp`, which skips C++ destructors. So functions throw a
+  `ScriptError`; the wrapper `call<F>` catches it, lets everything be cleaned up, and only then raises the Lua error from a plain
+  buffer. Inside a function only raw table access is used, which cannot raise errors. Foreign vectors, whose fields may run
+  code, are read in a protected call.
+- **Lifetimes.** All functions hold one *box*, a userdata with a pointer to the `Vm`. Whichever goes first, the state (through the
+  box's `__gc`) or the `LuaApi`, empties it, and the other sees that.
+- **Entities** are userdata with the entity's number, one per entity through a weak table, so that they compare and work as keys. EnTT's
+  numbers carry a version, so an old one never means a new entity.
+- **Events** are gathered first and told afterwards, from copies: a listener may destroy what it is told of, or add and remove
+  listeners. Listeners are kept by event and entity, so a collision nobody listens to costs one lookup.
+- **What needs a body** that the next physics step makes (joints, pushes) waits for it, so that scripts need not know of it.
+- **Vectors do not change**, because `e.position.x = 1` could only change a copy.
+
+`--script-test` runs without a GPU; `testSceneScripts` in `--self-test` has the rest, both mostly written in Lua.

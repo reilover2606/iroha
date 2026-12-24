@@ -145,7 +145,7 @@ enum class WaterBodyShape : u8 { Ball, Box, Capsule };
 
 /// @brief A solid object in or over the water: a ball, a boat's hull, a leg. World space. It
 /// displaces the water, pushes it along and throws up splashes; what the water does to it is
-/// in WaterBodyState, for the app's own physics.
+/// in WaterBodyState. WaterPhysics does this for the bodies of a Physics.
 struct WaterBody {
     WaterBodyShape shape = WaterBodyShape::Ball;
     glm::mat4 transform{1.f};     ///< the body's axes and center in the world
@@ -160,6 +160,7 @@ struct WaterBody {
 /// few frames ago. World space.
 struct WaterBodyState {
     bool valid = false;        ///< false until the first readback, and away from the domain
+    bool wet = false;          ///< there is water around it (perhaps below it)
     bool inWater = false;
     f32 surface = 0.f;         ///< height of the water's surface around it
     f32 submergedVolume = 0.f; ///< m³ under the surface

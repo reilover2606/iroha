@@ -89,6 +89,26 @@ miniaudio, a header-only package that finds the system's sound libraries at run 
 install. On a Linux machine without a sound card, those libraries print a few harmless lines
 (`ALSA lib ...`, `jack server is not running`) at startup; `--no-audio` avoids them.
 
+Physics (M40) uses Jolt Physics from ConanCenter. Its prebuilt package needs a processor with AVX2
+(Intel since 2013, AMD since 2015). After updating iroha from before M40, run `conan install` again: without it,
+CMake stops with "Could not find a package configuration file provided by Jolt".
+
+### Lua
+
+`iroha::lua` (M41) is the engine's functions for Lua scripts, a library of its own. Conan installs Lua 5.4.8 for it; after
+updating iroha from before M41, run `conan install` again. Without Lua the engine builds as before, and CMake says
+`no Lua ... so no iroha::lua`.
+
+An application with Lua of its own must share it, since two copies in one program crash. The engine takes the CMake
+target `lua::lua` (what Conan's `lua` package makes) if your project has it, or finds it in your `conanfile`:
+
+```python
+self.requires("lua/5.4.8", force=True)  # force: sol2's recipe asks for another 5.4
+```
+
+If your Lua is a target of another name, define it before `add_subdirectory(iroha)` and say so: `set(IROHA_LUA_TARGET my_lua)`.
+Any 5.4 will do. `-DIROHA_LUA=OFF` leaves the library out; `conan install ... -o "&:with_lua=False"` leaves out the package.
+
 ### Ninja
 
 Conan uses Makefiles on Linux and Visual Studio on Windows by default. To use Ninja:
@@ -213,8 +233,14 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--sounds` | A humming ball that circles the scene and passes behind a wall, and music (made in code); the sounds of water and wind in scenes that have them (try it with `--river`, `--faucet`, `--wading` or `--ocean --shore`). The "Sound" panel has the volumes, the echo, underwater and Doppler, plays each of the engine's sounds, lets the camera walk on a surface, and plays files. |
 | `--no-audio` | Without sound. |
 | `--sound-test` | Play, mix and measure without a window or a sound device, then exit (4 if a check fails). Takes a few seconds. |
-| `--sound-demo F` | Mix two and a half minutes of examples into the WAV file `F`, then exit. |
-| `--wading` | Add a pool with a robot wading through it, balls thrown in and a floating crate (`WaterBody`, `WaterSpray`). The camera starts there. |
+| `--sound-demo F` | Mix three minutes of examples into the WAV file `F`, then exit. |
+| `--physics` | Add a yard with crates, a brick wall and a wrecking ball, a door, stairs, a lift, a seesaw, a pad that lights up, and a robot that walks through it by itself. Arrows walk it (right Shift runs), Space jumps, X ducks, B throws a ball from the camera. The "Physics" panel starts over, blasts, changes gravity and draws the outlines of what collides. Add `--sounds` to hear it. The camera starts there. |
+| `--vehicles` | Add a course with a car, a motorcycle and a truck with a trailer that drive round by themselves, over a jump, through crates, gravel and snow. The camera follows one: C changes to the next, then flies freely. Arrows drive it, Space is the hand brake, R puts it back on its wheels. The "Physics" panel tunes it. Add `--sounds` to hear it. |
+| `--vehicle-test` | Accelerate, brake, turn, climb, jump and lean without a window or a GPU, then exit (4 if a check fails). Takes a second. |
+| `--script F` | Run a Lua file with the engine's functions ([scripting.md](scripting.md)). `apps/sandbox/assets/scripts/guard.lua` is a guard who walks his round, sees a visitor and runs after him. Its globals `eye` and `target` place the camera. Exits with 4 after an error in the script. |
+| `--script-test` | Check vectors, events, timers, sounds, errors and lifetimes of the Lua functions without a window or a GPU, then exit (4 if a check fails). `--self-test` checks the rest. |
+| `--physics-test` | Drop, stack, walk, float and measure without a window or a GPU, then exit (4 if a check fails). Takes seconds. |
+| `--wading` | Add a pool with a robot wading through it, and balls and crates that float in it (`WaterBody`, `WaterPhysics`, `WaterSpray`). The camera starts there. |
 | `--faucet` | Add a tap running into a sink (`WaterStream` pouring into a `ShallowWater` with a drain). The camera starts there. |
 | `--water-rain` | Raindrops on the pond (40 per second). Implies `--shallow-water`. |
 | `--ocean` | Add an FFT ocean (`Ocean`) around the test scene, at y = −3 (under the platform), following the global wind. Without `--view`, the camera starts at the platform's edge looking out to sea. |

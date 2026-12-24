@@ -1,0 +1,481 @@
+#include "vehicle_test.hpp"
+
+#include <iroha/iroha.hpp>
+
+#include <glm/gtc/quaternion.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace sandbox {
+
+using namespace iroha;
+
+namespace {
+
+constexpr f32 kStep = 1.f / 60.f;
+constexpr f32 kNan = std::numeric_limits<f32>::quiet_NaN();
+
+struct Checks {
+    int done = 0, failed = 0;
+    void operator()(bool ok, std::string_view what, f32 value = 0.f) {
+        ++done;
+        if (ok) return;
+        ++failed;
+        log::error("vehicle test: {} ({})", what, value);
+    }
+};
+
+VehicleDesc carDesc() {
+    VehicleDesc d;
+    for (const f32 z : {-1.3f, 1.3f}) {
+        for (const f32 x : {-0.8f, 0.8f}) {
+            const bool front = z < 0.f;
+            d.wheels.push_back({.position = {x, 0.35f, z}, .radius = 0.35f, .drive = front ? 0.f : 1.f, .steer = front ? 0.6f : 0.f, .handBrake = front ? 0.f : 1.f});
+        }
+    }
+    return d;
+}
+
+BodyDesc carBody() {
+    return {.type = BodyType::Dynamic,
+            .shapes = {PhysicsShape::box({0.85f, 0.3f, 2.f}, {0.f, 0.65f, 0.f}), PhysicsShape::box({0.7f, 0.25f, 0.9f}, {0.f, 1.2f, 0.2f})},
+            .mass = 1200.f, .massOffset = {0.f, -0.25f, 0.f}};
+}
+
+/// A car on a wide floor, which may slope upward ahead.
+struct Course {
+    std::unique_ptr<Physics> p;
+    BodyHandle floor, body;
+    VehicleHandle v;
+
+    explicit Course(const VehicleDesc& desc = carDesc(), const BodyDesc& chassis = carBody(), StepSurface surface = StepSurface::Stone, f32 degrees = 0.f, i32 threads = 0) {
+        auto made = Physics::create({.threads = threads});
+        if (!made) {
+            log::error("vehicle test: {}", made.error().message);
+            return;
+        }
+        p = std::move(*made);
+        const glm::quat tilt = glm::angleAxis(glm::radians(degrees), glm::vec3(1.f, 0.f, 0.f));
+        floor = p->createBody({.shapes = {PhysicsShape::box({500.f, 0.5f, 500.f}, {0.f, -0.5f, 0.f})}, .rotation = tilt, .surface = surface}).value_or(BodyHandle{});
+        BodyDesc b = chassis;
+        b.rotation = tilt;
+        body = p->createBody(b).value_or(BodyHandle{});
+        const auto vehicle = p->createVehicle(body, desc);
+        if (!vehicle) log::error("vehicle test: {}", vehicle.error().message);
+        v = vehicle.value_or(VehicleHandle{});
+    }
+    void run(f32 seconds, const VehicleInput& in = {}) {
+        p->setInput(v, in);
+        for (int k = 0; k < static_cast<int>(std::lround(seconds / kStep)); ++k) p->step(kStep);
+    }
+    /// Reach a speed, and keep it for some time.
+    void hold(f32 speed, f32 seconds, f32 steer) {
+        for (int k = 0; k < static_cast<int>(std::lround(seconds / kStep)); ++k) run(kStep, {.throttle = std::clamp(0.5f * (speed - state().speed), 0.f, 1.f), .steer = steer});
+    }
+    void reach(f32 speed) {
+        for (int k = 0; k < 1500 && state().speed < speed; ++k) run(kStep, {.throttle = 1.f});
+    }
+    [[nodiscard]] VehicleState state() const { return p->state(v); }
+    [[nodiscard]] glm::vec3 at() const { return p->pose(body).position; }
+    [[nodiscard]] glm::vec3 axis(const glm::vec3& a) const { return p->pose(body).rotation * a; }
+    [[nodiscard]] f32 upright() const { return axis({0.f, 1.f, 0.f}).y; }
+    /// Radians, to the right.
+    [[nodiscard]] f32 heading() const {
+        const glm::vec3 f = axis({0.f, 0.f, -1.f});
+        return std::atan2(f.x, -f.z);
+    }
+};
+
+void testStanding(Checks& check) {
+    Course c;
+    check(c.v.valid() && c.p->valid(c.v) && c.p->stats().vehicles == 1, "a car");
+    if (!c.v.valid()) return;
+    check(c.p->bodyOf(c.v) == c.body && c.p->vehicleOf(c.body) == c.v && !c.p->vehicleOf(c.floor).valid(), "the car of a body and back");
+    check(c.p->wheelCount(c.v) == 4 && c.p->description(c.v) && c.p->description(c.v)->wheels.size() == 4, "its wheels");
+    c.run(1.f);
+    check(std::abs(c.at().y) < 0.01f, "it stands as it was modelled", c.at().y);
+    check(c.state().wheelsOnGround == 4 && c.state().gear == 0 && std::abs(c.state().rpm - 900.f) < 60.f, "on four wheels, idling", c.state().rpm);
+    f32 load = 0.f;
+    bool still = true;
+    for (u32 k = 0; k < 4; ++k) {
+        const WheelState w = c.p->wheel(c.v, k);
+        load += w.load;
+        still = still && glm::distance(w.pose.position, carDesc().wheels[k].position) < 0.012f && std::abs(w.pose.rotation.w) > 0.9999f && w.ground == c.floor && w.surface == StepSurface::Stone;
+    }
+    check(still, "the wheels where the model has them");
+    check(std::abs(load / (1200.f * 9.81f) - 1.f) < 0.05f, "they carry its weight", load);
+    c.run(3.f);
+    check(c.p->stats().active == 0, "then it sleeps");
+    c.run(0.5f, {.throttle = 1.f});
+    check(c.p->stats().active == 1 && c.state().speed > 0.3f, "and wakes when somebody drives", c.state().speed);
+
+    // With its center of mass elsewhere, and larger.
+    BodyDesc b = carBody();
+    b.massOffset = {0.f, -0.25f, -0.5f};
+    Course nose(carDesc(), b);
+    nose.run(2.f);
+    check(std::abs(nose.at().y) < 0.012f && nose.axis({0.f, 0.f, -1.f}).y > -0.01f, "heavy at the front it stands level all the same", nose.at().y);
+    check(nose.p->wheel(nose.v, 0).load > 1.8f * nose.p->wheel(nose.v, 2).load, "with more on the front wheels", nose.p->wheel(nose.v, 0).load);
+    c.run(3.f, {.brake = 1.f});
+    c.p->setPose(c.body, {.position = {0.f, 1.f, 0.f}});
+    c.p->setScale(c.body, glm::vec3(2.f));
+    check(c.p->valid(c.v), "a vehicle keeps its handle when it grows");
+    c.run(3.f);
+    check(std::abs(c.at().y) < 0.03f && c.state().wheelsOnGround == 4 && std::abs(c.p->wheel(c.v, 0).pose.position.y - 0.7f) < 0.03f, "twice as large it stands on larger wheels", c.at().y);
+}
+
+void testDriving(Checks& check) {
+    {
+        Course c;
+        c.run(0.5f);
+        c.run(5.f, {.throttle = 1.f});
+        const VehicleState s = c.state();
+        check(s.speed > 12.f && s.speed < 25.f, "5 s of full throttle", s.speed);
+        check(c.at().z < -25.f && std::abs(c.at().x) < 0.3f && std::abs(c.heading()) < 0.01f, "straight ahead", c.at().x);
+        check(s.gear >= 2 && s.rpm > 1500.f && s.rpm < 6600.f && s.slide < 1.5f, "in a higher gear", static_cast<f32>(s.gear));
+        const WheelState w = c.p->wheel(c.v, 0);
+        check(std::abs(w.spin * 0.35f - s.speed) < 0.3f, "the wheels roll as fast as it goes", w.spin);
+        const glm::quat a = c.p->wheel(c.v, 0, 0.f).pose.rotation, b = c.p->wheel(c.v, 0, 1.f).pose.rotation, half = c.p->wheel(c.v, 0, 0.5f).pose.rotation;
+        const glm::quat step = b * glm::inverse(a);
+        check(step.x < 0.f, "ahead", step.x);
+        check(std::abs(std::abs(glm::dot(half, glm::slerp(a, b, 0.5f))) - 1.f) < 1e-3f, "smoothly between steps");
+        const f32 fast = c.state().speed, from = c.at().z;
+        int steps = 0;
+        c.p->setInput(c.v, {.brake = 1.f});
+        for (; steps < 600 && c.state().speed > 0.2f; ++steps) c.p->step(kStep);
+        const f32 slowing = fast / (static_cast<f32>(steps) * kStep);
+        check(slowing > 6.f && slowing < 9.5f, "it brakes with 6 to 9.5 m/s²", slowing);
+        check(std::abs(c.heading()) < 0.02f && from - c.at().z > 5.f, "straight", c.heading());
+        c.run(3.f, {.throttle = -1.f});
+        check(c.state().speed < -3.f && c.state().gear == -1, "and drives back", c.state().speed);
+        c.run(0.5f, {.throttle = 1.f});
+        check(c.state().brake > 0.9f || c.state().speed > -1.f, "full ahead brakes first");
+        c.run(2.f, {.brake = 1.f});
+        check(std::abs(c.state().speed) < 0.05f, "stopped", c.state().speed);
+    }
+    {
+        Course c;
+        c.run(0.5f);
+        c.run(2.f, {.throttle = 1.f, .gear = 0});
+        check(std::abs(c.state().speed) < 0.1f && c.state().rpm > 3000.f, "in neutral only the engine turns", c.state().rpm);
+        c.run(2.f, {.throttle = 1.f, .gear = 1});
+        const f32 first = c.state().rpm;
+        check(c.state().gear == 1 && c.state().speed > 3.f, "first gear", c.state().speed);
+        c.run(0.1f, {.throttle = 1.f, .gear = 2});
+        check(c.state().shifting, "a shift takes its time");
+        c.run(0.9f, {.throttle = 1.f, .gear = 2});
+        check(c.state().gear == 2 && c.state().rpm < first && !c.state().shifting, "second gear", c.state().rpm);
+        c.run(4.f, {.brake = 1.f, .gear = 2});
+        check(std::abs(c.state().speed) < 0.05f && c.state().gear == 2, "it stops with a gear in, and the engine does not push", c.state().speed);
+        c.run(2.f, {.throttle = 1.f, .gear = -1});
+        check(c.state().speed < -2.f, "reverse", c.state().speed);
+    }
+    {
+        VehicleDesc d = carDesc();
+        d.forward = {0.f, 0.f, 1.f};
+        for (WheelDesc& w : d.wheels) {
+            std::swap(w.drive, w.handBrake); // now steers at the back
+            w.steer = -w.steer;
+        }
+        Course c(d);
+        c.run(3.f, {.throttle = 1.f});
+        check(c.at().z > 5.f && c.state().speed > 5.f, "forward may be +Z", c.at().z);
+        c.run(1.f, {.throttle = 0.2f, .steer = 0.5f});
+        check(c.at().x < -0.2f, "where right is -X", c.at().x);
+    }
+}
+
+void testTurning(Checks& check) {
+    for (const f32 speed : {8.f, 15.f, 25.f}) {
+        for (const f32 side : {1.f, -1.f}) {
+            Course c;
+            c.run(0.3f);
+            c.reach(speed);
+            c.hold(speed, 1.5f, side);
+            const f32 yaw = -c.p->angularVelocity(c.body).y * side, across = yaw * c.state().speed;
+            check(across > 6.f && across < 11.f, "a corner as tight as the tires hold", across);
+            c.hold(speed, 3.f, side);
+            check(-c.p->angularVelocity(c.body).y * side > 0.f && c.upright() > 0.98f && c.state().speed > 0.6f * speed, "without spinning or falling over", c.state().speed);
+            const glm::vec3 v = c.p->velocity(c.body);
+            check(std::abs(glm::dot(v, c.axis({1.f, 0.f, 0.f}))) < 0.25f * glm::length(v), "looking where it goes", glm::dot(v, c.axis({1.f, 0.f, 0.f})));
+        }
+    }
+    {
+        // Slowly, the wheels turn about one point.
+        Course c;
+        c.run(0.3f);
+        c.hold(2.f, 3.f, 1.f);
+        const f32 left = c.p->wheel(c.v, 0).steer, right = c.p->wheel(c.v, 1).steer;
+        check(right > left && left > 0.3f, "the inner wheel turns further", right - left);
+        check(std::abs(1.f / std::tan(left) - 1.f / std::tan(right) - 1.6f / 2.6f) < 0.02f, "about one point", 1.f / std::tan(left) - 1.f / std::tan(right));
+        const f32 radius = c.state().speed / -c.p->angularVelocity(c.body).y;
+        check(std::abs(radius - 2.6f / std::tan(0.6f)) < 1.f, "in a circle as the angle gives it", radius);
+        check(c.p->wheel(c.v, 2).steer == 0.f, "the rear wheels do not steer");
+    }
+    {
+        Course c;
+        c.run(0.3f);
+        c.reach(12.f);
+        const f32 before = c.heading();
+        c.run(1.f, {.steer = 1.f, .handBrake = 1.f});
+        check(std::abs(c.p->wheel(c.v, 2).spin) < 1.f && c.state().slide > 3.f, "the hand brake locks the rear", c.p->wheel(c.v, 2).spin);
+        check(std::abs(std::remainder(c.heading() - before, 6.2831853f)) > 1.f, "and turns it round", c.heading());
+    }
+    {
+        VehicleDesc d = carDesc();
+        d.antiSpin = d.antiSkid = d.antiLock = d.steerAssist = false;
+        d.torque = 600.f;
+        d.brake = 20.f;
+        Course raw(d);
+        raw.run(0.3f);
+        raw.run(1.f, {.throttle = 1.f});
+        check(raw.state().slide > 3.f, "without help its wheels spin", raw.state().slide);
+        Course helped;
+        helped.run(0.3f);
+        helped.run(1.f, {.throttle = 1.f});
+        check(helped.state().slide < 1.f && helped.state().speed > 0.75f * raw.state().speed, "with help they do not", helped.state().slide);
+        raw.run(1.f, {.throttle = 1.f});
+        raw.run(0.4f, {.brake = 1.f});
+        check(std::abs(raw.p->wheel(raw.v, 0).spin * 0.35f) < 0.5f * raw.state().speed, "and lock when it brakes", raw.p->wheel(raw.v, 0).spin);
+    }
+    {
+        f32 roll[2]{};
+        for (int k = 0; k < 2; ++k) {
+            VehicleDesc d = carDesc();
+            d.antiRoll = k ? 1.f : 0.f;
+            Course c(d);
+            c.run(0.3f);
+            c.reach(12.f);
+            c.hold(12.f, 1.5f, 0.5f);
+            roll[k] = std::asin(c.axis({1.f, 0.f, 0.f}).y); // leans to the left, outward
+        }
+        check(roll[0] > 0.02f && roll[1] < 0.6f * roll[0] && roll[1] > 0.f, "anti-roll bars keep it level", roll[1]);
+    }
+}
+
+void testGround(Checks& check) {
+    for (const f32 degrees : {10.f, 20.f}) {
+        Course c(carDesc(), carBody(), StepSurface::Stone, degrees);
+        c.run(6.f);
+        check(glm::length(c.at()) < 0.12f && std::abs(c.state().speed) < 0.02f, "parked on a slope", glm::length(c.at()));
+        c.run(4.f, {.throttle = 1.f});
+        check(c.at().y > 1.5f && c.state().speed > 2.f, "it climbs", c.at().y);
+        c.run(4.f, {.gear = 0});
+        check(c.state().speed < 3.f, "and in neutral it comes back", c.state().speed);
+    }
+    f32 stops[3]{};
+    int k = 0;
+    for (const StepSurface s : {StepSurface::Stone, StepSurface::Gravel, StepSurface::Snow}) {
+        Course c(carDesc(), carBody(), s);
+        c.run(0.3f);
+        c.p->setVelocity(c.body, {0.f, 0.f, -15.f});
+        c.run(0.2f);
+        const f32 from = c.at().z;
+        c.run(12.f, {.brake = 1.f});
+        stops[k++] = from - c.at().z;
+        check(c.p->wheel(c.v, 0).surface == s, "the wheels tell what is under them");
+        check(std::abs(c.state().speed) < 0.1f && c.upright() > 0.99f, "stopped", c.state().speed);
+    }
+    check(stops[0] < 20.f && stops[1] > 1.15f * stops[0] && stops[2] > 2.f * stops[0], "it brakes longer on gravel, longest on snow", stops[2]);
+    {
+        // Over a jump: the wheels hang, it lands on them.
+        Course c;
+        const glm::quat up = glm::angleAxis(glm::radians(10.f), glm::vec3(1.f, 0.f, 0.f));
+        (void)c.p->createBody({.shapes = {PhysicsShape::box({3.f, 0.1f, 4.f})}, .position = {0.f, 0.6f, -80.f}, .rotation = up, .surface = StepSurface::Wood});
+        c.run(0.3f);
+        c.reach(16.f);
+        f32 air = 0.f, hang = 0.f, highest = 0.f;
+        bool wood = false;
+        for (int n = 0; n < 240; ++n) {
+            c.run(kStep, {.throttle = 0.3f});
+            air += c.state().wheelsOnGround == 0 ? kStep : 0.f;
+            highest = std::max(highest, c.at().y);
+            wood = wood || c.p->wheel(c.v, 0).surface == StepSurface::Wood;
+            if (c.state().wheelsOnGround == 0) hang = std::max(hang, 0.35f - c.p->wheel(c.v, 0).pose.position.y);
+        }
+        check(wood && air > 0.3f && highest > 1.f, "a jump", air);
+        check(hang > 0.05f && hang < 0.125f, "its wheels hang down as far as they may", hang);
+        check(c.state().wheelsOnGround == 4 && c.upright() > 0.99f && std::abs(c.at().y) < 0.08f, "it lands on its wheels", c.upright());
+    }
+    {
+        // Things in the way, sensors, someone on foot.
+        Course c;
+        const BodyHandle sensor = c.p->createBody({.shapes = {PhysicsShape::box({3.f, 0.3f, 1.f})}, .position = {0.f, 0.3f, -10.f}, .sensor = true}).value_or(BodyHandle{});
+        const BodyHandle crate = c.p->createBody({.type = BodyType::Dynamic, .shapes = {PhysicsShape::box(glm::vec3(0.4f))}, .position = {0.f, 0.4f, -25.f}, .mass = 40.f}).value_or(BodyHandle{});
+        const CharacterHandle someone = c.p->createCharacter({.position = {0.f, 0.f, -45.f}}).value_or(CharacterHandle{});
+        c.run(0.3f);
+        f32 highest = 0.f;
+        bool seen = false, hit = false;
+        for (int n = 0; n < 480; ++n) {
+            c.run(kStep, {.throttle = 0.6f});
+            if (c.at().z > -20.f) highest = std::max(highest, c.at().y);
+            seen = seen || c.p->touching(sensor, c.body);
+            hit = hit || c.p->touching(crate, c.body);
+        }
+        check(seen && highest < 0.03f, "a sensor sees the car, and the wheels do not see it", highest);
+        check(hit && c.p->pose(crate).position.z < -30.f, "it pushes a crate", c.p->pose(crate).position.z);
+        check(c.p->state(someone).position.z < -46.f && c.state().speed > 5.f, "and someone on foot, without stopping", c.p->state(someone).position.z);
+    }
+    {
+        // A trailer: a vehicle without an engine on a joint.
+        Course c;
+        VehicleDesc t;
+        for (const f32 x : {-0.8f, 0.8f}) t.wheels.push_back({.position = {x, 0.35f, 0.f}});
+        t.hold = false;
+        const BodyHandle box = c.p->createBody({.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.8f, 0.4f, 1.2f}, {0.f, 0.9f, 0.f})}, .position = {0.f, 0.f, 4.f}, .mass = 400.f}).value_or(BodyHandle{});
+        const auto trailer = c.p->createVehicle(box, t);
+        const auto joint = c.p->createJoint({.type = JointType::Point, .a = c.body, .b = box, .anchor = {0.f, 0.6f, 2.3f}});
+        check(trailer.has_value() && joint.has_value(), "a trailer");
+        c.run(5.f, {.throttle = 1.f});
+        c.hold(8.f, 2.f, 0.6f);
+        const glm::vec3 behind = c.p->pose(box).position - c.at();
+        check(c.p->valid(*joint) && glm::length(behind) > 2.5f && glm::length(behind) < 4.5f && c.p->pose(box).rotation.w * 0.f == 0.f, "it follows", glm::length(behind));
+        check((c.p->pose(box).rotation * glm::vec3(0.f, 1.f, 0.f)).y > 0.97f && c.state().speed > 5.f, "upright, round a corner", c.state().speed);
+    }
+}
+
+void testLeaning(Checks& check) {
+    VehicleDesc d;
+    d.leans = true;
+    d.torque = 70.f;
+    d.maxRpm = 9000.f;
+    d.drag = 0.3f;
+    d.wheels = {{.position = {0.f, 0.31f, -0.75f}, .radius = 0.31f, .width = 0.1f, .steer = 0.52f, .springFrequency = 2.f, .suspension = {0.f, -1.f, -0.45f}, .mass = 8.f},
+                {.position = {0.f, 0.31f, 0.7f}, .radius = 0.31f, .width = 0.12f, .drive = 1.f, .handBrake = 1.f, .springFrequency = 2.f, .mass = 10.f}};
+    const BodyDesc b{.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.2f, 0.3f, 0.55f}, {0.f, 0.75f, 0.f})}, .mass = 240.f, .massOffset = {0.f, -0.2f, 0.f}};
+    for (const f32 speed : {4.f, 9.f, 16.f, 25.f}) {
+        Course c(d, b);
+        c.run(1.f);
+        check(c.upright() > 0.999f && c.state().wheelsOnGround == 2, "a motorcycle stands", c.upright());
+        c.reach(speed);
+        check(c.upright() > 0.999f && std::abs(c.heading()) < 0.03f, "drives straight", c.heading());
+        for (const f32 side : {1.f, -1.f}) {
+            c.hold(speed, 3.5f, side);
+            const f32 lean = -std::asin(c.axis({1.f, 0.f, 0.f}).y) * side, yaw = -c.p->angularVelocity(c.body).y * side;
+            check(lean > 0.25f && lean < 0.85f && yaw > 0.f, "leans into the corner", lean);
+            // As far as the corner asks for.
+            const f32 needed = std::atan(yaw * c.state().speed / 9.81f);
+            check(std::abs(lean - needed) < 0.25f, "about as far as it must", lean - needed);
+        }
+        const f32 before = c.heading();
+        c.run(5.f, {.brake = 1.f});
+        check(std::abs(c.state().speed) < 0.2f && c.upright() > 0.99f, "and stops upright out of it", c.state().speed);
+        check(std::abs(std::remainder(c.heading() - before, 6.2831853f)) < 1.5f, "without spinning", c.heading() - before);
+    }
+}
+
+void testLife(Checks& check) {
+    Course c;
+    Physics& p = *c.p;
+    const auto refused = [&](BodyHandle b, const VehicleDesc& d, std::string_view what) {
+        const auto v = p.createVehicle(b, d);
+        check(!v && v.error().code == ErrorCode::InvalidArgument, what);
+    };
+    const VehicleDesc good = carDesc();
+    refused({}, good, "no body");
+    refused(c.floor, good, "a static body");
+    const VehicleHandle old = c.v;
+    c.v = p.createVehicle(c.body, good).value_or(VehicleHandle{});
+    check(p.valid(c.v) && !p.valid(old) && p.stats().vehicles == 1, "another vehicle of the same body");
+    const BodyHandle other = p.createBody([] {
+        BodyDesc d = carBody();
+        d.position = {10.f, 0.f, 0.f};
+        return d;
+    }()).value_or(BodyHandle{});
+    refused(other, {}, "no wheels");
+    const auto wrong = [&](auto&& change, std::string_view what) {
+        VehicleDesc d = good;
+        change(d);
+        refused(other, d, what);
+    };
+    wrong([](VehicleDesc& d) { d.wheels[0].radius = 0.f; }, "a wheel without a radius");
+    wrong([](VehicleDesc& d) { d.wheels[1].position.x = kNan; }, "a wheel nowhere");
+    wrong([](VehicleDesc& d) { d.wheels[2].suspension = {0.f, 1.f, 0.f}; }, "a wheel that springs upward");
+    wrong([](VehicleDesc& d) { d.wheels[2].springFrequency = 0.f; }, "no spring");
+    wrong([](VehicleDesc& d) { d.gears.clear(); }, "no gears");
+    wrong([](VehicleDesc& d) { d.gears[1] = -1.f; }, "a gear below 0");
+    wrong([](VehicleDesc& d) { d.forward = {0.f, 1.f, 0.f}; }, "forward is up");
+    wrong([](VehicleDesc& d) { d.maxRpm = 100.f; }, "an engine that stops below idling");
+    wrong([](VehicleDesc& d) { d.torque = kNan; }, "no number for the torque");
+    check(p.stats().vehicles == 1, "none of them was made");
+
+    c.run(1.f, {.throttle = 1.f});
+    p.setInput(c.v, {.throttle = kNan, .steer = kNan, .brake = kNan, .handBrake = kNan});
+    p.step(kStep);
+    check(std::isfinite(c.at().x) && std::isfinite(c.state().speed), "a driver of nonsense does no harm", c.at().x);
+
+    // Carried for a while, then on its own again.
+    p.setType(c.body, BodyType::Kinematic);
+    p.moveTo(c.body, {.position = {0.f, 2.f, 0.f}});
+    c.run(1.f, {.throttle = 1.f});
+    check(p.valid(c.v) && std::abs(c.at().y - 2.f) < 0.01f && c.state().wheelsOnGround == 0, "carried", c.at().y);
+    p.setType(c.body, BodyType::Dynamic);
+    c.run(2.f);
+    check(c.state().wheelsOnGround == 4 && std::abs(c.at().y) < 0.03f, "and put down", c.at().y);
+    c.run(1.f, {.throttle = 1.f});
+    check(c.state().speed > 2.f, "it drives as before", c.state().speed);
+
+    p.destroyVehicle(c.v);
+    check(!p.valid(c.v) && p.valid(c.body) && !p.vehicleOf(c.body).valid() && p.stats().vehicles == 0, "without wheels");
+    check(p.wheelCount(c.v) == 0 && p.state(c.v).rpm == 0.f && !p.description(c.v) && !p.bodyOf(c.v).valid(), "a dead handle");
+    p.setInput(c.v, {.throttle = 1.f});
+    p.destroyVehicle(c.v);
+    for (int k = 0; k < 120; ++k) p.step(kStep);
+    check(c.at().y < -0.2f, "it lies on its belly", c.at().y);
+    const auto again = p.createVehicle(other, good);
+    check(again.has_value() && !p.valid(c.v), "another in its place");
+    p.destroyBody(other);
+    check(again && !p.valid(*again) && p.stats().vehicles == 0, "gone with its body");
+    p.step(kStep);
+
+    // The same drive twice, whatever the threads.
+    glm::vec3 ends[2];
+    for (int k = 0; k < 2; ++k) {
+        Course r(carDesc(), carBody(), StepSurface::Stone, 0.f, k ? 3 : 0);
+        for (int n = 0; n < 8; ++n) (void)r.p->createBody({.type = BodyType::Dynamic, .shapes = {PhysicsShape::box(glm::vec3(0.3f))}, .position = {0.f, 0.3f + 0.6f * static_cast<f32>(n), -20.f}});
+        r.run(3.f, {.throttle = 1.f});
+        r.run(3.f, {.throttle = 0.5f, .steer = 0.4f});
+        ends[k] = r.at();
+    }
+    check(ends[0] == ends[1], "the same drive twice, whatever the threads", glm::distance(ends[0], ends[1]));
+
+    // Speed, for the log only.
+    auto many = Physics::create();
+    if (!many) return;
+    (void)(*many)->createBody({.shapes = {PhysicsShape::box({200.f, 0.5f, 200.f}, {0.f, -0.5f, 0.f})}});
+    for (int k = 0; k < 100; ++k) {
+        BodyDesc b = carBody();
+        b.position = {5.f * static_cast<f32>(k % 10), 0.f, 8.f * static_cast<f32>(k / 10)};
+        const auto body = (*many)->createBody(b);
+        const auto v = body ? (*many)->createVehicle(*body, good) : Expected<VehicleHandle>(Unexpected(body.error()));
+        if (v) (*many)->setInput(*v, {.throttle = 0.5f, .steer = 0.1f});
+    }
+    f32 sum = 0.f;
+    for (int k = 0; k < 120; ++k) {
+        (*many)->step(kStep);
+        sum += (*many)->stats().stepMs;
+    }
+    log::info("vehicle test: 100 cars take {:.2f} ms a step", sum / 120.f);
+}
+
+} // namespace
+
+int testVehicles() {
+    Checks check;
+    testStanding(check);
+    testDriving(check);
+    testTurning(check);
+    testGround(check);
+    testLeaning(check);
+    testLife(check);
+    log::info("vehicle test: {} of {} checks passed", check.done - check.failed, check.done);
+    return check.failed;
+}
+
+} // namespace sandbox

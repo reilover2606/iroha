@@ -163,6 +163,41 @@ public:
     /// @brief The echo at a point (world space), blended from the zones there.
     [[nodiscard]] ReverbSettings reverbAt(const glm::vec3& position) const;
 
+    // -- Physics --------------------------------------------------------------------
+    /// @brief Make the scene's RigidBodies and CharacterControllers solid with this Physics
+    /// (nullptr: no more). It must outlive the Scene, or be taken away first.
+    void setPhysics(Physics* physics);
+    [[nodiscard]] Physics* physics() const { return physics_; }
+    /// @brief Add or replace the entity's RigidBody. It becomes solid in the next stepPhysics.
+    void setRigidBody(Entity entity, const BodyDesc& desc);
+    void removeRigidBody(Entity entity);
+    /// @brief Add or replace the entity's CharacterController.
+    void setCharacter(Entity entity, const CharacterDesc& desc);
+    void removeCharacter(Entity entity);
+    /// @brief What the character of this entity does now (nullptr: it has none).
+    [[nodiscard]] CharacterInput* characterInput(Entity entity);
+    /// @brief Add or replace the entity's Vehicle: it needs a Dynamic RigidBody too. `wheels`: the entities
+    /// that show its wheels, which then steer, roll and spring.
+    void setVehicle(Entity entity, const VehicleDesc& desc, std::vector<Entity> wheels = {});
+    /// @brief The body stays, and the wheels go back to where they were at rest.
+    void removeVehicle(Entity entity);
+    /// @brief What the driver of this vehicle does now (nullptr: it is none).
+    [[nodiscard]] VehicleInput* vehicleInput(Entity entity);
+    /// @brief Its vehicle, once made by stepPhysics: for Physics::state and wheel.
+    [[nodiscard]] VehicleHandle vehicle(Entity entity) const;
+    /// @brief Position, radius and width of a wheel, from the meshes of `wheel` and all below it; the
+    /// rest as in WheelDesc. `wheel` is an entity below `vehicle`, e.g. a node of its model.
+    [[nodiscard]] WheelDesc measureWheel(Entity vehicle, Entity wheel) const;
+    /// @brief Its body, once made: for forces, joints and queries. Of a character, too.
+    [[nodiscard]] BodyHandle body(Entity entity) const;
+    /// @brief The entity with this body, or kNullEntity: for contacts and ray hits.
+    [[nodiscard]] Entity entityOf(BodyHandle body) const;
+    /// @brief Bring entities you moved to the Physics and step it. Call from onFixedUpdate.
+    void stepPhysics(f32 dt);
+    /// @brief Move the entities to where their bodies are, between the last two steps
+    /// (alpha = time().interpolationAlpha). Once per frame, before update().
+    void applyPhysics(f32 alpha = 1.f);
+
     // -- Cameras --------------------------------------------------------------------
     Entity createCamera(std::string_view name, const Camera& camera = {}, const Transform& transform = {},
                         Entity parent = kNullEntity);
@@ -230,6 +265,16 @@ private:
     void syncReflectionProbe(Entity e);
     void onSoundDestroyed(entt::registry& r, Entity e);
     void updateSounds();
+    void onRigidBodyDestroyed(entt::registry& r, Entity e);
+    void onCharacterDestroyed(entt::registry& r, Entity e);
+    void onVehicleDestroyed(entt::registry& r, Entity e);
+    void syncVehicles();
+    void poseWheels(f32 alpha);
+    [[nodiscard]] glm::mat4 matrixBelow(Entity ancestor, Entity e) const;
+    void updateTransforms();
+    [[nodiscard]] BodyPose bodyPose(Entity e, glm::vec3& scale) const;
+    void placeInWorld(Entity e, const BodyPose& pose, bool rotate);
+    void syncRigidBody(Entity e, f32 dt);
     void poseSkins();
     void applyMorphWeights();
     void applyAnimator(Animator& animator);
@@ -238,6 +283,7 @@ private:
     entt::registry registry_;
     Entity activeCamera_ = kNullEntity;
     Audio* audio_ = nullptr;
+    Physics* physics_ = nullptr;
     Entity listener_ = kNullEntity;
     std::vector<Entity> cameraOrder_;
 };

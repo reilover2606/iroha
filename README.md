@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M39 (occlusion culling). On top of the Vulkan core from M1,
+**Status:** milestone M42 (vehicles). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -29,7 +29,8 @@ car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and g
 sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29), and shallow water drifts and ripples in the same gusts (M30),
 and glTF animations play on the entities, blended in cross-fades and layers (M32),
 water flows and splashes (M34, M35), and the world can be heard, with the echo of its rooms and the walls in between (M36, M37), its water, wind and footsteps sounding by themselves (M38).
-What is hidden behind other objects is no longer drawn (M39).
+What is hidden behind other objects is no longer drawn (M39), and things fall, collide, float and make noise, among characters that walk (M40).
+Lua scripts of an application can reach all of it (M41), and cars, trucks and motorcycles drive (M42).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -44,7 +45,10 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Color quantization to levels or palettes (.hex, .gpl, images), with Bayer or blue-noise (void-and-cluster) dithering
 - Color grading in Oklab (lightness, contrast, chroma, vibrance, hue, split toning) with hue-preserving gamut mapping
 - Flowing water: rivers with currents, rapids and foam, and taps, jets and waterfalls that pour into them
-- Objects in water: they displace it, make waves and wakes, float (buoyancy and drag for your physics) and throw up spray and mist
+- Objects in water: they displace it, make waves and wakes, float and throw up spray and mist
+- Physics (Jolt): rigid bodies, joints with motors and limits, sensors, characters that climb stairs and ride lifts, ray casts and sweeps, terrain and mesh colliders, coupled to the water and the sound
+- Vehicles: springs, gearbox, tires by surface, driving aids, trailers, motorcycles that lean, with engine and tire sounds
+- Lua: functions for the scripts of an application, added to its own Lua state: entities, animation, physics, characters, sound, input, timers, collisions
 - 2D shallow water simulation (wetting and drying, sources and splashes, wind drift) rendered with displacement-mapped meshes, with gravity-capillary wind ripples in the shading and caustics
 - FFT ocean (Tessendorf) driven by a global wind: JONSWAP spectrum in cascades, whitecaps, a camera-following grid to the horizon
 - GPU skinning of glTF skins and sparse morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds
@@ -90,6 +94,7 @@ Full instructions, including Slang setup and headless runs, are in [docs/buildin
 |---|---|
 | [docs/hooks.md](docs/hooks.md) | **Engine hook reference:** lifecycle, events, input, rendering, render graph, pipelines, GPU resources, bindless, deletion queue, debug UI, assets (glTF, images), the GPU scene and build hooks |
 | [docs/architecture.md](docs/architecture.md) | Layout, layers and design decisions |
+| [docs/scripting.md](docs/scripting.md) | What Lua scripts can call |
 | [docs/shaders.md](docs/shaders.md) | Slang conventions and compiling your own shaders |
 | [docs/building.md](docs/building.md) | Prerequisites, build, run, CI |
 | [docs/roadmap.md](docs/roadmap.md) | Milestones |

@@ -1,7 +1,7 @@
 # Engine hook reference
 
 This is the reference for every point where application code plugs into iroha.
-It is updated with each milestone. Hooks listed under [Planned hooks](#30-planned-hooks) do not exist yet.
+It is updated with each milestone. Hooks listed under [Planned hooks](#32-planned-hooks) do not exist yet.
 
 Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in all of them.
 
@@ -33,8 +33,10 @@ Headers live in `engine/include/iroha/`. `#include <iroha/iroha.hpp>` pulls in a
 - [26. Skinning and morph targets](#26-skinning-and-morph-targets)
 - [27. Custom shaders: surface shaders and pass hooks](#27-custom-shaders-surface-shaders-and-pass-hooks)
 - [28. Sound](#28-sound)
-- [29. Build hooks (CMake)](#29-build-hooks-cmake)
-- [30. Planned hooks](#30-planned-hooks)
+- [29. Physics](#29-physics)
+- [30. Lua scripts](#30-lua-scripts)
+- [31. Build hooks (CMake)](#31-build-hooks-cmake)
+- [32. Planned hooks](#32-planned-hooks)
 
 ---
 
@@ -2206,6 +2208,9 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
+| `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
+| `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
 | `Light` | `type`, `color`, `intensity` (10), `range` (0 = auto), `innerConeAngle`, `outerConeAngle`, `castShadows`, `sourceRadius` (0 = no visible bulb) | A `LightDesc` at the entity's position, shining along its -Z axis (like glTF). `handle` is managed: the `GpuScene` light, valid after `update()`. |
@@ -2240,6 +2245,7 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
+| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
@@ -2625,8 +2631,9 @@ simulation (its flight is a formula): keep calling its `addPasses`, or it stands
 
 A `WaterBody` is a solid ball, box or capsule that displaces the water of a `ShallowWater`:
 waves run off where it falls in, a wake follows it, and water piles up against it in a
-current. The engine has no physics: move the body yourself, and take the water's force from
-`body(id)` if it should float.
+current. With the engine's [physics](#29-physics), `WaterPhysics` does all this for every body and
+character. With your own physics, or for something you animate, move the body yourself, and take the
+water's force from `body(id)` if it should float.
 
 ```cpp
 id_ = river_->addBody({.shape = iroha::WaterBodyShape::Capsule, .halfExtents = {0.08f, 0.2f, 0.f}});
@@ -2650,7 +2657,8 @@ A person wading: one capsule per shin and thigh, and one for the body when it go
 | `velocity` | 0 | m/s. It drives splashes, foam and the pull on the water: always pass it. |
 | `drag` | 0.6 | Drag coefficient, for `WaterBodyState::force`. |
 
-`WaterBodyState` (from the water a few frames ago): `valid`, `inWater`, `surface` (height of
+`WaterBodyState` (from the water a few frames ago): `valid`, `wet` (there is water below or around
+it), `inWater`, `surface` (height of
 the water around it), `submergedVolume` (m³), `submergedFraction`, `centerOfBuoyancy`,
 `flow` (velocity of the water, m/s), `force` (buoyancy and drag, N).
 
@@ -3330,8 +3338,9 @@ scene_->createReverbZone("great hall", {.reverb = iroha::ReverbSettings::hall(),
                          iroha::Transform{.position = center, .scale = {20.f, 8.f, 30.f}}); // its size in meters
 
 audio()->setOcclusionQuery([this](const glm::vec3& sound, const glm::vec3& ears) {
-    return physics_.rayHits(sound, ears) ? 0.8f : 0.f;           // your own ray cast
+    return myWorld_.rayHits(sound, ears) ? 0.8f : 0.f;           // your own ray cast
 });
+audio()->setOcclusionQuery(iroha::soundOcclusion(*physics_));    // or that of the engine's physics
 audio()->setUnderwater(cameraIsUnderWater ? 1.f : 0.f);          // each frame
 ```
 
@@ -3388,8 +3397,8 @@ or through the registry; set `playing` to start and stop it. One that does not l
 
 ### The engine's own sounds
 
-`iroha/audio/world_sounds.hpp`. `WorldSounds` plays splashes, streams, rivers, the sea, the wind and
-footsteps where they happen and as loud as they are. It makes the sounds itself, so there is nothing
+`iroha/audio/world_sounds.hpp`. `WorldSounds` plays splashes, streams, rivers, the sea, the wind,
+footsteps and things knocking together where they happen and as loud as they are. It makes the sounds itself, so there is nothing
 to load.
 
 ```cpp
@@ -3416,13 +3425,17 @@ Call only what you have. What is not mentioned in a frame fades out, and everyth
 | `fall(id, landing)` | A waterfall of your own: a `WaterStreamLanding` with `landing` true, `position`, `velocity`, `flow` (m³/s) and, if it is wide, `across`. |
 | `wind(wind, time)` | With the time you give to `SceneView::time`, a gust is heard as it passes over the grass around you. |
 | `walk(id, Walker)` | Someone on foot, every frame, with a number of its own: a step for each stride, and one on landing. `position` of the feet, `surface`, `onGround`, `stride` (0 = by the speed), `weight` (1 = a person). |
+| `drive(id, physics, vehicle, alpha)` | The engine and tires of a [vehicle](#vehicles), every frame, with a number of its own: by revolutions, throttle, speed, surface and sliding, the size by its mass. `alpha` as given to `applyPhysics`. |
+| `drive(id, Driving)` | The same for a vehicle of your own: `position`, `rpm` (0 = the engine is off, e.g. for an electric car or a cart), `throttle`, `speed`, `slide`, `surface`, `onGround`, `size` (1 = a car). |
 | `step(Footstep)` | One step now, for example from an animation. Use this or `walk` for the same feet, not both. |
+| `from(physics)` | Knocks, by what the two things are made of, how heavy they are and how fast they met. Call it after every step, in `onFixedUpdate`. Characters make none: use `walk`. |
+| `impact(Impact)` | A knock of your own: `position`, `speed` (m/s), `mass` (kg), surfaces `a` and `b`. Of many in one frame, the six loudest are heard. |
 | `splash(WaterSplash)` | A splash of your own. |
 | `setSounds(kind, handles)`, `resetSounds(kind)`, `sounds(kind)` | Your recordings in place of a built-in sound, one or several (a random one plays each time). An empty list silences it. The sounds stay yours: put the built-in one back before you destroy them. |
 | `clear()` | Fade out all loops, e.g. when changing the level. |
-| `stats()` | `loops`, `splashes`, `breakers`, `steps`, `gust`. |
+| `stats()` | `loops`, `splashes`, `breakers`, `steps`, `impacts`, `gust`. |
 
-`WorldSoundSettings` (`settings`): volumes `splashes`, `water`, `sea`, `wind`, `footsteps` (1);
+`WorldSoundSettings` (`settings`): volumes `splashes`, `water`, `sea`, `wind`, `footsteps`, `impacts`, `engines`, `tires` (1);
 `leaves` (0): how many leaves around the listener the wind can rustle, 1 = in a forest; `shelter`
 (0): 1 = behind closed doors, where the wind is dull and quiet; `reach` (1): how far sounds carry.
 
@@ -3430,7 +3443,7 @@ Call only what you have. What is not mentioned in a frame fades out, and everyth
 `NaturalSound` lists all kinds. `synthesizeSound(kind, variation)` returns the samples of one, for a
 `SoundSource` of your own or to save.
 
-Loops play on the `Ambience` bus, the rest on `Effects`; echo, muffling by walls and the
+Loops play on the `Ambience` bus, engines, tires and the rest on `Effects`; echo, muffling by walls and the
 underwater effect apply as to any sound (for the wind it is `shelter` instead of the occlusion
 query).
 
@@ -3442,20 +3455,449 @@ Limits: output is stereo (on a surround system, the front speakers); sounds in f
 differ only as the head turns; one echo at a time, without the shape of the room (no single
 echoes from a far wall); sound does not bend around corners or come through a door by itself.
 
-## 29. Build hooks (CMake)
+## 29. Physics
+
+`iroha/physics/physics.hpp`. `Physics` is a world of rigid bodies: they fall, collide, stack, slide,
+hang on joints and float; characters walk among them, and rays ask what is where. Units are meters,
+kilograms, seconds and newtons, Y is up. It knows nothing of the renderer and works alone; with a
+`Scene` it moves the entities.
+
+```cpp
+std::unique_ptr<iroha::Physics> physics_;
+
+bool onInit() override {
+    physics_ = std::move(*iroha::Physics::create());
+    scene_->setPhysics(physics_.get());
+
+    // The ground: the level's own triangles. It never moves.
+    const auto level = *iroha::assets::loadGltf("level.glb");
+    scene_->setRigidBody(levelEntity_, {.shapes = {iroha::PhysicsShape::of(*physics_->createMesh(level))}});
+
+    // A crate that falls. Without shapes it is a box around the entity's mesh.
+    scene_->setRigidBody(crate_, {.type = iroha::BodyType::Dynamic, .density = 500.f, .surface = iroha::StepSurface::Wood});
+
+    scene_->setCharacter(player_, {.radius = 0.3f, .height = 1.8f});
+    return true;
+}
+
+void onFixedUpdate(iroha::f64 dt) override {
+    scene_->characterInput(player_)->velocity = wantedVelocity_;     // m/s
+    scene_->stepPhysics(static_cast<iroha::f32>(dt));
+    sounds_->from(*physics_);                                         // knocks (WorldSounds)
+}
+
+void onRender(iroha::FrameContext& f) override {
+    scene_->applyPhysics(static_cast<iroha::f32>(time().interpolationAlpha)); // smooth at any frame rate
+    scene_->update();
+    // ...
+}
+
+void onShutdown() override {
+    scene_->setPhysics(nullptr);   // before either of them goes
+    physics_.reset();
+}
+```
+
+Everything is for the main thread, except `createHull`, `createMesh` and `createHeightField`, which
+any thread may call (a loading thread, for a large level). `step` uses threads of its own. The same
+calls give the same result every time, whatever the number of threads (on the same build).
+
+`Physics::create` fails with `Unsupported` on a processor without AVX2. `PhysicsConfig`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `gravity` | 0, -9.81, 0 | m/s² |
+| `maxBodies` | 16384 | `createBody` fails beyond. |
+| `maxContacts` | 16384 | Pairs that touch at once; more are missed, with a warning. |
+| `threads` | -1 | For `step`, besides the caller's. -1 = one per processor less one, at most 7. |
+
+### Shapes
+
+A body is made of one or more `PhysicsShape`s, each with a `position` and `rotation` in the body:
+
+| Shape | For |
+|---|---|
+| `box(halfExtents)`, `ball(radius)`, `capsule(radius, halfHeight)`, `cylinder(radius, halfHeight)` | The fastest; use them where they fit. A capsule's half height is without its round ends. |
+| `of(createHull(points))` | Anything that moves and is neither: the tightest solid without dents around the points. Several hulls make a body with dents. |
+| `of(createMesh(vertices, indices, surfaces))`, `of(createMesh(meshData))`, `of(createMesh(modelData))` | Buildings, rocks, caves: the triangles as they are, solid from their front. Not for `Dynamic` bodies. `surfaces` has one `StepSurface` per triangle. |
+| `of(createHeightField(desc))` | Terrain: much smaller and faster than the same ground as a mesh. |
+
+A geometry handle can be used for any number of bodies. `destroyGeometry` lets go of it; bodies
+made with it keep it. `HeightFieldDesc` has `heights` (`size.x * size.y`, x fastest, NaN = a hole),
+`size`, `spacing` (meters) and `surfaces` (one per square). The grid lies around the origin: sample
+(x, z) is at `((x - (size.x - 1) / 2) * spacing.x, height, (z - (size.y - 1) / 2) * spacing.y)`.
+
+For complex buildings, collide with a simple mesh of the same outline rather than with every
+ornament: it is faster, and characters do not catch on details.
+
+### Bodies
+
+`BodyDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `type` | `Static` | `Static` never moves, `Kinematic` is moved by you and pushes others (lifts, doors), `Dynamic` is moved by forces. |
+| `shapes` | | See above. |
+| `position`, `rotation`, `scale` | | With a `Scene`, the entity's. |
+| `velocity`, `angularVelocity` | 0 | m/s, rad/s |
+| `mass` | 0 | kg; 0 = volume x `density` |
+| `density` | 500 | kg/m³: wood 500, water 1000, stone 2500, steel 7800. Below 1000 it floats. |
+| `massOffset` | 0 | m: moves the center of mass from where the shapes have it. Lower = harder to tip over |
+| `friction` | 0.5 | 0 = ice, 1 = rubber |
+| `bounce` | 0.1 | 0 = lands dead, 1 = comes back up all the way |
+| `linearDamping`, `angularDamping` | 0.05 | Share of the speed lost per second. |
+| `gravityFactor` | 1 | |
+| `layer` | 0 | 0 to 15. `setLayersCollide(a, b, false)` lets two layers pass through each other. |
+| `sensor` | false | Notices what enters, and stops nothing. |
+| `continuous` | false | For small fast things (bullets), which would otherwise pass through thin walls between two steps. |
+| `canSleep` | true | Rests when it lies still, and costs nothing until something touches it. |
+| `lockRotation` | false | Never turns. |
+| `surface` | `Stone` | A `StepSurface`, for steps and knocks. |
+| `userData` | 0 | Yours. With a `Scene`, taken by the entity: use `Scene::entityOf`. |
+
+| Method | Notes |
+|---|---|
+| `createBody(desc)`, `destroyBody(b)`, `valid(b)` | Destroying it takes its joints along. |
+| `pose(b, alpha = 1)`, `setPose(b, pose)` | `alpha` between the last two steps. `setPose` puts it there at once and wakes it. |
+| `moveTo(b, pose)` | Kinematic: be there after the next step, carrying and pushing what is in the way. |
+| `velocity`, `angularVelocity`, `velocityAt(b, point)`, `setVelocity`, `setAngularVelocity` | A kinematic body goes on at the velocity it is given. |
+| `addForce(b, newtons[, point])`, `addTorque` | For the next step: call them every step for a lasting force. |
+| `addImpulse(b, kgMetersPerSecond[, point])` | A knock: explosions, shots. |
+| `applyBuoyancy(b, FluidPlane, dt)` | Lift and drag of a fluid of your own, by how much of the body is under its surface. For the engine's water use `WaterPhysics`. |
+| `mass`, `volume`, `centerOfMass`, `active`, `bounds`, `localBounds`, `type`, `surface`, `shapes` | |
+| `wake`, `setType`, `setLayer`, `setFriction`, `setBounce`, `setGravityFactor`, `setScale`, `setUserData` | `setType(b, Kinematic)` while the player carries it, then back. |
+
+### Bodies in a scene
+
+| Method of `Scene` | Notes |
+|---|---|
+| `setPhysics(physics)` | It must outlive the scene, or be taken away with `nullptr` first. |
+| `setRigidBody(entity, desc)`, `removeRigidBody(entity)` | Position, rotation and scale come from the entity. The body exists from the next `stepPhysics` on. |
+| `body(entity)`, `entityOf(body)` | From one to the other: for forces and joints, for contacts and ray hits. |
+| `stepPhysics(dt)` | From `onFixedUpdate`: brings what you moved to the physics, and steps it. |
+| `applyPhysics(alpha)` | Once per frame before `update()`: moves the entities. |
+
+A `Dynamic` entity goes where the physics puts it; setting its transform puts it somewhere else at
+once. A `Static` or `Kinematic` one goes where you put it: move a lift with `setPosition` in
+`onFixedUpdate`, and it carries what stands on it. Children follow their entity as always. Clips that
+move a `Kinematic` entity work too, but move it in `onFixedUpdate` for an even speed.
+
+### Contacts and sensors
+
+After each step, `contacts()` lists the pairs that began (`began`) or ceased to touch:
+`Contact{began, sensor, a, b, position, normal, speed, mass, surfaceA, surfaceB}`. `speed` is how
+fast they met, for damage and sounds. It holds one step only, so read it in `onFixedUpdate`.
+Falling asleep is not parting. `touching(body)` is who touches it now, `touching(a, b)` whether
+two do.
+
+```cpp
+for (const iroha::Contact& c : physics_->contacts()) {
+    if (c.began && c.sensor && scene_->entityOf(c.a) == goal_) win(scene_->entityOf(c.b));
+}
+```
+
+A `Static` sensor notices what moves; it does not notice other static bodies.
+
+### Joints
+
+`createJoint(JointDesc)` ties body `a` to body `b`, or to the world if `b` is left out, as they
+stand now, at `anchor` (in the world):
+
+| `type` | |
+|---|---|
+| `Fixed` | Glued together. |
+| `Point` | A ball in a socket: chains, pendulums. |
+| `Hinge` | Turns about `axis`: doors, wheels. `min` and `max` in radians. |
+| `Slider` | Moves along `axis`: drawers, lifts. `min` and `max` in meters. |
+| `Distance` | Keeps `anchor` on `a` and `anchorB` on `b` between `min` and `max` meters apart: ropes (`min` 0), rods. |
+| `Cone` | Swings up to `coneAngle` from `axis` and twists between `min` and `max`: shoulders. |
+
+Further fields: `springFrequency` (0 = hard stops) and `springDamping` soften the limits; `friction`;
+`breakForce` (N): pulled harder it gives way, and `valid(joint)` turns false; `collide`: whether the
+two still collide with each other.
+
+`setMotorSpeed(joint, speed, strength)` drives a hinge or slider, and brakes it with speed 0.
+`setMotorTarget(joint, value, strength, frequency, damping)` pulls it to a place like a spring: a
+door that falls shut. `motorOff(joint)`. `jointValue(joint)` is where it is now. A joint that weighs
+much less than what hangs on it stretches a little: keep neighbors within a factor of about 100.
+
+### Characters
+
+Someone on foot is not a rolling body but an upright capsule that goes where you say. It climbs
+steps up to `stepHeight`, walks slopes up to `maxSlope` as fast as on the level, slides along walls
+and down what is too steep, rides on what moves under it, and pushes things aside.
+
+`CharacterDesc`: `radius` (0.3), `height` (1.8), `maxSlope` (50 degrees, in radians), `stepHeight`
+(0.35), `mass` (75), `strength` (400 N, for pushing), `acceleration` (40 m/s²), `airAcceleration` (8),
+`layer`.
+
+`CharacterInput` holds until you change it: `velocity` (wanted, m/s, in the world), `jump` (take-off
+speed; 4.5 = a meter high; used up by the jump) and `floating` (no gravity, and `velocity.y` counts:
+swimming, ladders).
+
+`CharacterState` (`state(character, alpha)`): `position` (feet), `velocity` as it really moved,
+`height`, `onGround`, `sliding`, `groundNormal`, `groundVelocity`, `ground` (the body), `surface` (of
+the ground, for `WorldSounds::walk`) and `body`.
+
+With a `Scene`: `setCharacter(entity, desc)`, and `characterInput(entity)` to steer it. The entity's
+position is that of the feet; its rotation is yours. Without: `createCharacter`, `setInput`,
+`setPosition`, `destroyCharacter`. `setVelocity` throws it. `setHeight` ducks, and returns false when there
+is no room to stand up.
+
+Others meet a character through its `body`: it is in `contacts()` and ray hits, and
+`characterOf(body)` tells it from things. Give it as `QueryFilter::ignore` to a ray that starts inside.
+
+### Vehicles
+
+Cars, trucks, motorcycles: a Dynamic body that is the chassis, and wheels that feel the ground below it, with springs,
+an engine, a gearbox and tires.
+
+```cpp
+const iroha::Entity car = scene_->instantiate(carModel, {.position = start});
+scene_->setRigidBody(car, {.type = iroha::BodyType::Dynamic,
+                           .shapes = {iroha::PhysicsShape::box({0.85f, 0.3f, 2.f}, {0.f, 0.65f, 0.f})}, // without the wheels
+                           .mass = 1200.f, .massOffset = {0.f, -0.25f, 0.f}});
+iroha::VehicleDesc desc;
+desc.forward = {0.f, 0.f, 1.f};                                 // this model looks along +Z
+std::vector<iroha::Entity> wheels;
+for (const char* name : {"wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"}) {
+    const iroha::Entity e = findBelow(car, name);               // your search through scene_->children()
+    iroha::WheelDesc w = scene_->measureWheel(car, e);          // position, radius and width from its mesh
+    const bool front = name[6] == 'f';
+    w.steer = front ? 0.6f : 0.f;                               // radians at full lock
+    w.drive = front ? 0.f : 1.f;                                // rear-wheel drive
+    w.handBrake = front ? 0.f : 1.f;
+    desc.wheels.push_back(w);
+    wheels.push_back(e);
+}
+scene_->setVehicle(car, desc, wheels);
+
+// Whenever the driver changes something (a player, or an NPC's code):
+*scene_->vehicleInput(car) = {.throttle = 1.f, .steer = -0.3f};
+
+// Each frame, for engine and tires:
+sounds_->drive(0, *physics_, scene_->vehicle(car), alpha);
+```
+
+| Method of `Scene` | Notes |
+|---|---|
+| `setVehicle(entity, desc, wheels)`, `removeVehicle(entity)` | Made by the next `stepPhysics`. `wheels`: the entities that show them, in the order of `desc.wheels`, anywhere below the entity and standing as at rest; `applyPhysics` steers, rolls and springs them. `kNullEntity`: nothing to show. |
+| `vehicleInput(entity)` | What the driver does. Holds until changed. nullptr if it is no vehicle. |
+| `vehicle(entity)` | Its `VehicleHandle` for the methods below. |
+| `measureWheel(vehicle, wheel)` | A `WheelDesc` with `position`, `radius` and `width` from the meshes of an entity. |
+
+Without a scene: `createVehicle(body, desc)`, `destroyVehicle`, `setInput`, `bodyOf`, `vehicleOf(body)`, `description`.
+
+`VehicleInput`: `throttle` (-1 to 1; below 0 it brakes while it rolls ahead, then drives back), `steer`
+(-1 left, 1 right), `brake`, `handBrake` (0 to 1), `gear` (empty = automatic; -1 reverse, 0 neutral, 1 first ...).
+
+`state(vehicle)`: `speed` (m/s ahead), `rpm`, `gear`, `shifting`, `throttle`, `brake` (for the brake lights), `steer`,
+`wheelsOnGround`, `slide`. `wheel(vehicle, index, alpha)`: `pose` in the body, `steer`, `spin`, `onGround`,
+`ground`, `contact`, `normal`, `surface`, `load` (N), `slide` (m/s: skid marks, dust and smoke from 2 or so).
+
+`WheelDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `position` | | Its center when the vehicle stands still: where the model shows it. The springs are set so that it does. |
+| `radius`, `width` | 0.35, 0.22 | m |
+| `drive` | 0 | Its part of the engine's force. All 1 = four-wheel drive. |
+| `steer` | 0 | Radians at full lock; below 0 = the other way, for steered rear axles. The inner wheel turns further by itself. |
+| `brake`, `handBrake` | 1, 0 | Its part of `VehicleDesc::brake` and `handBrake`. |
+| `grip` | 1 | Slicks 1.4, worn tires 0.7. |
+| `springFrequency`, `springDamping` | 1.6, 0.5 | Bounces per second (1.2 soft, 3 a race car); 1 = no bouncing after a bump. |
+| `travelUp`, `travelDown` | 0.12 | m it can move from where it is at rest. More for off-road. |
+| `suspension` | -Y | The way it goes down: slanted for the fork of a motorcycle. |
+| `mass` | 20 | kg, for how fast it spins up. |
+
+`VehicleDesc`, beside `wheels`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `forward` | -Z | X or Z of the body. |
+| `torque` | 250 | N·m, the engine at its best. A small car 120, a truck 1100, a motorcycle 70. |
+| `idleRpm`, `maxRpm` | 900, 6500 | |
+| `gears`, `reverseGear`, `finalDrive` | 3.6 to 0.8, 3.4, 3.7 | Turns of the engine per turn of the axle, and of the axle per turn of the wheel. One gear = electric. |
+| `shiftUpRpm`, `shiftDownRpm`, `shiftTime` | 0, 0, 0.25 | Of the automatic gearbox: 0 = 80 % and 35 % of `maxRpm`; s without drive. |
+| `brake`, `handBrake` | 9, 6 | m/s², if the tires hold. |
+| `antiRoll` | 0.4 | Stiffness against leaning in corners, as a part of the springs'. |
+| `drag`, `downforce` | 0.4, 0 | N per (m/s)². `drag` replaces the body's `linearDamping`. |
+| `steerTime` | 0.3 | s from straight ahead to full lock. |
+| `steerAssist`, `antiLock`, `antiSpin`, `antiSkid` | true | Steer only as far as the tires follow; brakes that do not lock; no spinning wheels; a tail that is caught. All off = a car for experts, that spins easily. |
+| `hold` | true | Stands still when nobody drives, also on a slope. |
+| `leans`, `maxLean` | false, 0.8 | A motorcycle: keeps its balance and leans into corners. For two wheels, one behind the other. |
+| `surfaceGrip` | | Per `StepSurface`, as a part of that on dry stone. `defaultSurfaceGrip()`: snow is slippery, gravel loose. |
+
+Rain, for example, is `for (auto& g : desc.surfaceGrip) g *= 0.7f`; to change a desc, set the vehicle again
+(it keeps its speed). `BodyDesc::friction` of the ground counts too: 0.5, the default, is neutral.
+
+**It tips over?** Lower its center of mass with `massOffset`. **It is sluggish?** More `torque`, or larger `gears`. **It
+drifts too little?** `antiSkid = false`, or less `grip` on the rear wheels.
+
+A trailer is a vehicle whose wheels have no `drive`, joined to the truck with a `Point` joint; set its `hold` to
+false and pass it the truck's `state().brake`. The sandbox's `--vehicles` has one.
+
+An NPC drives with the same input. A simple driver steers toward a point ahead on the road:
+
+```cpp
+const glm::vec3 to = glm::inverse(car.rotation) * (pointAhead - car.position);          // forward = -Z
+const float curve = 2.f * to.x / (to.x * to.x + to.z * to.z);                           // 1 / radius
+input.steer = std::clamp(std::atan(curve * wheelBase) / fullLock, -1.f, 1.f);
+input.throttle = speed < wanted ? 0.7f : 0.f;
+```
+
+Limits: no tracks (tanks), no damage, no skid marks or smoke drawn (the wheels tell where and how
+much); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
+squeezed. `contacts()` tells of the chassis only.
+
+### Queries
+
+| Method | Notes |
+|---|---|
+| `raycast(origin, direction, maxDistance, filter)` | The first hit: `RayHit{body, position, normal, distance, surface}`. |
+| `sweep(shape, pose, direction, maxDistance, filter)` | The same with a shape: a camera that stays out of walls, a thick ray. |
+| `overlap(shape, pose, filter)` | The bodies a shape would touch: who is in the blast. |
+| `bodiesIn(box, filter)` | By their bounds: faster, and a little too many. |
+
+`QueryFilter{layers, sensors, ignore}`. Bodies made by `Scene::setRigidBody` are found from the next
+`stepPhysics` on.
+
+`debugLines(out, center, radius)` gives the outlines of what collides, to draw over the picture (the
+sandbox does in its "Physics" panel). `stats()`: `bodies`, `active`, `joints`, `characters`,
+`vehicles`, `touching`, `stepMs`. `soundOcclusion(physics, filter)` is a ready query for
+`Audio::setOcclusionQuery`: walls muffle what is behind them.
+
+### Floating: WaterPhysics
+
+`iroha/physics/water_physics.hpp`. Joins the physics and the engine's water, both ways: bodies and
+characters push the water aside, splash and leave wakes; dynamic bodies float by their density, tip
+over, drift with the current and are carried off by a river.
+
+```cpp
+water_ = std::make_unique<iroha::WaterPhysics>(*physics_);
+
+void onFixedUpdate(iroha::f64 dt) override {
+    const auto h = static_cast<iroha::f32>(dt);
+    water_->couple(*river_, riverTransform, h);   // every ShallowWater; before the step
+    water_->couple(*ocean_, h);
+    scene_->stepPhysics(h);
+
+    // Swimming from chest height on:
+    const iroha::BodyHandle me = scene_->body(player_);
+    scene_->characterInput(player_)->floating = water_->depth(me) > 1.3f;
+}
+```
+
+| Method | Notes |
+|---|---|
+| `couple(shallowWater, transform, dt)` | `transform` as given to its `addPasses`. A `ShallowWater` allows 64 bodies: of more, the lowest count. |
+| `couple(ocean, dt)` | At `Ocean::level()`: the GPU alone knows the waves. |
+| `release(shallowWater)` | Before the water is destroyed. |
+| `depth(body)`, `current(body)` | How deep its lowest point is under water, and how the water flows there. |
+| `settings` | `density` (1000), `linearDrag` (0.6), `angularDrag` (0.05). |
+
+Do not also call `addBody` for the same thing. The basin itself must be solid for things to lie on its
+bed: make a height field from the same heights as `ShallowWaterDesc::bed`.
+
+Limits: the water around a body is known a few frames late, and by its bounds (a ball, a box or a
+capsule).
+
+### When does it cost what?
+
+Sleeping bodies cost next to nothing, static ones only when something is near. In the sandbox's test,
+2000 crates that touch each other take about 2 ms per step on a small server processor
+(`--physics-test` prints it for yours), and 100 cars that drive about 1 ms (`--vehicle-test`); parked ones sleep. The first steps after many bodies are made cost the most.
+When frames take long, several steps run per frame (`ApplicationConfig::maxFrameDelta` limits it).
+
+## 30. Lua scripts
+
+`#include <iroha/script/lua_api.hpp>` (not in `iroha.hpp`), and link `iroha::lua` beside `iroha::iroha`.
+
+The engine does not run scripts. An application that does has a Lua state; `LuaApi::install` adds one table to
+it, `iroha`, with functions for entities, animation, physics, sound, input and events. What scripts can do
+with it is in [scripting.md](scripting.md). Your loading, sandboxing, saving and scheduling of scripts stay as
+they are, and so do your own functions.
+
+```cpp
+// Once, after the scene and its Physics are there. L: Lua 5.4, from luaL_newstate, sol2 (lua.lua_state()), ...
+iroha::LuaApiDesc desc{.scene = scene_.get(), .audio = audio(), .input = &input()};
+desc.model = [this](std::string_view name) { return models_.handle(name); }; // what "oak" means in a script
+desc.sound = [this](std::string_view name) { return sounds_.handle(name); };
+auto made = iroha::LuaApi::install(L, std::move(desc));
+if (!made) return fail(made.error().message);
+lua_ = std::move(*made);
+
+void onFixedUpdate(f64 dt) override {
+    scene_->stepPhysics(h);
+    lua_->fixedUpdate(h);            // after every step: collisions
+}
+void onUpdate(f64 dt) override {
+    scene_->applyPhysics(alpha);
+    scene_->animate(h);
+    lua_->update(h);                 // timers and the other events
+    scene_->update();
+}
+```
+
+**With scripts you already have.** Nothing of theirs changes; they can use `iroha` beside your functions. To
+give an NPC its entity, push it where your code expects it. With sol2:
+
+```cpp
+lua_->push(L, npc.entity);                                   // the same value scripts get from iroha.scene
+npcTable["entity"] = sol::stack::pop<sol::object>(L);
+```
+
+If your scripts run in environments of their own (`sol::environment`, `_ENV`), put the table there as well:
+`lua_->push(L)` pushes it.
+
+| `LuaApiDesc` | |
+|---|---|
+| `scene`, `audio`, `input` | What scripts reach. Null: that part is missing. They must outlive the `LuaApi`. |
+| `physics`, `world` | false: no bodies, characters and rays; no wind and sky. |
+| `global` | The table's name, `"iroha"`. Empty: no global; use `push`. |
+| `model`, `mesh`, `material`, `sound`, `geometry` | A name in a script to a handle. An invalid handle = unknown, an error for the script. Unset: scripts cannot use these. |
+| `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. |
+| `pushVector` | Give scripts your own vector type instead of `iroha.vec3`. Taking vectors needs no hook: anything with `x`, `y`, `z` works. |
+| `onError` | Errors in functions the engine called, with traceback. Default: the log. |
+
+| `LuaApi` | |
+|---|---|
+| `install(L, desc)` | One per state. An error if the state is of another Lua version. Several states (one per NPC, say) can each have one; call the updates of each. |
+| `fixedUpdate(dt)` | After each `Scene::stepPhysics`. Without it: no `"touch"`, `"touchEnd"`, `"fixedUpdate"`, joints that wait or break. |
+| `update(dt)` | Once per frame, after `Scene::animate`. Pass game time: 0 while paused. |
+| `push(L)`, `push(L, entity)`, `push(L, vec3)` | The table; an entity; a vector. `L` may be a coroutine of the state. |
+| `toEntity(L, index)`, `toVector(L, index)` | Back: for functions of yours that scripts call with them. |
+| `callbackCount()` | Listeners and timers that wait. One that only grows is a leak in a script. |
+
+Order of destruction does not matter between the state and the `LuaApi`. Functions a script kept from a `LuaApi` that is
+gone raise an error. To reload scripts, close your state and make both anew, or destroy the `LuaApi` (which removes
+every listener and timer) and install it again. Entities the scripts made stay; destroy them yourself.
+
+**What scripts are trusted with.** The functions check their arguments, so a wrong one is a Lua error and no crash. They do not
+limit how much a script does: it can destroy any entity of the scene, make a million, or loop forever. For scripts of strangers (mods), open only safe
+libraries of Lua, and set an instruction hook (`lua_sethook`).
+
+**One Lua.** The program must contain one copy of Lua: link the same library as `iroha::lua` does
+([building.md](building.md#lua)). It must be compiled as C (the usual case), or, if it is compiled as C++, `lua.hpp` must say so.
+
+Everything runs on the main thread. A call costs a fraction of a microsecond; vectors are small objects
+for the garbage collector.
+
+## 31. Build hooks (CMake)
 
 These are available to any project that adds iroha with `add_subdirectory`.
 
 | Function / target | Purpose |
 |---|---|
 | `iroha::iroha` | Link this to use the engine. |
+| `iroha::lua` | Link this too for `LuaApi` (section 30). Exists if `IROHA_LUA` is on and Lua was found: `if(TARGET iroha::lua)`. |
 | `iroha_add_shaders(<name> SOURCES ... [BASE_DIR] [INCLUDE_DIRS] [OUTPUT_DIR] [DEFINES])` | Compile Slang modules to SPIR-V at build time. See [shaders.md](shaders.md). |
 | `iroha_set_target_options(<target>)` | Apply iroha's warning flags and platform defines. |
 | `iroha_copy_slang_runtime(<target>)` | On Windows, copy the Slang DLLs next to an executable. Required for executables linking iroha with `IROHA_SHADER_HOT_RELOAD` on. |
 | `iroha::slang` | Imported Slang library target. |
 
 Cache options: `IROHA_BUILD_SANDBOX`, `IROHA_WARNINGS_AS_ERRORS`, `IROHA_SHADER_DEBUG_INFO`,
-`IROHA_SHADER_HOT_RELOAD` (link Slang into the engine; default ON), `IROHA_SLANG_ROOT`,
+`IROHA_SHADER_HOT_RELOAD` (link Slang into the engine; default ON), `IROHA_LUA` (build `iroha::lua`; default ON), `IROHA_LUA_TARGET`, `IROHA_SLANG_ROOT`,
 `IROHA_SLANG_VERSION`, `IROHA_SLANG_DOWNLOAD`, `IROHA_SHADER_OUTPUT_DIR`.
 
 To hot-reload your own shaders, add their source folder to
@@ -3468,11 +3910,13 @@ definition:
 target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 ```
 
-## 30. Planned hooks
+## 32. Planned hooks
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for sound, rain and thunder, and rustling at each tree;
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, ragdolls from a model's skeleton, vehicles on tracks, soft bodies, and
+  floating on the ocean's waves (today at its level);
+  for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the

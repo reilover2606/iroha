@@ -550,6 +550,7 @@ struct ShallowWater::Impl {
         if (!b.around.valid) return;
         WaterBodyState& now = b.state;
         now.valid = true;
+        now.wet = b.around.wet;
         const glm::vec3 center = 0.5f * (lo + hi);
         now.surface = (transform * glm::vec4(center.x, b.around.surface, center.z, 1.f)).y;
         now.flow = glm::mat3(transform) * glm::vec3(b.around.velocity.x, 0.f, b.around.velocity.y);

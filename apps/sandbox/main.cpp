@@ -116,8 +116,16 @@
 //   --wading        a pool with a robot wading through it, balls thrown in, a floating crate
 //   --sounds        a humming ball that circles the scene, and music (made in code)
 //   --no-audio      without sound
+//   --physics       a yard with crates, a wrecking ball, a door, stairs, a lift and a robot that walks
+//                   (arrows: walk it, Space: jump, B: throw a ball)
+//   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
+//                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
+//   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
+//   --script-test   check those functions as far as they need no scene, and exit (no window)
+//   --physics-test  drop, stack, walk, float and measure, and exit (no window)
+//   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
-//   --sound-demo F  mix two and a half minutes of examples into the WAV file F and exit
+//   --sound-demo F  mix three minutes of examples into the WAV file F and exit
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -186,7 +194,15 @@
 //   --hdr-preview-stops S  scale the preview by 2^S (e.g. -2 shows 4x paper white as white)
 
 #include "fly_camera.hpp"
+#include "physics_demo.hpp"
+#include "physics_test.hpp"
+#include "vehicle_demo.hpp"
+#include "vehicle_test.hpp"
 #include "sound_demo.hpp"
+#if SANDBOX_HAS_LUA
+#include "script_demo.hpp"
+#include "script_test.hpp"
+#endif
 
 #include <iroha/iroha.hpp>
 
@@ -287,6 +303,10 @@ constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
 const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
 /// Center of the --wading pool.
 const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
+/// Center of the --physics yard.
+const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
+/// Center of the --vehicles course.
+const glm::vec3 kCoursePosition(-90.f, 0.f, -90.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
 constexpr f32 kOceanLevel = -3.f;
 /// Center (x, z) and side (m) of the --shore coast.
@@ -367,6 +387,9 @@ struct SandboxOptions {
     bool river = false;
     bool faucet = false;
     bool wading = false;
+    bool physics = false;
+    bool vehicles = false;
+    std::string script;
     bool sounds = false;
     u32 waterCells = 128;
     bool waterOpen = false;
@@ -749,10 +772,26 @@ protected:
             if (!options_.view) lookFrom(kPoolPosition + glm::vec3(1.f, 2.2f, 5.6f), kPoolPosition + glm::vec3(0.2f, 0.4f, 0.f));
         }
 
+        if (options_.physics) {
+            createYard();
+            if (!options_.view) lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
+        }
+
+        if (options_.vehicles) {
+            createCourse();
+            if (course_ && options_.view) course_->free();
+        }
+
+#if SANDBOX_HAS_LUA
+        if (!options_.script.empty() && !startScript()) return false;
+#endif
+
         scene_->setAudio(audio());
         if (options_.sounds) {
             startSounds();
             startWorldSounds();
+        } else if (physics_ && audio()) {
+            audio()->setOcclusionQuery(soundOcclusion(*physics_));
         }
 
         if (options_.worldOffset != glm::vec3(0.f)) offsetWorld(options_.worldOffset);
@@ -792,7 +831,24 @@ protected:
         }
     }
 
-    void onFixedUpdate(f64 dt) override { simulatedSeconds_ += dt; }
+    void onFixedUpdate(f64 dt) override {
+        simulatedSeconds_ += dt;
+        if (!physics_ || options_.selfTest) return;
+        const auto h = static_cast<f32>(dt);
+        if (yard_) yard_->beforeStep(h);
+        if (course_) course_->beforeStep(h);
+        if (pool_) {
+            throwFloaters(h);
+            waterPhysics_->couple(*pool_, glm::translate(glm::mat4(1.f), kPoolPosition), h);
+        }
+        scene_->stepPhysics(h);
+        if (worldSounds_) worldSounds_->from(*physics_);
+        if (yard_) yard_->afterStep(h);
+        if (course_) course_->afterStep(h);
+#if SANDBOX_HAS_LUA
+        if (script_) script_->fixedUpdate(h);
+#endif
+    }
 
     void onUpdate(f64 dt) override {
         pollPendingLoads();
@@ -809,9 +865,18 @@ protected:
         }
         // After the sandbox's own motion: clips win where both move something.
         if (!options_.selfTest) {
-        if (pool_) movePool(static_cast<f32>(time().delta));
+            if (yard_) yard_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
+            if (course_) course_->update(input());
+            scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
+            if (course_) {
+                if (const auto v = course_->chase(static_cast<f32>(time().delta))) lookFrom(v->eye, v->target);
+            }
+            if (pool_) movePool(static_cast<f32>(time().delta));
             cueCharacters();
             scene_->animate(static_cast<f32>(dt));
+#if SANDBOX_HAS_LUA
+            if (script_) script_->update(static_cast<f32>(dt));
+#endif
         }
 
         fpsAccum_ += time().unscaledDelta;
@@ -836,6 +901,7 @@ protected:
         guiScene();
         guiWater();
         guiFlowingWater();
+        guiPhysics();
         guiOcean();
         guiSound();
         guiMaterials();
@@ -962,6 +1028,7 @@ protected:
             testWorldSounds_->update(0.1f);
             audio()->setListener(ears);
         }
+        if (testFloatTank_) stepFloatTest(f);
         if (testOpenWater_) testOpenWater_->addPasses(f, 0.1f);
         if (testWindWater_) testWindWater_->addPasses(f, 0.1f, {.speed = 15.f, .direction = 90.f});
         if (ocean_) ocean_->addPasses(f, static_cast<f32>(time().delta), view.wind); // before the scene draws it
@@ -1036,6 +1103,9 @@ protected:
         testChannel_.reset();
         testSpray_.reset();
         testTank_.reset();
+        testFloatWater_.reset();
+        testFloatWorld_.reset();
+        testFloatTank_.reset();
         testWorldSounds_.reset();
         if (worldSounds_) {
             const WorldSoundStats& s = worldSounds_->stats();
@@ -1056,6 +1126,22 @@ protected:
             log::info("Flowing water: {:.4f} m³ after {:.1f} s, deepest {:.3f} m, fastest {:.2f} m/s, {} substeps of {:.2f} ms",
                       ws.volume, ws.simulatedTime, ws.maxDepth, ws.maxSpeed, ws.substeps, ws.timeStep * 1000.f);
         }
+        if (yard_) yard_->report();
+        if (course_) course_->report();
+        if (pool_ && physics_) {
+            for (const Floater& f : floaters_) {
+                const BodyHandle b = scene_->body(f.entity);
+                log::info("Pool: a ball at {:.2f} m, {:.2f} m deep in the water", physics_->pose(b).position.y - kPoolPosition.y, waterPhysics_->depth(b));
+            }
+        }
+#if SANDBOX_HAS_LUA
+        if (script_) {
+            script_->report();
+            if (!script_->ok()) requestQuit(4);
+            script_.reset();
+        }
+#endif
+        destroyPhysics();
         destroyFlowingWater();
         destroyWater();
         if (ocean_) {
@@ -1691,6 +1777,7 @@ private:
             log::error("--wading: {}", water.error().message);
             return;
         }
+        if (!startPhysics()) return;
         pool_ = std::move(*water);
         pool_->settings.friction = 0.25f;
         const Transform t{.position = kPoolPosition};
@@ -1708,25 +1795,32 @@ private:
         const MeshHandle ball = ballMesh();
         const glm::vec3 colors[3] = {{0.75f, 0.12f, 0.08f}, {0.85f, 0.6f, 0.08f}, {0.1f, 0.3f, 0.7f}};
         for (u32 k = 0; k < 3; ++k) {
-            Floater f;
-            f.radius = 0.14f + 0.05f * static_cast<f32>(k);
-            f.density = 350.f;
-            f.position = {-1.2f + 1.1f * static_cast<f32>(k), 2.f + 0.8f * static_cast<f32>(k), -1.9f + 0.5f * static_cast<f32>(k)};
-            f.entity = scene_->createEntity("ball", kNullEntity, Transform{.scale = glm::vec3(f.radius)});
-            scene_->setMesh(f.entity, ball, paint("ball", colors[k]));
-            f.body = pool_->addBody({.halfExtents = glm::vec3(f.radius)});
-            floaters_.push_back(f);
+            const f32 radius = 0.14f + 0.05f * static_cast<f32>(k);
+            const Entity e = scene_->createEntity("ball", kNullEntity, Transform{.position = kPoolPosition + floaterStart(k), .scale = glm::vec3(radius)});
+            scene_->setMesh(e, ball, paint("ball", colors[k]));
+            scene_->setRigidBody(e, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::ball(1.f)}, .density = 350.f, .bounce = 0.4f});
+            floaters_.push_back({e});
         }
-        if (const MeshHandle box = boxMesh(); box.valid()) {
-            Floater f;
-            f.box = true;
-            f.radius = 0.22f;
-            f.density = 450.f;
-            f.position = {2.6f, 0.9f, 1.9f};
-            f.entity = scene_->createEntity("crate", kNullEntity, Transform{.scale = glm::vec3(2.f * f.radius)});
-            scene_->setMesh(f.entity, box, paint("crate", {0.42f, 0.27f, 0.13f}));
-            f.body = pool_->addBody({.shape = WaterBodyShape::Box, .halfExtents = glm::vec3(f.radius)});
-            floaters_.push_back(f);
+        for (u32 k = 0; k < 3; ++k) {
+            const Entity e = scene_->createEntity("crate", kNullEntity, Transform{.position = kPoolPosition + glm::vec3(2.4f - 0.1f * static_cast<f32>(k), 0.9f + 0.6f * static_cast<f32>(k), 1.9f),
+                                                                                  .rotation = glm::angleAxis(0.5f * static_cast<f32>(k), glm::vec3(0.f, 1.f, 0.f)), .scale = glm::vec3(0.44f - 0.06f * static_cast<f32>(k))});
+            scene_->setMesh(e, boxMesh(), paint("crate", {0.42f, 0.27f, 0.13f}));
+            scene_->setRigidBody(e, {.type = BodyType::Dynamic, .density = 450.f, .surface = StepSurface::Wood});
+        }
+        // The basin is solid, and nothing leaves it.
+        std::vector<f32> heights;
+        for (u32 j = 0; j <= 48; ++j) {
+            for (u32 i = 0; i <= 48; ++i) heights.push_back(bed(static_cast<f32>(i) * 0.2f - half, static_cast<f32>(j) * 0.2f - half));
+        }
+        const auto basin = physics_->createHeightField({.heights = heights, .size = {49, 49}, .spacing = {0.2f, 0.2f}});
+        if (basin) {
+            const Entity e = scene_->createEntity("pool basin", kNullEntity, t);
+            BodyDesc solid{.shapes = {PhysicsShape::of(*basin)}, .surface = StepSurface::Dirt};
+            scene_->setRigidBody(e, solid);
+        }
+        for (const glm::vec2 side : {glm::vec2(1.f, 0.f), glm::vec2(-1.f, 0.f), glm::vec2(0.f, 1.f), glm::vec2(0.f, -1.f)}) {
+            const glm::vec3 thick = glm::mix(glm::vec3(half, 4.f, half), glm::vec3(0.1f, 4.f, 0.1f), glm::vec3(std::abs(side.x), 0.f, std::abs(side.y)));
+            (void)physics_->createBody({.shapes = {PhysicsShape::box(thick)}, .position = kPoolPosition + glm::vec3(side.x * half, 4.f, side.y * half)});
         }
 
         // The robot, and the parts of its legs that touch the water.
@@ -1762,47 +1856,87 @@ private:
                 l.moved = true;
             }
         }
-        for (usize k = 0; k < floaters_.size(); ++k) {
+    }
+
+    static glm::vec3 floaterStart(u32 k) {
+        return {-1.2f + 1.1f * static_cast<f32>(k), 2.f + 0.8f * static_cast<f32>(k), -1.9f + 0.5f * static_cast<f32>(k)};
+    }
+
+    /// The balls are thrown in again now and then.
+    void throwFloaters(f32 dt) {
+        for (u32 k = 0; k < floaters_.size(); ++k) {
             Floater& f = floaters_[k];
             f.rest += dt;
-            if (!f.box && f.rest > 5.f + 1.3f * static_cast<f32>(k)) { // thrown in again
-                f.rest = 0.f;
-                f.position = {-1.2f + 1.1f * static_cast<f32>(k), 2.6f, -1.9f + 0.5f * static_cast<f32>(k)};
-                f.velocity = {0.4f, 0.f, 0.3f};
-            }
-            const f32 volume = f.box ? 8.f * f.radius * f.radius * f.radius : 4.18879f * f.radius * f.radius * f.radius;
-            const f32 mass = f.density * volume;
-            constexpr u32 kSteps = 4;
-            const f32 h = dt / static_cast<f32>(kSteps);
-            const WaterBodyState w = pool_->body(f.body);
-            for (u32 i = 0; i < kSteps; ++i) {
-                f.velocity.y -= 9.81f * h;
-                // The force is of a few frames ago: buoyancy follows the height now, the drag
-                // (and the water moving with the body) is taken in implicitly.
-                if (w.valid && w.inWater) {
-                    const f32 under = glm::clamp((w.surface - kPoolPosition.y - f.position.y + f.radius) / (2.f * f.radius), 0.f, 1.f);
-                    f.velocity.y += 9.81f * 1000.f * volume * under / (1.5f * mass) * h;
-                    f.velocity = glm::mix(f.velocity, w.flow, 1.f - std::exp(-6.f * under * h));
-                }
-                f.position += f.velocity * h;
-                if (f.position.y < f.radius) {
-                    f.position.y = f.radius;
-                    f.velocity.y = std::abs(f.velocity.y) * 0.3f;
-                }
-                for (int axis : {0, 2}) {
-                    if (std::abs(f.position[axis]) > 3.9f) {
-                        f.position[axis] = std::copysign(3.9f, f.position[axis]);
-                        f.velocity[axis] *= -0.4f;
-                    }
-                }
-            }
-            const glm::vec3 at = kPoolPosition + f.position;
-            scene_->setTransform(f.entity, Transform{.position = at, .scale = glm::vec3(f.box ? 2.f * f.radius : f.radius)});
-            pool_->updateBody(f.body, {.shape = f.box ? WaterBodyShape::Box : WaterBodyShape::Ball,
-                                       .transform = glm::translate(glm::mat4(1.f), at),
-                                       .halfExtents = glm::vec3(f.radius),
-                                       .velocity = f.velocity});
+            if (f.rest < 5.f + 1.3f * static_cast<f32>(k) || !scene_->valid(f.entity)) continue;
+            f.rest = 0.f;
+            scene_->setPosition(f.entity, kPoolPosition + floaterStart(k));
+            physics_->setVelocity(scene_->body(f.entity), {0.4f, 0.f, 0.3f});
         }
+    }
+
+    // -- Physics ----------------------------------------------------------------------
+
+    /// What falls, collides and walks. Made when something first needs it.
+    bool startPhysics() {
+        if (physics_) return true;
+        auto p = Physics::create();
+        if (!p) {
+            log::error("Physics: {}", p.error().message);
+            return false;
+        }
+        physics_ = std::move(*p);
+        waterPhysics_ = std::make_unique<WaterPhysics>(*physics_);
+        scene_->setPhysics(physics_.get());
+        return true;
+    }
+
+    void createYard() {
+        if (yard_ || !startPhysics()) return;
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!robot) log::error("--physics: {}", robot.error().message);
+        yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), kYardPosition);
+    }
+
+    void createCourse() {
+        if (course_ || !startPhysics()) return;
+        course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), kCoursePosition);
+    }
+
+#if SANDBOX_HAS_LUA
+    bool startScript() {
+        if (!startPhysics()) return false;
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!robot) log::error("--script: {}", robot.error().message);
+        script_ = std::make_unique<sandbox::ScriptDemo>(*scene_, audio(), input(), boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), options_.script);
+        const auto eye = script_->vector("eye"), target = script_->vector("target");
+        if (!options_.view && eye && target) lookFrom(*eye, *target);
+        return script_->ok();
+    }
+#endif
+
+    void guiPhysics() {
+        if (!ImGui::CollapsingHeader("Physics")) return;
+        if (!yard_ && ImGui::Button("create yard")) {
+            createYard();
+            lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
+        }
+        if (yard_) yard_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Vehicles");
+        if (!course_ && ImGui::Button("create course")) createCourse();
+        if (course_) course_->gui();
+    }
+
+    /// Before the scene and the waters it knows.
+    void destroyPhysics() {
+        if (!physics_) return;
+        if (audio()) audio()->setOcclusionQuery({});
+        scene_->setPhysics(nullptr);
+        yard_.reset();
+        course_.reset();
+        waterPhysics_.reset();
+        physics_.reset();
     }
 
     void destroyFlowingWater() {
@@ -2698,6 +2832,200 @@ private:
         check(!audio()->playing(again), "a destroyed source falls silent");
         audio()->destroy(testSoundLoop_);
         audio()->destroy(testSoundShort_);
+    }
+
+    /// Entities with bodies: made, moved both ways, parented, scaled, destroyed. In a Physics of its own.
+#if SANDBOX_HAS_LUA
+    void testSceneLua() {
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!check(robot.has_value(), "a model for scripts")) return;
+        check(sandbox::testSceneScripts(*scene_, boxMesh(), *robot) == 0, "scripts in a scene");
+        gpu_->destroyModel(*robot);
+        scene_->setPhysics(physics_.get());
+    }
+#endif
+
+    /// A model with its wheels somewhere below it, one of them turned and off its center.
+    template <class Run>
+    void testSceneVehicle(Physics& p, const glm::vec3& at, Run&& run) {
+        const Entity car = scene_->createEntity("test car", kNullEntity, Transform{.position = at, .rotation = glm::angleAxis(glm::radians(-90.f), glm::vec3(0.f, 1.f, 0.f))});
+        const Entity axle = scene_->createEntity("front axle", car, Transform{.position = {0.f, 0.3f, -0.8f}, .rotation = Transform::fromEuler({0.f, 0.5f, 0.f}), .scale = glm::vec3(0.5f)});
+        VehicleDesc desc;
+        std::vector<Entity> wheels;
+        std::vector<glm::mat4> before;
+        for (int k = 0; k < 4; ++k) {
+            const bool front = k < 2;
+            const glm::vec3 center(k % 2 ? 0.5f : -0.5f, 0.3f, front ? -0.8f : 0.8f);
+            const Entity w = scene_->createEntity("test wheel", front ? axle : car);
+            // The node is not where the wheel turns: its mesh is moved.
+            const glm::mat4 world = scene_->worldMatrix(car) * glm::translate(glm::mat4(1.f), center + glm::vec3(0.f, -0.1f, 0.f));
+            scene_->setWorldMatrix(w, world);
+            const Entity tire = scene_->createEntity("test tire", w);
+            scene_->setWorldMatrix(tire, scene_->worldMatrix(car) * glm::translate(glm::mat4(1.f), center) * glm::scale(glm::mat4(1.f), glm::vec3(0.2f, 0.6f, 0.6f)));
+            scene_->setMesh(tire, boxMesh());
+            WheelDesc d = scene_->measureWheel(car, w);
+            check(glm::distance(d.position, center) < 1e-3f && std::abs(d.radius - 0.3f) < 1e-3f && std::abs(d.width - 0.2f) < 1e-3f, "a wheel measured from its mesh");
+            d.steer = front ? 0.6f : 0.f;
+            d.drive = 1.f;
+            desc.wheels.push_back(d);
+            wheels.push_back(w);
+            before.push_back(scene_->transform(w).matrix());
+        }
+        desc.torque = 60.f;
+        scene_->setVehicle(car, desc, wheels);
+        check(scene_->vehicleInput(car) && !scene_->vehicleInput(axle), "a vehicle listens");
+        scene_->setRigidBody(car, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.4f, 0.2f, 1.f}, {0.f, 0.5f, 0.f})}, .mass = 200.f, .massOffset = {0.f, -0.1f, 0.f}});
+        run(1.f);
+        const VehicleHandle v = scene_->vehicle(car);
+        check(p.valid(v) && p.bodyOf(v) == scene_->body(car) && p.state(v).wheelsOnGround == 4, "an entity with wheels");
+        const auto places = [&](usize k) { return glm::vec3(glm::inverse(scene_->worldMatrix(car)) * scene_->worldMatrix(wheels[k])[3]); };
+        f32 off = 0.f;
+        for (usize k = 0; k < 4; ++k) off = std::max(off, glm::distance(places(k), desc.wheels[k].position + glm::vec3(0.f, -0.1f, 0.f)));
+        check(off < 0.02f, "at rest its wheels are where the model has them");
+        scene_->vehicleInput(car)->throttle = 0.5f;
+        scene_->vehicleInput(car)->steer = 1.f;
+        run(1.2f);
+        check(scene_->worldPosition(car).x > at.x + 1.f && scene_->worldPosition(car).z > at.z + 0.05f, "it drives, and turns right");
+        bool follows = true;
+        for (u32 k = 0; k < 4; ++k) {
+            const BodyPose pose = p.wheel(v, k).pose;
+            const glm::vec3 there = pose.position + pose.rotation * glm::vec3(0.f, -0.1f, 0.f);
+            follows = follows && glm::distance(places(k), there) < 2e-3f;
+            // The tire turns about its own center.
+            const glm::vec3 middle = glm::vec3(glm::inverse(scene_->worldMatrix(car)) * scene_->worldMatrix(scene_->children(wheels[k])[0])[3]);
+            follows = follows && glm::distance(middle, pose.position) < 2e-3f;
+        }
+        check(follows, "the wheels turn about their centers, below a turned and scaled node too");
+        scene_->setRigidBody(car, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.4f, 0.2f, 1.f}, {0.f, 0.5f, 0.f})}, .mass = 300.f});
+        run(0.2f);
+        check(!p.valid(v) && p.valid(scene_->vehicle(car)), "a new body gets the wheels");
+        scene_->removeVehicle(car);
+        f32 moved = 0.f;
+        for (usize k = 0; k < 4; ++k) {
+            const glm::mat4 now = scene_->transform(wheels[k]).matrix();
+            for (int c = 0; c < 4; ++c) moved = std::max(moved, glm::length(now[c] - before[k][c]));
+        }
+        check(moved < 1e-3f && p.stats().vehicles == 0 && !scene_->vehicleInput(car), "without a vehicle they are back in place");
+        scene_->setVehicle(car, desc, wheels);
+        run(0.1f);
+        check(p.stats().vehicles == 1, "again");
+        scene_->destroyEntity(wheels[3]);
+        run(0.1f);
+        scene_->destroyEntity(car);
+        check(p.stats().vehicles == 0, "gone with its entity");
+    }
+
+    void testScenePhysics() {
+        auto made = Physics::create({.threads = 1});
+        if (!check(made.has_value(), "physics")) return;
+        const std::unique_ptr<Physics> own = std::move(*made);
+        Physics& p = *own;
+        const glm::vec3 o(500.f, 0.f, 500.f); // clear of everything
+        constexpr f32 kStep = 1.f / 60.f;
+        const auto run = [&](f32 seconds) {
+            for (int k = 0; k < static_cast<int>(std::lround(seconds / kStep)); ++k) scene_->stepPhysics(kStep);
+            scene_->applyPhysics();
+            scene_->update();
+        };
+        const Entity floor = scene_->createEntity("floor", kNullEntity, Transform{.position = o - glm::vec3(0.f, 0.5f, 0.f), .scale = {20.f, 1.f, 20.f}});
+        scene_->setRigidBody(floor, {.shapes = {PhysicsShape::box(glm::vec3(0.5f))}, .surface = StepSurface::Wood});
+        const Entity crate = scene_->createEntity("crate", kNullEntity, Transform{.position = o + glm::vec3(0.f, 2.f, 0.f), .scale = glm::vec3(0.5f)});
+        scene_->setMesh(crate, boxMesh());
+        scene_->setRigidBody(crate, {.type = BodyType::Dynamic}); // a box around the mesh
+        const Entity lamp = scene_->createEntity("lamp", crate, Transform{.position = {0.f, 1.f, 0.f}});
+        check(!scene_->body(crate).valid(), "no body without a Physics");
+        scene_->setPhysics(&p);
+        run(2.f);
+        const BodyHandle body = scene_->body(crate);
+        check(p.valid(body) && scene_->entityOf(body) == crate, "an entity has a body, and the body its entity");
+        log::info("Self-test: a crate of 0.5 m lies at {:.4f} m", scene_->worldPosition(crate).y);
+        check(std::abs(scene_->worldPosition(crate).y - 0.25f) < 0.03f, "it falls to the floor, as large as its mesh");
+        check(std::abs(scene_->worldPosition(lamp).y - 0.75f) < 0.03f, "its child goes along");
+        scene_->setPosition(crate, o + glm::vec3(3.f, 5.f, 0.f));
+        run(kStep);
+        check(scene_->worldPosition(crate).y > 4.9f && scene_->worldPosition(crate).x > o.x + 2.9f, "put elsewhere, it falls from there");
+        scene_->setScale(crate, glm::vec3(1.f));
+        run(2.f);
+        check(std::abs(scene_->worldPosition(crate).y - 0.5f) < 0.03f, "scaled, it is larger for others too");
+
+        // Between two steps.
+        scene_->setPosition(crate, o + glm::vec3(3.f, 5.f, 0.f));
+        for (int k = 0; k < 30; ++k) scene_->stepPhysics(kStep);
+        scene_->applyPhysics(0.5f);
+        const f32 between = scene_->transform(crate).position.y;
+        check(between > p.pose(body).position.y && between < p.pose(body, 0.f).position.y, "drawn between two steps");
+        scene_->stepPhysics(kStep);
+        check(p.velocity(body).y < -4.5f, "which does not disturb its fall");
+
+        // A turned and scaled parent; a platform moved by the app carries what stands on it.
+        const Entity frame = scene_->createEntity("frame", kNullEntity, Transform{.position = o + glm::vec3(-5.f, 0.f, 0.f), .rotation = Transform::fromEuler({0.f, 1.f, 0.f}), .scale = glm::vec3(2.f)});
+        const Entity inside = scene_->createEntity("inside", frame, Transform{.position = {0.f, 2.f, 0.f}});
+        scene_->setRigidBody(inside, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::ball(0.25f)}});
+        const Entity platform = scene_->createEntity("platform", kNullEntity, Transform{.position = o + glm::vec3(0.f, 0.5f, 5.f), .scale = {2.f, 0.2f, 2.f}});
+        scene_->setRigidBody(platform, {.type = BodyType::Kinematic, .shapes = {PhysicsShape::box(glm::vec3(0.5f))}});
+        const Entity walker = scene_->createEntity("walker", kNullEntity, Transform{.position = o + glm::vec3(0.f, 0.62f, 5.f)});
+        scene_->setCharacter(walker, {});
+        check(scene_->characterInput(walker) && !scene_->characterInput(crate), "a character listens");
+        for (int k = 1; k <= 60; ++k) {
+            scene_->setPosition(platform, o + glm::vec3(0.f, 0.5f + static_cast<f32>(k) * kStep, 5.f));
+            scene_->stepPhysics(kStep);
+        }
+        scene_->applyPhysics();
+        scene_->update();
+        check(std::abs(scene_->worldPosition(walker).y - 1.6f) < 0.08f, "a platform moved by hand lifts a character");
+        check(glm::distance(scene_->worldPosition(inside), o + glm::vec3(-5.f, 0.5f, 0.f)) < 0.05f, "inside a scaled parent it lies where it should");
+        scene_->characterInput(walker)->velocity = {3.f, 0.f, 0.f};
+        run(1.5f);
+        check(scene_->worldPosition(walker).x > o.x + 3.f && scene_->worldPosition(walker).y < 0.1f, "and walks off it");
+        check(scene_->entityOf(scene_->body(walker)) == walker, "a character's body has its entity");
+
+        scene_->destroyEntity(crate);
+        check(!p.valid(body) && scene_->entityOf(body) == kNullEntity, "a destroyed entity takes its body along");
+        testSceneVehicle(p, o + glm::vec3(-6.f, 0.f, -6.f), run);
+        scene_->removeRigidBody(floor);
+        check(p.stats().bodies >= 1 && !scene_->body(floor).valid(), "a removed one, too");
+        const BodyHandle last = scene_->body(inside);
+        scene_->setPhysics(physics_.get());
+        check(!p.valid(last), "and all of them when the Physics is taken away");
+        for (const Entity e : {floor, frame, platform, walker}) scene_->destroyEntity(e);
+    }
+
+    /// A crate falls into a tank through WaterPhysics.
+    void startFloatTest() {
+        auto tank = ShallowWater::create(*renderer(), *gpu_, {.resolution = {24, 24}, .cellSize = 0.1f, .level = 0.6f, .name = "float tank"});
+        auto world = Physics::create({.threads = 0});
+        if (!check(tank.has_value() && world.has_value(), "a tank to float in")) return;
+        testFloatTank_ = std::move(*tank);
+        testFloatWorld_ = std::move(*world);
+        testFloatWater_ = std::make_unique<WaterPhysics>(*testFloatWorld_);
+        const auto crate = testFloatWorld_->createBody({.type = BodyType::Dynamic, .shapes = {PhysicsShape::box(glm::vec3(0.2f))}, .position = {-40.f, 2.9f, 0.f}, .density = 500.f});
+        testFloater_ = crate.value_or(BodyHandle{});
+        testFloatSplashes_ = testFloatFrame_ = 0;
+    }
+
+    void stepFloatTest(FrameContext& f) {
+        const glm::mat4 at = glm::translate(glm::mat4(1.f), glm::vec3(-40.f, 2.f, 0.f));
+        for (int k = 0; k < 6; ++k) {
+            testFloatWater_->couple(*testFloatTank_, at, 1.f / 60.f);
+            if (testFloatFrame_ >= 4) testFloatWorld_->step(1.f / 60.f); // the water's first answer takes a few frames
+        }
+        ++testFloatFrame_;
+        testFloatTank_->addPasses(f, 0.1f, {.speed = 0.f}, at);
+        testFloatSplashes_ += static_cast<u32>(testFloatTank_->splashes().size());
+    }
+
+    void endFloatTest() {
+        if (!testFloatTank_) return;
+        const f32 y = testFloatWorld_->pose(testFloater_).position.y - 2.f, deep = testFloatWater_->depth(testFloater_);
+        log::info("Self-test: a crate floats at {:.3f} m, {:.3f} m deep, {} splashes", y, deep, testFloatSplashes_);
+        check(y > 0.3f && y < 0.85f && deep > 0.02f && deep < 0.55f, "a wooden crate floats");
+        check(testFloatSplashes_ >= 1 && testFloatWater_->bodyCount() == 1, "and splashed as it fell in");
+        testFloatWater_->release(*testFloatTank_);
+        check(testFloatWater_->bodyCount() == 0, "taken out of the water");
+        testFloatWater_.reset();
+        testFloatWorld_.reset();
+        testFloatTank_.reset();
     }
 
     /// The self-test's ball: radius 0.3 m, `y` above the bed of its tank.
@@ -3872,6 +4200,7 @@ private:
                 check(!WaterSpray::create(*renderer(), {.maxDrops = 0}).has_value(), "a spray without drops refused");
                 if (auto spray = WaterSpray::create(*renderer(), {.maxDrops = 2000})) testSpray_ = std::move(*spray);
             }
+            startFloatTest();
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
                                                   {.resolution = {16, 16}, .cellSize = 0.25f, .level = 0.5f,
@@ -4186,6 +4515,10 @@ private:
         }
         case 38:
             testSceneSoundStart();
+            testScenePhysics();
+#if SANDBOX_HAS_LUA
+            testSceneLua();
+#endif
             check(!gpu_->stats().subsurfaceLastFrame, "subsurface pass skipped when off");
             debugView_ = testDebugView_;
             scene_->settings.subsurface.enabled = testSubsurface_;
@@ -4232,6 +4565,7 @@ private:
         case 37:
             check(!testJet_ || testJet_->landing().landing, "turned off, the last of it still falls");
             testWaterBody();
+            endFloatTest();
             testJet_.reset();
             testChannel_.reset();
             if (water_) {
@@ -4969,6 +5303,8 @@ private:
         if (tap_) w.from(*tap_);
         if (ocean_) w.from(*ocean_);
         w.wind(view.wind, view.time);
+        if (yard_) yard_->walk(w);
+        if (course_) course_->sound(w, static_cast<f32>(time().interpolationAlpha));
         if (cameraSteps_ >= 0) { // the camera walks: its feet are 1.7 m below
             const glm::vec3 eye = scene_->worldPosition(scene_->activeCamera());
             w.walk(0, {.position = eye - glm::vec3(0.f, 1.7f, 0.f), .surface = static_cast<StepSurface>(cameraSteps_)});
@@ -4993,6 +5329,8 @@ private:
         ImGui::SliderFloat("leaves", &w.settings.leaves, 0.f, 1.f);
         ImGui::SliderFloat("shelter", &w.settings.shelter, 0.f, 1.f);
         ImGui::SliderFloat("footsteps", &w.settings.footsteps, 0.f, 2.f);
+        ImGui::SliderFloat("engines", &w.settings.engines, 0.f, 2.f);
+        ImGui::SliderFloat("tires", &w.settings.tires, 0.f, 2.f);
         const std::string on(cameraSteps_ < 0 ? "nothing" : toString(static_cast<StepSurface>(cameraSteps_)));
         if (ImGui::BeginCombo("the camera walks on", on.c_str())) {
             if (ImGui::Selectable("nothing", cameraSteps_ < 0)) cameraSteps_ = -1;
@@ -5779,6 +6117,11 @@ private:
     std::unique_ptr<WaterStream> testJet_;
     std::unique_ptr<ShallowWater> testTank_;      // simulated, not drawn
     std::unique_ptr<WaterSpray> testSpray_;
+    std::unique_ptr<ShallowWater> testFloatTank_; // simulated, not drawn
+    std::unique_ptr<Physics> testFloatWorld_;
+    std::unique_ptr<WaterPhysics> testFloatWater_;
+    BodyHandle testFloater_;
+    u32 testFloatSplashes_ = 0, testFloatFrame_ = 0;
     std::vector<WaterSplash> testSplashes_;
     u32 testTankFrame_ = 0, testBall_ = 0, testDrops_ = 0;
     u32 testProbes_[2]{};
@@ -5866,12 +6209,16 @@ private:
     f32 poolTime_ = 0.f;
     struct Floater {
         Entity entity = kNullEntity;
-        u32 body = 0;
-        bool box = false;
-        f32 radius = 0.1f, density = 500.f, rest = 0.f;
-        glm::vec3 position{0.f}, velocity{0.f}; ///< from kPoolPosition
+        f32 rest = 0.f; ///< seconds since it was thrown
     };
     std::vector<Floater> floaters_;
+    std::unique_ptr<Physics> physics_; ///< of the yard and the pool
+    std::unique_ptr<WaterPhysics> waterPhysics_;
+    std::unique_ptr<sandbox::PhysicsDemo> yard_;
+    std::unique_ptr<sandbox::VehicleDemo> course_;
+#if SANDBOX_HAS_LUA
+    std::unique_ptr<sandbox::ScriptDemo> script_;
+#endif
     struct Limb {
         Entity joint = kNullEntity;
         u32 body = 0;
@@ -6130,10 +6477,26 @@ int main(int argc, char** argv) {
             options.sounds = true;
         } else if (arg == "--no-audio") {
             config.audio.enabled = false;
+        } else if (arg == "--physics-test") {
+            return sandbox::testPhysics() == 0 ? 0 : 4;
+        } else if (arg == "--script-test" || (arg == "--script" && i + 1 < argc)) {
+#if SANDBOX_HAS_LUA
+            if (arg == "--script-test") return sandbox::testScripts() == 0 ? 0 : 4;
+            options.script = argv[++i];
+#else
+            log::error("{}: this sandbox was built without Lua (IROHA_LUA)", arg);
+            return 1;
+#endif
         } else if (arg == "--sound-test") {
             return sandbox::testSound() == 0 ? 0 : 4;
         } else if (arg == "--sound-demo" && i + 1 < argc) {
             return sandbox::renderSoundDemo(argv[++i]);
+        } else if (arg == "--vehicle-test") {
+            return sandbox::testVehicles() == 0 ? 0 : 4;
+        } else if (arg == "--vehicles") {
+            options.vehicles = true;
+        } else if (arg == "--physics") {
+            options.physics = true;
         } else if (arg == "--wading") {
             options.wading = true;
         } else if (arg == "--faucet") {

@@ -67,6 +67,17 @@ jobs:
         if: runner.os == 'Windows'
         run: build\bin\Debug\iroha_sandbox.exe --sound-test
 
+      - name: Physics test
+        if: runner.os == 'Windows'
+        run: |
+          build\bin\Debug\iroha_sandbox.exe --physics-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build\bin\Debug\iroha_sandbox.exe --vehicle-test
+
+      - name: Script test
+        if: runner.os == 'Windows'
+        run: build\bin\Debug\iroha_sandbox.exe --script-test
+
       - name: Smoke test (headless, lavapipe)
         if: matrix.sandbox != ''
         env:
@@ -133,6 +144,14 @@ jobs:
           # The sound mixer, measured without a device; then sound sources in a scene
           ${{ matrix.sandbox }} --sound-test
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --sounds --river --size 640x360
+          # Physics, measured; then a yard full of it
+          ${{ matrix.sandbox }} --physics-test
+          ${{ matrix.sandbox }} --vehicle-test
+          ${{ matrix.sandbox }} --frames 30 --strict --no-gui --physics --max-frame-delta 0.1 --size 640x360
+          ${{ matrix.sandbox }} --frames 30 --strict --no-gui --vehicles --max-frame-delta 0.1 --size 640x360
+          # The engine's functions for Lua, measured; then a script that uses them
+          ${{ matrix.sandbox }} --script-test
+          ${{ matrix.sandbox }} --frames 60 --strict --no-gui --script apps/sandbox/assets/scripts/guard.lua --max-frame-delta 0.1 --size 640x360
           # Objects in water: a wading robot, falling balls, spray
           ${{ matrix.sandbox }} --frames 30 --strict --no-gui --wading --max-frame-delta 0.04 --size 640x360
           # FFT ocean: following a 10 m/s wind toward 30 degrees, then small cascades from above

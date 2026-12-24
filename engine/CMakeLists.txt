@@ -14,6 +14,8 @@ add_library(iroha STATIC
     src/core/math.cpp
     src/core/paths.cpp
     src/core/time.cpp
+    src/physics/physics_geometry.cpp
+    src/physics/water_physics.cpp
     src/platform/event_bus.cpp
     src/platform/input.cpp
     src/platform/sdl_platform.cpp
@@ -27,6 +29,7 @@ add_library(iroha STATIC
     src/render/global_illumination.cpp
     src/scene/scene.cpp
     src/scene/animation.cpp
+    src/scene/scene_physics.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
     src/render/pipeline.cpp
@@ -67,6 +70,19 @@ set_source_files_properties(
 set_source_files_properties(src/audio/miniaudio_impl.cpp
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
+# Jolt Physics is compiled for AVX2 and without RTTI, and whoever includes it must be too: so one
+# file does, on its own.
+add_library(iroha_physics OBJECT src/physics/physics.cpp)
+target_include_directories(iroha_physics PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(iroha_physics PRIVATE glm::glm tl::expected Jolt::Jolt)
+target_compile_definitions(iroha_physics PRIVATE
+    JPH_NO_DEBUG # the package is a release build
+    GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL)
+target_compile_options(iroha_physics PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/GR-,-fno-rtti>)
+set_target_properties(iroha_physics PROPERTIES POSITION_INDEPENDENT_CODE ON)
+iroha_set_target_options(iroha_physics)
+target_sources(iroha PRIVATE $<TARGET_OBJECTS:iroha_physics>)
+
 target_include_directories(iroha
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -87,6 +103,7 @@ target_link_libraries(iroha
         vk-bootstrap::vk-bootstrap
         SDL3::SDL3
         miniaudio::miniaudio
+        $<LINK_ONLY:Jolt::Jolt>
         fastgltf::fastgltf
         simdjson::simdjson
         stb::stb
@@ -116,3 +133,20 @@ iroha_set_target_options(iroha)
 
 # Engine shaders must be compiled before anything that runs the engine.
 add_dependencies(iroha iroha_engine_shaders)
+
+# ---------------------------------------------------------------------------
+# iroha::lua: the engine's functions for Lua scripts. A library of its own, so that an engine
+# without scripts needs no Lua.
+# ---------------------------------------------------------------------------
+if(IROHA_LUA)
+    add_library(iroha_lua STATIC
+        src/script/lua_api.cpp
+        src/script/lua_math.cpp
+        src/script/lua_physics.cpp
+        src/script/lua_scene.cpp
+        src/script/lua_sound.cpp
+        src/script/lua_support.cpp)
+    add_library(iroha::lua ALIAS iroha_lua)
+    target_link_libraries(iroha_lua PUBLIC iroha::iroha ${IROHA_LUA_TARGET})
+    iroha_set_target_options(iroha_lua)
+endif()
