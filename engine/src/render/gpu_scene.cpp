@@ -12,6 +12,7 @@
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/matrix_access.hpp>
 #include <glm/matrix.hpp>
 
 #include <algorithm>
@@ -455,6 +456,7 @@ struct GpuScene::Impl {
         u64 drawsVersion = 0, materialsVersion = 0;
         bool readbackGi = false;     ///< readback holds global illumination counts
         u32 readbackViews = 0;       ///< views counted by the readback (0 = none yet)
+        u32 readbackLateView = 0;    ///< of them, the camera's late draws (0 = none)
         u32 readbackShadowViews = 0; ///< of which shadow views (1 .. readbackShadowViews)
     };
     FrameBuffers frames[kFrames];
@@ -462,7 +464,7 @@ struct GpuScene::Impl {
     Buffer clusterLights, clusterCounts;
     u64 commandCapacity = 0; ///< in commands
 
-    PipelineHandle cullPso, clusterPso, skyPso;
+    PipelineHandle cullPso, cullLatePso, occlusionPyramidPso, clusterPso, skyPso;
     /// The mesh draw pipelines of one surface module (createMeshPipelines).
     struct MeshPipelines {
         PipelineHandle drawPso[GpuScene::kBucketCount];
@@ -646,6 +648,16 @@ struct GpuScene::Impl {
     std::vector<u8> materialExternal;   ///< per material: its shape samples a texture the application may write
     u32 shadowShaderReloads = 0;        ///< PipelineManager::Stats::reloads the maps were drawn with
 
+    // Occlusion culling (passes/cull.slang): the farthest depths of the last frame's prepass,
+    // and the camera they were seen from.
+    Buffer occlusionPyramid;
+    glm::uvec2 occlusionSize{0};    ///< the depth buffer's
+    bool occlusionValid = false;    ///< it holds the last frame
+    gpu::CullPush occlusionCamera{};
+    bool occlusionLastFrame = false;
+    u32 occludedDraws = 0;
+    u32 lateDraws = 0;
+
     // Bucket layout of the draw table (recomputed when draws or materials change).
     std::array<u32, 10> bucketOffset{};
     bool blendedTransmission = false; ///< a drawn blended material has transmission (needs the background)
@@ -662,11 +674,12 @@ struct GpuScene::Impl {
     u64 textureBytes = 0;
     u32 compressedTextures = 0;
 
-    /// The camera, the sun cascades, the spot shadows, six faces per point shadow and the
-    /// caustic view.
+    /// The camera, the sun cascades, the spot shadows, six faces per point shadow, the
+    /// caustic view and probe captures; then the camera's late draws and a row of counters for
+    /// occlusion culling.
     [[nodiscard]] u32 maxViews() const {
         // Twice the shadow views: a face can draw its resting and its moving casters.
-        return 1 + 2 * (kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows) + 1 + 7 * kMaxProbeCaptures;
+        return 1 + 2 * (kMaxCascades + config.maxSpotShadows + 6 * config.maxPointShadows) + 1 + 7 * kMaxProbeCaptures + 2;
     }
 
     /// One capture's block of FrameBuffers::probeGlobals: its globals, its shadows, then
@@ -716,6 +729,7 @@ struct GpuScene::Impl {
         for (Image& img : reflectionHistory) device.destroyImage(img);
         device.destroyBuffer(commands);
         device.destroyBuffer(counts);
+        if (occlusionPyramid.valid()) device.destroyBuffer(occlusionPyramid);
         device.destroyBuffer(clusterLights);
         device.destroyBuffer(clusterCounts);
         for (auto& img : cascadeMaps) device.destroyImage(img);
@@ -733,6 +747,8 @@ struct GpuScene::Impl {
         for (auto& [desc, s] : samplers) device.destroySampler(s);
         auto& pm = renderer.pipelines();
         pm.destroy(cullPso);
+        pm.destroy(cullLatePso);
+        pm.destroy(occlusionPyramidPso);
         pm.destroy(clusterPso);
         pm.destroy(skyPso);
         pm.destroy(shadowPso);
@@ -1055,6 +1071,12 @@ struct GpuScene::Impl {
         auto cull = pm.createCompute({.compute = {"passes/cull", "csCull"}, .debugName = "scene cull"});
         if (!cull) return Unexpected(cull.error());
         cullPso = *cull;
+        auto late = pm.createCompute({.compute = {"passes/cull", "csCullLate"}, .debugName = "scene cull (late)"});
+        if (!late) return Unexpected(late.error());
+        cullLatePso = *late;
+        auto pyramid = pm.createCompute({.compute = {"passes/cull", "csPyramid"}, .debugName = "scene occlusion pyramid"});
+        if (!pyramid) return Unexpected(pyramid.error());
+        occlusionPyramidPso = *pyramid;
         auto clusters = pm.createCompute({.compute = {"passes/clusters", "csClusterLights"},
                                           .debugName = "scene light clusters"});
         if (!clusters) return Unexpected(clusters.error());
@@ -1645,6 +1667,36 @@ struct GpuScene::Impl {
     }
 
     /// The columns' slice counts, on first use. Without them all fog is computed.
+    /// Levels of the occlusion pyramid: 4 x 4 pixels, then halves up to one texel. Calls
+    /// `each(level, size, offset)`; returns the floats they take.
+    template <class Each>
+    static u64 occlusionLevels(glm::uvec2 depthSize, Each&& each) {
+        glm::uvec2 size = (depthSize + 3u) / 4u;
+        u64 offset = 0;
+        for (u32 level = 0;; ++level) {
+            each(level, size, static_cast<u32>(offset));
+            offset += u64(size.x) * size.y;
+            if (size.x <= 1 && size.y <= 1) return offset;
+            size = (size + 1u) / 2u;
+        }
+    }
+
+    bool ensureOcclusionPyramid(glm::uvec2 size) {
+        if (occlusionPyramid.valid() && occlusionSize == size) return true;
+        const u64 floats = occlusionLevels(size, [](u32, glm::uvec2, u32) {});
+        auto made = device.createBuffer({floats * sizeof(f32), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly,
+                                         "occlusion pyramid"});
+        occlusionValid = false;
+        if (!made) {
+            log::error("GpuScene: occlusion pyramid: {}", made.error().message);
+            return false;
+        }
+        if (occlusionPyramid.valid()) device.destroyBuffer(occlusionPyramid);
+        occlusionPyramid = *made;
+        occlusionSize = size;
+        return true;
+    }
+
     bool ensureFogColumns() {
         const glm::uvec3 grid = glm::max(config.fogGrid, glm::uvec3(1));
         for (Buffer& b : fogColumns) {
@@ -3118,6 +3170,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const auto* c = static_cast<const u32*>(fb.readback.mapped);
         if (fb.readbackGi) std::memcpy(s.giCounts, static_cast<const u8*>(fb.readback.mapped) + s.giCountsOffset(), sizeof(s.giCounts));
         for (u32 b = 0; b < kBucketCount; ++b) s.visible[b] = c[b];
+        s.occludedDraws = s.lateDraws = 0;
+        if (fb.readbackLateView != 0) {
+            const u32* late = c + fb.readbackLateView * gpu::kCountStride;
+            for (u32 b = 0; b < kBucketCount; ++b) s.visible[b] += late[b];
+            for (u32 b = 0; b < 4; ++b) s.lateDraws += late[b];
+            s.occludedDraws = late[gpu::kCountStride];
+        }
         s.shadowDraws = 0;
         for (u32 v = 1; v < fb.readbackShadowViews; ++v) {
             for (u32 b = 0; b < 4; ++b) s.shadowDraws += c[v * gpu::kCountStride + b];
@@ -3830,12 +3889,22 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     s.lastGiLights = giLocalLights;
 
     const u32 drawCount = static_cast<u32>(s.draws.size());
+    // The depth prepass, below, tells where the light of the probe grids is needed, how far
+    // the fog can be seen and which draws are hidden.
+    const bool opaquePrepass = view.opaqueDepthPrepass && drawCount > 0 && s.bucketOffset[2] > s.bucketOffset[0];
+    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && s.bucketOffset[4] > s.bucketOffset[2];
+    const bool prepass = opaquePrepass || maskedPrepass;
+    const glm::uvec2 depthSize(graph.desc(depth).width, graph.desc(depth).height);
+    const bool occlusion = view.occlusionCulling && !view.cullViewProj && prepass && s.ensureOcclusionPyramid(depthSize);
+    // The camera's draws that csCull leaves to csCullLate: the last view.
+    const u32 lateView = occlusion ? static_cast<u32>(views.size()) : 0;
+    if (occlusion) views.push_back(gpu::View(views[0]));
     const u32 viewCount = static_cast<u32>(views.size());
     for (u32 v = 0; v < viewCount; ++v) {
         views[v].commandBase = v * drawCount;
         views[v].countBase = v * gpu::kCountStride;
     }
-    if (auto r = s.ensureCommandCapacity(u64(viewCount) * std::max(drawCount, 1u)); !r) {
+    if (auto r = s.ensureCommandCapacity(u64(viewCount + (occlusion ? 1 : 0)) * std::max(drawCount, 1u)); !r) {
         log::error("GpuScene: {}", r.error().message);
         s.shadowCache.invalidate(); // no map is drawn after all
         return;
@@ -4015,12 +4084,6 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.probes = fb.probes.address;
     g.probeSH = s.probeImages.sh.valid() ? s.probeImages.sh.address : 0;
     g.probeCount = s.lastVisibleProbes;
-
-    // The depth prepass, below, tells where the light of the probe grids is needed and how
-    // far the fog can be seen.
-    const bool opaquePrepass = view.opaqueDepthPrepass && drawCount > 0 && s.bucketOffset[2] > s.bucketOffset[0];
-    const bool maskedPrepass = view.maskedDepthPrepass && drawCount > 0 && s.bucketOffset[4] > s.bucketOffset[2];
-    const bool prepass = opaquePrepass || maskedPrepass;
 
     // -- Global illumination: what shading reads, what the rays read, and one that is off.
     const bool giScreenOn = giOn && gis.halfResolution && prepass && s.gi->ensureScreen({target.width, target.height});
@@ -4289,7 +4352,34 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const VkBuffer commandsBuffer = s.commands.buffer;
     const VkBuffer indexBuffer = s.indexBuffer.buffer;
     const std::array<u32, 10> bucketOffset = s.bucketOffset;
-    const u32 countBytes = viewCount * gpu::kCountStride * sizeof(u32);
+    const u32 countBytes = (viewCount + (occlusion ? 1 : 0)) * gpu::kCountStride * sizeof(u32);
+
+    // -- Occlusion culling: the cameras to test from, last frame's and this one's.
+    gpu::CullPush cullPush{}, cullLatePush{};
+    GraphBuffer occlusionPyramid;
+    s.occlusionLastFrame = occlusion;
+    if (occlusion) {
+        occlusionPyramid = graph.importBuffer("scene occlusion pyramid", s.occlusionPyramid);
+        gpu::CullPush& now = cullLatePush;
+        for (int r = 0; r < 3; ++r) now.viewRows[r] = glm::row(view.view, r);
+        now.proj = glm::vec4(view.proj[0][0], view.proj[1][1], jitterNdc.x, jitterNdc.y);
+        now.proj.z += ortho ? view.proj[3][0] : -view.proj[2][0];
+        now.proj.w += ortho ? view.proj[3][1] : -view.proj[2][1];
+        now.depth = glm::vec2(view.proj[2][2], view.proj[3][2]);
+        now.size = depthSize;
+        now.levels = 0;
+        Impl::occlusionLevels(depthSize, [&](u32, glm::uvec2, u32) { ++now.levels; });
+        now.flags = gpu::kCullOcclusion | (ortho ? gpu::kCullOrthographic : 0u);
+        now.pyramid = s.occlusionPyramid.address;
+        cullPush = s.occlusionValid && !view.resetHistory ? s.occlusionCamera : now;
+        cullPush.flags |= (s.occlusionValid && !view.resetHistory ? gpu::kCullHistory : 0u) |
+                          (opaquePrepass ? gpu::kCullOpaque : 0u) | (maskedPrepass ? gpu::kCullMasked : 0u);
+        s.occlusionCamera = now;
+        now.lateView = lateView;
+        now.globals = fb.globals.address;
+    }
+    s.occlusionValid = occlusion;
+    cullPush.globals = fb.globals.address;
 
     if (refilterEnvironment) {
         // The maps live outside the graph: this pass orders its own work and leaves them
@@ -4510,11 +4600,12 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             [&](PassBuilder& b) {
                 b.buffer(counts, BufferAccess::StorageReadWrite, ShaderStages::Compute);
                 b.buffer(commands, BufferAccess::StorageWrite, ShaderStages::Compute);
+                if (occlusion) b.buffer(occlusionPyramid, BufferAccess::StorageRead, ShaderStages::Compute);
             },
-            [cull, basePush, drawCount, viewCount](PassContext& ctx) {
+            [cull, cullPush, drawCount, rows = occlusion ? lateView : viewCount](PassContext& ctx) {
                 ctx.bindPipeline(cull);
-                ctx.pushConstants(basePush);
-                ctx.dispatch((drawCount + 63) / 64, viewCount);
+                ctx.pushConstants(cullPush);
+                ctx.dispatch((drawCount + 63) / 64, rows);
             });
     }
 
@@ -4552,6 +4643,14 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 ctx.cmd(), commandsBuffer, (u64(viewIndex) * drawCount + bucketOffset[bucket]) * sizeof(gpu::DrawCommand),
                 countsBuffer, (viewIndex * gpu::kCountStride + bucket) * sizeof(u32), size, sizeof(gpu::DrawCommand));
         }
+    };
+
+    // The camera's draws: those of view 0, then the late ones.
+    auto drawCameraBuckets = [=](PassContext& ctx, u32 first, u32 last, auto&& pipelineFor, u32 background = gpu::kNoIndex,
+                                 u32 backgroundDepth = gpu::kNoIndex) {
+        // Blended and transmissive draws are all late ones.
+        if (!occlusion || first < 4) drawBuckets(ctx, 0, first, last, pipelineFor, background, 0, backgroundDepth);
+        if (occlusion) drawBuckets(ctx, lateView, first, last, pipelineFor, background, 0, backgroundDepth);
     };
 
     // Draw `faces` of a shadow map into `into`; those in `cleared` start empty, the others
@@ -5000,18 +5099,68 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (prepass) {
         std::array<PipelineHandle, 4> depthPsos;
         std::copy(std::begin(s.meshPsos.depthPso), std::end(s.meshPsos.depthPso), depthPsos.begin());
-        graph.addGraphicsPass(
-            "scene: depth prepass",
-            [&](PassBuilder& b) {
-                b.depth(depth, clearDepth ? LoadOp::Clear : LoadOp::Load, 0.f, true);
-                b.buffer(commands, BufferAccess::Indirect);
-                b.buffer(counts, BufferAccess::Indirect);
-            },
-            [=](PassContext& ctx) {
-                vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, opaquePrepass ? 0 : 2, maskedPrepass ? 4 : 2,
-                            [&](u32 bucket) { return depthPsos[bucket]; });
-            });
+        auto addPrepass = [&](const char* name, u32 viewIndex, bool clear) {
+            graph.addGraphicsPass(
+                name,
+                [&](PassBuilder& b) {
+                    b.depth(depth, clear ? LoadOp::Clear : LoadOp::Load, 0.f, true);
+                    b.buffer(commands, BufferAccess::Indirect);
+                    b.buffer(counts, BufferAccess::Indirect);
+                },
+                [=](PassContext& ctx) {
+                    vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                    drawBuckets(ctx, viewIndex, opaquePrepass ? 0 : 2, maskedPrepass ? 4 : 2,
+                                [&](u32 bucket) { return depthPsos[bucket]; });
+                });
+        };
+        addPrepass("scene: depth prepass", 0, clearDepth);
+        if (occlusion) {
+            graph.addComputePass(
+                "scene: occlusion pyramid",
+                [&](PassBuilder& b) {
+                    b.sampled(depth, ShaderStages::Compute);
+                    b.buffer(occlusionPyramid, BufferAccess::StorageReadWrite, ShaderStages::Compute);
+                },
+                [=, pso = s.occlusionPyramidPso, address = s.occlusionPyramid.address](PassContext& ctx) {
+                    ctx.bindPipeline(pso);
+                    gpu::OcclusionPyramidPush p{};
+                    p.pyramid = address;
+                    p.source = ctx.sampledIndex(depth);
+                    p.sourceSize = depthSize;
+                    Impl::occlusionLevels(depthSize, [&](u32 level, glm::uvec2 size, u32 offset) {
+                        if (level > 0) { // each level reads the one before
+                            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                            mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                            di.memoryBarrierCount = 1;
+                            di.pMemoryBarriers = &mb;
+                            vkCmdPipelineBarrier2(ctx.cmd(), &di);
+                        }
+                        p.level = level;
+                        p.targetSize = size;
+                        p.targetOffset = offset;
+                        ctx.pushConstants(p);
+                        ctx.dispatchFor(size.x, size.y);
+                        p.sourceSize = size;
+                        p.sourceOffset = offset;
+                    });
+                });
+            graph.addComputePass(
+                "scene: cull hidden",
+                [&](PassBuilder& b) {
+                    b.buffer(occlusionPyramid, BufferAccess::StorageRead, ShaderStages::Compute);
+                    b.buffer(counts, BufferAccess::StorageReadWrite, ShaderStages::Compute);
+                    b.buffer(commands, BufferAccess::StorageReadWrite, ShaderStages::Compute);
+                },
+                [pso = s.cullLatePso, cullLatePush, drawCount](PassContext& ctx) {
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(cullLatePush);
+                    ctx.dispatch((drawCount + 63) / 64);
+                });
+            addPrepass("scene: depth prepass (late)", lateView, false);
+        }
     }
 
     if (giScreenOn) giScreen = s.gi->addScreenPass(graph, fb.globals.address, depth);
@@ -5126,7 +5275,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (drawCount > 0) {
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
                 // Opaque, then masked (after the prepass: depth EQUAL, writes off).
-                drawBuckets(ctx, 0, 0, 4, pipelineFor);
+                drawCameraBuckets(ctx, 0, 4, pipelineFor);
             }
             if (drawSky) {
                 ctx.bindPipeline(skyPso);
@@ -5427,7 +5576,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
                 const u32 bgDepth = hasBackgroundDepth ? ctx.sampledIndex(backgroundDepth) : gpu::kNoIndex;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 6, 8, [&](u32 bucket) { return psos[bucket]; }, bg, 0, bgDepth);
+                drawCameraBuckets(ctx, 6, 8, [&](u32 bucket) { return psos[bucket]; }, bg, bgDepth);
             });
     }
 
@@ -5452,7 +5601,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
                 const u32 bgDepth = hasBackgroundDepth ? ctx.sampledIndex(backgroundDepth) : gpu::kNoIndex;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return oit[bucket - 4]; }, bg, 0, bgDepth);
+                drawCameraBuckets(ctx, 4, 6, [&](u32 bucket) { return oit[bucket - 4]; }, bg, bgDepth);
             });
         const PipelineHandle compositePso = s.oitCompositePso;
         graph.addGraphicsPass(
@@ -5482,7 +5631,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 const u32 bg = hasBackground ? ctx.sampledIndex(background) : gpu::kNoIndex;
                 const u32 bgDepth = hasBackgroundDepth ? ctx.sampledIndex(backgroundDepth) : gpu::kNoIndex;
                 vkCmdBindIndexBuffer(ctx.cmd(), indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-                drawBuckets(ctx, 0, 4, 6, [&](u32 bucket) { return psos[bucket]; }, bg, 0, bgDepth);
+                drawCameraBuckets(ctx, 4, 6, [&](u32 bucket) { return psos[bucket]; }, bg, bgDepth);
             });
     }
 
@@ -5631,6 +5780,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         });
     fb.readbackGi = giOn;
     fb.readbackViews = viewCount;
+    fb.readbackLateView = lateView;
     fb.readbackShadowViews = shadowViewCount;
 }
 
@@ -5743,6 +5893,9 @@ GpuSceneStats GpuScene::stats() const {
         st.visibleDraws[b] = std::min(s.visible[b], st.drawRecords);
         st.totalVisibleDraws += st.visibleDraws[b];
     }
+    st.occlusionLastFrame = s.occlusionLastFrame;
+    st.occludedDraws = s.occludedDraws;
+    st.lateDraws = s.lateDraws;
     st.lights = s.lightPool.size();
     st.visibleLights = s.lastVisibleLights;
     st.shadowMaps = s.lastShadowMaps;

@@ -13,7 +13,8 @@
 ///   1. a compute pass frustum-culls every instance against every view (the camera, the
 ///      sun's shadow cascades and shadowed spot lights) and appends a
 ///      VkDrawIndexedIndirectCommand to one of six buckets (opaque, alpha-masked and
-///      blended, each single- or double-sided) of that view;
+///      blended, each single- or double-sided) of that view; with occlusion culling, the
+///      camera's draws hidden behind others are left out after the depth prepass;
 ///   2. a compute pass assigns the visible point and spot lights to a 16 x 9 x 24 grid
 ///      of view-space clusters;
 ///   3. each shadow map is drawn with indirect-count draws from its view's commands;
@@ -753,6 +754,11 @@ struct SceneView {
     /// at depth EQUAL without discard, so only the visible layer is lit. Off: one pass
     /// with discard and depth writes (hidden layers drawn front to back still get lit).
     bool maskedDepthPrepass = true;
+    /// Leave out what is hidden behind other objects, before its vertices are run: each object's
+    /// bounds are tested against the depth prepass (needs opaqueDepthPrepass or
+    /// maskedDepthPrepass, and no cullViewProj). The image is the same. Saves most in towns,
+    /// interiors and forests; costs a little where nothing hides anything.
+    bool occlusionCulling = true;
     /// Cull against this world-to-clip matrix instead of proj * view (to inspect culling
     /// from outside the frustum).
     std::optional<glm::mat4> cullViewProj;
@@ -858,6 +864,9 @@ struct GpuSceneStats {
     /// Draws that survived culling, per bucket, read back from the GPU two frames late.
     std::array<u32, 8> visibleDraws{};
     u32 totalVisibleDraws = 0;
+    bool occlusionLastFrame = false; ///< the last frame ran occlusion culling (SceneView::occlusionCulling)
+    u32 occludedDraws = 0;       ///< draws in the frustum left out because others hide them (two frames late)
+    u32 lateDraws = 0;           ///< opaque and masked draws that came into sight in that frame: drawn by the second depth prepass (and those that have no prepass)
     u32 lights = 0;              ///< all lights
     u32 visibleLights = 0;       ///< directional lights plus point / spot lights in the view
     u32 shadowMaps = 0;          ///< cascades, spot maps and point-light cube maps used last frame

@@ -63,6 +63,7 @@
 //   --world-offset X,Y,Z   move the scene and camera far from the origin (precision checks)
 //   --debug-view N  start with a debug view (0 lit, 1 base color, 2 normals, ... 21)
 //   --no-cull       start with GPU frustum culling off
+//   --no-occlusion  draw also what is hidden behind other objects (SceneView::occlusionCulling)
 //   --no-masked-prepass  draw alpha-masked surfaces in one pass with discard (no depth prepass)
 //   --no-shadows    start with shadows off
 //   --min-caster-texels N  shadow casters fewer shadow-map texels across are skipped
@@ -154,6 +155,10 @@
 //   --shadow-margin F  how much more than needed sun shadow maps cover, to stay in place (0 = follow the camera)
 //   --no-shadow-stagger  far sun shadows follow moving casters every frame
 //   --no-shadow-split  draw still and moving shadow casters together
+//   --town          a hundred houses with things in them, for occlusion culling
+//   --occlusion-test  move and cut a camera through the town (implies --town --paused) with
+//                   occlusion culling, then again without, and compare every frame; needs
+//                   --frames 110. Exits with code 4 when a pixel differs
 //   --shadow-test   change one thing at a time in the hall (implies --hall --paused) and check
 //                   that the shadow maps it touches, and no others, are drawn again
 //   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
@@ -323,6 +328,7 @@ struct SandboxOptions {
     bool culling = true;
     bool maskedPrepass = true;
     bool opaquePrepass = true;
+    bool occlusion = true;
     bool shadowReuse = true;
     glm::vec2 walk{0.f}; ///< meters and degrees per frame
     glm::ivec2 churn{0, -1}; ///< patches replaced every frame, and until which frame (-1 = always)
@@ -394,6 +400,8 @@ struct SandboxOptions {
     bool giProbes = false;
     std::optional<u32> giGrids, giRays;
     bool hall = false;
+    bool town = false;
+    bool occlusionTest = false;
     std::optional<u64> hallDark;
     bool shadowTest = false;
     u32 steadiness = 0;
@@ -548,6 +556,7 @@ protected:
                       displayModeName(r.displayMode()));
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
+        occlusion_ = options_.occlusion;
         maskedPrepass_ = options_.maskedPrepass;
         opaquePrepass_ = options_.opaquePrepass;
         scene_->settings.shadows.enabled = options_.shadows;
@@ -658,6 +667,10 @@ protected:
                 scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
                 scene_->setActiveCamera(editorCamera_);
             }
+        }
+        if (options_.town) {
+            createTown();
+            if (!options_.view) aimTownCamera({10.f, 1.7f, 1.f}, 70.f);
         }
         if (options_.characters > 0) {
             createCharacters();
@@ -785,6 +798,7 @@ protected:
         pollPendingLoads();
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
+        if (options_.occlusionTest) runOcclusionTestStep();
         if (options_.walk != glm::vec2(0.f)) walk();
         if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
@@ -857,6 +871,7 @@ protected:
         SceneView view = scene_->view(static_cast<f32>(w) / static_cast<f32>(h));
         view.debugView = debugView_;
         view.frustumCulling = culling_;
+        view.occlusionCulling = occlusion_;
         view.maskedDepthPrepass = maskedPrepass_;
         view.opaqueDepthPrepass = opaquePrepass_;
         if (freezeCulling_) {
@@ -1002,6 +1017,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
+        if (options_.occlusionTest && !occlusionReported_) log::error("Occlusion test: not finished, it needs --frames 110");
         if (options_.timings || walkViews_.x > 0) reportTimings();
         if (options_.churn.x > 0) reportChurn();
         // run() waits for the GPU before onShutdown, so the readback is complete.
@@ -2206,6 +2222,135 @@ private:
             candles_.push_back(flameEntity);
             candles_.push_back(light);
         }
+    }
+
+    /// --town: 10 x 10 houses, each with a door, a glass pane beside it and a dozen balls inside,
+    /// three walkers in the streets. From the street nearly all of it is hidden.
+    void createTown() {
+        const MeshHandle box = boxMesh(), ball = ballMesh();
+        if (!box.valid() || !ball.valid()) return;
+        Aabb bounds = sceneBounds();
+        if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+        townPosition_ = glm::vec3(bounds.max.x + 40.f, bounds.min.y, bounds.center().z - 50.f);
+        const Entity town = scene_->createEntity("town", kNullEntity, Transform{.position = townPosition_});
+        auto material = [&](std::string name, glm::vec4 color, AlphaMode alpha = AlphaMode::Opaque) {
+            auto m = gpu_->createMaterial(Material{.name = std::move(name), .baseColorFactor = color, .metallicFactor = 0.f,
+                                                   .roughnessFactor = 0.8f, .alphaMode = alpha});
+            return m ? *m : MaterialHandle{};
+        };
+        const MaterialHandle glass = material("pane", {0.5f, 0.7f, 0.8f, 0.3f}, AlphaMode::Blend);
+        const MaterialHandle cobbles = material("cobbles", {0.2f, 0.19f, 0.18f, 1.f});
+        const MaterialHandle roof = material("roof", {0.3f, 0.09f, 0.05f, 1.f});
+        std::array<MaterialHandle, 8> paints;
+        for (u32 i = 0; i < paints.size(); ++i) {
+            const f32 a = 0.8f * static_cast<f32>(i);
+            // Every other one alpha tested (and never cut), for the masked buckets.
+            paints[i] = material("paint", {0.5f + 0.3f * std::sin(a), 0.5f + 0.3f * std::sin(a + 2.f), 0.5f + 0.3f * std::sin(a + 4.f), 1.f},
+                                 i % 2 ? AlphaMode::Mask : AlphaMode::Opaque);
+        }
+        auto part = [&](MeshHandle mesh, Entity parent, glm::vec3 center, glm::vec3 size, MaterialHandle m) {
+            const Entity e = scene_->createEntity("town part", parent, Transform{.position = center, .scale = size});
+            scene_->setMesh(e, mesh, m);
+            return e;
+        };
+        part(box, town, {50.f, -0.1f, 50.f}, {104.f, 0.2f, 104.f}, cobbles);
+        for (u32 z = 0; z < 10; ++z) {
+            for (u32 x = 0; x < 10; ++x) {
+                const u32 n = z * 10 + x;
+                const MaterialHandle wall = paints[(n * 2) % 8];
+                const Entity house = scene_->createEntity("house", town, Transform{.position = {5.f + 10.f * static_cast<f32>(x), 0.f, 5.f + 10.f * static_cast<f32>(z)}});
+                part(box, house, {-3.4f, 1.6f, 0.f}, {0.2f, 3.2f, 7.f}, wall);
+                part(box, house, {3.4f, 1.6f, 0.f}, {0.2f, 3.2f, 7.f}, wall);
+                part(box, house, {0.f, 1.6f, -3.4f}, {6.6f, 3.2f, 0.2f}, wall);
+                part(box, house, {-2.05f, 1.6f, 3.4f}, {2.5f, 3.2f, 0.2f}, wall);
+                part(box, house, {1.8f, 1.6f, 3.4f}, {3.f, 3.2f, 0.2f}, wall);
+                part(box, house, {0.f, 3.3f, 0.f}, {7.4f, 0.2f, 7.4f}, roof);
+                part(box, house, {-0.25f, 2.7f, 3.4f}, {1.1f, 1.f, 0.05f}, glass);
+                for (u32 k = 0; k < 12; ++k) {
+                    const f32 r = 0.15f + 0.03f * static_cast<f32>((n + k) % 6);
+                    part(ball, house, {-2.4f + 1.6f * static_cast<f32>(k % 4), r, -2.2f + 1.7f * static_cast<f32>(k / 4)}, glm::vec3(r), paints[(n + k) % 8]);
+                }
+            }
+        }
+        for (u32 i = 0; i < 3; ++i) walkers_.push_back(part(box, town, {10.f * static_cast<f32>(i + 1), 0.9f, 10.f}, {0.4f, 1.8f, 0.4f}, paints[i]));
+    }
+
+    /// Eye in the town's coordinates; turned `degrees` from +x toward +z.
+    void aimTownCamera(glm::vec3 eye, f32 degrees) {
+        const f32 a = glm::radians(degrees);
+        eye += townPosition_;
+        fly_.setFromTransform(glm::inverse(glm::lookAt(eye, eye + glm::vec3(std::cos(a), -0.05f, std::sin(a)), glm::vec3(0.f, 1.f, 0.f))));
+        scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+        scene_->setActiveCamera(editorCamera_);
+    }
+
+    // -- Occlusion culling (--occlusion-test) ---------------------------------------------------
+
+    /// The same poses with and without occlusion culling must give the same draws in every
+    /// pixel, also in the first frame after a cut, a turn or a step past a corner.
+    void runOcclusionTestStep() {
+        constexpr u32 kFirst = 8, kPoses = 48;
+        const u32 frame = occlusionFrame_++;
+        if (frame == 0) debugView_ = SceneDebugView::DrawId;
+        if (frame < kFirst) return;
+        const u32 step = frame - kFirst;
+        occlusion_ = step < kPoses;
+        if (step > 2 && step < kPoses) {
+            const GpuSceneStats st = gpu_->stats();
+            check(st.occlusionLastFrame, "occlusion test: it ran");
+            occludedSeen_ = std::max(occludedSeen_, st.occludedDraws);
+            lateSeen_ = std::max(lateSeen_, st.lateDraws);
+            if (step >= 43) orthoOccludedSeen_ = std::max(orthoOccludedSeen_, st.occludedDraws);
+        }
+        if (step >= 2 * kPoses) return;
+        const u32 pose = step % kPoses;
+        const f32 t = static_cast<f32>(pose);
+        if (pose < 14) {
+            aimTownCamera({10.f, 1.7f, 4.f + 1.1f * t}, 90.f - 3.f * t); // along a street, turning into the next
+        } else if (pose < 20) {
+            aimTownCamera({14.5f + 0.1f * t, 1.7f, 20.f}, 60.f * t); // turning on the spot
+        } else if (pose < 28) {
+            aimTownCamera({4.75f, 1.6f, 11.f - 1.1f * (t - 20.f)}, 270.f); // through a door, into the wall behind
+        } else if (pose < 36) {
+            aimTownCamera({10.f * static_cast<f32>(1 + pose % 5), 1.7f, 10.f * static_cast<f32>(1 + pose % 7)}, 77.f * t); // cuts
+        } else {
+            aimTownCamera({30.f, 1.f + 1.5f * (t - 36.f), 40.f}, 200.f + 4.f * t); // up over the roofs
+        }
+        // The last through an orthographic camera.
+        scene_->patch<Camera>(editorCamera_, [&](Camera& c) {
+            c.projection = pose >= 38 ? Projection::Orthographic : Projection::Perspective;
+            c.orthoHeight = 12.f;
+        });
+        for (u32 i = 0; i < walkers_.size(); ++i) {
+            scene_->setPosition(walkers_[i], {10.f * static_cast<f32>(i + 1) - 2.f, 0.9f, 2.f + 1.7f * std::fmod(t + 4.f * static_cast<f32>(i), 14.f)});
+        }
+        auto requested = renderer()->requestScreenshot({.onComplete = [this, step, pose](const Expected<Screenshot>& shot) {
+            if (!shot) return;
+            ++occlusionShots_;
+            if (step < kPoses) {
+                occlusionImages_.push_back(shot->pixels);
+                return;
+            }
+            u32 differ = 0;
+            const auto& with = occlusionImages_[pose];
+            for (usize i = 0; i + 3 < with.size() && i < shot->pixels.size(); i += 4) {
+                // Dithering, new every frame, changes a value by one.
+                int most = 0;
+                for (usize c = 0; c < 3; ++c) most = std::max(most, std::abs(int(with[i + c]) - int(shot->pixels[i + c])));
+                differ += most > 2 ? 1 : 0;
+            }
+            if (differ) log::error("Occlusion test: pose {}: {} pixels differ", pose, differ);
+            check(differ == 0, "occlusion test: the same image");
+            if (occlusionShots_ == 2 * kPoses) reportOcclusionTest();
+        }});
+        if (!requested) log::error("--occlusion-test: {}", requested.error().message);
+    }
+
+    void reportOcclusionTest() {
+        occlusionReported_ = true;
+        log::info("Occlusion test: {} frames compared; up to {} draws hidden ({} orthographic), {} late", occlusionShots_ / 2, occludedSeen_, orthoOccludedSeen_, lateSeen_);
+        occlusionImages_.clear();
+        check(occludedSeen_ > 100 && orthoOccludedSeen_ > 20 && lateSeen_ > 0, "occlusion test: draws were hidden, and came into sight");
     }
 
     // -- Shadow reuse (--shadow-test) -----------------------------------------------------------
@@ -4109,11 +4254,13 @@ private:
         if (selfTestFrame_ == 33) {
             check(gpu_->stats().maskedPrepassLastFrame, "masked depth prepass ran");
             check(gpu_->stats().opaquePrepassLastFrame, "opaque depth prepass ran");
+            check(gpu_->stats().occlusionLastFrame == occlusion_, "occlusion culling ran");
             maskedPrepass_ = opaquePrepass_ = false;
         }
         if (selfTestFrame_ == 34) {
             check(!gpu_->stats().maskedPrepassLastFrame, "masked depth prepass skipped when off");
             check(!gpu_->stats().opaquePrepassLastFrame, "opaque depth prepass skipped when off");
+            check(!gpu_->stats().occlusionLastFrame, "no occlusion culling without a depth prepass");
             opaquePrepass_ = options_.opaquePrepass;
             maskedPrepass_ = options_.maskedPrepass;
         }
@@ -4212,6 +4359,7 @@ private:
             debugView_ = static_cast<SceneDebugView>(dv);
         }
         ImGui::Checkbox("frustum culling", &culling_);
+        ImGui::Checkbox("occlusion culling", &occlusion_);
         ImGui::Checkbox("opaque depth prepass", &opaquePrepass_);
         ImGui::SameLine();
         ImGui::Checkbox("masked", &maskedPrepass_);
@@ -5063,6 +5211,7 @@ private:
                     static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
                     textureCompressionName(textureCompression()));
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
+        if (st.occlusionLastFrame) ImGui::Text("occlusion culling: %u hidden draws left out, %u drawn late", st.occludedDraws, st.lateDraws);
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
         ImGui::Text("morph targets: %.2f MiB, %u blended last frame", static_cast<f64>(st.morphBytes) / (1024.0 * 1024.0),
@@ -5523,10 +5672,10 @@ private:
                      return;
                  }
                  const GpuSceneStats st = gpu_->stats();
-                 log::info("Captured frame {} to '{}' ({} x {} at {}, {}; {} of {} draws visible, {} of {} lights "
+                 log::info("Captured frame {} to '{}' ({} x {} at {}, {}; {} of {} draws visible, {} hidden, {} late, {} of {} lights "
                            "in view, {} shadow maps, {} of {} views drawn, {} split, with {} draws)",
                            shot->frameIndex, shot->path.string(), shot->extent.x, shot->extent.y, shot->offset.x,
-                           shot->offset.y, st.totalVisibleDraws, st.drawRecords, st.visibleLights, st.lights,
+                           shot->offset.y, st.totalVisibleDraws, st.drawRecords, st.occludedDraws, st.lateDraws, st.visibleLights, st.lights,
                            st.shadowMaps, st.shadowViewsDrawn, st.shadowViews, st.shadowViewsSplit, st.shadowDraws);
              }});
         if (!requested) log::error("Capture refused: {}", requested.error().message);
@@ -5600,6 +5749,7 @@ private:
     SceneDebugView debugView_ = SceneDebugView::Lit;
     SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
+    bool occlusion_ = true;
     bool maskedPrepass_ = true;
     bool opaquePrepass_ = true;
     bool freezeCulling_ = false;
@@ -5669,6 +5819,11 @@ private:
     std::vector<std::vector<f32>> patches_; ///< --steadiness: light of each patch, per frame
     GlobalIlluminationSettings testGi_;
     MeshHandle boxMesh_, ballMesh_;
+    glm::vec3 townPosition_{0.f};
+    std::vector<Entity> walkers_;
+    u32 occlusionFrame_ = 0, occlusionShots_ = 0, occludedSeen_ = 0, orthoOccludedSeen_ = 0, lateSeen_ = 0;
+    bool occlusionReported_ = false;
+    std::vector<std::vector<u8>> occlusionImages_; ///< --occlusion-test: the frames with occlusion culling
 
     // --sounds
     SoundHandle chimeSound_, humSound_, musicSound_, fileSound_;
@@ -5835,6 +5990,8 @@ int main(int argc, char** argv) {
             parseNumber(argv[++i], options.debugView);
         } else if (arg == "--self-test") {
             options.selfTest = true;
+        } else if (arg == "--no-occlusion") {
+            options.occlusion = false;
         } else if (arg == "--no-cull") {
             options.culling = false;
         } else if (arg == "--no-masked-prepass") {
@@ -6079,6 +6236,11 @@ int main(int argc, char** argv) {
             options.giRays = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (arg == "--hall") {
             options.hall = true;
+        } else if (arg == "--town") {
+            options.town = true;
+        } else if (arg == "--occlusion-test") {
+            options.occlusionTest = options.town = options.paused = true;
+            options.antiAliasing = AntiAliasing::None;
         } else if (arg == "--shadow-test") {
             options.shadowTest = options.hall = options.paused = true;
         } else if (arg == "--hall-dark" && i + 1 < argc) {

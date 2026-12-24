@@ -474,6 +474,38 @@ struct ScenePush {
 };
 static_assert(sizeof(ScenePush) == 32);
 
+// passes/cull.slang
+inline constexpr u32 kCullOcclusion = 1u << 0;    ///< split the camera's draws
+inline constexpr u32 kCullHistory = 1u << 1;      ///< the pyramid holds the last frame
+inline constexpr u32 kCullOrthographic = 1u << 2;
+inline constexpr u32 kCullOpaque = 1u << 3;       ///< the depth prepass has the opaque buckets
+inline constexpr u32 kCullMasked = 1u << 4;       ///< and the masked ones
+
+struct CullPush {
+    u64 globals;
+    u64 pyramid;
+    glm::vec4 viewRows[3]; ///< world to view
+    glm::vec4 proj;        ///< ndc = xy * (view xy / distance, or view xy if orthographic) + zw, jittered
+    glm::vec2 depth;       ///< depth = y / distance - x, orthographic: y - x * distance
+    glm::uvec2 size;       ///< the depth buffer's
+    u32 levels;
+    u32 flags;             ///< kCull*
+    u32 lateView;
+    u32 pad;
+};
+static_assert(sizeof(CullPush) == 112);
+
+struct OcclusionPyramidPush {
+    u64 pyramid;
+    u32 source; ///< level 0: the sampled depth buffer
+    u32 level;
+    glm::uvec2 sourceSize;
+    glm::uvec2 targetSize;
+    u32 sourceOffset; ///< of the level above, in floats
+    u32 targetOffset;
+};
+static_assert(sizeof(OcclusionPyramidPush) == 40);
+
 // passes/light_sources.slang
 struct LightSourcePush {
     VkDeviceAddress globals;
