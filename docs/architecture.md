@@ -231,6 +231,20 @@ Each layer may depend only on the layers below it.
   (`GREATER_OR_EQUAL`), so the image is the same bit for bit. The GPU still shades whole 2 × 2
   quads, so blades thinner than a pixel cost more than their pixels. Probe captures and
   shadow maps keep their single pass.
+- **Occlusion culling (M39).** In two phases, so that it needs no guess about what is visible.
+  `scene: cull` tests the camera's draws against the depth pyramid of the last frame, seen from the last
+  frame's camera, and gives the prepass those not hidden there: in steady motion nearly all
+  that is visible. From that prepass comes this frame's pyramid, and `scene: cull hidden`
+  tests the rest against it, now exactly; what is visible after all goes to a late view (a region
+  of the command buffer like any other), a second prepass, and `scene: draw`, which draws both
+  views. A draw is therefore left out only if something drawn in this very frame covers it. The
+  last frame's pyramid decides only which phase a draw is in, so it may be stale, from before a
+  cut or missing.
+  The pyramid holds the farthest depth (reverse-Z: the smallest) of 4 × 4 pixels, then halves, in
+  a buffer that stays from frame to frame. A bounding sphere is projected exactly (its
+  tangents in x and y), and compared at the finest level where 4 × 4 texels cover it: hidden when its
+  nearest point is farther than all of them. The jitter of TAA is part of the projection.
+  `--occlusion-test` compares every pixel with and without it on a path of turns, cuts and moving objects.
 - **Clusters.** 16 × 9 tiles in screen space times 24 exponential depth slices between
   `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
   outside the camera frustum and puts directional lights first; the cluster pass tests

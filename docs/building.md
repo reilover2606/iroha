@@ -136,6 +136,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--sun AZ,EL` | Sun azimuth and elevation in degrees (default `50,50`). |
 | `--view X,Y,Z,TX,TY,TZ` | Start the editor camera at X,Y,Z looking at TX,TY,TZ (close-up captures). |
 | `--debug-view N` | Start in a debug view: 0 lit, 1 base color, 2 normals, 3 metallic, 4 roughness, 5 occlusion, 6 emissive, 7 UV, 8 draw id, 9 material id, 10 lights per cluster, 11 shadow cascades, 12 clusters, 13 fog transmittance, 14 caustics, 15 ambient light alone, 16 light under or through surfaces alone (subsurface scattering and diffuse transmission), 17 sheen alone, 18 anisotropy (strand) direction, 19 screen-space reflections alone. |
+| `--no-occlusion` | Draw also what is hidden behind other objects (`SceneView::occlusionCulling`). Also in the GUI, to compare frame times. |
 | `--no-cull` | Start with GPU frustum culling off. |
 | `--no-shadows` | Start with shadows off. |
 | `--min-caster-texels N` | Shadow casters fewer than N shadow-map texels across are skipped (`ShadowSettings::minCasterTexels`, default 2; 0 = draw every caster). |
@@ -174,6 +175,8 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--churn N,F` | N patches of ground beside the scene, destroyed and created anew every frame (until frame F, if given), as a game does that streams its world. Logs the CPU time that takes, and fails if any of it waits for the GPU. |
 | `--no-shadow-stagger` | Far sun shadows follow moving casters every frame (`ShadowSettings::staggerCascades`). Also in the GUI. |
 | `--walk M,D` | The camera walks M meters and turns D degrees every frame, whatever the frame rate; logs how many shadow views the walk drew. For timings and comparisons: `--walk 0.08,1` is a brisk walk at 60 frames a second. |
+| `--town` | Add a hundred houses with things in them, 1900 draws, and start the camera in a street: a case for occlusion culling. |
+| `--occlusion-test` | Implies `--town --paused --aa none`. Move, turn and cut the camera through the town while objects move, with occlusion culling and then again without it, and compare all frames. Exits with code 4 when a pixel differs. Use with `--frames 110`. |
 | `--shadow-test` | Implies `--hall --paused`. Change one thing every third frame (a figure, its material, a candle, the camera) and check that the shadow maps showing it, and no others, are drawn again; then let a figure pace, move a wall behind it, turn the sun slowly and walk the camera. Exits with code 4 if too much or too little is drawn. Use with `--frames 128`, with `--preset night` for the strictest checks. |
 | `--hall-dark N` | Put the candles out at frame N. |
 | `--steadiness N` | Over the last N frames, measure how much 16 × 16 pixel patches of the image change, and log it at the end (with `--hall-dark`, also the mean light of each frame). Use with `--frames` and `--paused`. |

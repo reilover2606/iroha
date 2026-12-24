@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M38 (the engine's own sounds). On top of the Vulkan core from M1,
+**Status:** milestone M39 (occlusion culling). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -29,6 +29,7 @@ car paint, lacquer and varnish, from glTF `KHR_materials_clearcoat` (M28), and g
 sway with the global wind, each blade a flexible stem of its own, gust fronts curling across them like a fluid, in every pass and in the motion vectors (M29), and shallow water drifts and ripples in the same gusts (M30),
 and glTF animations play on the entities, blended in cross-fades and layers (M32),
 water flows and splashes (M34, M35), and the world can be heard, with the echo of its rooms and the walls in between (M36, M37), its water, wind and footsteps sounding by themselves (M38).
+What is hidden behind other objects is no longer drawn (M39).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -36,6 +37,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Clustered Forward+ lighting with sun, point and spot lights, all casting shadows
 - Image-based lighting from the sky (procedural or HDR panorama)
 - Bindless descriptors, GPU-driven indirect drawing, and a deletion queue that never frees in-flight resources
+- Two-phase GPU occlusion culling: hidden objects cost no vertices and no pixels, without popping
 - FP16 HDR scene target, physical camera exposure, ACES / AgX / Neutral tonemapping
 - Compute bloom (Call of Duty-style mip pyramid), depth of field driven by f-stop, shutter-driven motion blur
 - Sun shafts, image-based lens flare (ghosts, halo, chromatic aberration), lens dirt and diffraction spikes

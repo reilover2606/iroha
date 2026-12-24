@@ -1204,7 +1204,8 @@ Per-frame input to `addPasses`:
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `opaqueDepthPrepass` | `true`: opaque surfaces get a depth prepass (`scene: depth prepass`, vertex shader only) and are then shaded at depth `EQUAL`, so each pixel is lit once however many surfaces overlap in it (grass, forests, rooms behind walls). `false`: one pass; saves the vertex shader's second run where little overlaps. The image is the same either way. |
 | `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (in the same pass, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
-| `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. |
+| `occlusionCulling` | `true`: leave out draws hidden behind others: see [Occlusion culling](#occlusion-culling). Needs a depth prepass. The image is the same either way. |
+| `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. Turns occlusion culling off. |
 | `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). `GlobalIllumination` is the light of the ray-traced probes alone. |
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
@@ -1299,6 +1300,28 @@ view.shadows.staggerCascades = false;  // all cascades every frame
 ```
 
 Both take effect in the next frame, so they can be a setting of the game.
+
+### Occlusion culling
+
+On by default (`SceneView::occlusionCulling`; with `Scene`, set it on the view that
+`Scene::view` returns). An object whose bounding sphere is hidden behind what the depth prepass
+drew is not drawn: not its vertices, not its pixels. That is decided on the GPU, in the
+same frame, so nothing appears late after a turn, a cut or an opened door, and there is
+nothing to prepare or bake.
+
+- **What hides:** opaque and alpha-masked surfaces of the depth prepass (`opaqueDepthPrepass`,
+  `maskedDepthPrepass`). Glass and blended surfaces hide nothing, but are left out when hidden.
+- **What is left out:** whole instances. So a town merged into one mesh gains nothing, and one
+  mesh per house, with its furniture as instances of its own, gains most. Bounds are
+  spheres: long thin objects count as larger than they are, and are drawn more often.
+- **Bounds must be true.** Surface shaders of your own that move vertices need
+  `Material::displacementBound`, as for the frustum. Objects that reach out of their bounds used to vanish at
+  the screen's edges only; now they do behind walls, too.
+- **Not affected:** shadow maps, reflection probes, global illumination and CPU work.
+- **Cost:** a depth pyramid and a second test per draw. In an open field where nothing hides anything, turn it off
+  and compare `Renderer`'s GPU timings.
+- `stats()`: `occlusionLastFrame`, `occludedDraws` (in the frustum, hidden), `lateDraws`
+  (came into sight in that frame). `totalVisibleDraws` counts what was drawn.
 
 ### Image-based lighting
 
@@ -2058,6 +2081,9 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: fog scatter` | Compute, with fog on: one thread per froxel (8 × 8 × 1 groups) reads the media, the lights of its cluster, the shadow maps, the caustic volume and last frame's froxels (reprojected), and writes this frame's (rgb in-scattered light per meter, a extinction). |
 | `scene: fog integrate` | Compute, with fog on: one thread per froxel column accumulates in-scattered light and transmittance from the camera outward. |
 | `scene: depth prepass` | Graphics into `depth` only, on frames with opaque draws and `SceneView::opaqueDepthPrepass` or alpha-masked draws and `maskedDepthPrepass` (both default): the opaque buckets with `vsMesh` and no fragment shader, then the masked ones with `vsMesh` and `psMaskedDepth` (the alpha test), depth writes on. Clears `depth` in place of `scene: draw` when it runs. |
+| `scene: occlusion pyramid` | Compute, with `occlusionCulling`, after the prepass: the farthest depth of each 4 × 4 pixels, then of each 2 × 2 of the level above, into a buffer. |
+| `scene: cull hidden` | Compute, one thread per draw: tests the draws that `scene: cull` found hidden in the last frame's pyramid, and all blended and transmissive ones, against this frame's; appends the visible ones to a view of their own. |
+| `scene: depth prepass (late)` | Graphics into `depth`: the opaque and masked draws that test found visible after all. |
 | `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). After the depth prepass, they are shaded at depth `EQUAL` with writes off and no discard (only the visible layer is lit); without it, with depth writes, the masked ones with discard. On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
 | app passes (`PassHookPoint::AfterOpaque`) | Whatever the application's hooks add (see [Custom shaders](#27-custom-shaders-surface-shaders-and-pass-hooks)), on `color` in place, with `depth` and `velocity`. Reflections, the refraction background and transparency see their result. |
@@ -2084,7 +2110,7 @@ lights in view drawn as emitters), `skinnedInstances` (instances of skinned or m
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `morphTargetsLastFrame` and `morphBytes` (morph
 targets it blended, and the memory of all of them), `subsurfaceDraws` (draw records with subsurface
-materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `opaquePrepassLastFrame` and `maskedPrepassLastFrame` (the last frame ran the depth prepass for opaque and for masked draws), `hairDraws`
+materials), `subsurfaceLastFrame` (the last frame ran the subsurface pass), `opaquePrepassLastFrame` and `maskedPrepassLastFrame` (the last frame ran the depth prepass for opaque and for masked draws), `occlusionLastFrame`, `occludedDraws` and `lateDraws` ([Occlusion culling](#occlusion-culling)), `hairDraws`
 (draw records with hair materials), `strandDraws` (draw records of strand meshes),
 `reflectionsLastFrame` (the last frame traced screen-space reflections), `reflectionSize`
 (their trace resolution), `reflectionLevels` (the depth pyramid's levels, the depth
@@ -3450,7 +3476,8 @@ Planned (see [roadmap.md](roadmap.md)):
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
   for rough surfaces and anisotropy), reflections of transparent surfaces and of the
-  previous frame (multiple bounces), and a depth pyramid shared with occlusion culling;
+  previous frame (multiple bounces);
+  for occlusion culling, shadow casters, and clusters of large meshes;
   for vegetation, bent normals, branches that bend on their own (a hierarchy of bends, from
   vertex colors), and wind that plants shelter;
   for screenshots, HDR files (OpenEXR, or PNG with PQ) and captures larger than the

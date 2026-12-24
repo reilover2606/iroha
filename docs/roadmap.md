@@ -43,7 +43,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M36** | Sound: loading (WAV, FLAC, MP3, Ogg Vorbis), streaming, mixing with volume groups, fades and a limiter, positions in the world, sound sources on entities | done |
 | **M37** | Sound in the world: echo with zones for rooms, muffling by walls (the application's ray casts) and under water, the Doppler effect, distant sounds dulled by the air | done |
 | **M38** | The engine's own sounds, synthesized and replaceable: splashes, streams, rivers, surf and breakers, wind with its gusts, footsteps on nine surfaces | done |
+| **M39** | Occlusion culling: objects hidden behind others are not drawn, decided on the GPU in the same frame (two phases, a depth pyramid), with the same image | done |
 
 ## Later
 
-Physics and scripting.
+Physics (next) and scripting.
