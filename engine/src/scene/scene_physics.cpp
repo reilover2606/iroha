@@ -16,9 +16,6 @@ namespace iroha {
 
 namespace {
 
-constexpr u64 kEntityBit = u64{1} << 32; // so that entity 0 differs from "none"
-u64 toUserData(Entity e) { return kEntityBit | entt::to_integral(e); }
-
 bool sameTurn(const glm::quat& a, const glm::quat& b) { return a == b || std::abs(glm::dot(a, b)) > 0.9999999f; }
 bool samePlace(const glm::vec3& a, const glm::vec3& b) { return a == b || glm::distance(a, b) < 1e-4f; }
 
@@ -44,6 +41,11 @@ void Scene::setPhysics(Physics* physics) {
         if (physics_) physics_->destroyCharacter(c.character);
         c.character = {};
         c.failed = false;
+    }
+    for (auto [e, ragdoll] : registry_.view<Ragdoll>().each()) {
+        recover(e, 0.f);
+        dropRagdollBodies(ragdoll);
+        ragdoll.failed = false;
     }
     for (auto [e, v] : registry_.view<Vehicle>().each()) {
         v.vehicle = {}; // gone with its body
@@ -221,8 +223,10 @@ void Scene::poseWheels(f32 alpha) {
 BodyHandle Scene::body(Entity entity) const {
     if (!valid(entity)) return {};
     if (const RigidBody* rb = registry_.try_get<RigidBody>(entity)) return rb->body;
+    if (!physics_) return {};
     const CharacterController* c = registry_.try_get<CharacterController>(entity);
-    return c && physics_ ? physics_->state(c->character).body : BodyHandle{};
+    if (c && physics_->valid(c->character)) return physics_->state(c->character).body;
+    return ragdollBody(entity);
 }
 
 Entity Scene::entityOf(BodyHandle handle) const {
@@ -230,7 +234,8 @@ Entity Scene::entityOf(BodyHandle handle) const {
     const u64 data = physics_->userData(handle);
     if ((data & ~u64{0xFFFFFFFFu}) != kEntityBit) return kNullEntity;
     const Entity e = static_cast<Entity>(static_cast<u32>(data));
-    return valid(e) && body(e) == handle ? e : kNullEntity;
+    if (!valid(e)) return kNullEntity;
+    return body(e) == handle || boneOf(handle) != kNullEntity ? e : kNullEntity;
 }
 
 /// Where the entity is, and its scale along its own axes. Exact for roots: what applyPhysics
@@ -318,10 +323,11 @@ void Scene::stepPhysics(f32 dt) {
     }
     registry_.clear<BodyMoved>();
     syncVehicles();
+    syncRagdolls();
     for (auto [e, c] : registry_.view<CharacterController>().each()) {
         const glm::vec3 position(registry_.get<WorldTransform>(e).matrix[3]);
         if (!physics_->valid(c.character)) {
-            if (c.failed) continue;
+            if (c.failed || wholeLimp(e)) continue;
             CharacterDesc desc = c.desc;
             desc.position = position;
             desc.userData = toUserData(e);
@@ -341,10 +347,15 @@ void Scene::stepPhysics(f32 dt) {
     }
 
     physics_->step(dt);
+    physicsTime_ += dt;
+    physicsStep_ = dt;
+    settleRagdolls(dt);
     for (const BodyHandle h : physics_->moved()) {
         const Entity e = entityOf(h);
         if (e == kNullEntity) continue;
-        const RigidBody& rb = registry_.get<RigidBody>(e);
+        const RigidBody* solid = registry_.try_get<RigidBody>(e);
+        if (!solid || solid->body != h) continue; // a part of a ragdoll
+        const RigidBody& rb = *solid;
         // A Kinematic body that went where the entity already is needs nothing.
         const BodyPose now = physics_->pose(h);
         if (physics_->type(h) == BodyType::Kinematic && samePlace(now.position, rb.synced.position) && sameTurn(now.rotation, rb.synced.rotation)) continue;
@@ -354,6 +365,7 @@ void Scene::stepPhysics(f32 dt) {
 
 void Scene::applyPhysics(f32 alpha) {
     if (!physics_) return;
+    physicsAlpha_ = std::clamp(alpha, 0.f, 1.f);
     const auto settling = registry_.view<BodySettling>();
     const std::vector<Entity> list(settling.begin(), settling.end());
     for (const Entity e : list) {
@@ -370,6 +382,7 @@ void Scene::applyPhysics(f32 alpha) {
         c.synced = position;
     }
     poseWheels(alpha);
+    poseRagdolls();
 }
 
 } // namespace iroha

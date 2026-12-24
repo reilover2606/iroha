@@ -83,6 +83,8 @@ struct MeshRenderer {
 struct Skin {
     std::vector<Entity> joints;                 ///< kNullEntity = the joint keeps its bind pose
     std::vector<glm::mat4> inverseBindMatrices; ///< one per joint (missing = identity)
+    /// Per joint, the outermost of the vertices that move with it, in its space: for ragdolls. May be empty.
+    std::vector<std::vector<glm::vec3>> outlines;
 };
 
 /// @brief Weights of the morph targets (blend shapes) of the entity's mesh, one per target

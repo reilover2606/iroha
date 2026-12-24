@@ -118,6 +118,8 @@
 //   --no-audio      without sound
 //   --physics       a yard with crates, a wrecking ball, a door, stairs, a lift and a robot that walks
 //                   (arrows: walk it, Space: jump, B: throw a ball)
+//   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
+//   --ragdoll-test  check ragdolls (needs a graphics card), and quit
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
 //                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
@@ -196,6 +198,8 @@
 #include "fly_camera.hpp"
 #include "physics_demo.hpp"
 #include "physics_test.hpp"
+#include "ragdoll_demo.hpp"
+#include "ragdoll_test.hpp"
 #include "vehicle_demo.hpp"
 #include "vehicle_test.hpp"
 #include "sound_demo.hpp"
@@ -305,6 +309,8 @@ const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
 const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 /// Center of the --physics yard.
 const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
+/// Center of the --ragdolls stage.
+const glm::vec3 kStagePosition(-90.f, 0.f, 45.f);
 /// Center of the --vehicles course.
 const glm::vec3 kCoursePosition(-90.f, 0.f, -90.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
@@ -389,6 +395,8 @@ struct SandboxOptions {
     bool wading = false;
     bool physics = false;
     bool vehicles = false;
+    bool ragdolls = false;
+    bool ragdollTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -518,6 +526,11 @@ protected:
         }
         gpu_ = std::move(*gpuScene);
         scene_ = std::make_unique<Scene>(*gpu_);
+        if (options_.ragdollTest) {
+            const bool good = testSceneRagdolls();
+            requestQuit(good ? 0 : 4);
+            return true;
+        }
 
         auto post = PostProcess::create(r, PostProcessConfig{.hdrFormat = kHdrFormat});
         if (!post) {
@@ -777,6 +790,11 @@ protected:
             if (!options_.view) lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
 
+        if (options_.ragdolls) {
+            createStage();
+            if (!options_.view) lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
+        }
+
         if (options_.vehicles) {
             createCourse();
             if (course_ && options_.view) course_->free();
@@ -836,6 +854,7 @@ protected:
         if (!physics_ || options_.selfTest) return;
         const auto h = static_cast<f32>(dt);
         if (yard_) yard_->beforeStep(h);
+        if (stage_) stage_->beforeStep(h);
         if (course_) course_->beforeStep(h);
         if (pool_) {
             throwFloaters(h);
@@ -844,6 +863,7 @@ protected:
         scene_->stepPhysics(h);
         if (worldSounds_) worldSounds_->from(*physics_);
         if (yard_) yard_->afterStep(h);
+        if (stage_) stage_->afterStep(h);
         if (course_) course_->afterStep(h);
 #if SANDBOX_HAS_LUA
         if (script_) script_->fixedUpdate(h);
@@ -866,6 +886,7 @@ protected:
         // After the sandbox's own motion: clips win where both move something.
         if (!options_.selfTest) {
             if (yard_) yard_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
+            if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
@@ -1127,6 +1148,7 @@ protected:
                       ws.volume, ws.simulatedTime, ws.maxDepth, ws.maxSpeed, ws.substeps, ws.timeStep * 1000.f);
         }
         if (yard_) yard_->report();
+        if (stage_) stage_->report();
         if (course_) course_->report();
         if (pool_ && physics_) {
             for (const Floater& f : floaters_) {
@@ -1890,17 +1912,28 @@ private:
         return true;
     }
 
-    void createYard() {
-        if (yard_ || !startPhysics()) return;
+    /// character.glb, for the demos of physics.
+    ModelHandle robotModel() {
+        if (robot_.valid()) return robot_;
         const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
         const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
-        if (!robot) log::error("--physics: {}", robot.error().message);
-        yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), kYardPosition);
+        if (!robot) log::error("character.glb: {}", robot.error().message);
+        return robot_ = robot.value_or(ModelHandle{});
+    }
+
+    void createYard() {
+        if (yard_ || !startPhysics()) return;
+        yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kYardPosition);
+    }
+
+    void createStage() {
+        if (stage_ || !startPhysics()) return;
+        stage_ = std::make_unique<sandbox::RagdollDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kStagePosition);
     }
 
     void createCourse() {
         if (course_ || !startPhysics()) return;
-        course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), kCoursePosition);
+        course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
     }
 
 #if SANDBOX_HAS_LUA
@@ -1923,6 +1956,12 @@ private:
             lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
         if (yard_) yard_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Ragdolls");
+        if (!stage_ && ImGui::Button("create stage")) {
+            createStage();
+            lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
+        }
+        if (stage_) stage_->gui(scene_->worldMatrix(scene_->activeCamera()));
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
@@ -1934,6 +1973,7 @@ private:
         if (audio()) audio()->setOcclusionQuery({});
         scene_->setPhysics(nullptr);
         yard_.reset();
+        stage_.reset();
         course_.reset();
         waterPhysics_.reset();
         physics_.reset();
@@ -2834,7 +2874,16 @@ private:
         audio()->destroy(testSoundShort_);
     }
 
-    /// Entities with bodies: made, moved both ways, parented, scaled, destroyed. In a Physics of its own.
+    bool testSceneRagdolls() {
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!check(robot.has_value(), "a model for ragdolls")) return false;
+        const bool good = check(sandbox::testRagdolls(*scene_, *robot) == 0, "ragdolls in a scene");
+        gpu_->destroyModel(*robot);
+        scene_->setPhysics(physics_.get());
+        return good;
+    }
+
 #if SANDBOX_HAS_LUA
     void testSceneLua() {
         const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
@@ -2916,6 +2965,7 @@ private:
         check(p.stats().vehicles == 0, "gone with its entity");
     }
 
+    /// Entities with bodies: made, moved both ways, parented, scaled, destroyed. In a Physics of its own.
     void testScenePhysics() {
         auto made = Physics::create({.threads = 1});
         if (!check(made.has_value(), "physics")) return;
@@ -4516,6 +4566,7 @@ private:
         case 38:
             testSceneSoundStart();
             testScenePhysics();
+            testSceneRagdolls();
 #if SANDBOX_HAS_LUA
             testSceneLua();
 #endif
@@ -6215,7 +6266,9 @@ private:
     std::unique_ptr<Physics> physics_; ///< of the yard and the pool
     std::unique_ptr<WaterPhysics> waterPhysics_;
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
+    std::unique_ptr<sandbox::RagdollDemo> stage_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
+    ModelHandle robot_;
 #if SANDBOX_HAS_LUA
     std::unique_ptr<sandbox::ScriptDemo> script_;
 #endif
@@ -6498,6 +6551,10 @@ int main(int argc, char** argv) {
             return sandbox::renderSoundDemo(argv[++i]);
         } else if (arg == "--vehicle-test") {
             return sandbox::testVehicles() == 0 ? 0 : 4;
+        } else if (arg == "--ragdolls") {
+            options.ragdolls = true;
+        } else if (arg == "--ragdoll-test") {
+            options.ragdollTest = true;
         } else if (arg == "--vehicles") {
             options.vehicles = true;
         } else if (arg == "--physics") {

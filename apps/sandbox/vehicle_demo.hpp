@@ -15,13 +15,14 @@ namespace sandbox {
 
 class VehicleDemo {
 public:
-    /// `box`: a mesh of size 1. The scene has a Physics.
-    VehicleDemo(iroha::Scene& scene, iroha::MeshHandle box, const glm::vec3& origin);
+    /// `box`: a mesh of size 1, `robot`: character.glb, who rides the motorcycle. The scene has a Physics.
+    VehicleDemo(iroha::Scene& scene, iroha::MeshHandle box, iroha::ModelHandle robot, const glm::vec3& origin);
 
     /// Around Scene::stepPhysics, in onFixedUpdate.
     void beforeStep(iroha::f32 dt);
     void afterStep(iroha::f32 dt);
-    /// Keys: the arrows drive, Space is the hand brake, C looks at the next one, R turns it back on its wheels.
+    /// Keys: the arrows drive, Space is the hand brake, C looks at the next one, R turns it back on its wheels, T throws the
+    /// rider off, as a crash does.
     void update(iroha::Input& input);
     struct View {
         glm::vec3 eye, target;
@@ -65,6 +66,8 @@ private:
     void makeBike();
     void makeTruck();
     void hitch();
+    void seatRider();
+    void throwRider();
     [[nodiscard]] iroha::VehicleInput follow(const Driver& d) const;
     [[nodiscard]] std::pair<glm::vec3, glm::vec3> lane(iroha::f32 radius, iroha::f32 along) const;
 
@@ -76,6 +79,11 @@ private:
     Driver trailer_;
     std::vector<iroha::Entity> brakeLights_;
     iroha::JointHandle hitch_;
+    iroha::ModelHandle robot_;
+    iroha::Entity rider_ = iroha::kNullEntity;
+    bool riding_ = false;
+    glm::vec3 bikeVelocity_{0.f}; ///< before the step
+    iroha::u32 thrown_ = 0;
     std::vector<Thing> things_;
 
     iroha::usize watched_ = 0;

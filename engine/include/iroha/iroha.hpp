@@ -39,6 +39,7 @@
 #include "iroha/render/water_stream.hpp"
 #include "iroha/scene/animation.hpp"
 #include "iroha/scene/components.hpp"
+#include "iroha/scene/ragdoll.hpp"
 #include "iroha/scene/scene.hpp"
 #include "iroha/app/application.hpp"
 #include "iroha/version.hpp"

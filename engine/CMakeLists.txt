@@ -30,6 +30,7 @@ add_library(iroha STATIC
     src/scene/scene.cpp
     src/scene/animation.cpp
     src/scene/scene_physics.cpp
+    src/scene/scene_ragdoll.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
     src/render/pipeline.cpp

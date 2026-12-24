@@ -2207,9 +2207,10 @@ the first four components below to every entity.
 | `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
-| `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint), `outlines` (per joint, the outermost vertices that move with it; for ragdolls, may be empty) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
 | `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
+| `Ragdoll` | `desc` (a `RagdollDesc`), `muscles` | The model can go limp. The rest is managed. See [Ragdolls](#ragdolls). |
 | `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
@@ -2245,7 +2246,7 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
-| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
+| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
@@ -3565,6 +3566,7 @@ ornament: it is faster, and characters do not catch on details.
 | `addImpulse(b, kgMetersPerSecond[, point])` | A knock: explosions, shots. |
 | `applyBuoyancy(b, FluidPlane, dt)` | Lift and drag of a fluid of your own, by how much of the body is under its surface. For the engine's water use `WaterPhysics`. |
 | `mass`, `volume`, `centerOfMass`, `active`, `bounds`, `localBounds`, `type`, `surface`, `shapes` | |
+| `setCollide(a, b, collide)` | Whether these two bodies collide, whatever their layers say. One may be a character's. |
 | `wake`, `setType`, `setLayer`, `setFriction`, `setBounce`, `setGravityFactor`, `setScale`, `setUserData` | `setType(b, Kinematic)` while the player carries it, then back. |
 
 ### Bodies in a scene
@@ -3619,7 +3621,12 @@ two still collide with each other.
 `setMotorSpeed(joint, speed, strength)` drives a hinge or slider, and brakes it with speed 0.
 `setMotorTarget(joint, value, strength, frequency, damping)` pulls it to a place like a spring: a
 door that falls shut. `motorOff(joint)`. `jointValue(joint)` is where it is now. A joint that weighs
-much less than what hangs on it stretches a little: keep neighbors within a factor of about 100.
+much less than what hangs on it stretches a little: keep neighbors within a factor of about 100, or raise
+`JointDesc::iterations` (20 for a chain of ten).
+
+`setMotorTarget(joint, rotation, strength, give, time)` is a muscle, for `Cone` and `Hinge`: it turns `a` to where its
+rotation is that of `b` times `rotation`, with at most `strength` N·m, which it reaches when `give` radians off, in about
+`time` seconds. `friction` works for `Cone` too.
 
 ### Characters
 
@@ -3646,6 +3653,74 @@ is no room to stand up.
 
 Others meet a character through its `body`: it is in `contacts()` and ray hits, and
 `characterOf(body)` tells it from things. Give it as `QueryFilter::ignore` to a ray that starts inside.
+What is lighter than the character and flies at it bounces off; what is heavier, like a car, pushes it out of the
+way and goes on. Both are in `contacts()`, with the speed at which they met: enough to decide who falls (see below).
+
+### Ragdolls
+
+A model with bones can go limp: shot, hit by a car, fallen off a roof. Its bones become bodies with joints between them that bend
+as far as a person's, and later it gets up again.
+
+```cpp
+const iroha::Entity npc = scene_->instantiate(model, {.position = start});
+scene_->setCharacter(npc, {});
+scene_->setRagdoll(npc, {.mass = 75.f});            // measured from its skeleton and skin
+
+// In onFixedUpdate, after stepPhysics:
+for (const iroha::Contact& c : physics_->contacts()) {
+    if (!c.began || c.speed < 5.f || c.mass < 3.f || scene_->entityOf(c.b) != npc) continue;   // and the same for c.a
+    scene_->goLimp(npc);                             // falls with the speed it had
+    physics_->addImpulse(scene_->ragdollBody(npc, "head"), 5.f * c.speed * c.normal);
+}
+const iroha::RagdollState s = scene_->ragdollState(npc);
+if (s.whole && s.still > 1.5f) scene_->recover(npc, 0.8f);                                      // up again
+```
+
+| Method of `Scene` | Notes |
+|---|---|
+| `setRagdoll(entity, desc)`, `removeRagdoll(entity)` | `entity`: the one `instantiate` returned. False, with a log, if it has no bones. |
+| `measureRagdoll(entity, desc)` | A `RagdollDesc` with its `parts` filled in, to look at, change, and give to `setRagdoll`; also for other instances. |
+| `goLimp(entity, {bone, muscles, velocity, off})` | At once: `ragdollBody` is valid when it returns, for impulses and joints. `bone`: only this one and what is below it, while the rest goes on: a shot arm. `off`: an entity it does not collide with, e.g. the motorcycle it is thrown from. |
+| `recover(entity, seconds)` | Blends from how it lies into what the `Animator` plays. |
+| `ragdollState(entity)` | `limp` (some of it), `whole` (all of it), `recovering`, `still` (seconds since it came to rest), `position` (of the hips), `upright`, `faceUp`, `facing` (where it will look when up). |
+| `ragdollBody(entity, bone)`, `ragdollBodies(entity)` | Of a bone, by default the hips. A bone without a body of its own, like a finger, stands for the part it belongs to. |
+| `boneOf(body)` | The bone entity; `entityOf(body)` is the model. For ray hits and contacts. |
+
+While all of it is limp, the entity stays on the ground below the hips, so what follows it still finds it; its
+`CharacterController` has no capsule, and gets one back when it recovers. `body(entity)` is that of the hips. The entity should have a
+`CharacterController` or no body of its own, not a `RigidBody`.
+
+**Muscles.** With `muscles` above 0 the joints turn toward the pose that the `Animator` plays (or that you set on the bones):
+about 0.15 falls less like a sack, 1 holds an arm out, 0 is limp. Play a clip of flailing arms for a long fall. Change
+`registry().get<Ragdoll>(entity).muscles` at any time, for example down to 0 as someone faints.
+
+**Getting up.** `recover` turns the entity the way it lies and blends the bones. For a clip of getting up, start it right before
+`recover`, from the back or the belly by `faceUp`, and blend for 0.3 s or so.
+
+**Aiming.** With `desc.solid = true` the bones have bodies all the time, that follow the animation: a ray then tells the
+head from a leg. Put them on a `layer` of their own, and leave the layer of the character's capsule out of the ray's `layers`.
+
+`RagdollDesc`, beside `parts`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mass`, `density` | 0, 985 | kg in all; 0 = by volume. |
+| `forward` | +Z | Which way the model looks: which way knees and elbows bend. |
+| `stiffness` | 1 | Friction in the joints: 0 = a string puppet, 3 = a stiff doll. |
+| `friction`, `bounce`, `layer`, `surface` | 0.6, 0, 0, Dirt | Of its bodies. `surface`: the sound as it lands. |
+| `solid` | false | Bodies while animated, too. |
+
+`RagdollPart`: `bone` and `parent` (names; parents first), `shapes` (in the bone's space), `mass`, `joint` (`Ball`, `Hinge`, `Fixed`),
+`middle` (the bone's rotation in its parent's, from which the limits count), `axis`, `swing`, `min`, `max`.
+
+How it measures: bones are recognized by the usual names (Mixamo, Blender, Unreal, VRM: hips or pelvis, spine or chest, neck, head,
+upper and lower arms and legs, hands, feet); fingers, toes and twist bones belong to the part above them. A bone with another
+name gets a body if it is larger than an eighth of the model, with a ball joint: tails, wings, animals. Shapes
+enclose the skin that moves mostly with the bone, or, for a model of rigid pieces, its meshes. **A limb bends the wrong way?** Check
+`forward`. **Something odd?** The "outlines of what collides" in the sandbox show the shapes; change `parts`.
+
+Limits: limbs do not stretch, so a part that is torn at hard is drawn a little beside its body; no cloth, no tearing
+off; a scale changed while limp is not followed. A person costs up to 0.1 ms a step while falling and nothing while lying still.
 
 ### Vehicles
 
@@ -3759,7 +3834,7 @@ squeezed. `contacts()` tells of the chassis only.
 | `overlap(shape, pose, filter)` | The bodies a shape would touch: who is in the blast. |
 | `bodiesIn(box, filter)` | By their bounds: faster, and a little too many. |
 
-`QueryFilter{layers, sensors, ignore}`. Bodies made by `Scene::setRigidBody` are found from the next
+`overlap(body, filter)` does it for a body where it stands. `QueryFilter{layers, sensors, ignore, ignoreAlso}`; `ignoreAlso` is a list, e.g. `Scene::ragdollBodies`. Bodies made by `Scene::setRigidBody` are found from the next
 `stepPhysics` on.
 
 `debugLines(out, center, radius)` gives the outlines of what collides, to draw over the picture (the
@@ -3914,7 +3989,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, ragdolls from a model's skeleton, vehicles on tracks, soft bodies, and
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and
   floating on the ocean's waves (today at its level);
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse

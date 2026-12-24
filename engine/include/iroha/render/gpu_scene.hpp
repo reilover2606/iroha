@@ -938,6 +938,7 @@ struct ModelInfo {
     std::vector<LightData> lights;
     std::vector<CameraData> cameras;
     std::vector<SkinData> skins;
+    std::vector<std::vector<std::vector<glm::vec3>>> skinOutlines; ///< per skin and joint: Skin::outlines
     std::vector<std::shared_ptr<const AnimationClip>> animations; ///< shared with every Animator that plays them
 };
 

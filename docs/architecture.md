@@ -1708,6 +1708,33 @@ of a `MeshData` or `ModelData`), `water_physics.cpp` and `scene_physics.cpp` onl
 - **Knocks.** `WorldSounds::from(Physics)` takes the loudness from the energy, mass x speed², where the mass is
   that of the lighter body, and the pitch from the mass. Pairs that rattle are heard at most twelve times a second.
 
+### Ragdolls (M43)
+
+`scene_ragdoll.cpp`, on the bodies and joints of `Physics`; nothing in it knows Jolt.
+
+- **Measuring** happens at rest (`Animator::Node::rest`), whatever plays. `GpuScene::uploadModel` keeps, for each joint of a skin, the
+  outermost vertices in 26 directions among those that move mostly with it (`ModelInfo::skinOutlines`, copied to `Skin::outlines`): a few hundred
+  points that say how thick a limb is, though the vertices themselves are on the GPU only. `kindOf` guesses from the name what a bone is; small
+  and unnamed ones give their points to the part above. Boxes for wide parts, capsules for limbs.
+- **Joints** are Jolt's swing-twist and hinge constraints. Their limits count from how the bodies stand when a joint is made, so
+  `makeRagdollJoint` stands a body in `middle` for a moment, and widens the limits where the animation is already beyond them. 20 iterations keep
+  a neck of a heavy head together.
+- **Two poses for each bone**: `animated`, what the Animator wants, and `drawn`, what the ragdoll made of it. Whatever is not `drawn` any more has
+  been written by the Animator or the application, and becomes `animated` (`readRagdoll`). So neither needs to know of the other, and the order of
+  `applyPhysics` and `animate` does not matter: `update` poses the ragdolls once more.
+- **Bones take only rotations** from the bodies, the hips their position too: a skin never tears when a joint gives.
+- **The speed it falls with** comes from where the bones were drawn in the last two frames (`trackRagdolls`): it works for whatever moved
+  it, a clip, a character, or a motorcycle it sat on.
+- **Muscles** are Jolt's position motors with stiffness and damping instead of a frequency, whose torque is a multiple of what it takes to
+  hold the limb out straight.
+- Parts that overlap when it goes limp (thighs, usually) do not collide with each other until it recovers.
+
+Characters used to step out of the way of what flew at them before Jolt noticed a contact. Now `leaveFlying` lets light, fast bodies hit the
+inner body, from which they bounce, and `meet` puts what the character ran into among the contacts.
+
+`--ragdoll-test` checks it on `character.glb`: parts and masses, falling, lying still, getting up without a jump, speeds, scaled and turned parents,
+muscles, one arm, bodies while animated, a heap of eight dropped at 17 m/s.
+
 ### Vehicles (M42)
 
 On Jolt's `VehicleConstraint`, with wheels that are cast as cylinders. What is ours, in `driveVehicle` (before a

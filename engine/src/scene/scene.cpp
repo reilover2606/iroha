@@ -129,6 +129,7 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_destroy<RigidBody>().connect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().connect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().connect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<Ragdoll>().connect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -152,6 +153,7 @@ Scene::~Scene() {
     registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().disconnect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<Ragdoll>().disconnect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_destroy<SoundSource>().disconnect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
     registry_.on_destroy<ReflectionProbe>().disconnect<&Scene::onProbeDestroyed>(*this);
@@ -526,6 +528,7 @@ Entity Scene::instantiate(ModelHandle model, const Transform& transform, Entity 
         const SkinData& sd = info->skins[static_cast<usize>(skinIndex)];
         Skin skin;
         skin.inverseBindMatrices = sd.inverseBindMatrices;
+        if (static_cast<usize>(skinIndex) < info->skinOutlines.size()) skin.outlines = info->skinOutlines[static_cast<usize>(skinIndex)];
         for (u32 j : sd.joints) skin.joints.push_back(j < nodeEntities.size() ? nodeEntities[j] : kNullEntity);
         setSkin(target, std::move(skin));
     }
@@ -828,8 +831,10 @@ void Scene::updateTransforms() {
 }
 
 void Scene::update() {
-    // 1. Transforms.
+    // 1. Transforms. Ragdolls once more, over what an Animator wrote since applyPhysics.
+    poseRagdolls();
     updateTransforms();
+    trackRagdolls();
 
     // 2. Meshes and lights whose component changed (or whose transform did).
     std::vector<Entity> pending(registry_.view<MeshDirty>().begin(), registry_.view<MeshDirty>().end());

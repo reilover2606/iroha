@@ -597,6 +597,57 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
                 robot:setAnimation(clip, {speed = 0.5, time = 0.1})
                 check(near(robot:animation(clip).speed, 0.5), "a clip slowed down")
                 check(robot:stop(clip, 0), "stopped")
+                robot.visible = true
+
+                -- Limp, and up again.
+                check(robot:ragdoll() == nil, "no ragdoll yet")
+                fails("limp without a ragdoll", "has no ragdoll", robot.goLimp, robot)
+                fails("a wrong option", "there is no option 'mas'", robot.setRagdoll, robot, {mas = 70})
+                robot.position = origin + {0, 0, -6}
+                robot:setCharacter{}
+                check(robot:setRagdoll{mass = 70}, "a ragdoll")
+                check(not floor:setRagdoll(), "not of a floor")
+                check(not robot:hit({0, 0, 50}), "nobody to hit yet")
+                check(not robot:recover(), "nothing to recover from")
+            )lua");
+            step(0.2f);
+            s.run(R"lua(
+                check(robot:goLimp{velocity = {0, 1, 0}}, "it goes limp")
+                check(robot:hit({40, 0, 0}, "head") and robot:hit({40, 0, 0}, robot.worldPosition + {0, 1, 0}) and robot:hit({10, 0, 0}), "hit three times")
+                check(not robot:hit({1, 0, 0}, "tail"), "but not on the tail")
+                local r = robot:ragdoll()
+                check(r.limp and r.whole and r.upright and r.still == 0, "still upright")
+                check(robot.velocity.x > 0.05 and robot.velocity.y > 0.5, "thrown: " .. tostring(robot.velocity))
+                selfTouches, floorTouches = 0, 0
+                robot:on("touch", function(other)
+                    if other == robot then selfTouches = selfTouches + 1 elseif other == floor then floorTouches = floorTouches + 1 end
+                end)
+            )lua");
+            step(4.f);
+            s.run(R"lua(
+                local r = robot:ragdoll()
+                check(not r.upright and r.position.y < 0.4 and r.still > 0.3 and robot.position.x > origin.x + 0.1, "it lies there: " .. tostring(r.position))
+                check(floorTouches >= 3 and selfTouches == 0, "it touched the floor, not itself: " .. floorTouches)
+                local hit = iroha.physics.raycast(r.position + {0, 2, 0}, {0, -1, 0}, 5)
+                check(hit and hit.entity == robot and hit.bone == "hips", "a ray finds its hips: " .. tostring(hit and hit.bone))
+                hit = iroha.physics.raycast(r.position + {0, 2, 0}, {0, -1, 0}, 5, {ignore = robot})
+                check(hit and hit.entity == floor, "or passes it")
+                check(robot:recover(0.4) and robot:ragdoll().recovering, "it recovers")
+            )lua");
+            step(0.6f);
+            s.run(R"lua(
+                local r = robot:ragdoll()
+                check(not r.limp and not r.recovering and r.upright and r.position.y > 0.7, "and stands: " .. r.position.y)
+                check(robot:goLimp{bone = "arm.L", muscles = 0.5} and not robot:ragdoll().whole, "one arm")
+                robot:setMuscles(0)
+                fails("weaker than limp", "cannot be below 0", robot.setMuscles, robot, -1)
+                robot:walk({1, 0, 0})
+                walkedFrom = robot.position.x
+            )lua");
+            step(1.f);
+            s.run(R"lua(
+                check(robot.position.x > walkedFrom + 0.7, "it walks with a limp arm")
+                check(robot:setRagdoll(nil) and robot:ragdoll() == nil, "no ragdoll any more")
                 robot:destroy()
             )lua");
         }

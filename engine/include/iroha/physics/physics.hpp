@@ -171,6 +171,7 @@ struct QueryFilter {
     u32 layers = 0xFFFFu;   ///< one bit per layer
     bool sensors = false;
     BodyHandle ignore;      ///< e.g. CharacterState::body: a ray from within a body hits it at once
+    std::vector<BodyHandle> ignoreAlso; ///< more of them, e.g. Scene::ragdollBodies
 };
 
 struct RayHit {
@@ -204,8 +205,9 @@ struct JointDesc {
     /// Springs at the limits: oscillations per second (0 = hard stops) and damping (1 = no overshoot).
     f32 springFrequency = 0.f;
     f32 springDamping = 0.5f;
-    f32 friction = 0.f;               ///< Hinge: N·m, Slider: N
+    f32 friction = 0.f;               ///< Hinge, Cone: N·m, Slider: N
     f32 breakForce = std::numeric_limits<f32>::infinity(); ///< N: pulled harder, the joint gives way
+    u32 iterations = 0;                ///< of the solver, up to 255: more keeps chains of joints together. 0 = as all
     bool collide = false;             ///< whether the two bodies collide with each other
 };
 
@@ -443,6 +445,9 @@ public:
     void setGravityFactor(BodyHandle body, f32 factor);
     [[nodiscard]] u64 userData(BodyHandle body) const;
     void setUserData(BodyHandle body, u64 data);
+    /// @brief Whether these two collide with each other, whatever their layers say (default: they do, unless a
+    /// joint between them says no). One may be a character's body.
+    void setCollide(BodyHandle a, BodyHandle b, bool collide);
     [[nodiscard]] StepSurface surface(BodyHandle body) const;
     [[nodiscard]] Aabb bounds(BodyHandle body) const;      ///< in the world
     [[nodiscard]] Aabb localBounds(BodyHandle body) const; ///< in the body's space, scaled
@@ -464,6 +469,10 @@ public:
     void setMotorSpeed(JointHandle joint, f32 speed, f32 strength);
     /// @brief Drive it to a value and hold it there like a spring.
     void setMotorTarget(JointHandle joint, f32 value, f32 strength, f32 frequency = 2.f, f32 damping = 1.f);
+    /// @brief Drive a Cone or Hinge joint like a muscle: turn `a` to where its rotation is that of `b` times this one.
+    /// @param strength N·m at most, which it applies when `give` radians off
+    /// @param time Seconds it takes to get there, roughly
+    void setMotorTarget(JointHandle joint, const glm::quat& rotation, f32 strength, f32 give = 0.2f, f32 time = 0.1f);
     void motorOff(JointHandle joint);
 
     // -- Characters -----------------------------------------------------------------------
@@ -528,6 +537,8 @@ public:
     /// @brief The bodies that a shape would touch.
     [[nodiscard]] std::vector<BodyHandle> overlap(const PhysicsShape& shape, const BodyPose& pose,
                                                   const QueryFilter& filter = {}) const;
+    /// @brief The bodies that this one would touch where it stands now, also those it does not collide with.
+    [[nodiscard]] std::vector<BodyHandle> overlap(BodyHandle body, const QueryFilter& filter = {}) const;
     /// @brief The bodies whose bounds touch a box in the world: faster, and a little too many.
     [[nodiscard]] std::vector<BodyHandle> bodiesIn(const Aabb& box, const QueryFilter& filter = {}) const;
 

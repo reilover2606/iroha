@@ -146,6 +146,33 @@ three; and `drive`, `steer` (radians), `brake`, `handBrake`, `grip`, `springFreq
 `antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`. What they mean:
 [hooks.md](hooks.md#vehicles).
 
+### Ragdolls
+
+| | |
+|---|---|
+| `setRagdoll{mass, stiffness, friction, bounce, forward, layer, solid}`, `setRagdoll(nil)` | Lets a model with bones go limp when told to; everything is measured from it. False if it has no bones. |
+| `goLimp{bone, muscles, velocity, off}` | It falls, as fast as it moved. `bone`: only this one and what is below it. `muscles`: 0 = limp (default), 1 = holds the animation's pose about as well as a person. `off`: an entity it does not collide with, e.g. the motorcycle it is thrown from. |
+| `hit(impulse)`, `hit(impulse, "head")`, `hit(impulse, point)` | A blow to the hips, a bone, or the part closest to a point, once it is limp. |
+| `setMuscles(strength)` | While limp. |
+| `recover(seconds)` | Up again where it lies, into the animation that plays (default 0.5 s). |
+| `ragdoll()` | nil, or `{limp, whole, recovering, still, position, upright, faceUp, facing}`. `still`: seconds since it came to rest. |
+
+```lua
+npc:setCharacter{}
+npc:setRagdoll{mass = 75}
+npc:on("touch", function(other, contact)
+    if npc:ragdoll().limp or contact.sensor or contact.speed < 5 or contact.mass < 3 then return end
+    npc:goLimp()                                                   -- run over, or hit by something
+    npc:hit(contact.normal * contact.speed * 5, contact.position)
+end)
+iroha.on("update", function()
+    if npc:ragdoll().still > 1.5 then npc:recover(0.8) end
+end)
+```
+
+While all of it is limp, the entity follows the hips, `walk` waits, and `velocity` is that of the hips. More:
+[hooks.md](hooks.md#ragdolls).
+
 A `surface` is one of `"grass" "dirt" "sand" "gravel" "stone" "wood" "metal" "snow" "water"`.
 
 ### Sound
@@ -159,7 +186,7 @@ A `surface` is one of `"grass" "dirt" "sand" "gravel" "stone" "wood" "metal" "sn
 
 | | |
 |---|---|
-| `raycast(origin, direction, distance, filter)` | nil, or the first hit: `{entity, position, normal, distance, surface}`. `entity` is nil if the application made the body without one. |
+| `raycast(origin, direction, distance, filter)` | nil, or the first hit: `{entity, position, normal, distance, surface}`, and `bone` (a name) of a ragdoll. `entity` is nil if the application made the body without one. |
 | `ballcast(origin, radius, direction, distance, filter)` | The same with a thick ray. |
 | `inBall(center, radius, filter)`, `inBox(center, size, rotation, filter)` | A list of the entities there. |
 | `gravity()`, `setGravity(v)` | |

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <numbers>
 #include <tuple>
@@ -2930,6 +2931,59 @@ bool GpuScene::reflectionProbeReady(ReflectionProbeHandle handle) const {
 
 // -- Models -------------------------------------------------------------------------------
 
+namespace {
+
+/// Per skin and joint, the outermost vertices of those that move mostly with it, in 26 directions of its space.
+std::vector<std::vector<std::vector<glm::vec3>>> skinOutlines(const ModelData& data) {
+    std::vector<glm::vec3> ways;
+    for (int x = -1; x <= 1; ++x)
+        for (int y = -1; y <= 1; ++y)
+            for (int z = -1; z <= 1; ++z)
+                if (x != 0 || y != 0 || z != 0) ways.push_back(glm::normalize(glm::vec3(x, y, z)));
+    struct Extreme {
+        f32 reach = -std::numeric_limits<f32>::max();
+        glm::vec3 point{0.f};
+    };
+    std::vector<std::vector<std::vector<glm::vec3>>> out(data.skins.size());
+    std::vector<std::vector<Extreme>> found(data.skins.size());
+    for (usize s = 0; s < data.skins.size(); ++s) found[s].resize(data.skins[s].joints.size() * ways.size());
+    for (const NodeData& node : data.nodes) {
+        if (node.skin < 0 || static_cast<usize>(node.skin) >= data.skins.size()) continue;
+        const SkinData& skin = data.skins[static_cast<usize>(node.skin)];
+        std::vector<Extreme>& extremes = found[static_cast<usize>(node.skin)];
+        for (const u32 m : node.meshes) {
+            if (m >= data.meshes.size() || data.meshes[m].skin.size() != data.meshes[m].vertices.size()) continue;
+            const MeshData& mesh = data.meshes[m];
+            for (usize v = 0; v < mesh.vertices.size(); ++v) {
+                const SkinVertex& sv = mesh.skin[v];
+                int most = 0;
+                for (int k = 1; k < 4; ++k) {
+                    if (sv.weights[k] > sv.weights[most]) most = k;
+                }
+                const usize j = sv.joints[most];
+                if (sv.weights[most] <= 0.f || j >= skin.joints.size()) continue;
+                const glm::mat4 bind = j < skin.inverseBindMatrices.size() ? skin.inverseBindMatrices[j] : glm::mat4(1.f);
+                const glm::vec3 p(bind * glm::vec4(mesh.vertices[v].position, 1.f));
+                for (usize w = 0; w < ways.size(); ++w) {
+                    Extreme& e = extremes[j * ways.size() + w];
+                    if (const f32 reach = glm::dot(p, ways[w]); reach > e.reach) e = {reach, p};
+                }
+            }
+        }
+    }
+    for (usize s = 0; s < found.size(); ++s) {
+        out[s].resize(data.skins[s].joints.size());
+        for (usize k = 0; k < found[s].size(); ++k) {
+            const Extreme& e = found[s][k];
+            std::vector<glm::vec3>& points = out[s][k / ways.size()];
+            if (e.reach > -std::numeric_limits<f32>::max() && std::ranges::find(points, e.point) == points.end()) points.push_back(e.point);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
     ModelRecord rec;
     ModelInfo& info = rec.info;
@@ -3070,6 +3124,7 @@ Expected<ModelHandle> GpuScene::uploadModel(const ModelData& data) {
         for (u32 m : node.meshes) rec.placements.push_back({m, n, node.world});
     }
     info.nodes = data.nodes;
+    info.skinOutlines = skinOutlines(data);
     info.skins = data.skins;
     for (const AnimationClip& clip : data.animations) info.animations.push_back(std::make_shared<const AnimationClip>(clip));
     info.roots = data.roots;

@@ -153,6 +153,9 @@ jobs:
           ${{ matrix.sandbox }} --vehicle-test
           ${{ matrix.sandbox }} --frames 30 --strict --no-gui --physics --max-frame-delta 0.1 --size 640x360
           ${{ matrix.sandbox }} --frames 30 --strict --no-gui --vehicles --max-frame-delta 0.1 --size 640x360
+          # Ragdolls: checked, then robots that fall and get up
+          ${{ matrix.sandbox }} --ragdoll-test --strict --no-gui
+          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --ragdolls --max-frame-delta 0.1 --size 640x360
           # The engine's functions for Lua, measured; then a script that uses them
           ${{ matrix.sandbox }} --script-test
           ${{ matrix.sandbox }} --frames 60 --strict --no-gui --script apps/sandbox/assets/scripts/guard.lua --max-frame-delta 0.1 --size 640x360

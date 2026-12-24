@@ -7,7 +7,7 @@ iroha_add_shaders(iroha_sandbox_shaders
         shaders/sandbox/hooks.slang
 )
 
-add_executable(iroha_sandbox main.cpp fly_camera.hpp physics_demo.cpp physics_demo.hpp physics_test.cpp physics_test.hpp sound_demo.cpp sound_demo.hpp vehicle_demo.cpp vehicle_demo.hpp
+add_executable(iroha_sandbox main.cpp fly_camera.hpp physics_demo.cpp physics_demo.hpp physics_test.cpp physics_test.hpp ragdoll_demo.cpp ragdoll_demo.hpp ragdoll_test.cpp ragdoll_test.hpp sound_demo.cpp sound_demo.hpp vehicle_demo.cpp vehicle_demo.hpp
     vehicle_test.cpp vehicle_test.hpp)
 target_link_libraries(iroha_sandbox PRIVATE iroha::iroha)
 target_compile_definitions(iroha_sandbox PRIVATE
