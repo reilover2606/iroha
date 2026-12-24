@@ -6291,6 +6291,7 @@ int main(int argc, char** argv) {
     };
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
+        bool known = true; // MSVC nests an else-if chain at most 128 deep, so there are two
         if (arg == "--frames" && i + 1 < argc) {
             parseNumber(argv[++i], config.maxFrames);
         } else if (arg == "--size" && i + 1 < argc) {
@@ -6471,7 +6472,11 @@ int main(int argc, char** argv) {
             options.oklab.enabled = true;
         } else if (arg == "--no-gamut-mapping") {
             options.oklab.gamutMapping = false;
-        } else if (arg == "--river") {
+        } else {
+            known = false;
+        }
+        if (known) continue;
+        if (arg == "--river") {
             options.river = true;
         } else if (arg == "--sounds") {
             options.sounds = true;
