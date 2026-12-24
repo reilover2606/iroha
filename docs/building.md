@@ -366,3 +366,6 @@ caustics, the ambient debug view and a run with the hemispheric ambient, quantiz
 transparency, refraction and caustics are on in every run but their own. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.
+
+When the sandbox crashes there, the step "Stack trace of a crash" prints where, for every thread, and uploads it as
+`crash-<system>`. Linux only: Windows runs just the tests that need no GPU.
