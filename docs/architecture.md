@@ -58,7 +58,8 @@ These were agreed before any code was written. They are listed here so later wor
 | Caustics | Light-space caustic map with photon splatting for the sun, chromatic dispersion, caustic volume for underwater shafts in the fog |
 | Errors | `Expected<T>` at API boundaries; asserts internally |
 | Style | `namespace iroha`, PascalCase types, camelCase functions, `trailingUnderscore_` members, `.clang-format` |
-| Out of scope | Physics, scripting (to be added later as subsystems) |
+| Physics | Jolt Physics behind `iroha::Physics`, kept out of public headers (M40) |
+| Out of scope | Scripting (to be added later as a subsystem) |
 
 ## Engine layers
 
@@ -1678,6 +1679,38 @@ the filters a second ahead, so they have no seam.
   agree to 0.0005.
 - Loops are named anew every frame, by source; one that is not named fades and is dropped, so nothing dangles when a
   river is destroyed. Three layers per source (e.g. trickle, pour, waterfall) blend with equal power.
+
+## Physics (M40)
+
+`Physics` (`engine/src/physics/physics.cpp`) wraps Jolt Physics. No header of ours names it: Jolt's
+headers must be compiled with exactly the flags of its package (no RTTI, AVX2, `JPH_NO_DEBUG` for its
+Release build even where iroha is Debug), so that one file is an object library of its own
+(`iroha_physics`) and the rest of the engine is not touched by them. `physics_geometry.cpp` (triangles
+of a `MeshData` or `ModelData`), `water_physics.cpp` and `scene_physics.cpp` only use our API.
+
+- **Contacts.** Jolt reports per pair of sub-shapes, from worker threads, and says that a contact ended
+  when a body falls asleep. We count sub-shape contacts per pair of bodies, sort what a step
+  reports (threads finish in any order) and keep pairs whose bodies sleep, so an application sees one
+  beginning and one end for each touch, in the same order every run.
+- **Interpolation.** The poses before and after the step are kept for bodies that moved. Entities get
+  the blend; `scene_physics.cpp` remembers what it wrote (`synced`), and a transform that differs is one
+  the application set: a teleport for a dynamic body, a target for a kinematic one.
+- **Transforms.** `Scene::stepPhysics` needs current world matrices without pushing them to the GPU:
+  `update()` was split, and `updateTransforms()` does the first half. A tag marks bodies whose world matrix
+  changed, so thousands of static ones cost nothing.
+- **Characters** are Jolt's `CharacterVirtual` with an inner body, which makes them visible to queries
+  and sensors. Jolt shortens a level velocity when it is turned along a slope; `moveCharacter` puts
+  that back, so that uphill is as fast as on the level. Accelerating, jumping shortly after an edge, and losing
+  speed at walls are ours too.
+- **Buoyancy** uses the exact volume under a plane, which Jolt computes for every convex shape. The water
+  tells only its height and flow around the body, a few frames old; the force is worked out at
+  every step from where the body is now. Taking the force itself from the water made light things swing.
+- **Knocks.** `WorldSounds::from(Physics)` takes the loudness from the energy, mass x speed², where the mass is
+  that of the lighter body, and the pitch from the mass. Pairs that rattle are heard at most twelve times a second.
+
+`--physics-test` runs without a GPU and measures against known results: fall times, bounce heights,
+friction angles, floating depths, a jump's height, the walk on stairs and slopes, and that one thread and
+four give the same heap to the last bit.
 
 ## Screenshots
 

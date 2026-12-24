@@ -89,6 +89,10 @@ miniaudio, a header-only package that finds the system's sound libraries at run 
 install. On a Linux machine without a sound card, those libraries print a few harmless lines
 (`ALSA lib ...`, `jack server is not running`) at startup; `--no-audio` avoids them.
 
+Physics (M40) uses Jolt Physics from ConanCenter. Its prebuilt package needs a processor with AVX2
+(Intel since 2013, AMD since 2015). After updating iroha from before M40, run `conan install` again: without it,
+CMake stops with "Could not find a package configuration file provided by Jolt".
+
 ### Ninja
 
 Conan uses Makefiles on Linux and Visual Studio on Windows by default. To use Ninja:
@@ -214,7 +218,9 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--no-audio` | Without sound. |
 | `--sound-test` | Play, mix and measure without a window or a sound device, then exit (4 if a check fails). Takes a few seconds. |
 | `--sound-demo F` | Mix two and a half minutes of examples into the WAV file `F`, then exit. |
-| `--wading` | Add a pool with a robot wading through it, balls thrown in and a floating crate (`WaterBody`, `WaterSpray`). The camera starts there. |
+| `--physics` | Add a yard with crates, a brick wall and a wrecking ball, a door, stairs, a lift, a seesaw, a pad that lights up, and a robot that walks through it by itself. Arrows walk it (right Shift runs), Space jumps, X ducks, B throws a ball from the camera. The "Physics" panel starts over, blasts, changes gravity and draws the outlines of what collides. Add `--sounds` to hear it. The camera starts there. |
+| `--physics-test` | Drop, stack, walk, float and measure without a window or a GPU, then exit (4 if a check fails). Takes seconds. |
+| `--wading` | Add a pool with a robot wading through it, and balls and crates that float in it (`WaterBody`, `WaterPhysics`, `WaterSpray`). The camera starts there. |
 | `--faucet` | Add a tap running into a sink (`WaterStream` pouring into a `ShallowWater` with a drain). The camera starts there. |
 | `--water-rain` | Raindrops on the pond (40 per second). Implies `--shallow-water`. |
 | `--ocean` | Add an FFT ocean (`Ocean`) around the test scene, at y = −3 (under the platform), following the global wind. Without `--view`, the camera starts at the platform's edge looking out to sea. |

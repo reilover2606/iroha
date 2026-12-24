@@ -3,6 +3,8 @@
 #include "iroha/core/log.hpp"
 #include "iroha/core/math.hpp"
 
+#include "physics_tags.hpp"
+
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtx/quaternion.hpp>
@@ -124,6 +126,8 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_update<ReflectionProbe>().connect<&Scene::onProbeChanged>(*this);
     registry_.on_destroy<ReflectionProbe>().connect<&Scene::onProbeDestroyed>(*this);
     registry_.on_destroy<SoundSource>().connect<&Scene::onSoundDestroyed>(*this);
+    registry_.on_destroy<RigidBody>().connect<&Scene::onRigidBodyDestroyed>(*this);
+    registry_.on_destroy<CharacterController>().connect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -143,6 +147,9 @@ Scene::~Scene() {
         if (p.handle.valid()) gpu_.removeReflectionProbe(p.handle);
     }
     setAudio(nullptr);
+    setPhysics(nullptr);
+    registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
+    registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<SoundSource>().disconnect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
     registry_.on_destroy<ReflectionProbe>().disconnect<&Scene::onProbeDestroyed>(*this);
@@ -700,6 +707,7 @@ void Scene::refreshWorld(Entity e, const glm::mat4& parentWorld) {
     if (registry_.all_of<Light>(e)) registry_.emplace_or_replace<LightDirty>(e);
     if (registry_.all_of<FogVolume>(e)) registry_.emplace_or_replace<FogDirty>(e);
     if (registry_.all_of<ReflectionProbe>(e)) registry_.emplace_or_replace<ProbeDirty>(e);
+    if (registry_.all_of<RigidBody>(e)) registry_.emplace_or_replace<BodyMoved>(e);
     for (Entity child : registry_.get<Hierarchy>(e).children) refreshWorld(child, world);
 }
 
@@ -797,8 +805,8 @@ void Scene::syncReflectionProbe(Entity e) {
     p.handle = handle ? *handle : ReflectionProbeHandle{};
 }
 
-void Scene::update() {
-    // 1. Transforms: recompute each dirty subtree once, from its topmost dirty entity.
+/// Recompute each dirty subtree once, from its topmost dirty entity.
+void Scene::updateTransforms() {
     std::vector<Entity> dirtyRoots;
     for (Entity e : registry_.view<TransformDirty>()) {
         bool ancestorDirty = false;
@@ -815,6 +823,11 @@ void Scene::update() {
         refreshWorld(e, p != kNullEntity ? registry_.get<WorldTransform>(p).matrix : glm::mat4(1.f));
     }
     registry_.clear<TransformDirty>();
+}
+
+void Scene::update() {
+    // 1. Transforms.
+    updateTransforms();
 
     // 2. Meshes and lights whose component changed (or whose transform did).
     std::vector<Entity> pending(registry_.view<MeshDirty>().begin(), registry_.view<MeshDirty>().end());

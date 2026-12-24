@@ -1,6 +1,7 @@
 #include "iroha/audio/world_sounds.hpp"
 
 #include "iroha/core/log.hpp"
+#include "iroha/physics/physics.hpp"
 #include "iroha/render/gpu_scene.hpp"
 #include "iroha/render/ocean.hpp"
 #include "iroha/render/shallow_water.hpp"
@@ -13,7 +14,9 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <map>
 #include <optional>
@@ -30,6 +33,7 @@ constexpr usize kLayers = 3;
 constexpr f32 kSilent = 0.002f;
 constexpr u32 kQuietFrames = 90;     // a silent loop is stopped after this many
 constexpr f32 kFadeSeconds = 0.25f;  // of loops, as their loudness changes
+constexpr usize kImpactsAtOnce = 6;  // in one frame
 constexpr f32 kEverywhere = 1e5f;    // m: maxDistance of loops whose loudness is worked out here
 
 u32 variations(NaturalSound s) { return loops(s) ? 1u : s == NaturalSound::Breaker ? 3u : 4u; }
@@ -43,6 +47,16 @@ std::array<f32, kLayers> blend(f32 x) {
     w[i] = std::cos(t);
     w[i + 1] = std::sin(t);
     return w;
+}
+
+NaturalSound impactOf(StepSurface s) {
+    switch (s) {
+        case StepSurface::Stone:
+        case StepSurface::Gravel: return NaturalSound::ImpactStone;
+        case StepSurface::Wood: return NaturalSound::ImpactWood;
+        case StepSurface::Metal: return NaturalSound::ImpactMetal;
+        default: return NaturalSound::ImpactSoft;
+    }
 }
 
 /// Louder without end, but never above `most`.
@@ -114,6 +128,13 @@ struct WorldSounds::Impl {
     std::map<std::pair<u32, u64>, Loops> loopsBySource; // (what it is, whose)
     std::unordered_map<u32, Walking> walkers;
     std::unordered_map<u64, f32> sloshed; // body -> seconds until it may slosh again
+    struct Knock {
+        Impact what;
+        f32 loudness = 0.f; // where it is
+        f32 heard = 0.f;    // at the listener
+    };
+    std::vector<Knock> knocks;            // since the last update
+    std::unordered_map<u64, f32> knocked; // pair of bodies -> seconds until they may be heard again
     std::minstd_rand random{20};
     f32 nextBreaker = 1.f;
     // The sea near the listener, looked up now and then.
@@ -287,6 +308,15 @@ struct WorldSounds::Impl {
         const auto sound = static_cast<NaturalSound>(static_cast<u32>(NaturalSound::StepGrass) + static_cast<u32>(s.surface));
         // Under one's own ears it is as loud as 1 m away.
         if (once(sound, s.position, loudness, std::pow(weight, -0.15f)).valid()) ++stats.steps;
+    }
+
+    void playKnock(const Knock& k) {
+        const f32 pitch = std::clamp(std::pow(std::max(k.what.mass, 0.01f) / 15.f, -0.11f), 0.55f, 1.8f);
+        // Both ring; the same stuff twice would only be the one, louder.
+        const NaturalSound a = impactOf(k.what.a), b = impactOf(k.what.b);
+        bool any = once(a, k.what.position, a == b ? k.loudness : 0.7f * k.loudness, pitch).valid();
+        if (a != b) any = once(b, k.what.position, 0.7f * k.loudness, pitch).valid() || any;
+        stats.impacts += any ? 1 : 0;
     }
 };
 
@@ -502,6 +532,31 @@ void WorldSounds::walk(u32 id, const Walker& walker) {
 
 void WorldSounds::step(const Footstep& step) { impl_->stepAt(step); }
 
+// -- Knocks -----------------------------------------------------------------------------------
+
+void WorldSounds::impact(const Impact& impact) {
+    Impl& d = *impl_;
+    constexpr f32 kSoftest = 0.25f; // m/s: below, things settle rather than knock
+    if (!(impact.speed > kSoftest) || !(impact.mass > 0.f) || settings.impacts <= 0.f || d.knocks.size() >= 1024) return;
+    // By the energy: a crate of 20 kg from 1 m is about as loud as a slammed door.
+    const f32 speed = impact.speed - kSoftest;
+    const f32 loudness = soften(0.17f * std::pow(impact.mass * speed * speed, 0.32f), 2.2f) * settings.impacts;
+    const f32 distance = glm::distance(d.audio.listener().position, impact.position);
+    d.knocks.push_back({impact, loudness, loudness / std::max(distance, 1.f)});
+}
+
+void WorldSounds::from(const Physics& physics) {
+    Impl& d = *impl_;
+    for (const Contact& c : physics.contacts()) {
+        if (!c.began || c.sensor || physics.characterOf(c.a).valid() || physics.characterOf(c.b).valid()) continue;
+        const u64 pair = static_cast<u64>(c.a.index) << 32 | c.b.index;
+        if (d.knocked.contains(pair)) continue; // it rattles
+        const usize before = d.knocks.size();
+        impact({.position = c.position, .speed = c.speed, .mass = c.mass, .a = c.surfaceA, .b = c.surfaceB});
+        if (d.knocks.size() > before) d.knocked[pair] = 0.08f;
+    }
+}
+
 // -- Frame ------------------------------------------------------------------------------------
 
 void WorldSounds::update(f32 deltaTime) {
@@ -519,6 +574,11 @@ void WorldSounds::update(f32 deltaTime) {
         it = over ? d.loopsBySource.erase(it) : std::next(it);
     }
     if (dt <= 0.f) return;
+    const usize most = std::min(d.knocks.size(), kImpactsAtOnce);
+    std::ranges::partial_sort(d.knocks, d.knocks.begin() + static_cast<std::ptrdiff_t>(most), std::ranges::greater{}, &Impl::Knock::heard);
+    for (usize i = 0; i < most; ++i) d.playKnock(d.knocks[i]);
+    d.knocks.clear();
+    std::erase_if(d.knocked, [&](auto& k) { return (k.second -= dt) <= 0.f; });
     for (auto it = d.walkers.begin(); it != d.walkers.end();) {
         Impl::Walking& w = it->second;
         if (w.seen) d.stepWalker(w, dt);
@@ -553,6 +613,8 @@ void WorldSounds::clear() {
     d.loopsBySource.clear();
     d.walkers.clear();
     d.sloshed.clear();
+    d.knocks.clear();
+    d.knocked.clear();
     d.stats.loops = 0;
 }
 

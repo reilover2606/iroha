@@ -31,6 +31,8 @@ class IrohaConan(ConanFile):
         self.requires("stb/cci.20240531")
         # Sound devices, decoding, mixing.
         self.requires("miniaudio/0.11.26")
+        # Rigid bodies and collisions. Built for CPUs with AVX2.
+        self.requires("joltphysics/5.6.0")
         # KTX2 textures and the Basis Universal transcoder.
         self.requires("ktx/4.4.2")
 

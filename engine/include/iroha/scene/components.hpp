@@ -3,8 +3,8 @@
 /// @file components.hpp
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
 /// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin,
-/// MorphWeights, Light, FogVolume and ReflectionProbe in sync with the GpuScene, and
-/// SoundSource with the Audio.
+/// MorphWeights, Light, FogVolume and ReflectionProbe in sync with the GpuScene,
+/// SoundSource with the Audio, and RigidBody and CharacterController with the Physics.
 ///
 /// Edit Transform, MeshRenderer, Light, FogVolume, ReflectionProbe and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
@@ -12,6 +12,7 @@
 
 #include "iroha/audio/audio.hpp"
 #include "iroha/core/types.hpp"
+#include "iroha/physics/physics.hpp"
 #include "iroha/render/gpu_scene.hpp"
 
 #include <entt/entity/entity.hpp>
@@ -159,6 +160,34 @@ struct ReverbZone {
     f32 blendDistance = 1.f; ///< meters outside it over which it fades
     i32 priority = 0;        ///< higher over lower; equal: smaller over larger
     bool enabled = true;
+};
+
+/// @brief The entity is solid, for a scene with a Physics. A Dynamic one is moved by it; a
+/// Static or Kinematic one goes where you put the entity. Setting a Dynamic entity's transform puts
+/// it there at once. The entity's scale is the body's. To change `desc`, call Scene::setRigidBody
+/// again, or the Physics with `body`.
+struct RigidBody {
+    /// Its position, rotation, scale and userData come from the entity. No shapes = a box around
+    /// the entity's mesh.
+    BodyDesc desc;
+
+    // Managed by Scene.
+    BodyHandle body;
+    BodyPose synced;
+    glm::vec3 syncedScale{1.f};
+    bool failed = false; ///< the body could not be made (see the log)
+};
+
+/// @brief The entity walks, for a scene with a Physics: its position is that of the feet, its
+/// rotation is yours. Setting the position puts it there at once.
+struct CharacterController {
+    CharacterDesc desc;   ///< its position and userData come from the entity
+    CharacterInput input; ///< what it does; edit it freely. `jump` returns to 0 once taken
+
+    // Managed by Scene.
+    CharacterHandle character;
+    glm::vec3 synced{0.f};
+    bool failed = false;
 };
 
 /// @brief A local reflection probe (see ReflectionProbeDesc): a box or ellipsoid of size

@@ -247,6 +247,65 @@ SoundData breaker(Random& r) {
     return finish(t);
 }
 
+/// Something solid of about 15 kg knocks once: its own tones, and the crack of the surfaces.
+SoundData impact(Random& r, NaturalSound kind) {
+    const f32 tone = r.range(0.9f, 1.12f);
+    Track t(kind == NaturalSound::ImpactMetal ? 1.4f : 0.55f, false);
+    const f32 rate = t.rate;
+    Filter a, b;
+    const auto tones = [&](const auto& modes) {
+        for (const auto& m : modes) t.ring(0.0008f, m[0] * tone * r.range(0.985f, 1.015f), m[1], m[2] * r.range(0.6f, 1.f));
+    };
+    switch (kind) {
+        case NaturalSound::ImpactStone: {
+            constexpr f32 kModes[][3] = {{105.f, 60.f, 0.55f}, {890.f, 150.f, 0.25f}, {1730.f, 210.f, 0.2f}, {3140.f, 300.f, 0.12f}};
+            tones(kModes);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 1500.f * tone, 0.8f, rate);
+                b.next(x, 4200.f, 0.7f, rate);
+                return 1.1f * a.band * burst(s, 0.0008f, 0.011f) + 0.35f * b.high * burst(s, 0.0005f, 0.004f);
+            });
+            for (u32 i = 0; i < 14; ++i) { // chips
+                const f32 loud = r.next();
+                t.ring(0.01f + 0.16f * r.next() * r.next(), r.octaves(2200.f, 6000.f), r.range(700.f, 1300.f), 0.14f * loud * loud);
+            }
+            break;
+        }
+        case NaturalSound::ImpactWood: {
+            constexpr f32 kModes[][3] = {{128.f, 30.f, 0.75f}, {236.f, 38.f, 0.6f}, {418.f, 52.f, 0.42f}, {690.f, 75.f, 0.28f}, {1130.f, 120.f, 0.16f}};
+            tones(kModes);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 1300.f * tone, 0.8f, rate);
+                return 0.7f * a.band * burst(s, 0.0008f, 0.009f);
+            });
+            break;
+        }
+        case NaturalSound::ImpactMetal: {
+            // A plate's modes are out of tune with each other; the high ones die first.
+            constexpr f32 kModes[][3] = {{183.f, 6.f, 0.3f},  {412.f, 6.5f, 0.38f}, {731.f, 8.f, 0.32f},  {1165.f, 9.f, 0.26f},
+                                         {1687.f, 12.f, 0.2f}, {2390.f, 16.f, 0.15f}, {3350.f, 24.f, 0.1f}, {4720.f, 36.f, 0.07f}};
+            tones(kModes);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 3400.f * tone, 0.8f, rate);
+                return 0.6f * a.band * burst(s, 0.0005f, 0.006f);
+            });
+            break;
+        }
+        default: // soft
+            t.ring(0.002f, 62.f * tone, 28.f, 0.9f);
+            t.ring(0.002f, 97.f * tone, 45.f, 0.35f);
+            t.noise(r, [&](f32 x, f32 s) {
+                a.next(x, 330.f * tone, 0.7f, rate);
+                b.next(x, 1900.f * tone, 0.7f, rate);
+                return 1.3f * a.low * burst(s, 0.004f, 0.04f) + 0.12f * b.band * burst(s, 0.008f, 0.05f);
+            });
+            break;
+    }
+    t.level(0.9f);
+    t.ends(0.0005f, 0.08f);
+    return finish(t);
+}
+
 /// A foot comes down heel first, then rolls onto the toes.
 SoundData footstep(Random& r, StepSurface surface) {
     const f32 toe = r.range(0.07f, 0.11f), toeGain = r.range(0.45f, 0.7f);
@@ -528,7 +587,7 @@ SoundData leaves(Random& r) {
 std::string_view toString(NaturalSound sound) {
     constexpr std::string_view kNames[kNaturalSoundCount] = {
         "small splash", "splash",       "large splash", "slosh",     "drip",         "breaker", "step on grass", "step on dirt", "step on sand",
-        "step on gravel", "step on stone", "step on wood", "step on metal", "step on snow", "step in water", "trickle", "pour", "waterfall",
+        "step on gravel", "step on stone", "step on wood", "step on metal", "step on snow", "step in water", "soft thud", "stone knock", "wood knock", "metal clang", "trickle", "pour", "waterfall",
         "brook", "rapids", "surf", "open sea", "wind", "howling wind", "leaves"};
     const auto i = static_cast<usize>(sound);
     return i < kNaturalSoundCount ? kNames[i] : "?";
@@ -541,7 +600,9 @@ std::string_view toString(StepSurface surface) {
 }
 
 SoundData synthesizeSound(NaturalSound sound, u32 variation) {
-    Random r{std::minstd_rand(1 + static_cast<u32>(sound) * 7919u + variation * 104729u)};
+    // The knocks came later: the loops keep the seeds they had.
+    const u32 seed = static_cast<u32>(sound) - (loops(sound) ? 4u : 0u) + (sound >= NaturalSound::ImpactSoft && !loops(sound) ? 100u : 0u);
+    Random r{std::minstd_rand(1 + seed * 7919u + variation * 104729u)};
     r.engine.discard(8); // near seeds start alike
     switch (sound) {
         case NaturalSound::SplashSmall: return splash(r, r.range(0.f, 0.12f));
@@ -560,6 +621,10 @@ SoundData synthesizeSound(NaturalSound sound, u32 variation) {
         case NaturalSound::StepSnow:
         case NaturalSound::StepWater:
             return footstep(r, static_cast<StepSurface>(static_cast<u32>(sound) - static_cast<u32>(NaturalSound::StepGrass)));
+        case NaturalSound::ImpactSoft:
+        case NaturalSound::ImpactStone:
+        case NaturalSound::ImpactWood:
+        case NaturalSound::ImpactMetal: return impact(r, sound);
         case NaturalSound::Trickle: return trickle(r);
         case NaturalSound::Pour: return pour(r);
         case NaturalSound::Waterfall: return waterfall(r);

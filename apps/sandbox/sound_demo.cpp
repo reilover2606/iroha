@@ -342,6 +342,35 @@ static void testWorldSounds(Audio& a, Check&& check) {
     };
     check(stepLevel(5.f) > 1.6f * stepLevel(1.4f), "running is louder than walking");
 
+    // -- Knocks.
+    const auto knock = [&](f32 mass, f32 speed, StepSurface of, glm::vec3 at) {
+        w.impact({.position = at, .speed = speed, .mass = mass, .a = of, .b = of});
+        const Level l = measure(live(a, w, 1.0, nothing));
+        quiet();
+        return l;
+    };
+    const Level crash = knock(50.f, 6.f, StepSurface::Wood, {0.f, 0.f, -2.f}), tick = knock(0.5f, 1.f, StepSurface::Wood, {0.f, 0.f, -2.f});
+    check(tick.left > 1e-4f && crash.left > 3.f * tick.left, "a heavy crate lands louder than a small one");
+    check(knock(50.f, 0.1f, StepSurface::Wood, {0.f, 0.f, -2.f}).peak == 0.f, "one put down gently makes no sound");
+    before = w.stats().impacts;
+    for (int i = 0; i < 200; ++i) w.impact({.position = {0.f, 0.f, -3.f}, .speed = 2.f, .mass = 5.f});
+    const Level many = measure(live(a, w, 0.5, nothing));
+    check(w.stats().impacts - before == 6 && many.peak < 1.f, "of two hundred at once six are heard");
+    quiet();
+    if (auto physics = Physics::create({.threads = 0})) {
+        Physics& p = **physics;
+        (void)p.createBody({.shapes = {PhysicsShape::box({5.f, 0.5f, 5.f})}, .position = {0.f, -2.f, 0.f}, .surface = StepSurface::Stone});
+        (void)p.createBody({.type = BodyType::Dynamic, .shapes = {PhysicsShape::box(glm::vec3(0.2f))}, .position = {0.f, -0.8f, -2.f}, .bounce = 0.f, .surface = StepSurface::Metal});
+        before = w.stats().impacts;
+        for (int i = 0; i < 120; ++i) {
+            p.step(1.f / 60.f);
+            w.from(p);
+            live(a, w, 1.0 / 60.0, nothing);
+        }
+        check(w.stats().impacts - before >= 1 && w.stats().impacts - before <= 3, "a box that falls is heard as it lands, then lies still");
+    }
+    quiet();
+
     // -- Sounds of one's own.
     const SoundHandle beep = *a.create(sine(1000.0, 0.5, 0.25f));
     w.setSounds(NaturalSound::StepWood, std::span(&beep, 1));
@@ -930,6 +959,14 @@ int renderSoundDemo(const std::filesystem::path& path) {
         world.step({.position = {i % 2 ? 0.15f : -0.15f, 0.f, 0.f}, .surface = StepSurface::Gravel, .speed = 5.f});
         play(0.3, rest);
     }
+    log::info("{:.1f} s: things of 1, 15 and 150 kg fall on earth, stone, wood, metal", out.duration());
+    for (const StepSurface s : {StepSurface::Dirt, StepSurface::Stone, StepSurface::Wood, StepSurface::Metal}) {
+        for (const f32 mass : {1.f, 15.f, 150.f}) {
+            world.impact({.position = {0.f, 0.f, -2.f}, .speed = 4.f, .mass = mass, .a = s, .b = s});
+            play(0.8, rest);
+        }
+    }
+    play(1.0, rest);
     log::info("{:.1f} s: the wind freshens to a gale; trees from the middle on", out.duration());
     play(16.0, [&](f32 t) {
         world.settings.leaves = glm::smoothstep(6.f, 8.f, t);
