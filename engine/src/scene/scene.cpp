@@ -128,6 +128,7 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_destroy<SoundSource>().connect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<RigidBody>().connect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().connect<&Scene::onCharacterDestroyed>(*this);
+    registry_.on_destroy<Vehicle>().connect<&Scene::onVehicleDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -150,6 +151,7 @@ Scene::~Scene() {
     setPhysics(nullptr);
     registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
+    registry_.on_destroy<Vehicle>().disconnect<&Scene::onVehicleDestroyed>(*this);
     registry_.on_destroy<SoundSource>().disconnect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
     registry_.on_destroy<ReflectionProbe>().disconnect<&Scene::onProbeDestroyed>(*this);

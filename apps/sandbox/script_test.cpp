@@ -519,6 +519,55 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
         step(1.5f);
         s.run(R"lua(check(not crate.valid, "a listener destroyed its own entity"))lua");
 
+        // A cart, driven by a script.
+        s.run(R"lua(
+            local o = origin + {0, 0, 12}
+            cart = iroha.scene.create("script cart", {position = o + {-6, 0, 0}})
+            cart:setBody{type = "dynamic", shape = "box", size = {2, 0.3, 1}, offset = {0, 0.5, 0}, mass = 200, massOffset = {0, -0.1, 0}}
+            local wheels = {}
+            for i, x in ipairs{0.8, 0.8, -0.8, -0.8} do
+                local z = i % 2 == 0 and 0.5 or -0.5
+                local w = iroha.scene.create("script wheel", {parent = cart, position = {x, 0.3, z}, scale = {0.6, 0.6, 0.2}})
+                w:setMesh("box")
+                wheels[i] = {entity = w, drive = 1, steer = x > 0 and 0.6 or 0}
+            end
+            fails("a vehicle without wheels", "wheels must be a list", cart.setVehicle, cart, {torque = 50})
+            fails("a wheel with a typo", "there is no option 'radios'", cart.setVehicle, cart, {wheels = {{position = {0, 0, 0}, radios = 1}}})
+            fails("a wheel nowhere", "a position or an entity", cart.setVehicle, cart, {wheels = {{radius = 1}}})
+            fails("a wrong way ahead", "forward must be", cart.setVehicle, cart, {wheels = wheels, forward = "up"})
+            fails("a static vehicle", "needs a dynamic body", floor.setVehicle, floor, {wheels = wheels})
+            fails("no vehicle", "is no vehicle", floor.drive, floor, 1)
+            check(cart:vehicle() == nil, "no vehicle yet")
+            cart:setVehicle{wheels = wheels, forward = "+x", torque = 15, gears = {3.5, 2}}
+            check(cart:vehicle().speed == 0, "a vehicle that waits for the next step")
+            cart:drive(1)
+            cartStart = cart.position
+            firstWheel = wheels[1].entity
+        )lua");
+        step(1.5f);
+        s.run(R"lua(
+            local v = cart:vehicle()
+            check(v.speed > 1 and v.wheelsOnGround == 4 and v.surface == "wood" and v.rpm > 800 and v.gear >= 1, "it drives: " .. v.speed)
+            check(cart.position.x > cartStart.x + 1 and near(cart.position.y, 0, 0.03), "toward +X")
+            check(math.abs(firstWheel.rotation.w) < 0.99999, "its wheel turns")
+            cart:drive(0.3, 1)
+        )lua");
+        step(1.f);
+        s.run(R"lua(
+            check(cart.position.z > cartStart.z + 0.05, "right is +Z then")
+            cart:drive(0, 0, 1)
+            cart:shift(1)
+        )lua");
+        step(2.f);
+        s.run(R"lua(
+            check(near(cart:vehicle().speed, 0, 0.1) and cart:vehicle().gear == 1, "it stops, in first gear: " .. cart:vehicle().speed .. " " .. cart:vehicle().gear)
+            fails("a gear between", "the gear must be", cart.shift, cart, 1.5)
+            cart:shift()
+            cart:setVehicle(nil)
+            check(cart:vehicle() == nil, "no vehicle any more")
+            cart:destroy()
+        )lua");
+
         if (scene.gpu().model(model)) {
             s.run(R"lua(
                 robot = iroha.scene.spawn("robot", {position = origin + {0, 0, -10}, name = "script robot"})

@@ -1,4 +1,4 @@
-// Scene: entities with a RigidBody or a CharacterController, and the Physics.
+// Scene: entities with a RigidBody, a CharacterController or a Vehicle, and the Physics.
 
 #include "iroha/core/log.hpp"
 #include "iroha/physics/physics.hpp"
@@ -45,6 +45,10 @@ void Scene::setPhysics(Physics* physics) {
         c.character = {};
         c.failed = false;
     }
+    for (auto [e, v] : registry_.view<Vehicle>().each()) {
+        v.vehicle = {}; // gone with its body
+        v.failed = false;
+    }
     registry_.clear<BodySettling>();
     physics_ = physics;
 }
@@ -82,6 +86,136 @@ void Scene::removeCharacter(Entity entity) {
 CharacterInput* Scene::characterInput(Entity entity) {
     CharacterController* c = valid(entity) ? registry_.try_get<CharacterController>(entity) : nullptr;
     return c ? &c->input : nullptr;
+}
+
+void Scene::onVehicleDestroyed(entt::registry& r, Entity e) {
+    if (physics_) physics_->destroyVehicle(r.get<Vehicle>(e).vehicle);
+}
+
+void Scene::setVehicle(Entity entity, const VehicleDesc& desc, std::vector<Entity> wheels) {
+    if (!valid(entity)) return;
+    removeVehicle(entity);
+    registry_.emplace<Vehicle>(entity, Vehicle{.desc = desc, .wheels = std::move(wheels)});
+}
+
+void Scene::removeVehicle(Entity entity) {
+    Vehicle* v = valid(entity) ? registry_.try_get<Vehicle>(entity) : nullptr;
+    if (!v) return;
+    for (usize k = 0; k < v->rest.size(); ++k) {
+        const Entity w = v->wheels[k];
+        if (!valid(w)) continue;
+        const glm::mat4 above = matrixBelow(entity, parent(w));
+        registry_.patch<Transform>(w, [&](Transform& t) {
+            t.position = glm::vec3(glm::inverse(above) * glm::vec4(v->rest[k].position, 1.f));
+            t.rotation = v->rest[k].rotation;
+        });
+    }
+    registry_.remove<Vehicle>(entity);
+}
+
+VehicleInput* Scene::vehicleInput(Entity entity) {
+    Vehicle* v = valid(entity) ? registry_.try_get<Vehicle>(entity) : nullptr;
+    return v ? &v->input : nullptr;
+}
+
+VehicleHandle Scene::vehicle(Entity entity) const {
+    const Vehicle* v = valid(entity) ? registry_.try_get<Vehicle>(entity) : nullptr;
+    return v ? v->vehicle : VehicleHandle{};
+}
+
+/// From the space of `e` to that of an entity above it.
+glm::mat4 Scene::matrixBelow(Entity ancestor, Entity e) const {
+    glm::mat4 m(1.f);
+    for (; e != ancestor && e != kNullEntity; e = registry_.get<Hierarchy>(e).parent) m = registry_.get<Transform>(e).matrix() * m;
+    return m;
+}
+
+WheelDesc Scene::measureWheel(Entity vehicle, Entity wheel) const {
+    WheelDesc out;
+    if (!valid(vehicle) || !valid(wheel)) return out;
+    Aabb box;
+    std::vector<Entity> all{wheel};
+    for (usize k = 0; k < all.size(); ++k) {
+        const Entity e = all[k];
+        for (const Entity c : children(e)) all.push_back(c);
+        const MeshRenderer* mr = registry_.try_get<MeshRenderer>(e);
+        const auto bounds = mr ? gpu_.meshBounds(mr->mesh) : std::nullopt;
+        if (!bounds || bounds->empty()) continue;
+        const glm::mat4 m = matrixBelow(vehicle, e);
+        for (int c = 0; c < 8; ++c) {
+            const glm::vec3 corner(c & 1 ? bounds->max.x : bounds->min.x, c & 2 ? bounds->max.y : bounds->min.y, c & 4 ? bounds->max.z : bounds->min.z);
+            box.expand(glm::vec3(m * glm::vec4(corner, 1.f)));
+        }
+    }
+    if (box.empty()) {
+        out.position = glm::vec3(matrixBelow(vehicle, wheel)[3]);
+        return out;
+    }
+    const glm::vec3 size = box.extent();
+    out.position = box.center();
+    out.radius = 0.5f * size.y;
+    out.width = std::min(size.x, size.z);
+    return out;
+}
+
+/// Before a step, once the bodies are there.
+void Scene::syncVehicles() {
+    for (auto [e, v] : registry_.view<Vehicle>().each()) {
+        if (!physics_->valid(v.vehicle)) {
+            if (v.failed) continue;
+            const RigidBody* rb = registry_.try_get<RigidBody>(e);
+            if (rb && !physics_->valid(rb->body)) continue; // not yet, or it has failed itself
+            const auto made = physics_->createVehicle(rb ? rb->body : BodyHandle{}, v.desc);
+            if (!made) {
+                v.failed = true;
+                log::error("Scene: no vehicle for '{}': {}", name(e), made.error().message);
+                continue;
+            }
+            v.vehicle = *made;
+            if (v.rest.empty()) { // else a second body: the wheels have turned since
+                v.wheels.resize(std::min(v.wheels.size(), v.desc.wheels.size()));
+                for (Entity& w : v.wheels) {
+                    bool below = false;
+                    if (valid(w)) {
+                        for (Entity up = parent(w); up != kNullEntity && !below; up = parent(up)) below = up == e;
+                    }
+                    if (!below) {
+                        if (w != kNullEntity) log::warn("Scene: a wheel of '{}' is not an entity below it", name(e));
+                        w = kNullEntity;
+                    }
+                    v.rest.push_back(below ? BodyPose{glm::vec3(matrixBelow(e, w)[3]), registry_.get<Transform>(w).rotation} : BodyPose{});
+                }
+                v.drawn.clear();
+                for (usize k = 0; k < v.rest.size(); ++k) v.drawn.push_back({v.desc.wheels[k].position, {1.f, 0.f, 0.f, 0.f}});
+            }
+        }
+        physics_->setInput(v.vehicle, v.input);
+    }
+}
+
+/// Steer, roll and spring the wheels' entities about the wheels' centers.
+void Scene::poseWheels(f32 alpha) {
+    for (auto [e, v] : registry_.view<Vehicle>().each()) {
+        if (!physics_->valid(v.vehicle)) continue;
+        const glm::vec3 scale = registry_.get<RigidBody>(e).syncedScale;
+        for (usize k = 0; k < v.rest.size(); ++k) {
+            const Entity w = v.wheels[k];
+            if (w == kNullEntity || !valid(w)) continue;
+            const BodyPose now = physics_->wheel(v.vehicle, static_cast<u32>(k), alpha).pose;
+            if (now.position == v.drawn[k].position && now.rotation == v.drawn[k].rotation) continue;
+            v.drawn[k] = now;
+            const BodyPose& rest = v.rest[k];
+            const glm::vec3 position = now.position / scale + now.rotation * (rest.position - v.desc.wheels[k].position);
+            const Entity up = parent(w);
+            glm::quat turned(1.f, 0.f, 0.f, 0.f); // of the entities between
+            for (Entity p = up; p != e; p = parent(p)) turned = registry_.get<Transform>(p).rotation * turned;
+            const glm::mat4 above = matrixBelow(e, up);
+            registry_.patch<Transform>(w, [&](Transform& t) {
+                t.position = up == e ? position : glm::vec3(glm::inverse(above) * glm::vec4(position, 1.f));
+                t.rotation = glm::normalize(glm::inverse(turned) * now.rotation * turned * rest.rotation);
+            });
+        }
+    }
 }
 
 BodyHandle Scene::body(Entity entity) const {
@@ -183,6 +317,7 @@ void Scene::stepPhysics(f32 dt) {
         if (registry_.all_of<RigidBody>(e)) syncRigidBody(e, dt);
     }
     registry_.clear<BodyMoved>();
+    syncVehicles();
     for (auto [e, c] : registry_.view<CharacterController>().each()) {
         const glm::vec3 position(registry_.get<WorldTransform>(e).matrix[3]);
         if (!physics_->valid(c.character)) {
@@ -234,6 +369,7 @@ void Scene::applyPhysics(f32 alpha) {
         if (position != c.synced) placeInWorld(e, {position, {1.f, 0.f, 0.f, 0.f}}, false);
         c.synced = position;
     }
+    poseWheels(alpha);
 }
 
 } // namespace iroha

@@ -1708,6 +1708,34 @@ of a `MeshData` or `ModelData`), `water_physics.cpp` and `scene_physics.cpp` onl
 - **Knocks.** `WorldSounds::from(Physics)` takes the loudness from the energy, mass x speed², where the mass is
   that of the lighter body, and the pitch from the mass. Pairs that rattle are heard at most twelve times a second.
 
+### Vehicles (M42)
+
+On Jolt's `VehicleConstraint`, with wheels that are cast as cylinders. What is ours, in `driveVehicle` (before a
+step) and `readVehicle` (after it):
+
+- **At rest as modelled.** An application says where the wheels are, not how long the springs. The weight is shared among
+  the wheels by least squares (exact for two axles, as even as possible for more), each spring's stiffness follows
+  from its load and frequency, and its length is such that it carries just that load there.
+- **Tires.** Friction along and across is limited together (an ellipse), so a locked wheel does not steer and a
+  spinning one does not hold the tail. Slip loses its meaning near standstill: below 1.5 m/s the tire just sticks,
+  or cars would creep down slopes. Grip and rolling resistance come from the surface under each wheel.
+- **Helpers** know what the tires can take from the last step's loads: drive and brake are limited to
+  that, less what the corner needs, instead of waiting for a wheel to slip. Stability control is a torque
+  about the vertical against turning faster than the steering asks for.
+- **Steering** gives each wheel its own angle about one point on the line of the axle that does not steer.
+- **Anti-roll bars.** Jolt adds the bar's impulse to a velocity, so its effect depends on the softness of the spring; we divide by it,
+  which makes `antiRoll` a true stiffness. Without that, the wheels lifted off in turn.
+- **Motorcycles.** Jolt's lean spring is scaled by the roll inertia, for any size, and steering is limited to a little more than
+  the present lean can balance: it leans first, then turns.
+- **Sleep.** Forces do not wake the body, so a parked car costs nothing; input wakes it.
+- **Wheels of a model** (`Scene::poseWheels`) turn about the wheel's center, not the node's origin, and may be
+  deeper in the hierarchy, below turned and scaled nodes.
+- **Sound.** An engine is a loop of single firings that ring in the exhaust, with unequal cylinders; three loops (idling,
+  coasting, pulling) are blended by revolutions and throttle and played at the speed of the engine.
+
+`--vehicle-test` measures without a GPU: standing, accelerating, braking distances, corners, slopes, jumps,
+leaning, trailers, and the same drive with one thread and four.
+
 `--physics-test` runs without a GPU and measures against known results: fall times, bounce heights,
 friction angles, floating depths, a jump's height, the walk on stairs and slopes, and that one thread and
 four give the same heap to the last bit.

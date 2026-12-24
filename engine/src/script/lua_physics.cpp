@@ -69,6 +69,7 @@ int setBody(Call& c) {
     }
     o.get("mass", d.mass);
     o.get("density", d.density);
+    o.get("massOffset", d.massOffset);
     o.get("friction", d.friction);
     o.get("bounce", d.bounce);
     o.get("linearDamping", d.linearDamping);
@@ -275,6 +276,152 @@ int character(Call& c) {
     setField(c.vm, c.L, "groundNormal", s.groundNormal);
     setField(c.vm, c.L, "ground", c.vm.scene().entityOf(s.ground));
     setField(c.L, "surface", kSurfaceNames[static_cast<usize>(s.surface)]);
+    return 1;
+}
+
+// -- Vehicles -------------------------------------------------------------------------------------
+
+/// The table on top of the stack: one wheel.
+Entity readWheel(Call& c, Entity vehicle, WheelDesc& w) {
+    Options o(c, lua_gettop(c.L), false);
+    Entity shown = kNullEntity;
+    if (o.get("entity", shown)) {
+        const WheelDesc seen = c.vm.scene().measureWheel(vehicle, shown);
+        w.position = seen.position;
+        w.radius = seen.radius;
+        w.width = seen.width;
+    }
+    const bool placed = o.get("position", w.position);
+    if (!placed && shown == kNullEntity) fail("a wheel needs a position or an entity");
+    o.get("radius", w.radius);
+    o.get("width", w.width);
+    o.get("drive", w.drive);
+    o.get("steer", w.steer);
+    o.get("brake", w.brake);
+    o.get("handBrake", w.handBrake);
+    o.get("grip", w.grip);
+    o.get("springFrequency", w.springFrequency);
+    o.get("springDamping", w.springDamping);
+    o.get("travelUp", w.travelUp);
+    o.get("travelDown", w.travelDown);
+    o.get("suspension", w.suspension);
+    o.get("mass", w.mass);
+    o.done();
+    return shown;
+}
+int setVehicle(Call& c) {
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    if (missing(c, 2)) {
+        s.removeVehicle(e);
+        return 0;
+    }
+    VehicleDesc d;
+    std::vector<Entity> shown;
+    Options o(c, 2, false);
+    if (!o.field("wheels") || !lua_istable(c.L, -1)) fail("wheels must be a list of tables");
+    for (lua_Integer k = 1; lua_rawgeti(c.L, -1, k) != LUA_TNIL; ++k) {
+        if (k > 64) fail("at most 64 wheels");
+        shown.push_back(readWheel(c, e, d.wheels.emplace_back()));
+        lua_pop(c.L, 1);
+    }
+    lua_pop(c.L, 2);
+    if (d.wheels.empty()) fail("a vehicle needs wheels");
+    if (o.field("gears")) {
+        if (!lua_istable(c.L, -1)) fail("gears must be a list of numbers");
+        d.gears.clear();
+        for (lua_Integer k = 1; lua_rawgeti(c.L, -1, k) != LUA_TNIL; ++k) {
+            const f32 gear = number(c, -1, "a gear");
+            if (!(gear > 0.f) || k > 32) fail("gears must be numbers above 0, at most 32");
+            d.gears.push_back(gear);
+            lua_pop(c.L, 1);
+        }
+        lua_pop(c.L, 2);
+        if (d.gears.empty()) fail("a vehicle needs a gear");
+    }
+    if (std::string forward; o.get("forward", forward)) {
+        if (forward == "+z") d.forward = {0.f, 0.f, 1.f};
+        else if (forward == "+x") d.forward = {1.f, 0.f, 0.f};
+        else if (forward == "-x") d.forward = {-1.f, 0.f, 0.f};
+        else if (forward != "-z") fail("forward must be '-z', '+z', '-x' or '+x', not '{}'", forward);
+    }
+    o.get("torque", d.torque);
+    o.get("idleRpm", d.idleRpm);
+    o.get("maxRpm", d.maxRpm);
+    o.get("reverseGear", d.reverseGear);
+    o.get("finalDrive", d.finalDrive);
+    o.get("shiftUpRpm", d.shiftUpRpm);
+    o.get("shiftDownRpm", d.shiftDownRpm);
+    o.get("shiftTime", d.shiftTime);
+    o.get("brake", d.brake);
+    o.get("handBrake", d.handBrake);
+    o.get("antiRoll", d.antiRoll);
+    o.get("drag", d.drag);
+    o.get("downforce", d.downforce);
+    o.get("steerTime", d.steerTime);
+    o.get("steerAssist", d.steerAssist);
+    o.get("antiLock", d.antiLock);
+    o.get("antiSpin", d.antiSpin);
+    o.get("antiSkid", d.antiSkid);
+    o.get("hold", d.hold);
+    o.get("leans", d.leans);
+    o.get("maxLean", d.maxLean);
+    o.done();
+    const RigidBody* rb = s.registry().try_get<RigidBody>(e);
+    if (!rb || rb->desc.type != BodyType::Dynamic) fail("'{}' needs a dynamic body first (see entity:setBody)", s.name(e));
+    s.setVehicle(e, d, std::move(shown));
+    return 0;
+}
+VehicleInput& pedalsOf(Call& c) {
+    const Entity e = self(c);
+    VehicleInput* in = c.vm.scene().vehicleInput(e);
+    if (!in) fail("'{}' is no vehicle (see entity:setVehicle)", c.vm.scene().name(e));
+    return *in;
+}
+int drive(Call& c) {
+    VehicleInput& in = pedalsOf(c);
+    in.throttle = std::clamp(numberOr(c, 2, 0.f, "the throttle"), -1.f, 1.f);
+    in.steer = std::clamp(numberOr(c, 3, 0.f, "the steering"), -1.f, 1.f);
+    in.brake = std::clamp(numberOr(c, 4, 0.f, "the brake"), 0.f, 1.f);
+    in.handBrake = std::clamp(numberOr(c, 5, 0.f, "the hand brake"), 0.f, 1.f);
+    return 0;
+}
+int shift(Call& c) {
+    VehicleInput& in = pedalsOf(c);
+    if (missing(c, 2)) {
+        in.gear.reset();
+        return 0;
+    }
+    const f32 gear = number(c, 2, "the gear");
+    if (gear != std::round(gear) || std::abs(gear) > 32.f) fail("the gear must be -1 (reverse), 0, 1, 2 ...");
+    in.gear = static_cast<i32>(gear);
+    return 0;
+}
+int vehicle(Call& c) {
+    const Entity e = self(c);
+    if (!c.vm.scene().vehicleInput(e)) return 0;
+    const Physics& p = c.vm.physics();
+    const VehicleHandle v = c.vm.scene().vehicle(e);
+    const VehicleState s = p.valid(v) ? p.state(v) : VehicleState{};
+    StepSurface surface = StepSurface::Stone;
+    f32 most = -1.f;
+    for (u32 k = 0; p.valid(v) && k < p.wheelCount(v); ++k) {
+        const WheelState w = p.wheel(v, k);
+        if (!w.onGround || w.load <= most) continue;
+        most = w.load;
+        surface = w.surface;
+    }
+    lua_newtable(c.L);
+    setField(c.L, "speed", static_cast<f64>(s.speed));
+    setField(c.L, "rpm", static_cast<f64>(s.rpm));
+    setField(c.L, "gear", static_cast<f64>(s.gear));
+    setField(c.L, "shifting", s.shifting);
+    setField(c.L, "throttle", static_cast<f64>(s.throttle));
+    setField(c.L, "brake", static_cast<f64>(s.brake));
+    setField(c.L, "steer", static_cast<f64>(s.steer));
+    setField(c.L, "wheelsOnGround", static_cast<f64>(s.wheelsOnGround));
+    setField(c.L, "slide", static_cast<f64>(s.slide));
+    setField(c.L, "surface", kSurfaceNames[static_cast<usize>(surface)]);
     return 1;
 }
 
@@ -616,7 +763,11 @@ void installPhysics(lua_State* L, Vm& vm) {
                                          {"walk", call<walk>},
                                          {"jump", call<jump>},
                                          {"swim", call<swim>},
-                                         {"setHeight", call<setHeight>}};
+                                         {"setHeight", call<setHeight>},
+                                         {"setVehicle", call<setVehicle>},
+                                         {"drive", call<drive>},
+                                         {"shift", call<shift>},
+                                         {"vehicle", call<vehicle>}};
     static constexpr Entry kGetters[] = {{"velocity", call<getVelocity>}, {"angularVelocity", call<getSpin>}, {"mass", call<getMass>}};
     static constexpr Entry kSetters[] = {{"velocity", call<setVelocity>}, {"angularVelocity", call<setSpin>}};
     static constexpr Entry kJoint[] = {{"valid", call<jointValid>},   {"value", call<jointValue>},     {"motor", call<jointMotor>},

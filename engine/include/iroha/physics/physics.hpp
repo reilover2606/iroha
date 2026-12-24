@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file physics.hpp
-/// @brief Rigid bodies, collisions, joints, characters on foot and ray casts.
+/// @brief Rigid bodies, collisions, joints, characters on foot, vehicles and ray casts.
 ///
 /// @code
 /// physics_ = std::move(*iroha::Physics::create());
@@ -32,6 +32,7 @@
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
+#include <array>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -63,6 +64,13 @@ struct CharacterHandle {
     u32 generation = 0;
     [[nodiscard]] bool valid() const { return index != ~0u; }
     friend bool operator==(const CharacterHandle&, const CharacterHandle&) = default;
+};
+
+struct VehicleHandle {
+    u32 index = ~0u;
+    u32 generation = 0;
+    [[nodiscard]] bool valid() const { return index != ~0u; }
+    friend bool operator==(const VehicleHandle&, const VehicleHandle&) = default;
 };
 
 /// @brief A hull, triangle mesh or height field prepared for collisions, shared by any number of bodies.
@@ -122,6 +130,8 @@ struct BodyDesc {
     glm::vec3 angularVelocity{0.f}; ///< rad/s
     f32 mass = 0.f;        ///< kg; 0 = volume x density
     f32 density = 500.f;   ///< kg/m³: wood 500, water 1000, stone 2500, steel 7800
+    /// Moves the center of mass from the middle of the shapes: down for things that should not tip over.
+    glm::vec3 massOffset{0.f};
     f32 friction = 0.5f;   ///< 0 = ice, 1 = rubber (of two bodies: the geometric mean)
     f32 bounce = 0.1f;     ///< 0 = lands dead, 1 = comes back up all the way (of two: the larger)
     f32 linearDamping = 0.05f;  ///< share of the speed lost per second, as by air
@@ -237,6 +247,100 @@ struct CharacterState {
     BodyHandle body;
 };
 
+/// @brief One wheel of a vehicle, in the space of its body.
+struct WheelDesc {
+    glm::vec3 position{0.f};    ///< its center while the vehicle stands still: where the model shows it
+    f32 radius = 0.35f;
+    f32 width = 0.22f;
+    f32 drive = 0.f;            ///< its part of the engine's force: 1 on both rear wheels = rear-wheel drive
+    f32 steer = 0.f;            ///< radians at full lock (0.6 = 34 degrees); below 0 = the other way, for rear axles
+    f32 brake = 1.f;            ///< its part of VehicleDesc::brake
+    f32 handBrake = 0.f;        ///< its part of VehicleDesc::handBrake
+    f32 grip = 1.f;             ///< on dry stone. Slicks 1.4, worn tires 0.7
+    f32 springFrequency = 1.6f; ///< bounces per second: 1.2 = soft, 3 = a race car
+    f32 springDamping = 0.5f;   ///< 1 = no bouncing after a bump
+    f32 travelUp = 0.12f;       ///< meters it can go up from where it is at rest
+    f32 travelDown = 0.12f;     ///< and down; at most as far as its spring reaches
+    glm::vec3 suspension{0.f, -1.f, 0.f}; ///< the way it goes down: slanted for the fork of a motorcycle
+    f32 mass = 20.f;            ///< kg, for how fast it spins up (its weight is in the body's)
+};
+
+/// @brief What makes a Dynamic body a vehicle.
+struct VehicleDesc {
+    std::vector<WheelDesc> wheels;     ///< any number. Two at the same place along the vehicle are an axle
+    glm::vec3 forward{0.f, 0.f, -1.f}; ///< of the body: X or Z. Many models look along +Z
+
+    f32 torque = 250.f;                ///< N·m, the engine at its best
+    f32 idleRpm = 900.f;
+    f32 maxRpm = 6500.f;
+    std::vector<f32> gears{3.6f, 2.1f, 1.4f, 1.f, 0.8f}; ///< turns of the engine for one of the driving axle
+    f32 reverseGear = 3.4f;
+    f32 finalDrive = 3.7f;             ///< turns of the driving axle for one of the wheels
+    f32 shiftUpRpm = 0.f;              ///< of the automatic gearbox; 0 = 80 % of maxRpm
+    f32 shiftDownRpm = 0.f;            ///< 0 = 35 % of maxRpm
+    f32 shiftTime = 0.25f;             ///< seconds without drive
+
+    f32 brake = 9.f;                   ///< m/s² with the pedal down, if the tires hold
+    f32 handBrake = 6.f;               ///< m/s²; strong enough to lock the wheels it acts on
+    f32 antiRoll = 0.4f;               ///< stiffness against leaning in corners, of the springs' (0 = none)
+    f32 drag = 0.4f;                   ///< N per (m/s)²: 0.4 a car, 3 a truck. In place of BodyDesc::linearDamping
+    f32 downforce = 0.f;               ///< N per (m/s)², pressing it to the ground
+    f32 steerTime = 0.3f;              ///< seconds from straight ahead to full lock
+
+    // Help for the driver, as in most cars and games:
+    bool steerAssist = true;           ///< at speed, steer only as far as the tires can follow
+    bool antiLock = true;              ///< brakes that do not lock the wheels (the hand brake does)
+    bool antiSpin = true;              ///< only as much drive as the tires can take
+    bool antiSkid = true;              ///< turns a rear that breaks away back in line (not under the hand brake)
+    bool hold = true;                  ///< stands still when nobody drives, also on a slope
+
+    bool leans = false;                ///< motorcycles: keeps its balance and leans into corners
+    f32 maxLean = 0.8f;                ///< radians
+
+    /// Grip on each StepSurface, as a part of that on dry stone.
+    std::array<f32, kStepSurfaceCount> surfaceGrip = defaultSurfaceGrip();
+    [[nodiscard]] static std::array<f32, kStepSurfaceCount> defaultSurfaceGrip();
+};
+
+/// @brief What the driver does. Holds until changed.
+struct VehicleInput {
+    /// 1 = full ahead. Below 0: brakes while it rolls ahead, then drives back; and the other way round.
+    f32 throttle = 0.f;
+    f32 steer = 0.f;      ///< -1 = left, 1 = right
+    f32 brake = 0.f;      ///< 0 to 1
+    f32 handBrake = 0.f;  ///< 0 to 1
+    /// Shift by hand: -1 = reverse, 0 = neutral, 1 = first... (throttle below 0 then only brakes).
+    /// Empty: automatic.
+    std::optional<i32> gear;
+};
+
+struct VehicleState {
+    f32 speed = 0.f;       ///< m/s ahead over the ground, below 0 backwards
+    f32 rpm = 0.f;
+    i32 gear = 0;          ///< -1 = reverse, 0 = neutral
+    bool shifting = false;
+    f32 throttle = 0.f;    ///< 0 to 1: what the engine gets, after antiSpin
+    f32 brake = 0.f;       ///< 0 to 1: for the brake lights
+    f32 steer = 0.f;       ///< -1 to 1, on its way to the input's
+    u32 wheelsOnGround = 0;
+    f32 slide = 0.f;       ///< m/s, the wheel that slides the most
+};
+
+struct WheelState {
+    /// Where to draw it, in the body's space: turned by steering and rolling. In the pose of rest the
+    /// position is WheelDesc::position and the rotation none.
+    BodyPose pose;
+    f32 steer = 0.f;       ///< radians, right above 0
+    f32 spin = 0.f;        ///< rad/s, ahead above 0
+    bool onGround = false;
+    BodyHandle ground;     ///< what it stands on
+    glm::vec3 contact{0.f}; ///< in the world
+    glm::vec3 normal{0.f, 1.f, 0.f};
+    StepSurface surface = StepSurface::Stone;
+    f32 load = 0.f;        ///< N, on the tire
+    f32 slide = 0.f;       ///< m/s of the tire over the ground: skid marks, smoke and squeal from 2 or so
+};
+
 /// @brief Water (or any fluid) around a body, for Physics::applyBuoyancy.
 struct FluidPlane {
     glm::vec3 point{0.f};       ///< on the surface
@@ -265,6 +369,7 @@ struct PhysicsStats {
     u32 active = 0;     ///< moving, not asleep
     u32 joints = 0;
     u32 characters = 0;
+    u32 vehicles = 0;
     u32 touching = 0;   ///< pairs
     f32 stepMs = 0.f;   ///< the last step
 };
@@ -345,6 +450,8 @@ public:
     [[nodiscard]] std::span<const PhysicsShape> shapes(BodyHandle body) const;
     /// @brief The character whose body it is, if any.
     [[nodiscard]] CharacterHandle characterOf(BodyHandle body) const;
+    /// @brief The vehicle whose body it is, if any.
+    [[nodiscard]] VehicleHandle vehicleOf(BodyHandle body) const;
 
     // -- Joints ---------------------------------------------------------------------------
     [[nodiscard]] Expected<JointHandle> createJoint(const JointDesc& desc);
@@ -375,6 +482,25 @@ public:
     void setVelocity(CharacterHandle character, const glm::vec3& velocity);
     /// @brief Crouch or stand up. False, and no change, where there is no room.
     bool setHeight(CharacterHandle character, f32 height);
+
+    // -- Vehicles -------------------------------------------------------------------------
+    /// @brief Put wheels under a Dynamic body and an engine in it. Its shapes are the chassis, without the
+    /// wheels; give the body a massOffset downward, or it tips over in corners. Destroyed with the body;
+    /// a body that is a vehicle already becomes another one, and the old handle is gone.
+    /// The wheels feel the ground without being bodies: they are not in contacts().
+    [[nodiscard]] Expected<VehicleHandle> createVehicle(BodyHandle body, const VehicleDesc& desc);
+    /// @brief Take the wheels off again. The body stays.
+    void destroyVehicle(VehicleHandle vehicle);
+    [[nodiscard]] bool valid(VehicleHandle vehicle) const;
+    [[nodiscard]] BodyHandle bodyOf(VehicleHandle vehicle) const;
+    /// @brief What it was made from (nullptr: there is no such vehicle). To change it, create it again.
+    [[nodiscard]] const VehicleDesc* description(VehicleHandle vehicle) const;
+    void setInput(VehicleHandle vehicle, const VehicleInput& input);
+    [[nodiscard]] VehicleInput input(VehicleHandle vehicle) const;
+    [[nodiscard]] VehicleState state(VehicleHandle vehicle) const;
+    [[nodiscard]] u32 wheelCount(VehicleHandle vehicle) const;
+    /// @brief After the last step; with alpha < 1 the pose between the last two.
+    [[nodiscard]] WheelState wheel(VehicleHandle vehicle, u32 index, f32 alpha = 1.f) const;
 
     // -- Step -----------------------------------------------------------------------------
     /// @brief Go on by `dt` seconds. Always the same (1/60): call it from onFixedUpdate.

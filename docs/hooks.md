@@ -2208,6 +2208,7 @@ the first four components below to every entity.
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
 | `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
@@ -2244,7 +2245,7 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
-| `setPhysics`, `setRigidBody`, `setCharacter`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
+| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
@@ -3424,6 +3425,8 @@ Call only what you have. What is not mentioned in a frame fades out, and everyth
 | `fall(id, landing)` | A waterfall of your own: a `WaterStreamLanding` with `landing` true, `position`, `velocity`, `flow` (m³/s) and, if it is wide, `across`. |
 | `wind(wind, time)` | With the time you give to `SceneView::time`, a gust is heard as it passes over the grass around you. |
 | `walk(id, Walker)` | Someone on foot, every frame, with a number of its own: a step for each stride, and one on landing. `position` of the feet, `surface`, `onGround`, `stride` (0 = by the speed), `weight` (1 = a person). |
+| `drive(id, physics, vehicle, alpha)` | The engine and tires of a [vehicle](#vehicles), every frame, with a number of its own: by revolutions, throttle, speed, surface and sliding, the size by its mass. `alpha` as given to `applyPhysics`. |
+| `drive(id, Driving)` | The same for a vehicle of your own: `position`, `rpm` (0 = the engine is off, e.g. for an electric car or a cart), `throttle`, `speed`, `slide`, `surface`, `onGround`, `size` (1 = a car). |
 | `step(Footstep)` | One step now, for example from an animation. Use this or `walk` for the same feet, not both. |
 | `from(physics)` | Knocks, by what the two things are made of, how heavy they are and how fast they met. Call it after every step, in `onFixedUpdate`. Characters make none: use `walk`. |
 | `impact(Impact)` | A knock of your own: `position`, `speed` (m/s), `mass` (kg), surfaces `a` and `b`. Of many in one frame, the six loudest are heard. |
@@ -3432,7 +3435,7 @@ Call only what you have. What is not mentioned in a frame fades out, and everyth
 | `clear()` | Fade out all loops, e.g. when changing the level. |
 | `stats()` | `loops`, `splashes`, `breakers`, `steps`, `impacts`, `gust`. |
 
-`WorldSoundSettings` (`settings`): volumes `splashes`, `water`, `sea`, `wind`, `footsteps`, `impacts` (1);
+`WorldSoundSettings` (`settings`): volumes `splashes`, `water`, `sea`, `wind`, `footsteps`, `impacts`, `engines`, `tires` (1);
 `leaves` (0): how many leaves around the listener the wind can rustle, 1 = in a forest; `shelter`
 (0): 1 = behind closed doors, where the wind is dull and quiet; `reach` (1): how far sounds carry.
 
@@ -3440,7 +3443,7 @@ Call only what you have. What is not mentioned in a frame fades out, and everyth
 `NaturalSound` lists all kinds. `synthesizeSound(kind, variation)` returns the samples of one, for a
 `SoundSource` of your own or to save.
 
-Loops play on the `Ambience` bus, the rest on `Effects`; echo, muffling by walls and the
+Loops play on the `Ambience` bus, engines, tires and the rest on `Effects`; echo, muffling by walls and the
 underwater effect apply as to any sound (for the wind it is `shelter` instead of the occlusion
 query).
 
@@ -3539,6 +3542,7 @@ ornament: it is faster, and characters do not catch on details.
 | `velocity`, `angularVelocity` | 0 | m/s, rad/s |
 | `mass` | 0 | kg; 0 = volume x `density` |
 | `density` | 500 | kg/m³: wood 500, water 1000, stone 2500, steel 7800. Below 1000 it floats. |
+| `massOffset` | 0 | m: moves the center of mass from where the shapes have it. Lower = harder to tip over |
 | `friction` | 0.5 | 0 = ice, 1 = rubber |
 | `bounce` | 0.1 | 0 = lands dead, 1 = comes back up all the way |
 | `linearDamping`, `angularDamping` | 0.05 | Share of the speed lost per second. |
@@ -3643,6 +3647,109 @@ is no room to stand up.
 Others meet a character through its `body`: it is in `contacts()` and ray hits, and
 `characterOf(body)` tells it from things. Give it as `QueryFilter::ignore` to a ray that starts inside.
 
+### Vehicles
+
+Cars, trucks, motorcycles: a Dynamic body that is the chassis, and wheels that feel the ground below it, with springs,
+an engine, a gearbox and tires.
+
+```cpp
+const iroha::Entity car = scene_->instantiate(carModel, {.position = start});
+scene_->setRigidBody(car, {.type = iroha::BodyType::Dynamic,
+                           .shapes = {iroha::PhysicsShape::box({0.85f, 0.3f, 2.f}, {0.f, 0.65f, 0.f})}, // without the wheels
+                           .mass = 1200.f, .massOffset = {0.f, -0.25f, 0.f}});
+iroha::VehicleDesc desc;
+desc.forward = {0.f, 0.f, 1.f};                                 // this model looks along +Z
+std::vector<iroha::Entity> wheels;
+for (const char* name : {"wheel_fl", "wheel_fr", "wheel_rl", "wheel_rr"}) {
+    const iroha::Entity e = findBelow(car, name);               // your search through scene_->children()
+    iroha::WheelDesc w = scene_->measureWheel(car, e);          // position, radius and width from its mesh
+    const bool front = name[6] == 'f';
+    w.steer = front ? 0.6f : 0.f;                               // radians at full lock
+    w.drive = front ? 0.f : 1.f;                                // rear-wheel drive
+    w.handBrake = front ? 0.f : 1.f;
+    desc.wheels.push_back(w);
+    wheels.push_back(e);
+}
+scene_->setVehicle(car, desc, wheels);
+
+// Whenever the driver changes something (a player, or an NPC's code):
+*scene_->vehicleInput(car) = {.throttle = 1.f, .steer = -0.3f};
+
+// Each frame, for engine and tires:
+sounds_->drive(0, *physics_, scene_->vehicle(car), alpha);
+```
+
+| Method of `Scene` | Notes |
+|---|---|
+| `setVehicle(entity, desc, wheels)`, `removeVehicle(entity)` | Made by the next `stepPhysics`. `wheels`: the entities that show them, in the order of `desc.wheels`, anywhere below the entity and standing as at rest; `applyPhysics` steers, rolls and springs them. `kNullEntity`: nothing to show. |
+| `vehicleInput(entity)` | What the driver does. Holds until changed. nullptr if it is no vehicle. |
+| `vehicle(entity)` | Its `VehicleHandle` for the methods below. |
+| `measureWheel(vehicle, wheel)` | A `WheelDesc` with `position`, `radius` and `width` from the meshes of an entity. |
+
+Without a scene: `createVehicle(body, desc)`, `destroyVehicle`, `setInput`, `bodyOf`, `vehicleOf(body)`, `description`.
+
+`VehicleInput`: `throttle` (-1 to 1; below 0 it brakes while it rolls ahead, then drives back), `steer`
+(-1 left, 1 right), `brake`, `handBrake` (0 to 1), `gear` (empty = automatic; -1 reverse, 0 neutral, 1 first ...).
+
+`state(vehicle)`: `speed` (m/s ahead), `rpm`, `gear`, `shifting`, `throttle`, `brake` (for the brake lights), `steer`,
+`wheelsOnGround`, `slide`. `wheel(vehicle, index, alpha)`: `pose` in the body, `steer`, `spin`, `onGround`,
+`ground`, `contact`, `normal`, `surface`, `load` (N), `slide` (m/s: skid marks, dust and smoke from 2 or so).
+
+`WheelDesc`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `position` | | Its center when the vehicle stands still: where the model shows it. The springs are set so that it does. |
+| `radius`, `width` | 0.35, 0.22 | m |
+| `drive` | 0 | Its part of the engine's force. All 1 = four-wheel drive. |
+| `steer` | 0 | Radians at full lock; below 0 = the other way, for steered rear axles. The inner wheel turns further by itself. |
+| `brake`, `handBrake` | 1, 0 | Its part of `VehicleDesc::brake` and `handBrake`. |
+| `grip` | 1 | Slicks 1.4, worn tires 0.7. |
+| `springFrequency`, `springDamping` | 1.6, 0.5 | Bounces per second (1.2 soft, 3 a race car); 1 = no bouncing after a bump. |
+| `travelUp`, `travelDown` | 0.12 | m it can move from where it is at rest. More for off-road. |
+| `suspension` | -Y | The way it goes down: slanted for the fork of a motorcycle. |
+| `mass` | 20 | kg, for how fast it spins up. |
+
+`VehicleDesc`, beside `wheels`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `forward` | -Z | X or Z of the body. |
+| `torque` | 250 | N·m, the engine at its best. A small car 120, a truck 1100, a motorcycle 70. |
+| `idleRpm`, `maxRpm` | 900, 6500 | |
+| `gears`, `reverseGear`, `finalDrive` | 3.6 to 0.8, 3.4, 3.7 | Turns of the engine per turn of the axle, and of the axle per turn of the wheel. One gear = electric. |
+| `shiftUpRpm`, `shiftDownRpm`, `shiftTime` | 0, 0, 0.25 | Of the automatic gearbox: 0 = 80 % and 35 % of `maxRpm`; s without drive. |
+| `brake`, `handBrake` | 9, 6 | m/s², if the tires hold. |
+| `antiRoll` | 0.4 | Stiffness against leaning in corners, as a part of the springs'. |
+| `drag`, `downforce` | 0.4, 0 | N per (m/s)². `drag` replaces the body's `linearDamping`. |
+| `steerTime` | 0.3 | s from straight ahead to full lock. |
+| `steerAssist`, `antiLock`, `antiSpin`, `antiSkid` | true | Steer only as far as the tires follow; brakes that do not lock; no spinning wheels; a tail that is caught. All off = a car for experts, that spins easily. |
+| `hold` | true | Stands still when nobody drives, also on a slope. |
+| `leans`, `maxLean` | false, 0.8 | A motorcycle: keeps its balance and leans into corners. For two wheels, one behind the other. |
+| `surfaceGrip` | | Per `StepSurface`, as a part of that on dry stone. `defaultSurfaceGrip()`: snow is slippery, gravel loose. |
+
+Rain, for example, is `for (auto& g : desc.surfaceGrip) g *= 0.7f`; to change a desc, set the vehicle again
+(it keeps its speed). `BodyDesc::friction` of the ground counts too: 0.5, the default, is neutral.
+
+**It tips over?** Lower its center of mass with `massOffset`. **It is sluggish?** More `torque`, or larger `gears`. **It
+drifts too little?** `antiSkid = false`, or less `grip` on the rear wheels.
+
+A trailer is a vehicle whose wheels have no `drive`, joined to the truck with a `Point` joint; set its `hold` to
+false and pass it the truck's `state().brake`. The sandbox's `--vehicles` has one.
+
+An NPC drives with the same input. A simple driver steers toward a point ahead on the road:
+
+```cpp
+const glm::vec3 to = glm::inverse(car.rotation) * (pointAhead - car.position);          // forward = -Z
+const float curve = 2.f * to.x / (to.x * to.x + to.z * to.z);                           // 1 / radius
+input.steer = std::clamp(std::atan(curve * wheelBase) / fullLock, -1.f, 1.f);
+input.throttle = speed < wanted ? 0.7f : 0.f;
+```
+
+Limits: no tracks (tanks), no damage, no skid marks or smoke drawn (the wheels tell where and how
+much); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
+squeezed. `contacts()` tells of the chassis only.
+
 ### Queries
 
 | Method | Notes |
@@ -3657,7 +3764,7 @@ Others meet a character through its `body`: it is in `contacts()` and ray hits, 
 
 `debugLines(out, center, radius)` gives the outlines of what collides, to draw over the picture (the
 sandbox does in its "Physics" panel). `stats()`: `bodies`, `active`, `joints`, `characters`,
-`touching`, `stepMs`. `soundOcclusion(physics, filter)` is a ready query for
+`vehicles`, `touching`, `stepMs`. `soundOcclusion(physics, filter)` is a ready query for
 `Audio::setOcclusionQuery`: walls muffle what is behind them.
 
 ### Floating: WaterPhysics
@@ -3699,7 +3806,7 @@ capsule).
 
 Sleeping bodies cost next to nothing, static ones only when something is near. In the sandbox's test,
 2000 crates that touch each other take about 2 ms per step on a small server processor
-(`--physics-test` prints it for yours). The first steps after many bodies are made cost the most.
+(`--physics-test` prints it for yours), and 100 cars that drive about 1 ms (`--vehicle-test`); parked ones sleep. The first steps after many bodies are made cost the most.
 When frames take long, several steps run per frame (`ApplicationConfig::maxFrameDelta` limits it).
 
 ## 30. Lua scripts
@@ -3807,7 +3914,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, ragdolls from a model's skeleton, vehicles, soft bodies, and
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, ragdolls from a model's skeleton, vehicles on tracks, soft bodies, and
   floating on the ocean's waves (today at its level);
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse

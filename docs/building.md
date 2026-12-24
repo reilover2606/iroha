@@ -233,8 +233,10 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--sounds` | A humming ball that circles the scene and passes behind a wall, and music (made in code); the sounds of water and wind in scenes that have them (try it with `--river`, `--faucet`, `--wading` or `--ocean --shore`). The "Sound" panel has the volumes, the echo, underwater and Doppler, plays each of the engine's sounds, lets the camera walk on a surface, and plays files. |
 | `--no-audio` | Without sound. |
 | `--sound-test` | Play, mix and measure without a window or a sound device, then exit (4 if a check fails). Takes a few seconds. |
-| `--sound-demo F` | Mix two and a half minutes of examples into the WAV file `F`, then exit. |
+| `--sound-demo F` | Mix three minutes of examples into the WAV file `F`, then exit. |
 | `--physics` | Add a yard with crates, a brick wall and a wrecking ball, a door, stairs, a lift, a seesaw, a pad that lights up, and a robot that walks through it by itself. Arrows walk it (right Shift runs), Space jumps, X ducks, B throws a ball from the camera. The "Physics" panel starts over, blasts, changes gravity and draws the outlines of what collides. Add `--sounds` to hear it. The camera starts there. |
+| `--vehicles` | Add a course with a car, a motorcycle and a truck with a trailer that drive round by themselves, over a jump, through crates, gravel and snow. The camera follows one: C changes to the next, then flies freely. Arrows drive it, Space is the hand brake, R puts it back on its wheels. The "Physics" panel tunes it. Add `--sounds` to hear it. |
+| `--vehicle-test` | Accelerate, brake, turn, climb, jump and lean without a window or a GPU, then exit (4 if a check fails). Takes a second. |
 | `--script F` | Run a Lua file with the engine's functions ([scripting.md](scripting.md)). `apps/sandbox/assets/scripts/guard.lua` is a guard who walks his round, sees a visitor and runs after him. Its globals `eye` and `target` place the camera. Exits with 4 after an error in the script. |
 | `--script-test` | Check vectors, events, timers, sounds, errors and lifetimes of the Lua functions without a window or a GPU, then exit (4 if a check fails). `--self-test` checks the rest. |
 | `--physics-test` | Drop, stack, walk, float and measure without a window or a GPU, then exit (4 if a check fails). Takes seconds. |

@@ -2,7 +2,7 @@
 
 /// @file world_sounds.hpp
 /// @brief The sounds of the engine's own events: splashes, streams, rivers, the sea, the wind,
-/// footsteps and things knocking together, played where they happen and as loud as they are.
+/// footsteps, vehicles and things knocking together, played where they happen and as loud as they are.
 ///
 /// @code
 /// sounds_ = std::move(*iroha::WorldSounds::create(*audio()));
@@ -13,6 +13,7 @@
 /// sounds_->from(*ocean_);                          // the surf
 /// sounds_->wind(scene_->settings.wind, view.time);
 /// sounds_->walk(0, {.position = feet, .surface = iroha::StepSurface::Grass, .onGround = grounded});
+/// sounds_->drive(0, *physics_, scene_->vehicle(car), alpha); // its engine and tires
 /// sounds_->from(*physics_);                        // knocks: after each step, in onFixedUpdate
 /// sounds_->update(deltaTime);
 /// @endcode
@@ -41,6 +42,7 @@ class WaterStream;
 struct WaterNoise;
 struct WaterSplash;
 struct WaterStreamLanding;
+struct VehicleHandle;
 struct Wind;
 
 enum class NaturalSound : u8 {
@@ -75,8 +77,14 @@ enum class NaturalSound : u8 {
     Wind,      ///< stereo
     WindHowl,  ///< stereo; strong wind only
     Leaves,    ///< stereo: rustling
+    EngineIdle,  ///< a car's, at 1000 rpm
+    EngineCoast, ///< at 3000 rpm, turned by the car
+    EnginePull,  ///< at 3000 rpm with full throttle
+    TireRoll,    ///< on something hard, at 20 m/s
+    TireCrunch,  ///< on gravel, earth, snow
+    TireSqueal,  ///< sliding over something hard
 };
-inline constexpr u32 kNaturalSoundCount = 29;
+inline constexpr u32 kNaturalSoundCount = 35;
 [[nodiscard]] std::string_view toString(NaturalSound sound);
 [[nodiscard]] constexpr bool loops(NaturalSound sound) { return sound >= NaturalSound::Trickle; }
 
@@ -109,6 +117,18 @@ struct Walker {
     f32 weight = 1.f;
 };
 
+/// @brief A vehicle, for WorldSounds::drive. Usually filled in from Physics.
+struct Driving {
+    glm::vec3 position{0.f};
+    f32 rpm = 0.f;                         ///< of the engine; 0 = it is off
+    f32 throttle = 0.f;                    ///< 0 to 1: a pulling engine is louder and rougher
+    f32 speed = 0.f;                       ///< m/s over the ground
+    f32 slide = 0.f;                       ///< m/s, of the tire that slides the most
+    StepSurface surface = StepSurface::Stone; ///< under the tires
+    f32 onGround = 1.f;                    ///< the part of its wheels that are
+    f32 size = 1.f;                        ///< 1 = a car, 4 = a truck, 0.3 = a motorcycle: louder and deeper
+};
+
 struct WorldSoundSettings {
     // Volumes, 1 = as loud as in nature next to the others, 0 = off.
     f32 splashes = 1.f;
@@ -117,6 +137,8 @@ struct WorldSoundSettings {
     f32 wind = 1.f;
     f32 footsteps = 1.f;
     f32 impacts = 1.f;   ///< things falling and knocking together
+    f32 engines = 1.f;
+    f32 tires = 1.f;
     /// Leaves around the listener for the wind to rustle: 0 = none, 1 = in a forest. The engine
     /// does not know where your trees are: set it from the place.
     f32 leaves = 0.f;
@@ -167,6 +189,12 @@ public:
     // -- Footsteps ------------------------------------------------------------------------
     /// @brief Someone walks: every frame. Steps come by the distance covered, and on landing.
     void walk(u32 id, const Walker& walker);
+
+    // -- Vehicles -------------------------------------------------------------------------
+    /// @brief The engine and tires of a vehicle: every frame.
+    void drive(u32 id, const Driving& driving);
+    /// @brief The same from its state; the size from its mass. `alpha`: as given to Scene::applyPhysics.
+    void drive(u32 id, const Physics& physics, VehicleHandle vehicle, f32 alpha = 1.f);
 
     // -- Physics --------------------------------------------------------------------------
     /// @brief The knocks of its last step, by the surfaces, masses and speeds. After every step (from

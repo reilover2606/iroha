@@ -371,6 +371,46 @@ static void testWorldSounds(Audio& a, Check&& check) {
     }
     quiet();
 
+    // -- Vehicles.
+    const auto drive = [&](Driving v, glm::vec3 at) {
+        v.position = at;
+        const auto out = live(a, w, 1.6, [&](f32) { w.drive(3, v); });
+        const Level l = measure(out, 0.8);
+        quiet();
+        return l;
+    };
+    const glm::vec3 there(0.f, 0.f, -4.f);
+    const Level idle = drive({.rpm = 900.f}, there), full = drive({.rpm = 5000.f, .throttle = 1.f}, there), coast = drive({.rpm = 5000.f}, there);
+    check(idle.left > 2e-3f && full.left > 2.f * idle.left && full.left > 1.2f * coast.left, "an engine: idling, coasting and pulling, each louder than the last");
+    check(drive({.rpm = 0.f}, there).peak < 1e-5f, "turned off it is silent");
+    check(drive({.rpm = 5000.f, .throttle = 1.f}, {0.f, 0.f, -40.f}).left < 0.3f * full.left, "quieter from afar");
+    check(drive({.rpm = 2000.f, .size = 6.f}, there).left > 1.2f * drive({.rpm = 2000.f, .size = 0.3f}, there).left, "a truck is louder than a motorcycle");
+    const Level rolls = drive({.speed = 25.f}, there), skids = drive({.speed = 10.f, .slide = 8.f}, there);
+    check(rolls.left > 2e-3f && skids.left > drive({.speed = 10.f}, there).left * 1.5f, "tires roll, and squeal when they slide");
+    check(drive({.speed = 15.f, .surface = StepSurface::Gravel}, there).left > 1.3f * drive({.speed = 15.f}, there).left, "gravel is loud");
+    check(drive({.speed = 25.f, .slide = 8.f, .onGround = 0.f}, there).peak < 1e-5f, "in the air they make no sound");
+    if (auto physics = Physics::create({.threads = 0})) {
+        Physics& p = **physics;
+        (void)p.createBody({.shapes = {PhysicsShape::box({50.f, 0.5f, 50.f})}, .position = {0.f, -2.5f, 0.f}});
+        const auto body = p.createBody({.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.8f, 0.3f, 2.f}, {0.f, 0.6f, 0.f})}, .position = {0.f, -2.f, -4.f}, .mass = 1200.f});
+        VehicleDesc car;
+        for (const f32 x : {-0.8f, 0.8f}) {
+            for (const f32 z : {-1.3f, 1.3f}) car.wheels.push_back({.position = {x, 0.35f, z}, .drive = 1.f});
+        }
+        const auto v = body ? p.createVehicle(*body, car) : Expected<VehicleHandle>(Unexpected(body.error()));
+        check(v.has_value(), "a car to listen to");
+        if (v) {
+            p.setInput(*v, {.throttle = 0.6f});
+            const Level heard = measure(live(a, w, 1.5, [&](f32) {
+                p.step(1.f / 60.f);
+                w.drive(4, p, *v);
+            }), 0.5);
+            check(heard.left > 2e-3f && w.stats().loops >= 1, "a car of the physics is heard");
+            w.drive(4, p, {}); // nobody
+        }
+    }
+    quiet();
+
     // -- Sounds of one's own.
     const SoundHandle beep = *a.create(sine(1000.0, 0.5, 0.25f));
     w.setSounds(NaturalSound::StepWood, std::span(&beep, 1));
@@ -965,6 +1005,25 @@ int renderSoundDemo(const std::filesystem::path& path) {
             world.impact({.position = {0.f, 0.f, -2.f}, .speed = 4.f, .mass = mass, .a = s, .b = s});
             play(0.8, rest);
         }
+    }
+    play(1.0, rest);
+    log::info("{:.1f} s: a car starts, shifts twice and passes; brakes with locked wheels; drives off on gravel", out.duration());
+    {
+        f32 x = -45.f, speed = 0.f;
+        constexpr f32 kFrame = 0.01f;
+        a.setListener({.position = {0.f, 1.7f, 0.f}});
+        play(9.f, [&](f32 t) {
+            const f32 ratio = speed < 9.f ? 95.f : speed < 16.f ? 55.f : 37.f; // rpm per m/s x 3.8
+            const bool pulls = t > 1.2f && t < 7.2f, brakes = t >= 7.2f;
+            speed = std::max(speed + kFrame * (pulls ? 4.2f - 0.1f * speed : brakes ? -8.5f : 0.f), 0.f);
+            x += speed * kFrame;
+            world.drive(9, {.position = {x, 0.5f, -5.f}, .rpm = std::max(900.f, speed * ratio * 3.8f), .throttle = pulls ? 0.9f : 0.f, .speed = speed, .slide = brakes ? speed : 0.f});
+        });
+        play(5.f, [&](f32 t) {
+            speed = 3.f * t;
+            x -= speed * kFrame;
+            world.drive(9, {.position = {x, 0.5f, -5.f}, .rpm = 1200.f + 260.f * speed, .throttle = 0.7f, .speed = speed, .slide = 2.f, .surface = StepSurface::Gravel});
+        });
     }
     play(1.0, rest);
     log::info("{:.1f} s: the wind freshens to a gale; trees from the middle on", out.duration());

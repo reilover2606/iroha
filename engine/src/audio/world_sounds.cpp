@@ -71,6 +71,9 @@ struct Loops {
     std::optional<glm::vec3> target;   // where it moves smoothly, as parts of it come and go
     f32 minDistance = 1.f, maxDistance = kEverywhere, rolloff = 1.f;
     f32 pitch = 1.f;
+    std::array<f32, kLayers> pitches{1.f, 1.f, 1.f}; // of the layers, times that
+    AudioBus bus = AudioBus::Ambience;
+    f32 doppler = 0.f;    // water does not move, only the middle of what is heard of it
     f32 occlusion = -1.f; // >= 0: set here, not by the query
     bool seen = false;
 };
@@ -223,9 +226,9 @@ struct WorldSounds::Impl {
             if (level > kSilent) {
                 l.quiet[i] = 0;
                 if (!audio.playing(v) && audio.valid(sound)) {
-                    v = audio.play(sound, {.bus = AudioBus::Ambience,
+                    v = audio.play(sound, {.bus = l.bus,
                                            .volume = level,
-                                           .pitch = l.pitch,
+                                           .pitch = l.pitch * l.pitches[i],
                                            .loop = true,
                                            .fadeIn = 2.f * kFadeSeconds,
                                            .startAt = chance() * static_cast<f32>(audio.duration(sound)),
@@ -233,7 +236,7 @@ struct WorldSounds::Impl {
                                            .minDistance = l.minDistance,
                                            .maxDistance = l.maxDistance,
                                            .rolloff = l.rolloff,
-                                           .doppler = 0.f, // their middle wanders, the water does not
+                                           .doppler = l.doppler,
                                            .occlusion = std::max(l.occlusion, 0.f),
                                            .occludable = l.occlusion < 0.f});
                     continue;
@@ -245,7 +248,7 @@ struct WorldSounds::Impl {
             if (!audio.playing(v)) continue;
             audio.setVolume(v, level > kSilent ? level : 0.f, kFadeSeconds);
             if (!l.seen) continue;
-            audio.setPitch(v, l.pitch);
+            audio.setPitch(v, l.pitch * l.pitches[i]);
             if (l.position) {
                 audio.setPosition(v, *l.position);
                 audio.setDistances(v, l.minDistance, l.maxDistance, l.rolloff);
@@ -531,6 +534,65 @@ void WorldSounds::walk(u32 id, const Walker& walker) {
 }
 
 void WorldSounds::step(const Footstep& step) { impl_->stepAt(step); }
+
+// -- Vehicles ---------------------------------------------------------------------------------
+
+void WorldSounds::drive(u32 id, const Driving& driving) {
+    Impl& d = *impl_;
+    const f32 size = std::clamp(driving.size, 0.05f, 20.f), loud = std::pow(size, 0.25f);
+    const auto place = [&](Loops& l, f32 reach) {
+        l.position = driving.position;
+        l.bus = AudioBus::Effects;
+        l.doppler = 1.f;
+        l.minDistance = 2.5f * std::cbrt(size);
+        l.maxDistance = std::max(reach * loud * d.reach(), l.minDistance + 1.f);
+    };
+    if (driving.rpm > 0.f) {
+        Loops& l = d.loopsOf(5, id, {NaturalSound::EngineIdle, NaturalSound::EngineCoast, NaturalSound::EnginePull});
+        place(l, 250.f);
+        // Large engines turn slowly by themselves: only their voice is a little deeper.
+        l.pitch = std::pow(size, -0.08f);
+        const f32 rpm = std::max(driving.rpm, 100.f), throttle = std::clamp(driving.throttle, 0.f, 1.f);
+        l.pitches = {rpm / 1000.f, rpm / 3000.f, rpm / 3000.f};
+        const f32 fast = std::clamp((rpm - 1100.f) / 1300.f, 0.f, 1.f) * glm::half_pi<f32>();
+        const f32 pull = std::sqrt(throttle) * glm::half_pi<f32>();
+        const f32 level = loud * std::min(0.2f + 0.3f * throttle + 0.09f * rpm / 1000.f, 1.f) * settings.engines;
+        l.levels = {level * std::cos(fast), 0.7f * level * std::sin(fast) * std::cos(pull), level * std::sin(fast) * std::sin(pull)};
+    }
+    const f32 speed = std::abs(driving.speed), slide = std::max(driving.slide, 0.f), touches = std::clamp(driving.onGround, 0.f, 1.f);
+    if (touches > 0.f && speed + slide > 0.3f) {
+        Loops& l = d.loopsOf(6, id, {NaturalSound::TireRoll, NaturalSound::TireCrunch, NaturalSound::TireSqueal});
+        place(l, 120.f);
+        const bool hard = driving.surface == StepSurface::Stone || driving.surface == StepSurface::Wood || driving.surface == StepSurface::Metal;
+        const f32 crunch = driving.surface == StepSurface::Gravel ? 1.f : driving.surface == StepSurface::Grass ? 0.35f : hard ? 0.f : 0.6f;
+        const f32 level = loud * std::sqrt(touches) * settings.tires;
+        const f32 rolling = std::min(speed / 30.f, 1.3f), sliding = std::clamp((slide - 1.5f) / 5.f, 0.f, 1.f);
+        l.pitches = {std::clamp(0.6f + speed / 50.f, 0.6f, 1.6f), std::clamp(0.7f + (speed + slide) / 50.f, 0.7f, 1.5f), std::clamp(0.88f + slide / 60.f, 0.88f, 1.2f)};
+        l.levels = {0.5f * level * rolling, crunch * level * std::min(0.75f * std::sqrt(speed / 15.f) + 0.5f * sliding, 1.f), hard ? 0.5f * level * std::sqrt(sliding) : 0.f};
+    }
+}
+
+void WorldSounds::drive(u32 id, const Physics& physics, VehicleHandle vehicle, f32 alpha) {
+    if (!physics.valid(vehicle)) return;
+    const BodyHandle body = physics.bodyOf(vehicle);
+    const VehicleState s = physics.state(vehicle);
+    const BodyPose pose = physics.pose(body, alpha);
+    const u32 count = physics.wheelCount(vehicle);
+    glm::vec3 middle(0.f);
+    f32 most = -1.f;
+    Driving now{.rpm = s.rpm, .throttle = s.throttle, .speed = s.speed, .slide = s.slide, .onGround = static_cast<f32>(s.wheelsOnGround) / static_cast<f32>(count)};
+    for (u32 k = 0; k < count; ++k) {
+        const WheelState w = physics.wheel(vehicle, k, alpha);
+        middle += w.pose.position / static_cast<f32>(count);
+        if (w.onGround && w.load > most) {
+            most = w.load;
+            now.surface = w.surface;
+        }
+    }
+    now.position = pose.position + pose.rotation * middle;
+    now.size = physics.mass(body) / 1300.f;
+    drive(id, now);
+}
 
 // -- Knocks -----------------------------------------------------------------------------------
 

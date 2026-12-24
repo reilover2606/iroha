@@ -118,11 +118,14 @@
 //   --no-audio      without sound
 //   --physics       a yard with crates, a wrecking ball, a door, stairs, a lift and a robot that walks
 //                   (arrows: walk it, Space: jump, B: throw a ball)
+//   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
+//                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
 //   --script-test   check those functions as far as they need no scene, and exit (no window)
 //   --physics-test  drop, stack, walk, float and measure, and exit (no window)
+//   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
-//   --sound-demo F  mix two and a half minutes of examples into the WAV file F and exit
+//   --sound-demo F  mix three minutes of examples into the WAV file F and exit
 //   --ocean         an FFT ocean around the scene (sea level -3 m), and the camera looking
 //                   out to sea
 //   --ocean-resolution N  texels per side of each ocean cascade: 64 to 512 (default 256)
@@ -193,6 +196,8 @@
 #include "fly_camera.hpp"
 #include "physics_demo.hpp"
 #include "physics_test.hpp"
+#include "vehicle_demo.hpp"
+#include "vehicle_test.hpp"
 #include "sound_demo.hpp"
 #if SANDBOX_HAS_LUA
 #include "script_demo.hpp"
@@ -300,6 +305,8 @@ const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
 const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 /// Center of the --physics yard.
 const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
+/// Center of the --vehicles course.
+const glm::vec3 kCoursePosition(-90.f, 0.f, -90.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
 constexpr f32 kOceanLevel = -3.f;
 /// Center (x, z) and side (m) of the --shore coast.
@@ -381,6 +388,7 @@ struct SandboxOptions {
     bool faucet = false;
     bool wading = false;
     bool physics = false;
+    bool vehicles = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -769,6 +777,11 @@ protected:
             if (!options_.view) lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
 
+        if (options_.vehicles) {
+            createCourse();
+            if (course_ && options_.view) course_->free();
+        }
+
 #if SANDBOX_HAS_LUA
         if (!options_.script.empty() && !startScript()) return false;
 #endif
@@ -823,6 +836,7 @@ protected:
         if (!physics_ || options_.selfTest) return;
         const auto h = static_cast<f32>(dt);
         if (yard_) yard_->beforeStep(h);
+        if (course_) course_->beforeStep(h);
         if (pool_) {
             throwFloaters(h);
             waterPhysics_->couple(*pool_, glm::translate(glm::mat4(1.f), kPoolPosition), h);
@@ -830,6 +844,7 @@ protected:
         scene_->stepPhysics(h);
         if (worldSounds_) worldSounds_->from(*physics_);
         if (yard_) yard_->afterStep(h);
+        if (course_) course_->afterStep(h);
 #if SANDBOX_HAS_LUA
         if (script_) script_->fixedUpdate(h);
 #endif
@@ -851,7 +866,11 @@ protected:
         // After the sandbox's own motion: clips win where both move something.
         if (!options_.selfTest) {
             if (yard_) yard_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
+            if (course_) course_->update(input());
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
+            if (course_) {
+                if (const auto v = course_->chase(static_cast<f32>(time().delta))) lookFrom(v->eye, v->target);
+            }
             if (pool_) movePool(static_cast<f32>(time().delta));
             cueCharacters();
             scene_->animate(static_cast<f32>(dt));
@@ -1108,6 +1127,7 @@ protected:
                       ws.volume, ws.simulatedTime, ws.maxDepth, ws.maxSpeed, ws.substeps, ws.timeStep * 1000.f);
         }
         if (yard_) yard_->report();
+        if (course_) course_->report();
         if (pool_ && physics_) {
             for (const Floater& f : floaters_) {
                 const BodyHandle b = scene_->body(f.entity);
@@ -1878,6 +1898,11 @@ private:
         yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), kYardPosition);
     }
 
+    void createCourse() {
+        if (course_ || !startPhysics()) return;
+        course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), kCoursePosition);
+    }
+
 #if SANDBOX_HAS_LUA
     bool startScript() {
         if (!startPhysics()) return false;
@@ -1898,6 +1923,9 @@ private:
             lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
         if (yard_) yard_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Vehicles");
+        if (!course_ && ImGui::Button("create course")) createCourse();
+        if (course_) course_->gui();
     }
 
     /// Before the scene and the waters it knows.
@@ -1906,6 +1934,7 @@ private:
         if (audio()) audio()->setOcclusionQuery({});
         scene_->setPhysics(nullptr);
         yard_.reset();
+        course_.reset();
         waterPhysics_.reset();
         physics_.reset();
     }
@@ -2817,6 +2846,76 @@ private:
     }
 #endif
 
+    /// A model with its wheels somewhere below it, one of them turned and off its center.
+    template <class Run>
+    void testSceneVehicle(Physics& p, const glm::vec3& at, Run&& run) {
+        const Entity car = scene_->createEntity("test car", kNullEntity, Transform{.position = at, .rotation = glm::angleAxis(glm::radians(-90.f), glm::vec3(0.f, 1.f, 0.f))});
+        const Entity axle = scene_->createEntity("front axle", car, Transform{.position = {0.f, 0.3f, -0.8f}, .rotation = Transform::fromEuler({0.f, 0.5f, 0.f}), .scale = glm::vec3(0.5f)});
+        VehicleDesc desc;
+        std::vector<Entity> wheels;
+        std::vector<glm::mat4> before;
+        for (int k = 0; k < 4; ++k) {
+            const bool front = k < 2;
+            const glm::vec3 center(k % 2 ? 0.5f : -0.5f, 0.3f, front ? -0.8f : 0.8f);
+            const Entity w = scene_->createEntity("test wheel", front ? axle : car);
+            // The node is not where the wheel turns: its mesh is moved.
+            const glm::mat4 world = scene_->worldMatrix(car) * glm::translate(glm::mat4(1.f), center + glm::vec3(0.f, -0.1f, 0.f));
+            scene_->setWorldMatrix(w, world);
+            const Entity tire = scene_->createEntity("test tire", w);
+            scene_->setWorldMatrix(tire, scene_->worldMatrix(car) * glm::translate(glm::mat4(1.f), center) * glm::scale(glm::mat4(1.f), glm::vec3(0.2f, 0.6f, 0.6f)));
+            scene_->setMesh(tire, boxMesh());
+            WheelDesc d = scene_->measureWheel(car, w);
+            check(glm::distance(d.position, center) < 1e-3f && std::abs(d.radius - 0.3f) < 1e-3f && std::abs(d.width - 0.2f) < 1e-3f, "a wheel measured from its mesh");
+            d.steer = front ? 0.6f : 0.f;
+            d.drive = 1.f;
+            desc.wheels.push_back(d);
+            wheels.push_back(w);
+            before.push_back(scene_->transform(w).matrix());
+        }
+        desc.torque = 60.f;
+        scene_->setVehicle(car, desc, wheels);
+        check(scene_->vehicleInput(car) && !scene_->vehicleInput(axle), "a vehicle listens");
+        scene_->setRigidBody(car, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.4f, 0.2f, 1.f}, {0.f, 0.5f, 0.f})}, .mass = 200.f, .massOffset = {0.f, -0.1f, 0.f}});
+        run(1.f);
+        const VehicleHandle v = scene_->vehicle(car);
+        check(p.valid(v) && p.bodyOf(v) == scene_->body(car) && p.state(v).wheelsOnGround == 4, "an entity with wheels");
+        const auto places = [&](usize k) { return glm::vec3(glm::inverse(scene_->worldMatrix(car)) * scene_->worldMatrix(wheels[k])[3]); };
+        f32 off = 0.f;
+        for (usize k = 0; k < 4; ++k) off = std::max(off, glm::distance(places(k), desc.wheels[k].position + glm::vec3(0.f, -0.1f, 0.f)));
+        check(off < 0.02f, "at rest its wheels are where the model has them");
+        scene_->vehicleInput(car)->throttle = 0.5f;
+        scene_->vehicleInput(car)->steer = 1.f;
+        run(1.2f);
+        check(scene_->worldPosition(car).x > at.x + 1.f && scene_->worldPosition(car).z > at.z + 0.05f, "it drives, and turns right");
+        bool follows = true;
+        for (u32 k = 0; k < 4; ++k) {
+            const BodyPose pose = p.wheel(v, k).pose;
+            const glm::vec3 there = pose.position + pose.rotation * glm::vec3(0.f, -0.1f, 0.f);
+            follows = follows && glm::distance(places(k), there) < 2e-3f;
+            // The tire turns about its own center.
+            const glm::vec3 middle = glm::vec3(glm::inverse(scene_->worldMatrix(car)) * scene_->worldMatrix(scene_->children(wheels[k])[0])[3]);
+            follows = follows && glm::distance(middle, pose.position) < 2e-3f;
+        }
+        check(follows, "the wheels turn about their centers, below a turned and scaled node too");
+        scene_->setRigidBody(car, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({0.4f, 0.2f, 1.f}, {0.f, 0.5f, 0.f})}, .mass = 300.f});
+        run(0.2f);
+        check(!p.valid(v) && p.valid(scene_->vehicle(car)), "a new body gets the wheels");
+        scene_->removeVehicle(car);
+        f32 moved = 0.f;
+        for (usize k = 0; k < 4; ++k) {
+            const glm::mat4 now = scene_->transform(wheels[k]).matrix();
+            for (int c = 0; c < 4; ++c) moved = std::max(moved, glm::length(now[c] - before[k][c]));
+        }
+        check(moved < 1e-3f && p.stats().vehicles == 0 && !scene_->vehicleInput(car), "without a vehicle they are back in place");
+        scene_->setVehicle(car, desc, wheels);
+        run(0.1f);
+        check(p.stats().vehicles == 1, "again");
+        scene_->destroyEntity(wheels[3]);
+        run(0.1f);
+        scene_->destroyEntity(car);
+        check(p.stats().vehicles == 0, "gone with its entity");
+    }
+
     void testScenePhysics() {
         auto made = Physics::create({.threads = 1});
         if (!check(made.has_value(), "physics")) return;
@@ -2883,6 +2982,7 @@ private:
 
         scene_->destroyEntity(crate);
         check(!p.valid(body) && scene_->entityOf(body) == kNullEntity, "a destroyed entity takes its body along");
+        testSceneVehicle(p, o + glm::vec3(-6.f, 0.f, -6.f), run);
         scene_->removeRigidBody(floor);
         check(p.stats().bodies >= 1 && !scene_->body(floor).valid(), "a removed one, too");
         const BodyHandle last = scene_->body(inside);
@@ -5204,6 +5304,7 @@ private:
         if (ocean_) w.from(*ocean_);
         w.wind(view.wind, view.time);
         if (yard_) yard_->walk(w);
+        if (course_) course_->sound(w, static_cast<f32>(time().interpolationAlpha));
         if (cameraSteps_ >= 0) { // the camera walks: its feet are 1.7 m below
             const glm::vec3 eye = scene_->worldPosition(scene_->activeCamera());
             w.walk(0, {.position = eye - glm::vec3(0.f, 1.7f, 0.f), .surface = static_cast<StepSurface>(cameraSteps_)});
@@ -5228,6 +5329,8 @@ private:
         ImGui::SliderFloat("leaves", &w.settings.leaves, 0.f, 1.f);
         ImGui::SliderFloat("shelter", &w.settings.shelter, 0.f, 1.f);
         ImGui::SliderFloat("footsteps", &w.settings.footsteps, 0.f, 2.f);
+        ImGui::SliderFloat("engines", &w.settings.engines, 0.f, 2.f);
+        ImGui::SliderFloat("tires", &w.settings.tires, 0.f, 2.f);
         const std::string on(cameraSteps_ < 0 ? "nothing" : toString(static_cast<StepSurface>(cameraSteps_)));
         if (ImGui::BeginCombo("the camera walks on", on.c_str())) {
             if (ImGui::Selectable("nothing", cameraSteps_ < 0)) cameraSteps_ = -1;
@@ -6112,6 +6215,7 @@ private:
     std::unique_ptr<Physics> physics_; ///< of the yard and the pool
     std::unique_ptr<WaterPhysics> waterPhysics_;
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
+    std::unique_ptr<sandbox::VehicleDemo> course_;
 #if SANDBOX_HAS_LUA
     std::unique_ptr<sandbox::ScriptDemo> script_;
 #endif
@@ -6387,6 +6491,10 @@ int main(int argc, char** argv) {
             return sandbox::testSound() == 0 ? 0 : 4;
         } else if (arg == "--sound-demo" && i + 1 < argc) {
             return sandbox::renderSoundDemo(argv[++i]);
+        } else if (arg == "--vehicle-test") {
+            return sandbox::testVehicles() == 0 ? 0 : 4;
+        } else if (arg == "--vehicles") {
+            options.vehicles = true;
         } else if (arg == "--physics") {
             options.physics = true;
         } else if (arg == "--wading") {

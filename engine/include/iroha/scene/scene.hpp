@@ -176,6 +176,18 @@ public:
     void removeCharacter(Entity entity);
     /// @brief What the character of this entity does now (nullptr: it has none).
     [[nodiscard]] CharacterInput* characterInput(Entity entity);
+    /// @brief Add or replace the entity's Vehicle: it needs a Dynamic RigidBody too. `wheels`: the entities
+    /// that show its wheels, which then steer, roll and spring.
+    void setVehicle(Entity entity, const VehicleDesc& desc, std::vector<Entity> wheels = {});
+    /// @brief The body stays, and the wheels go back to where they were at rest.
+    void removeVehicle(Entity entity);
+    /// @brief What the driver of this vehicle does now (nullptr: it is none).
+    [[nodiscard]] VehicleInput* vehicleInput(Entity entity);
+    /// @brief Its vehicle, once made by stepPhysics: for Physics::state and wheel.
+    [[nodiscard]] VehicleHandle vehicle(Entity entity) const;
+    /// @brief Position, radius and width of a wheel, from the meshes of `wheel` and all below it; the
+    /// rest as in WheelDesc. `wheel` is an entity below `vehicle`, e.g. a node of its model.
+    [[nodiscard]] WheelDesc measureWheel(Entity vehicle, Entity wheel) const;
     /// @brief Its body, once made: for forces, joints and queries. Of a character, too.
     [[nodiscard]] BodyHandle body(Entity entity) const;
     /// @brief The entity with this body, or kNullEntity: for contacts and ray hits.
@@ -255,6 +267,10 @@ private:
     void updateSounds();
     void onRigidBodyDestroyed(entt::registry& r, Entity e);
     void onCharacterDestroyed(entt::registry& r, Entity e);
+    void onVehicleDestroyed(entt::registry& r, Entity e);
+    void syncVehicles();
+    void poseWheels(f32 alpha);
+    [[nodiscard]] glm::mat4 matrixBelow(Entity ancestor, Entity e) const;
     void updateTransforms();
     [[nodiscard]] BodyPose bodyPose(Entity e, glm::vec3& scale) const;
     void placeInWorld(Entity e, const BodyPose& pose, bool rotate);

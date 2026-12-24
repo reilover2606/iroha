@@ -29,6 +29,7 @@
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -42,6 +43,10 @@
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Vehicle/MotorcycleController.h>
+#include <Jolt/Physics/Vehicle/VehicleCollisionTester.h>
+#include <Jolt/Physics/Vehicle/VehicleConstraint.h>
+#include <Jolt/Physics/Vehicle/WheeledVehicleController.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <algorithm>
@@ -216,6 +221,9 @@ struct BodySlot {
     std::vector<JointHandle> joints;
     std::optional<BodyPose> target; ///< kinematic, for the next step
     CharacterHandle character;
+    VehicleHandle vehicle;
+    glm::vec3 massOffset{0.f};
+    f32 linearDamping = 0.f; ///< while it is no vehicle
     u32 stamp = 0;                  ///< of the last list it is in
 };
 
@@ -237,6 +245,44 @@ struct CharacterSlot {
     f32 height = 1.8f;
     f32 jumpFor = 0.f;       ///< seconds during which a wanted jump still counts
     bool onGround = false;
+};
+
+/// Stays where it is: Jolt calls back into it during a step.
+struct VehicleData {
+    struct Wheel {
+        JPH::Ref<JPH::WheelSettingsWV> settings;
+        glm::vec3 mount{0.f};  ///< where the spring begins, in the body's space
+        glm::vec3 down{0.f, -1.f, 0.f};
+        f32 radius = 0.35f;
+        f32 rest = 0.f;        ///< the spring's length at rest
+        f32 brake = 0.f, handBrake = 0.f; ///< N·m
+        f32 share = 0.f;       ///< of the weight, at rest
+        f32 grip = 1.f;        ///< on the surface below, set during the step
+        struct Pose {
+            f32 length = 0.f, steer = 0.f, turn = 0.f; ///< steer: right above 0. turn: radians rolled
+        } before, now;
+        WheelState state;
+    };
+    VehicleDesc desc;
+    VehicleInput input;
+    BodyHandle body;
+    JPH::Ref<JPH::VehicleConstraint> constraint;
+    bool attached = false;
+    std::vector<Wheel> wheels;
+    glm::vec3 up{0.f, 1.f, 0.f}, forward{0.f, 0.f, -1.f}, right{1.f, 0.f, 0.f};
+    f32 wheelBase = 1.f, rearAxle = 0.f; ///< along `forward`: the axle that does not steer
+    f32 fullLock = 0.f;    ///< the largest steering angle
+    f32 grip = 1.f;        ///< of its tires on average
+    f32 steer = 0.f;       ///< -1 to 1
+    i32 gear = 0;          ///< shifted to by hand
+    f32 shiftFor = 0.f;    ///< seconds the clutch stays open
+    VehicleState state;
+
+    [[nodiscard]] JPH::WheeledVehicleController& controller() const { return *static_cast<JPH::WheeledVehicleController*>(constraint->GetController()); }
+};
+
+struct VehicleSlot {
+    std::unique_ptr<VehicleData> data;
 };
 
 u64 pairKey(JPH::BodyID a, JPH::BodyID b) {
@@ -323,6 +369,7 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
     Slots<BodySlot, BodyHandle> slots;
     Slots<JointSlot, JointHandle> joints;
     Slots<CharacterSlot, CharacterHandle> characters;
+    Slots<VehicleSlot, VehicleHandle> vehicles;
     std::unordered_map<u64, u32> apart; ///< pairs that do not collide, and by how many joints
     std::vector<JointHandle> breakable;
 
@@ -362,6 +409,10 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
         for (auto& s : joints.slots) {
             if (s.used) system.RemoveConstraint(s.value.constraint);
             s.value.constraint = nullptr;
+        }
+        for (auto& s : vehicles.slots) {
+            if (s.used) attach(*s.value.data, false);
+            s.value.data = nullptr;
         }
         for (auto& s : characters.slots) s.value.character = nullptr; // takes its body along
         for (auto& s : slots.slots) {
@@ -451,6 +502,12 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
         return bad();
     }
 
+    Expected<JPH::RefConst<JPH::Shape>> shape(std::span<const PhysicsShape> pieces, const glm::vec3& scale, const glm::vec3& massOffset) const {
+        auto s = shape(pieces, scale);
+        if (!s || massOffset == glm::vec3(0.f) || (*s)->MustBeStatic()) return s;
+        return result(JPH::OffsetCenterOfMassShapeSettings(toJolt(massOffset * scale), *s).Create());
+    }
+
     Expected<JPH::RefConst<JPH::Shape>> shape(std::span<const PhysicsShape> pieces, const glm::vec3& scale) const {
         if (pieces.empty()) return makeError(ErrorCode::InvalidArgument, "Physics: a body needs at least one shape");
         std::vector<JPH::RefConst<JPH::Shape>> made;
@@ -508,6 +565,23 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
         std::erase(breakable, h);
         joints.remove(h);
     }
+
+    // -- Vehicles ---------------------------------------------------------------------------
+
+    void attach(VehicleData& v, bool on) {
+        if (v.attached == on || !v.constraint) return;
+        v.attached = on;
+        if (on) {
+            system.AddConstraint(v.constraint);
+            system.AddStepListener(v.constraint);
+        } else {
+            system.RemoveStepListener(v.constraint);
+            system.RemoveConstraint(v.constraint);
+        }
+    }
+    void rebuild(VehicleData& v);
+    void driveVehicle(VehicleData& v, f32 dt, f32 substep);
+    void readVehicle(VehicleData& v, f32 dt, f32 substep);
 
     // -- Contacts (called from many threads) --------------------------------------------------
 
@@ -717,9 +791,9 @@ void Physics::destroyGeometry(CollisionGeometryHandle geometry) {
 Expected<BodyHandle> Physics::createBody(const BodyDesc& desc) {
     Impl& d = *impl_;
     if (!finite(desc.position) || !finite(desc.rotation) || !finite(desc.velocity) || !finite(desc.angularVelocity) || !finite(desc.mass) ||
-        !finite(desc.density) || !finite(desc.friction) || !finite(desc.bounce))
+        !finite(desc.massOffset) || !finite(desc.density) || !finite(desc.friction) || !finite(desc.bounce))
         return makeError(ErrorCode::InvalidArgument, "Physics::createBody: a value is not finite");
-    auto shape = d.shape(desc.shapes, desc.scale);
+    auto shape = d.shape(desc.shapes, desc.scale, desc.massOffset);
     if (!shape) return Unexpected(shape.error());
     const bool still = desc.type == BodyType::Static;
     if (!still && (*shape)->MustBeStatic() && desc.type == BodyType::Dynamic)
@@ -729,6 +803,8 @@ Expected<BodyHandle> Physics::createBody(const BodyDesc& desc) {
     s.type = desc.type;
     s.shapes = desc.shapes;
     s.scale = desc.scale;
+    s.massOffset = desc.massOffset;
+    s.linearDamping = std::max(desc.linearDamping, 0.f);
     s.now = s.before = {desc.position, fromJolt(toJolt(desc.rotation))};
     s.volume = (*shape)->MustBeStatic() ? 0.f : (*shape)->GetVolume();
     s.massGiven = std::max(desc.mass, 0.f);
@@ -780,6 +856,7 @@ void Physics::destroyBody(BodyHandle body) {
     if (!s) return;
     const std::vector<JointHandle> attached = s->joints;
     for (const JointHandle j : attached) d.removeJoint(j);
+    destroyVehicle(s->vehicle);
     d.wakeAround(s->id);
     d.bodies->RemoveBody(s->id);
     d.bodies->DestroyBody(s->id);
@@ -822,7 +899,7 @@ void Physics::setScale(BodyHandle body, const glm::vec3& scale) {
     Impl& d = *impl_;
     BodySlot* s = d.own(body);
     if (!s || s->scale == scale) return;
-    auto shape = d.shape(s->shapes, scale);
+    auto shape = d.shape(s->shapes, scale, s->massOffset);
     if (!shape) {
         log::warn("Physics::setScale: {}", shape.error().message);
         return;
@@ -838,6 +915,10 @@ void Physics::setScale(BodyHandle body, const glm::vec3& scale) {
             JPH::MotionProperties* m = lock.GetBody().GetMotionPropertiesUnchecked();
             m->SetMassProperties(m->GetAllowedDOFs(), Impl::massOf(**shape, s->mass));
         }
+    }
+    if (VehicleSlot* v = d.vehicles.get(s->vehicle)) {
+        d.rebuild(*v->data);
+        d.attach(*v->data, s->type == BodyType::Dynamic);
     }
 }
 
@@ -856,6 +937,7 @@ void Physics::setType(BodyHandle body, BodyType type) {
     s->type = type;
     s->target.reset();
     d.bodies->SetMotionType(s->id, type == BodyType::Dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Kinematic, JPH::EActivation::Activate);
+    if (VehicleSlot* v = d.vehicles.get(s->vehicle)) d.attach(*v->data, type == BodyType::Dynamic);
 }
 
 BodyType Physics::type(BodyHandle body) const {
@@ -1007,6 +1089,11 @@ Aabb Physics::localBounds(BodyHandle body) const {
 std::span<const PhysicsShape> Physics::shapes(BodyHandle body) const {
     const BodySlot* s = impl_->get(body);
     return s ? std::span<const PhysicsShape>(s->shapes) : std::span<const PhysicsShape>{};
+}
+
+VehicleHandle Physics::vehicleOf(BodyHandle body) const {
+    const BodySlot* s = impl_->get(body);
+    return s ? s->vehicle : VehicleHandle{};
 }
 
 CharacterHandle Physics::characterOf(BodyHandle body) const {
@@ -1302,6 +1389,576 @@ bool Physics::setHeight(CharacterHandle character, f32 height) {
     return true;
 }
 
+// -- Vehicles -------------------------------------------------------------------------------------
+
+std::array<f32, kStepSurfaceCount> VehicleDesc::defaultSurfaceGrip() {
+    std::array<f32, kStepSurfaceCount> g{};
+    const auto set = [&](StepSurface s, f32 grip) { g[static_cast<usize>(s)] = grip; };
+    set(StepSurface::Grass, 0.6f);
+    set(StepSurface::Dirt, 0.7f);
+    set(StepSurface::Sand, 0.55f);
+    set(StepSurface::Gravel, 0.65f);
+    set(StepSurface::Stone, 1.f);
+    set(StepSurface::Wood, 0.85f);
+    set(StepSurface::Metal, 0.7f);
+    set(StepSurface::Snow, 0.3f);
+    set(StepSurface::Water, 0.5f);
+    return g;
+}
+
+namespace {
+
+constexpr f32 kSlipPeak = 0.08f;      ///< of the wheel's speed over the ground's, where a tire holds best
+constexpr f32 kSlipAnglePeak = 5.f;   ///< degrees, sideways
+constexpr f32 kGravity = 9.81f;
+
+/// Of the weight, as a force against rolling.
+f32 rollingResistance(StepSurface surface) {
+    switch (surface) {
+        case StepSurface::Grass: return 0.05f;
+        case StepSurface::Dirt: return 0.03f;
+        case StepSurface::Sand: return 0.12f;
+        case StepSurface::Gravel: return 0.03f;
+        case StepSurface::Snow: return 0.04f;
+        case StepSurface::Water: return 0.08f;
+        default: return 0.013f;
+    }
+}
+
+/// The part of the weight on each wheel when the vehicle stands: as even as balance allows.
+std::vector<f32> weightShares(std::span<const glm::vec2> places) {
+    // Of all loads that sum to 1 and balance about the center of mass, the one with the least squares:
+    // a + b x + c y. Slightly loosened, for wheels that all lie on a line.
+    glm::mat3 m(0.f);
+    for (const glm::vec2& p : places) {
+        const glm::vec3 row(1.f, p);
+        m += glm::outerProduct(row, row);
+    }
+    const f32 spread = m[1][1] + m[2][2] + 1e-3f;
+    m[1][1] += 1e-3f * spread;
+    m[2][2] += 1e-3f * spread;
+    const glm::vec3 k = glm::inverse(m) * glm::vec3(1.f, 0.f, 0.f);
+    std::vector<f32> out;
+    f32 sum = 0.f;
+    for (const glm::vec2& p : places) {
+        out.push_back(std::max(glm::dot(k, glm::vec3(1.f, p)), 0.1f / static_cast<f32>(places.size())));
+        sum += out.back();
+    }
+    for (f32& w : out) w /= sum;
+    return out;
+}
+
+glm::vec3 mainAxis(const glm::vec3& v) {
+    return std::abs(v.x) > std::abs(v.z) ? glm::vec3(std::copysign(1.f, v.x), 0.f, 0.f) : glm::vec3(0.f, 0.f, std::copysign(1.f, v.z));
+}
+
+BodyPose wheelPose(const VehicleData& v, const VehicleData::Wheel& w, const VehicleData::Wheel::Pose& p) {
+    return {w.mount + w.down * p.length, glm::angleAxis(-p.steer, -w.down) * glm::angleAxis(-p.turn, v.right)};
+}
+
+} // namespace
+
+/// Make Jolt's vehicle from the description and the body as it is now.
+void Physics::Impl::rebuild(VehicleData& v) {
+    BodySlot& body = *slots.get(v.body);
+    const VehicleDesc& desc = v.desc;
+    attach(v, false);
+    v.constraint = nullptr;
+    v.forward = mainAxis(desc.forward);
+    v.right = glm::cross(v.forward, v.up);
+    const glm::vec3 scale = body.scale;
+    const f32 size = std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)});
+    const glm::vec3 center = fromJolt(bodies->GetShape(body.id)->GetCenterOfMass());
+
+    std::vector<glm::vec2> places;
+    for (const WheelDesc& w : desc.wheels) {
+        const glm::vec3 from = w.position * scale - center;
+        places.emplace_back(glm::dot(from, v.right), glm::dot(from, v.forward));
+    }
+    const std::vector<f32> shares = weightShares(places);
+
+    JPH::VehicleConstraintSettings settings;
+    settings.mUp = toJolt(v.up);
+    settings.mForward = toJolt(v.forward);
+    std::vector<VehicleData::Wheel> made(desc.wheels.size());
+    std::vector<f32> stiffness(desc.wheels.size());
+    f32 drive = 0.f, grip = 0.f;
+    v.fullLock = 0.f;
+    f32 front = -1e9f, back = 1e9f, steeredAt = 0.f, stillAt = 0.f;
+    u32 steered = 0, still = 0;
+    for (usize k = 0; k < made.size(); ++k) {
+        const WheelDesc& from = desc.wheels[k];
+        VehicleData::Wheel& w = made[k];
+        w.radius = from.radius * size;
+        w.down = glm::normalize(from.suspension);
+        w.share = shares[k];
+        // The spring carries its part of the weight when the wheel is where the model shows it.
+        const f32 turn = 6.2831853f * from.springFrequency;
+        const f32 sag = kGravity / (turn * turn), up = from.travelUp * size, droop = std::min(from.travelDown * size, sag);
+        const f32 above = 0.5f * w.radius;
+        w.rest = above + up;
+        w.mount = from.position * scale - w.down * w.rest;
+        const f32 load = shares[k] * body.mass;
+        stiffness[k] = load * turn * turn;
+        auto* s = new JPH::WheelSettingsWV;
+        w.settings = s;
+        s->mPosition = toJolt(w.mount);
+        s->mSuspensionDirection = toJolt(w.down);
+        s->mSteeringAxis = toJolt(-w.down);
+        s->mWheelUp = toJolt(-w.down);
+        s->mWheelForward = toJolt(glm::normalize(v.forward - w.down * glm::dot(v.forward, w.down)));
+        s->mSuspensionMinLength = above;
+        s->mSuspensionMaxLength = w.rest + droop;
+        s->mSuspensionPreloadLength = sag - droop;
+        s->mSuspensionSpring = JPH::SpringSettings(JPH::ESpringMode::StiffnessAndDamping, stiffness[k], 2.f * from.springDamping * load * turn);
+        s->mRadius = w.radius;
+        s->mWidth = from.width * size;
+        s->mInertia = std::max(0.5f * from.mass * w.radius * w.radius, 1e-3f);
+        s->mAngularDamping = 0.1f;
+        s->mMaxSteerAngle = 0.f;
+        w.brake = std::max(from.brake, 0.f) * desc.brake * load * w.radius;
+        w.handBrake = std::max(from.handBrake, 0.f) * desc.handBrake * body.mass * w.radius;
+        s->mMaxBrakeTorque = w.brake;
+        s->mMaxHandBrakeTorque = w.handBrake;
+        // Friction by slip: the best a little before the tire slides. Along the wheel it is there from the
+        // start, or the wheel would spin up for a step before it finds any, again and again.
+        s->mLongitudinalFriction.Clear();
+        s->mLongitudinalFriction.AddPoint(0.f, from.grip);
+        s->mLongitudinalFriction.AddPoint(kSlipPeak, from.grip);
+        s->mLongitudinalFriction.AddPoint(0.3f, 0.85f * from.grip);
+        s->mLateralFriction.Clear();
+        s->mLateralFriction.AddPoint(0.f, 0.f);
+        s->mLateralFriction.AddPoint(kSlipAnglePeak, from.grip);
+        s->mLateralFriction.AddPoint(25.f, 0.85f * from.grip);
+        w.now.length = w.before.length = w.rest;
+        w.grip = from.grip;
+        settings.mWheels.push_back(s);
+        drive += std::max(from.drive, 0.f);
+        grip += shares[k] * from.grip;
+        v.fullLock = std::max(v.fullLock, std::abs(from.steer));
+        front = std::max(front, places[k].y);
+        back = std::min(back, places[k].y);
+        (from.steer != 0.f ? steeredAt : stillAt) += places[k].y;
+        ++(from.steer != 0.f ? steered : still);
+    }
+    v.grip = grip;
+    v.rearAxle = still ? stillAt / static_cast<f32>(still) : 0.5f * (front + back);
+    v.wheelBase = std::max(steered ? std::abs(steeredAt / static_cast<f32>(steered) - v.rearAxle) : front - back, 0.1f);
+
+    // Axles: two wheels at the same place along the vehicle, on both sides.
+    std::vector<std::pair<int, int>> axles; // left, right; -1 = none
+    std::vector<bool> taken(made.size(), false);
+    for (usize a = 0; a < made.size(); ++a) {
+        if (taken[a]) continue;
+        taken[a] = true;
+        int left = static_cast<int>(a), right = -1;
+        for (usize b = a + 1; b < made.size(); ++b) {
+            if (taken[b] || std::abs(places[a].y - places[b].y) > 0.25f * made[a].radius || std::abs(places[a].x - places[b].x) < 0.1f * made[a].radius) continue;
+            taken[b] = true;
+            right = static_cast<int>(b);
+            if (places[a].x > places[b].x) std::swap(left, right);
+            break;
+        }
+        axles.emplace_back(left, right);
+    }
+
+    JPH::Ref<JPH::WheeledVehicleControllerSettings> c = desc.leans ? new JPH::MotorcycleControllerSettings : new JPH::WheeledVehicleControllerSettings;
+    c->mEngine.mMaxTorque = desc.torque;
+    c->mEngine.mMinRPM = desc.idleRpm;
+    c->mEngine.mMaxRPM = desc.maxRpm;
+    c->mEngine.mNormalizedTorque.Clear();
+    c->mEngine.mNormalizedTorque.AddPoint(0.f, 0.75f);
+    c->mEngine.mNormalizedTorque.AddPoint(0.6f, 1.f);
+    c->mEngine.mNormalizedTorque.AddPoint(1.f, 0.75f);
+    c->mEngine.mInertia = std::max(desc.torque * 1e-3f, 0.02f);
+    c->mTransmission.mGearRatios.clear();
+    for (const f32 g : desc.gears) c->mTransmission.mGearRatios.push_back(g);
+    c->mTransmission.mReverseGearRatios = {-std::abs(desc.reverseGear)};
+    c->mTransmission.mSwitchTime = std::max(desc.shiftTime, 0.f);
+    c->mTransmission.mClutchReleaseTime = std::max(desc.shiftTime, 0.f);
+    c->mTransmission.mShiftUpRPM = desc.shiftUpRpm > 0.f ? desc.shiftUpRpm : 0.8f * desc.maxRpm;
+    c->mTransmission.mShiftDownRPM = desc.shiftDownRpm > 0.f ? desc.shiftDownRpm : 0.35f * desc.maxRpm;
+    c->mTransmission.mClutchStrength = std::max(desc.torque * 0.04f, 0.5f);
+    for (const auto& [left, right] : axles) {
+        const auto driveOf = [&](int k) { return k >= 0 ? std::max(desc.wheels[static_cast<usize>(k)].drive, 0.f) : 0.f; };
+        const f32 l = driveOf(left), rr = driveOf(right);
+        if (l + rr > 0.f) {
+            JPH::VehicleDifferentialSettings d;
+            d.mLeftWheel = l > 0.f ? left : -1;
+            d.mRightWheel = rr > 0.f ? right : -1;
+            d.mLeftRightSplit = rr / (l + rr);
+            d.mDifferentialRatio = desc.finalDrive;
+            d.mEngineTorqueRatio = (l + rr) / drive;
+            if (desc.antiSpin) d.mLimitedSlipRatio = std::numeric_limits<f32>::max(); // no wheel spins, so none has to be locked to the other
+            c->mDifferentials.push_back(d);
+        }
+        if (right >= 0 && desc.antiRoll > 0.f) {
+            JPH::VehicleAntiRollBar bar;
+            bar.mLeftWheel = left;
+            bar.mRightWheel = right;
+            settings.mAntiRollBars.push_back(bar);
+        }
+    }
+    if (desc.antiSpin) c->mDifferentialLimitedSlipRatio = std::numeric_limits<f32>::max();
+    if (desc.leans) {
+        auto* m = static_cast<JPH::MotorcycleControllerSettings*>(c.GetPtr());
+        const JPH::Mat44 inertia = massOf(*bodies->GetShape(body.id), body.mass).mInertia;
+        const f32 roll = std::abs(v.forward.x) > 0.5f ? inertia(0, 0) : inertia(2, 2);
+        m->mMaxLeanAngle = std::clamp(std::min(desc.maxLean, std::atan(0.8f * grip)), 0.05f, 1.4f); // more, and the tires slide
+        // Stiff enough to hold it against its weight, soft enough for steps of 1/60 s.
+        m->mLeanSpringConstant = 700.f * roll;
+        m->mLeanSpringDamping = 45.f * roll;
+        settings.mMaxPitchRollAngle = std::min(desc.maxLean + 0.3f, 1.5f);
+    }
+    settings.mController = c;
+
+    const JPH::BodyLockWrite lock(system.GetBodyLockInterface(), body.id);
+    if (!lock.Succeeded()) return;
+    lock.GetBody().GetMotionProperties()->SetLinearDamping(0.f); // VehicleDesc::drag instead
+    v.constraint = new JPH::VehicleConstraint(lock.GetBody(), settings);
+    v.constraint->SetVehicleCollisionTester(new JPH::VehicleCollisionTesterCastCylinder(objectLayer(body.layer, true), desc.leans ? 1.f : 0.3f));
+    v.wheels = std::move(made);
+
+    // Called during a step, from its threads.
+    v.constraint->SetCombineFriction([this, &v](JPH::uint wheel, float& along, float& across, const JPH::Body& ground, const JPH::SubShapeID& part) {
+        VehicleData::Wheel& w = v.wheels[wheel];
+        const BodyHandle h = handle(ground);
+        w.state.surface = surfaceOf(ground.GetShape()->GetMaterial(part), h);
+        // Friction 0.5 is what bodies have by default: the surface alone decides then.
+        const f32 factor = v.desc.surfaceGrip[static_cast<usize>(w.state.surface)] * std::sqrt(ground.GetFriction() / 0.5f);
+        w.grip = v.desc.wheels[wheel].grip * factor;
+        along *= factor;
+        across *= factor;
+    });
+    // A tire that slides pulls against the way it slides: locked wheels do not steer, spinning ones do not hold the rear.
+    v.controller().SetTireMaxImpulseCallback([&v](JPH::uint wheel, float& along, float& across, float pressed, float frictionAlong, float frictionAcross, float slip,
+                                                float slipAngle, float) {
+        const f32 x = std::abs(slip) / kSlipPeak, y = std::abs(slipAngle) * 57.29578f / kSlipAnglePeak, both = std::hypot(x, y);
+        const f32 much = std::clamp(both - 1.f, 0.f, 1.f);
+        along = frictionAlong * pressed * (both > 0.f ? 1.f + much * (x / both - 1.f) : 1.f);
+        across = frictionAcross * pressed * (both > 0.f ? 1.f + much * (y / both - 1.f) : 1.f);
+        // Slip means little when it hardly moves: there the tire just sticks.
+        const f32 sticks = std::clamp(1.5f - std::abs(v.state.speed), 0.f, 1.f) * v.wheels[wheel].grip * pressed;
+        along = std::max(along, sticks);
+        across = std::max(across, sticks);
+    });
+}
+
+/// Before a step: from the driver's wishes to pedals, wheels and gears.
+void Physics::Impl::driveVehicle(VehicleData& v, f32 dt, f32 substep) {
+    BodySlot& body = *slots.get(v.body);
+    if (!v.attached) return;
+    const VehicleDesc& desc = v.desc;
+    VehicleInput in = v.input;
+    const bool wanted = in.throttle != 0.f || std::abs(in.steer - v.steer) > 1e-3f || (in.gear && *in.gear != v.gear);
+    if (!bodies->IsActive(body.id)) {
+        if (!wanted) return;
+        bodies->ActivateBody(body.id);
+    }
+    JPH::WheeledVehicleController& c = v.controller();
+    JPH::VehicleTransmission& box = c.GetTransmission();
+    const glm::quat turn = body.now.rotation;
+    const glm::vec3 velocity = fromJolt(bodies->GetLinearVelocity(body.id));
+    const f32 speed = v.state.speed, fast = std::abs(speed);
+
+    // Jolt adds a bar's impulse to the springs' velocity: over their softness it comes out as the force meant.
+    for (JPH::VehicleAntiRollBar& bar : v.constraint->GetAntiRollBars()) {
+        const JPH::SpringSettings &a = v.wheels[static_cast<usize>(bar.mLeftWheel)].settings->mSuspensionSpring,
+                                  &b = v.wheels[static_cast<usize>(bar.mRightWheel)].settings->mSuspensionSpring;
+        const f32 stiffness = 0.5f * (a.mStiffness + b.mStiffness), damping = 0.5f * (a.mDamping + b.mDamping);
+        bar.mStiffness = desc.antiRoll * stiffness / (substep * (damping + substep * stiffness));
+    }
+
+    // Pedals.
+    f32 forward = in.throttle, brake = in.brake;
+    if (in.gear) {
+        if (forward < 0.f) brake = std::max(brake, -forward);
+        forward = std::max(forward, 0.f);
+    } else if (forward * speed < 0.f && fast > 0.8f) {
+        brake = std::max(brake, std::abs(forward));
+        forward = 0.f;
+    }
+    if (desc.hold && in.throttle == 0.f && fast < 0.5f) brake = 1.f;
+
+    // Gears. By hand, the clutch opens for the time of a shift.
+    f32 ratio;
+    if (in.gear) {
+        const i32 gear = std::clamp(*in.gear, -1, static_cast<i32>(desc.gears.size()));
+        if (box.mMode != JPH::ETransmissionMode::Manual || gear != v.gear) v.shiftFor = std::max(desc.shiftTime, 0.f);
+        box.mMode = JPH::ETransmissionMode::Manual;
+        v.gear = gear;
+        v.shiftFor = std::max(v.shiftFor - dt, 0.f);
+        // Slower than the engine idles, the clutch opens too, unless one drives off: it would push against the brakes.
+        f32 turns = 0.f;
+        for (usize k = 0; k < v.wheels.size(); ++k) {
+            if (desc.wheels[k].drive > 0.f) turns = std::max(turns, std::abs(v.wheels[k].state.spin));
+        }
+        box.Set(gear, v.shiftFor > 0.f ? 0.f : 1.f);
+        if (forward == 0.f && turns * 9.549297f * std::abs(box.GetCurrentRatio()) * desc.finalDrive < 1.1f * desc.idleRpm) box.Set(gear, 0.f);
+        if (gear < 0) forward = -forward;
+    } else {
+        box.mMode = JPH::ETransmissionMode::Auto;
+        v.shiftFor = 0.f;
+        v.gear = box.GetCurrentGear();
+    }
+    ratio = std::abs(box.GetCurrentRatio()) * desc.finalDrive;
+
+    // Only as much drive and brake as the tires hold, by the loads of the last step, and by what
+    // the corner needs of them.
+    f32 surface = 0.f, drives = 0.f, held = std::numeric_limits<f32>::max();
+    for (usize k = 0; k < v.wheels.size(); ++k) {
+        surface += v.wheels[k].share * v.wheels[k].grip;
+        drives += std::max(desc.wheels[k].drive, 0.f);
+    }
+    for (usize k = 0; k < v.wheels.size(); ++k) {
+        const VehicleData::Wheel& w = v.wheels[k];
+        if (desc.wheels[k].drive > 0.f) held = std::min(held, w.grip * w.state.load * w.radius * drives / desc.wheels[k].drive);
+    }
+    const glm::vec3 spin = fromJolt(bodies->GetAngularVelocity(body.id)), upward = turn * v.up;
+    const f32 yaw = -glm::dot(spin, upward); // to the right
+    const f32 sideways = std::min(std::abs(yaw * speed) / std::max(kGravity * surface, 0.1f), 0.95f);
+    const f32 left = std::sqrt(1.f - sideways * sideways);
+    if (desc.antiSpin && ratio > 0.f) {
+        const f32 torque = std::max(c.GetEngine().GetTorque(1.f), 0.1f * desc.torque); // at these revolutions
+        const f32 most = std::max(0.85f * left * held / std::max(torque * ratio, 1e-3f), 0.1f);
+        forward = std::clamp(forward, -most, most);
+    }
+    for (VehicleData::Wheel& w : v.wheels) {
+        const f32 most = desc.antiLock && fast > 1.5f ? std::max(0.9f * left * w.grip * w.state.load * w.radius, 0.02f * w.brake) : w.brake;
+        w.settings->mMaxBrakeTorque = std::min(w.brake, brake > 0.f ? most / brake : w.brake);
+    }
+
+    // Steering: not at once, and at speed only as far as the tires can follow.
+    const f32 rate = dt / std::max(desc.steerTime, 1e-3f);
+    v.steer += std::clamp(in.steer - v.steer, -rate, rate);
+    f32 angle = v.steer * v.fullLock;
+    if (desc.steerAssist && fast > 3.f) {
+        f32 across = 0.85f * surface, slip = 0.6f; // g, and of the angle at which a tire holds best
+        if (desc.leans) {
+            // Only a little ahead of how far it leans that way already: it leans in first, then turns.
+            const f32 lean = -(turn * v.right).y, there = lean / std::sqrt(std::max(1.f - lean * lean, 0.1f)) * (angle < 0.f ? -1.f : 1.f);
+            across = std::min(0.65f * surface, std::max(there + 0.3f, 0.05f));
+            slip = 0.05f;
+        }
+        const f32 most = std::atan(across * v.wheelBase * kGravity / (speed * speed)) + glm::radians(slip * kSlipAnglePeak);
+        angle = std::clamp(angle, -most, most);
+    }
+    // All wheels turn about one point, on the line of the axle that does not steer.
+    const f32 curve = std::tan(std::min(std::abs(angle), 1.4f)) / v.wheelBase; // 1 / radius
+    const f32 side = angle < 0.f ? -1.f : 1.f;
+    const glm::vec3 center = fromJolt(bodies->GetShape(body.id)->GetCenterOfMass());
+    for (usize k = 0; k < v.wheels.size(); ++k) {
+        const f32 steer = desc.wheels[k].steer;
+        f32 own = 0.f;
+        if (steer != 0.f) {
+            const glm::vec3 from = desc.wheels[k].position * body.scale - center;
+            const f32 ahead = glm::dot(from, v.forward) - v.rearAxle, inward = glm::dot(from, v.right) * side;
+            const bool turns = std::abs(ahead) > 0.1f * v.wheelBase;
+            own = turns ? std::atan(std::abs(ahead) * curve / std::max(1.f - inward * curve, 0.2f)) : std::abs(angle);
+            own = std::copysign(own * std::min(std::abs(steer) / v.fullLock, 1.f), steer);
+        }
+        v.wheels[k].settings->mMaxSteerAngle = desc.leans ? steer : own;
+    }
+    c.SetDriverInput(forward, desc.leans ? (v.fullLock > 0.f ? angle / v.fullLock : 0.f) : (angle == 0.f ? 0.f : side), brake, in.handBrake);
+
+    if (v.state.wheelsOnGround > 0 && desc.antiSkid && !desc.leans && in.handBrake == 0.f && fast > 2.f) {
+        // Turning faster than the wheels ask for, or the tires allow: the rear is on its way out.
+        const f32 asked = std::clamp(curve * side * speed, -kGravity * surface / fast, kGravity * surface / fast);
+        const f32 over = yaw * speed > 0.f && std::abs(yaw) > std::abs(asked) && yaw * asked >= 0.f ? yaw - asked : yaw * asked < 0.f ? yaw : 0.f;
+        const f32 margin = 0.05f;
+        if (std::abs(over) > margin) {
+            const JPH::Vec3 axis = toJolt(upward);
+            const f32 inertia = 1.f / std::max(bodies->GetInverseInertia(body.id).Multiply3x3(axis).Dot(axis), 1e-9f);
+            bodies->AddTorque(body.id, axis * (5.f * inertia * (over - std::copysign(margin, over))), JPH::EActivation::DontActivate);
+        }
+    }
+
+    // The air, and what the tires lose by rolling: little on a road, much on soft ground.
+    glm::vec3 slows = -desc.drag * glm::length(velocity) * velocity - desc.downforce * speed * speed * upward;
+    if (v.state.wheelsOnGround > 0) {
+        f32 soft = 0.f;
+        for (const VehicleData::Wheel& w : v.wheels) soft += w.share * rollingResistance(w.state.surface);
+        slows -= turn * v.forward * (body.mass * std::clamp(speed / dt, -kGravity * soft, kGravity * soft));
+    }
+    bodies->AddForce(body.id, toJolt(slows), JPH::EActivation::DontActivate);
+
+    v.state.throttle = std::abs(forward);
+    v.state.brake = brake;
+    v.state.steer = v.steer;
+}
+
+/// After it: where the wheels are now.
+void Physics::Impl::readVehicle(VehicleData& v, f32 dt, f32 substep) {
+    const BodySlot& body = *slots.get(v.body);
+    for (VehicleData::Wheel& w : v.wheels) w.before = w.now;
+    const bool active = v.attached && bodies->IsActive(body.id);
+    const glm::vec3 ahead = body.now.rotation * v.forward;
+    VehicleState& s = v.state;
+    if (!active) {
+        s.speed = v.attached ? 0.f : glm::dot(fromJolt(bodies->GetLinearVelocity(body.id)), ahead);
+        s.slide = s.throttle = 0.f;
+        s.rpm = v.attached ? v.desc.idleRpm : 0.f;
+        for (VehicleData::Wheel& w : v.wheels) w.state.spin = w.state.slide = 0.f;
+        if (!v.attached) { // carried
+            s.wheelsOnGround = 0;
+            for (VehicleData::Wheel& w : v.wheels) {
+                w.state.onGround = false;
+                w.state.load = 0.f;
+            }
+        }
+        return;
+    }
+    const JPH::WheeledVehicleController& c = v.controller();
+    glm::vec3 floor(0.f);
+    s.wheelsOnGround = 0;
+    s.slide = 0.f;
+    for (usize k = 0; k < v.wheels.size(); ++k) {
+        VehicleData::Wheel& w = v.wheels[k];
+        const JPH::Wheel& j = *v.constraint->GetWheel(static_cast<JPH::uint>(k));
+        WheelState& out = w.state;
+        out.spin = j.GetAngularVelocity();
+        out.steer = -j.GetSteerAngle();
+        // Jolt's angle starts over at a full turn. Take the turns from the speed and the rest from it.
+        const f32 rolled = std::remainder(j.GetRotationAngle() - w.now.turn, 6.2831853f);
+        const f32 turns = std::round((out.spin * dt - rolled) / 6.2831853f);
+        w.now.turn += rolled + turns * 6.2831853f;
+        w.now.length = j.GetSuspensionLength();
+        w.now.steer = out.steer;
+        if (std::abs(w.now.turn) > 1000.f) { // keep its precision
+            const f32 whole = std::round(w.now.turn / 6.2831853f) * 6.2831853f;
+            w.now.turn -= whole;
+            w.before.turn -= whole;
+        }
+        out.onGround = j.HasContact();
+        out.ground = out.onGround ? handle(j.GetContactBodyID()) : BodyHandle{};
+        out.load = out.onGround ? j.GetSuspensionLambda() / substep : 0.f;
+        out.slide = 0.f;
+        if (!out.onGround) continue;
+        ++s.wheelsOnGround;
+        out.contact = fromJolt(j.GetContactPosition());
+        out.normal = fromJolt(j.GetContactNormal());
+        const glm::vec3 ground = fromJolt(j.GetContactPointVelocity());
+        const glm::vec3 over = fromJolt(bodies->GetPointVelocity(body.id, j.GetContactPosition())) - ground;
+        out.slide = std::hypot(glm::dot(over, fromJolt(j.GetContactLongitudinal())) - out.spin * w.radius, glm::dot(over, fromJolt(j.GetContactLateral())));
+        s.slide = std::max(s.slide, out.slide);
+        floor += ground;
+    }
+    if (s.wheelsOnGround > 0) floor /= static_cast<f32>(s.wheelsOnGround);
+    s.speed = glm::dot(fromJolt(bodies->GetLinearVelocity(body.id)) - floor, ahead);
+    s.rpm = c.GetEngine().GetCurrentRPM();
+    s.gear = c.GetTransmission().GetCurrentGear();
+    s.shifting = v.shiftFor > 0.f || c.GetTransmission().IsSwitchingGear();
+}
+
+Expected<VehicleHandle> Physics::createVehicle(BodyHandle body, const VehicleDesc& desc) {
+    Impl& d = *impl_;
+    BodySlot* s = d.own(body);
+    const auto bad = [](std::string_view what) { return makeError(ErrorCode::InvalidArgument, "Physics::createVehicle: {}", what); };
+    if (!s || s->type != BodyType::Dynamic) return bad("the body must exist and be Dynamic");
+    if (desc.wheels.empty() || desc.wheels.size() > 64) return bad("1 to 64 wheels are needed");
+    for (const WheelDesc& w : desc.wheels) {
+        if (!finite(w.position) || !(w.radius > 0.f && w.width > 0.f && w.mass > 0.f) || !finite(w.radius) || !finite(w.width) || !finite(w.mass))
+            return bad("a wheel's radius, width and mass must be positive, and all finite");
+        if (!(w.springFrequency >= 0.2f && w.springFrequency <= 20.f) || !(w.springDamping >= 0.f) || !finite(w.springDamping) || !(w.travelUp >= 0.f) ||
+            !(w.travelDown >= 0.f) || !finite(w.travelUp) || !finite(w.travelDown))
+            return bad("a wheel's spring must bounce 0.2 to 20 times a second, and its damping and travel be 0 or more");
+        if (!finite(w.suspension) || !(w.suspension.y < -0.1f * glm::length(w.suspension))) return bad("a wheel's suspension must point down");
+        if (!finite(w.drive) || !finite(w.steer) || std::abs(w.steer) > 1.5f || !finite(w.brake) || !finite(w.handBrake) || !(w.grip >= 0.f) || !finite(w.grip))
+            return bad("a wheel's steer must be within 1.5 radians, its grip 0 or more, and all finite");
+    }
+    if (!finite(desc.forward) || !(std::max(std::abs(desc.forward.x), std::abs(desc.forward.z)) > 0.5f * glm::length(desc.forward)) || !(glm::length(desc.forward) > 0.f))
+        return bad("forward must be along X or Z");
+    if (!(desc.torque > 0.f) || !finite(desc.torque) || !(desc.idleRpm > 0.f && desc.maxRpm > desc.idleRpm) || !finite(desc.maxRpm) || desc.gears.empty() ||
+        !(desc.reverseGear > 0.f) || !finite(desc.reverseGear) || !(desc.finalDrive > 0.f) || !finite(desc.finalDrive) || !finite(desc.shiftTime))
+        return bad("torque, speeds and gears must be positive, and maxRpm above idleRpm");
+    for (const f32 g : desc.gears) {
+        if (!(g > 0.f) || !finite(g)) return bad("a gear must be above 0");
+    }
+    for (const f32 g : desc.surfaceGrip) {
+        if (!(g >= 0.f) || !finite(g)) return bad("a surface's grip must be 0 or more");
+    }
+    for (const f32 value : {desc.brake, desc.handBrake, desc.antiRoll, desc.drag, desc.downforce, desc.steerTime, desc.maxLean}) {
+        if (!(value >= 0.f) || !finite(value)) return bad("brakes, stiffness, drag and times must be 0 or more");
+    }
+    if (desc.leans && desc.wheels.size() < 2) return bad("a motorcycle needs two wheels");
+    destroyVehicle(s->vehicle);
+    auto data = std::make_unique<VehicleData>();
+    data->desc = desc;
+    data->body = body;
+    data->state.rpm = desc.idleRpm;
+    d.rebuild(*data);
+    if (!data->constraint) return makeError(ErrorCode::Unknown, "Physics::createVehicle: the body is locked");
+    d.attach(*data, true);
+    const VehicleHandle h = d.vehicles.add({std::move(data)});
+    s->vehicle = h;
+    d.bodies->ActivateBody(s->id);
+    return h;
+}
+
+void Physics::destroyVehicle(VehicleHandle vehicle) {
+    Impl& d = *impl_;
+    VehicleSlot* v = d.vehicles.get(vehicle);
+    if (!v) return;
+    d.attach(*v->data, false);
+    if (BodySlot* s = d.slots.get(v->data->body)) {
+        s->vehicle = {};
+        {
+            const JPH::BodyLockWrite lock(d.system.GetBodyLockInterface(), s->id);
+            if (lock.Succeeded()) lock.GetBody().GetMotionProperties()->SetLinearDamping(s->linearDamping);
+        }
+        d.bodies->ActivateBody(s->id);
+    }
+    d.vehicles.remove(vehicle);
+}
+
+bool Physics::valid(VehicleHandle vehicle) const { return impl_->vehicles.get(vehicle) != nullptr; }
+
+BodyHandle Physics::bodyOf(VehicleHandle vehicle) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    return v ? v->data->body : BodyHandle{};
+}
+
+const VehicleDesc* Physics::description(VehicleHandle vehicle) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    return v ? &v->data->desc : nullptr;
+}
+
+void Physics::setInput(VehicleHandle vehicle, const VehicleInput& input) {
+    VehicleSlot* v = impl_->vehicles.get(vehicle);
+    if (!v || !finite(input.throttle) || !finite(input.steer) || !finite(input.brake) || !finite(input.handBrake)) return;
+    VehicleInput& in = v->data->input;
+    in = input;
+    in.throttle = std::clamp(in.throttle, -1.f, 1.f);
+    in.steer = std::clamp(in.steer, -1.f, 1.f);
+    in.brake = std::clamp(in.brake, 0.f, 1.f);
+    in.handBrake = std::clamp(in.handBrake, 0.f, 1.f);
+}
+
+VehicleInput Physics::input(VehicleHandle vehicle) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    return v ? v->data->input : VehicleInput{};
+}
+
+VehicleState Physics::state(VehicleHandle vehicle) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    return v ? v->data->state : VehicleState{};
+}
+
+u32 Physics::wheelCount(VehicleHandle vehicle) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    return v ? static_cast<u32>(v->data->wheels.size()) : 0;
+}
+
+WheelState Physics::wheel(VehicleHandle vehicle, u32 index, f32 alpha) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    if (!v || index >= v->data->wheels.size()) return {};
+    const VehicleData::Wheel& w = v->data->wheels[index];
+    WheelState out = w.state;
+    const f32 t = std::clamp(alpha, 0.f, 1.f);
+    out.pose = wheelPose(*v->data, w, {glm::mix(w.before.length, w.now.length, t), glm::mix(w.before.steer, w.now.steer, t), glm::mix(w.before.turn, w.now.turn, t)});
+    return out;
+}
+
 // -- Step -----------------------------------------------------------------------------------------
 
 namespace {
@@ -1439,8 +2096,11 @@ void Physics::step(f32 dt) {
     for (auto& c : d.characters.slots) {
         if (c.used) moveCharacter(d.system, d.temporary, c.value, dt);
     }
-
     const int substeps = std::clamp(static_cast<int>(std::ceil(dt * 60.f - 0.01f)), 1, 8);
+    for (auto& v : d.vehicles.slots) {
+        if (v.used) d.driveVehicle(*v.value.data, dt, dt / static_cast<f32>(substeps));
+    }
+
     const JPH::EPhysicsUpdateError error = d.system.Update(dt, substeps, &d.temporary, d.jobs.get());
     if (error != JPH::EPhysicsUpdateError::None && !d.warned) {
         d.warned = true;
@@ -1476,6 +2136,10 @@ void Physics::step(f32 dt) {
     }
     for (const BodyHandle h : d.placed) add(h);
     d.placed.clear();
+
+    for (auto& v : d.vehicles.slots) {
+        if (v.used) d.readVehicle(*v.value.data, dt, dt / static_cast<f32>(substeps));
+    }
 
     d.collectContacts();
     const std::vector<JointHandle> strained = d.breakable;
@@ -1666,6 +2330,7 @@ PhysicsStats Physics::stats() const {
     s.active = static_cast<u32>(std::ranges::count_if(d.wasActive, [&](BodyHandle h) { const BodySlot* b = d.slots.get(h); return b && !b->character.valid(); }));
     s.joints = d.joints.count;
     s.characters = d.characters.count;
+    s.vehicles = d.vehicles.count;
     s.touching = static_cast<u32>(d.pairs.size());
     s.stepMs = d.stepMs;
     return s;

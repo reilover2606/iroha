@@ -4,7 +4,7 @@
 /// @brief The engine's ECS components. Entities are EnTT entities; Scene creates them
 /// with Name, Transform, Hierarchy and WorldTransform, and keeps MeshRenderer, Skin,
 /// MorphWeights, Light, FogVolume and ReflectionProbe in sync with the GpuScene,
-/// SoundSource with the Audio, and RigidBody and CharacterController with the Physics.
+/// SoundSource with the Audio, and RigidBody, CharacterController and Vehicle with the Physics.
 ///
 /// Edit Transform, MeshRenderer, Light, FogVolume, ReflectionProbe and Camera through Scene's setters or
 /// `Scene::patch<T>(entity, fn)`, so the scene sees the change. Writing to a component
@@ -187,6 +187,22 @@ struct CharacterController {
     // Managed by Scene.
     CharacterHandle character;
     glm::vec3 synced{0.f};
+    bool failed = false;
+};
+
+/// @brief The entity drives, for a scene with a Physics: beside a Dynamic RigidBody, whose shapes are the
+/// chassis without the wheels.
+struct Vehicle {
+    VehicleDesc desc;
+    VehicleInput input;         ///< what the driver does; edit it freely
+    /// What to draw as the wheels, in the order of desc.wheels: entities below this one, standing
+    /// as at rest when the vehicle is made. kNullEntity (or a shorter list): none.
+    std::vector<Entity> wheels;
+
+    // Managed by Scene.
+    VehicleHandle vehicle;
+    std::vector<BodyPose> rest;  ///< of each wheel entity, in the vehicle's space
+    std::vector<BodyPose> drawn; ///< the wheels' poses as last applied
     bool failed = false;
 };
 

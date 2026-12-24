@@ -122,6 +122,30 @@ For a scene with physics. A new body is solid from the next physics step on; `pu
 | `swim(floating)`, `setHeight(height)` | Without gravity (then `walk` also goes up and down); duck (false: no room to stand up). |
 | `character()` | nil, or `{velocity, height, onGround, sliding, groundNormal, ground, surface}`. |
 
+### Vehicles
+
+| | |
+|---|---|
+| `setVehicle{wheels = {...}, ...}`, `setVehicle(nil)` | Needs a dynamic body first, whose shape is the chassis without the wheels. |
+| `drive(throttle, steer, brake, handBrake)` | Until told otherwise. `throttle` -1 (back) to 1, `steer` -1 (left) to 1, the brakes 0 to 1. `drive()` lets go of everything. |
+| `shift(gear)` | By hand: -1 = reverse, 0 = neutral, 1 = first. `shift()`: automatic again. |
+| `vehicle()` | nil, or `{speed, rpm, gear, shifting, throttle, brake, steer, wheelsOnGround, slide, surface}`. |
+
+```lua
+car:setBody{type = "dynamic", shape = "box", size = {1.7, 0.6, 4}, offset = {0, 0.65, 0}, mass = 1200, massOffset = {0, -0.25, 0}}
+car:setVehicle{torque = 250, wheels = {
+    {entity = car:child("wheel_fl"), steer = 0.6}, {entity = car:child("wheel_fr"), steer = 0.6},
+    {entity = car:child("wheel_rl"), drive = 1, handBrake = 1}, {entity = car:child("wheel_rr"), drive = 1, handBrake = 1}}}
+car:drive(1)
+```
+
+A wheel has an `entity` (below the vehicle) that shows it, from which `position`, `radius` and `width` are measured, or these
+three; and `drive`, `steer` (radians), `brake`, `handBrake`, `grip`, `springFrequency`, `springDamping`, `travelUp`,
+`travelDown`, `suspension`, `mass`. The vehicle: `forward` (`"-z"`, the default, `"+z"`, `"+x"`, `"-x"`), `torque`, `idleRpm`,
+`maxRpm`, `gears` (a list), `reverseGear`, `finalDrive`, `shiftUpRpm`, `shiftDownRpm`, `shiftTime`, `brake`, `handBrake`,
+`antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`. What they mean:
+[hooks.md](hooks.md#vehicles).
+
 A `surface` is one of `"grass" "dirt" "sand" "gravel" "stone" "wood" "metal" "snow" "water"`.
 
 ### Sound
