@@ -27,6 +27,8 @@ add_library(iroha STATIC
     src/render/ray_scene.cpp
     src/render/shadow_cache.cpp
     src/render/global_illumination.cpp
+    src/render/clouds.cpp
+    src/render/cloud_renderer.cpp
     src/scene/scene.cpp
     src/scene/animation.cpp
     src/scene/scene_physics.cpp

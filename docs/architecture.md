@@ -788,6 +788,39 @@ Each layer may depend only on the layers below it.
   maps, but at froxel resolution. The screen-space shafts add the sharp structure close
   to the sun; their haze is separate from the fog's density, set by `intensity`.
 
+## Clouds (M47)
+
+`CloudSettings` (public) says what the sky is like; `CloudRenderer` (`engine/src/render/cloud_renderer.cpp`) turns it into a
+`gpu::Clouds` block per frame (`SceneGlobals::clouds`, null = none) and records the passes of `passes/clouds.slang`.
+
+- **Density** (`iroha/cloud_density.slang`) is built from the outside in: a tiling 2D texture of cells, thresholded by
+  the coverage; times a vertical profile whose top follows the cells (domes); minus a 128³ noise of billows from the thin
+  parts; minus a 32³ noise at the edges. The noises are generated on the GPU, once. Their values are spread evenly over
+  0..1 (through the normal distribution's integral, with mean and deviation measured), so thresholds are shares of area.
+- **Precision.** Patterns are read at `origin + offset from the camera × scale`. The origins (camera, minus what the wind has
+  blown, in tiles) are computed in double precision and wrapped, so clouds are the same 300 km from the world's origin and after
+  days of wind. The drift is kept per type of layer, so layers that come and go while the weather turns do not move others.
+- **A round planet** as a parabola: height = y + d² / 2R, exact enough to hundreds of kilometers, and without the
+  large numbers of a sphere's center. A ray's height is then quadratic in its length, which gives the spans inside the layers
+  (at most two each), the crossings of the sheets and the ground in closed form.
+- **March** (`csTrace`). Step length grows with distance; empty stretches are crossed at double steps with the density without
+  its finest noise, which is never less than the full one, and the march goes back one step when it finds something. If the
+  steps would not do, all get longer. Offsets vary per pixel and frame.
+- **Light.** Per sample, a few growing steps toward the sun; then four octaves of the single scattering formula for
+  multiple scattering (Wrenninge et al. 2013), chosen so that a sunlit deck is about 0.6 to 0.8 of a white wall, as measured
+  clouds are; plus the sky from above and the ground from below. Integration over a step conserves energy (Hillaire 2015).
+- **Images.** Two per frame: light and transmittance; and distances: to the first cloud, to the middle of them (weighted by
+  opacity), to the surface where the ray ended. The third makes it possible to tell what a texel does not know. For a point nearer
+  than that surface, the share of the clouds in front of it is `T^s`, with `s` its place between the first and the last cloud.
+  So one half-resolution image serves the opaque scene, transparent surfaces drawn later, and the sun shafts.
+- **Over time** (`csResolve`). One pixel in four of the half-resolution image is traced per frame. The others come from the
+  last frame, at where the clouds' middle was then (camera and wind), kept within the range of the traced neighbors, and
+  dropped where the ray used to end at another surface. The sun may move quickly: a pixel is renewed every four frames.
+- **Composite** at full resolution, with haze and the fog in front of the clouds, which stay out of the history. It also writes
+  the clouds' motion into the velocity buffer, by their opacity, for TAA and motion blur.
+- **llvmpipe**: loops in which every pixel has finished still run their loads there, through the pointers of pixels
+  that returned early: null. So `csTrace` has no early return, and texture indices and counts are read before the loops.
+
 ## Lens flare (M14)
 
 ```

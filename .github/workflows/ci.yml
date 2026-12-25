@@ -169,6 +169,9 @@ jobs:
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --shore --ocean-resolution 64 --wind 8,0
           # The sea as the CPU knows it is the one drawn, and things float on it
           ${{ matrix.sandbox }} --frames 110 --strict --no-gui --ocean-test --max-frame-delta 0.05 --no-fog --no-reflections --size 320x180
+          # Clouds: checked, then over the sea with everything on
+          ${{ matrix.sandbox }} --frames 260 --strict --no-gui --cloud-test --no-caustics --no-reflections --no-shadows --size 320x180
+          ${{ matrix.sandbox }} --frames 8 --strict --no-gui --clouds scattered --ocean --view 0,4000,0,0,3000,-3000 --size 640x360
           # Meshes created every frame, without waiting for the GPU
           ${{ matrix.sandbox }} --frames 12 --strict --no-gui --churn 16 --size 320x180
           # Shadow maps drawn again only where something changed

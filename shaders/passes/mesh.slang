@@ -48,6 +48,7 @@ import iroha.scene;
 import iroha.pbr;
 import iroha.lighting;
 import iroha.fog;
+import iroha.clouds;
 import iroha.caustics;
 import iroha.gi;
 #if defined(IROHA_CUSTOM_SURFACE) || defined(IROHA_CUSTOM_COLOR)
@@ -631,6 +632,7 @@ Shaded shadeSurface(MeshVaryings i, bool frontFace, bool masked, bool scatter) {
 #endif
     color += s.emissive * (g.exposure.y * clearcoatScaling(s)); // emission is under the coat too
     float4 fog = fogAtPoint(g, i.worldPos, i.position.xy, viewDepth);
+    if (gPush.clouds != 0) fog = withClouds(g, fog, i.worldPos, viewDepth); // both are between the camera and here
     color = color * fog.a + fog.rgb;
     scattered *= fog.a;
     reflectance *= fog.a;

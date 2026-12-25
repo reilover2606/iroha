@@ -121,6 +121,11 @@
 //   --floaters      a boat, a raft, crates and buoys on the ocean's waves (implies --ocean; also with --shore)
 //   --ocean-test    check that Ocean::surfaceAt is the sea as drawn and that things float on it (implies
 //                   --floaters --shore). Needs --frames 110
+//   --clouds NAME   a sky with clouds: clear, fair, scattered, broken, overcast, rain, storm, mackerel or
+//                   veiled
+//   --cloud-quality N   0 = low, 1 = medium (default), 2 = high, 3 = cinematic
+//   --cloud-test    check that the clouds cover, light, hide and hold still as they should. Needs --frames 260
+//   --cloud-gallery DIR   a picture of each kind of sky into DIR. Needs --frames 200
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
@@ -207,6 +212,7 @@
 //                   an SDR view of that signal: exercises the HDR output path anywhere
 //   --hdr-preview-stops S  scale the preview by 2^S (e.g. -2 shows 4x paper white as white)
 
+#include "cloud_test.hpp"
 #include "float_demo.hpp"
 #include "fly_camera.hpp"
 #include "ocean_test.hpp"
@@ -318,6 +324,8 @@ constexpr const char* kTonemapperArgs[] = {"none", "reinhard", "aces", "agx", "n
 constexpr const char* kAntiAliasing[] = {"none", "FXAA", "TAA"};
 constexpr const char* kAntiAliasingArgs[] = {"none", "fxaa", "taa"};
 constexpr const char* kPresets[] = {"day", "sunset", "night"};
+/// CloudSky, in order (--clouds NAME).
+constexpr std::string_view kSkies[] = {"clear", "fair", "scattered", "broken", "overcast", "rain", "storm", "mackerel", "veiled"};
 constexpr const char* kQuantizeModes[] = {"off", "levels", "palette"};
 /// Center of the --shallow-water pond: behind the test scene's spheres.
 const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
@@ -420,6 +428,10 @@ struct SandboxOptions {
     bool ragdolls = false;
     bool floaters = false;
     bool oceanTest = false;
+    std::optional<CloudSky> clouds;
+    CloudQuality cloudQuality = CloudQuality::Medium;
+    bool cloudTest = false;
+    std::filesystem::path cloudGallery;
     bool ragdollTest = false;
     std::string script;
     bool sounds = false;
@@ -649,6 +661,8 @@ protected:
         scene_->settings.caustics.enabled = options_.caustics;
         scene_->settings.sunShafts.enabled = options_.sunShafts;
         if (options_.shaftIntensity) scene_->settings.sunShafts.intensity = *options_.shaftIntensity;
+        if (options_.clouds) scene_->settings.clouds = CloudSettings::sky(*options_.clouds);
+        scene_->settings.clouds.setQuality(options_.cloudQuality);
         if (!options_.environmentLighting) scene_->settings.environment.ambient = AmbientMode::Hemisphere;
         if (options_.paused) togglePause();
 
@@ -830,6 +844,16 @@ protected:
             createFloaters();
             if (!options_.view) lookFrom(floatersAt() + glm::vec3(5.f, 4.f, -15.f), floatersAt() + glm::vec3(0.f, 0.f, 0.f));
         }
+        if (options_.cloudTest || !options_.cloudGallery.empty()) {
+            cloudTest_ = std::make_unique<sandbox::CloudTest>(*renderer(), *scene_,
+                                                              sandbox::CloudTest::Stage{[this](const glm::vec3& eye, const glm::vec3& target) { lookFrom(eye, target); },
+                                                                                        [this](f32 azimuth, f32 elevation) {
+                                                                                            sunAzimuth_ = azimuth;
+                                                                                            sunElevation_ = elevation;
+                                                                                            aimSun();
+                                                                                        }},
+                                                              options_.cloudGallery, options_.cloudQuality);
+        }
         if (options_.oceanTest && ocean_ && afloat_) oceanTest_ = std::make_unique<sandbox::OceanTest>(*renderer(), *scene_, kShorePosition);
 
         if (options_.ragdolls) {
@@ -921,6 +945,11 @@ protected:
         if (oceanTest_ && !oceanTest_->done()) {
             if (const auto look = oceanTest_->step(*ocean_, *waterPhysics_, *afloat_)) aimAt(*look);
         }
+        if (cloudTest_) cloudTest_->step();
+        if (cloudChange_ < 1.f) {
+            cloudChange_ = cloudChangeTime_ > 0.f ? std::min(cloudChange_ + static_cast<f32>(time().unscaledDelta) / cloudChangeTime_, 1.f) : 1.f;
+            scene_->settings.clouds = CloudSettings::mix(cloudsFrom_, cloudsTo_, cloudChange_);
+        }
         if (options_.clusterTest) runClusterTestStep();
         else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
             std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
@@ -968,6 +997,7 @@ protected:
         guiView();
         guiCameras();
         guiLighting();
+        guiClouds();
         guiScene();
         guiWater();
         guiFlowingWater();
@@ -1157,6 +1187,10 @@ protected:
         Renderer& r = *renderer();
         reportSteadiness();
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
+        if (cloudTest_) {
+            check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 260 and 200)");
+            cloudTest_.reset();
+        }
         if (oceanTest_) {
             check(oceanTest_->done() && oceanTest_->failures() == 0, "ocean test (it needs --frames 110)");
             oceanTest_.reset();
@@ -2163,6 +2197,7 @@ private:
         desc.resolution = resolution;
         desc.cascadeCount = cascades;
         desc.meshResolution = meshResolution;
+        if (scene_->settings.clouds.enabled) desc.meshExtent = 60000.f; // seen from up there
         desc.level = kOceanLevel;
         desc.shoreResolution = 4 * std::clamp(std::bit_ceil(resolution), 64u, 512u);
         auto ocean = Ocean::create(*renderer(), *gpu_, desc);
@@ -5467,6 +5502,76 @@ private:
         if (ImGui::SliderInt("shaft samples", &samples, 4, 32)) shafts.samples = static_cast<u32>(samples);
     }
 
+    void guiClouds() {
+        if (!ImGui::CollapsingHeader("Clouds")) return;
+        CloudSettings& c = scene_->settings.clouds;
+        ImGui::Checkbox("clouds", &c.enabled);
+        ImGui::SameLine();
+        const glm::uvec2 size = gpu_->stats().cloudSize;
+        ImGui::TextDisabled("%u layers, %u x %u", gpu_->stats().cloudLayers, size.x, size.y);
+        for (u32 i = 0; i < kCloudSkyCount; ++i) {
+            if (i % 5 != 0) ImGui::SameLine();
+            if (ImGui::SmallButton(kSkies[i].data())) {
+                // The new weather over a few seconds, with the quality as it is.
+                cloudsFrom_ = c;
+                cloudsTo_ = CloudSettings::sky(static_cast<CloudSky>(i));
+                for (u32 CloudSettings::* m : {&CloudSettings::resolutionDivisor, &CloudSettings::steps, &CloudSettings::lightSteps}) cloudsTo_.*m = c.*m;
+                cloudsTo_.interleaved = c.interleaved;
+                cloudsTo_.stepGrowth = c.stepGrowth;
+                cloudsTo_.response = c.response;
+                cloudsTo_.timeScale = c.timeScale;
+                cloudChange_ = 0.f;
+            }
+        }
+        ImGui::SliderFloat("change takes", &cloudChangeTime_, 0.f, 30.f, "%.0f s");
+        const char* qualities[] = {"low", "medium", "high", "cinematic"};
+        for (int q = 0; q < 4; ++q) {
+            if (q > 0) ImGui::SameLine();
+            if (ImGui::SmallButton(qualities[q])) c.setQuality(static_cast<CloudQuality>(q));
+        }
+        ImGui::SliderFloat("time-lapse", &c.timeScale, 0.f, 200.f, "%.0f x", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("haze distance", &c.hazeDistance, 5000.f, 200000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("sunlight in clouds", &c.sunScale, 0.f, 2.f);
+        ImGui::SliderFloat("sky light in clouds", &c.ambientScale, 0.f, 2.f);
+        ImGui::SliderFloat("silver lining", &c.anisotropy, 0.f, 0.95f);
+        for (usize i = 0; i < c.layers.size(); ++i) {
+            CloudLayer& l = c.layers[i];
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::TreeNode("layer")) {
+                ImGui::SliderFloat("coverage", &l.coverage, 0.f, 1.f);
+                ImGui::SliderFloat("variation", &l.variation, 0.f, 1.f);
+                ImGui::SliderFloat("base", &l.base, 0.f, 8000.f, "%.0f m");
+                ImGui::SliderFloat("thickness", &l.thickness, 50.f, 12000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+                ImGui::SliderFloat("size", &l.size, 200.f, 20000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+                ImGui::SliderFloat("density", &l.density, 0.001f, 0.2f, "%.4f 1/m", ImGuiSliderFlags_Logarithmic);
+                ImGui::SliderFloat("relief", &l.relief, 0.f, 1.f);
+                ImGui::SliderFloat("bottom fade", &l.bottomFade, 0.01f, 1.f);
+                ImGui::SliderFloat("top fade", &l.topFade, 0.01f, 1.f);
+                ImGui::SliderFloat("softness", &l.softness, 0.05f, 1.f);
+                ImGui::SliderFloat("billows", &l.billows, 0.f, 1.f);
+                ImGui::SliderFloat("detail", &l.detail, 0.f, 1.f);
+                ImGui::SliderFloat("wisps", &l.wisps, 0.f, 1.f);
+                ImGui::SliderFloat("anvil", &l.anvil, 0.f, 1.f);
+                ImGui::SliderFloat("rain", &l.rain, 0.f, 1.f);
+                ImGui::SliderFloat("lean", &l.lean, 0.f, 5000.f, "%.0f m");
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+        for (usize i = 0; i < c.sheets.size(); ++i) {
+            CloudSheet& s = c.sheets[i];
+            ImGui::PushID(static_cast<int>(i) + 100);
+            if (ImGui::TreeNode("high sheet")) {
+                ImGui::SliderFloat("coverage", &s.coverage, 0.f, 1.f);
+                ImGui::SliderFloat("thickness", &s.thickness, 0.f, 3.f);
+                ImGui::SliderFloat("height", &s.height, 3000.f, 14000.f, "%.0f m");
+                ImGui::SliderFloat("size", &s.size, 1000.f, 50000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        }
+    }
+
     /// The river and the tap.
     void guiSound() {
         if (!ImGui::CollapsingHeader("Sound")) return;
@@ -6510,6 +6615,10 @@ private:
     std::unique_ptr<sandbox::VehicleDemo> course_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
+    std::unique_ptr<sandbox::CloudTest> cloudTest_;
+    CloudSettings cloudsFrom_, cloudsTo_; ///< the weather turning, by hand
+    f32 cloudChange_ = 1.f;
+    f32 cloudChangeTime_ = 8.f;
     ModelHandle robot_;
 #if SANDBOX_HAS_LUA
     std::unique_ptr<sandbox::ScriptDemo> script_;
@@ -6924,6 +7033,20 @@ int main(int argc, char** argv) {
             options.floaters = options.ocean = true;
         } else if (arg == "--ocean-test") {
             options.oceanTest = options.floaters = options.ocean = options.shore = true;
+        } else if (arg == "--clouds" && i + 1 < argc) {
+            const std::string_view name = argv[++i];
+            const auto* found = std::find(std::begin(kSkies), std::end(kSkies), name);
+            if (found == std::end(kSkies)) {
+                log::error("--clouds: no sky named {}", name);
+            } else {
+                options.clouds = static_cast<CloudSky>(found - std::begin(kSkies));
+            }
+        } else if (arg == "--cloud-test") {
+            options.cloudTest = true;
+        } else if (arg == "--cloud-gallery" && i + 1 < argc) {
+            options.cloudGallery = argv[++i];
+        } else if (arg == "--cloud-quality" && i + 1 < argc) {
+            options.cloudQuality = static_cast<CloudQuality>(std::min(std::strtoul(argv[++i], nullptr, 10), 3ul));
         } else if (arg == "--cluster-test") {
             options.clusterTest = options.ruins = options.paused = true;
             options.antiAliasing = AntiAliasing::None;

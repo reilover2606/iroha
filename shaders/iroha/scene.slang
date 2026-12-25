@@ -498,7 +498,77 @@ public struct SceneGlobals {
     public float4 prevWindWindow;  // the same for prevWindMap, last frame's
     public uint windMap;           // sampled (passes/wind.slang): WindParts, NO_INDEX = none (compute it)
     public uint prevWindMap;
-    public uint2 pad3;
+    public GpuClouds* clouds;      // of this view; null = none
+};
+
+/// A layer of volumetric clouds (iroha/clouds.slang). Patterns are read from tiling textures at
+/// `origin + offset from the camera x scale`, the origins wrapped on the CPU, so that they stay
+/// precise anywhere in the world. "Pattern meters": meters along and across the layer's streaks.
+public struct GpuCloudLayer {
+    public float4 shape;    // base, thickness (m), coverage, extinction (1/m)
+    public float4 form;     // relief, bottom fade, top fade, softness
+    public float4 detail;   // billows, detail, wisps, anvil
+    public float4 pattern;  // rows of the 2x2 matrix from meters (x, z) to pattern meters
+    public float4 cells;    // xy: weather uv at the camera, z: uv per pattern meter, w: variation
+    public float4 regions;  // xy: uv of the larger pattern at the camera, z: uv per pattern meter, w: rain
+    public float4 billow;   // xyz: shape uvw at the camera (y: at height 0), w: uvw per meter
+    public float4 fine;     // the same of the detail texture
+    public float4 motion;   // xyz: meters moved since last frame, w: 1 = follows the map
+    public float4 lean;     // xy: meters (x, z) the top is ahead of the base
+};
+
+/// A thin sheet of high clouds.
+public struct GpuCloudSheet {
+    public float4 shape;    // height, coverage, optical thickness, channel of the weather texture
+    public float4 pattern;
+    public float4 cells;    // xy: uv at the camera, z: uv per pattern meter
+    public float4 regions;
+    public float4 motion;
+};
+
+/// The clouds of a view. The images hold, per pixel, the light they send to the camera (rgb,
+/// pre-exposed) and the light they let through (a), up to the farthest surface of the pixel; and
+/// where they are: distances (km) to the first of them, to their middle and to that surface.
+public struct GpuClouds {
+    public float4x4 invViewProjNoJitter;
+    public GpuCloudLayer layers[4];
+    public GpuCloudSheet sheets[3];
+    public float4 shells[4];       // xy: heights between which there are layers, disjoint and rising
+    public float4 mapRegion;       // xy: world xz of the map's first corner, zw: 1 / its size
+    public float4 albedo;          // rgb; a: multiplier of the sunlight
+    public float ambientScale;
+    public float anisotropy;
+    public float invHaze;          // 1 / m
+    public float maxDistance;
+    public float invDiameter;      // 1 / (2 x the planet's radius)
+    public float groundLevel;
+    public float stepGrowth;
+    public float response;
+    public uint layerCount;
+    public uint sheetCount;
+    public uint shellCount;
+    public uint map;               // sampled, NO_INDEX = none
+    public uint shapeNoise;        // sampled 3D: billows
+    public uint detailNoise;       // sampled 3D: r = round, g = wispy
+    public uint weather;           // sampled: r = cells, g = regions, b = streaks, a = ripples
+    public uint steps;
+    public uint lightSteps;
+    public uint frame;
+    public uint phase;             // which pixel of each 2x2 is computed this frame (interleaved)
+    public uint interleaved;
+    public uint2 size;             // of the images
+    public uint2 traceSize;
+    public uint2 fullSize;         // of the screen
+    public uint divisor;
+    public uint historyValid;
+    public float historyScale;     // this frame's pre-exposure over the last one's
+    public uint color;             // sampled: this frame's images
+    public uint place;
+    public uint colorOut;          // storage
+    public uint placeOut;
+    public uint prevColor;         // sampled: last frame's
+    public uint prevPlace;
+    public uint pad;
 };
 
 /// The probe grids' light on the surfaces of the depth prepass at half resolution, from every
@@ -536,7 +606,7 @@ public struct ScenePush {
     public uint background;        // sampled: the refraction background (mipmapped), NO_INDEX = none
     public uint layer;             // layered shadow passes: the cube face drawn
     public uint backgroundDepth;   // sampled: depth of the opaque scene behind refracting surfaces, NO_INDEX = none
-    public uint pad;
+    public uint clouds;            // 1 = surfaces drawn after the clouds: they are in front of them, too
 };
 
 public float3 transformPoint(GpuDraw d, float3 p) {
