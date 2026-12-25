@@ -9,6 +9,7 @@
 #include <glm/matrix.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
@@ -59,6 +60,10 @@ struct WaterPhysics::Impl {
     Physics& physics;
     std::unordered_map<const ShallowWater*, Swimmers> waters;
     std::unordered_map<u64, Swimmer> atSea;
+    // The sea's clock moves once per frame, the steps' in between.
+    const Ocean* ocean = nullptr;
+    f64 oceanTime = -1.0;
+    f32 ahead = 0.f;
 };
 
 WaterPhysics::WaterPhysics(Physics& physics) : impl_(std::make_unique<Impl>(physics)) {}
@@ -136,24 +141,100 @@ void WaterPhysics::couple(ShallowWater& water, const glm::mat4& transform, f32 d
 
 void WaterPhysics::couple(const Ocean& ocean, f32 dt) {
     Physics& physics = impl_->physics;
-    impl_->atSea.clear();
-    const f32 level = ocean.level();
+    if (impl_->ocean != &ocean || impl_->oceanTime != ocean.stats().time) {
+        impl_->ocean = &ocean;
+        impl_->oceanTime = ocean.stats().time;
+        impl_->ahead = 0.f;
+    }
+    // Not far ahead of a sea that stands still because nothing is drawn.
+    impl_->ahead = std::min(impl_->ahead + dt, 0.25f);
+    const f32 ahead = impl_->ahead;
+    auto& swimmers = impl_->atSea;
+    for (auto& [key, s] : swimmers) s.seen = false;
+
     constexpr f32 kFar = 1e5f;
-    for (const BodyHandle h : physics.bodiesIn({{-kFar, -kFar, -kFar}, {kFar, level, kFar}})) {
-        if (physics.type(h) == BodyType::Static) continue;
-        const glm::vec3 center = physics.centerOfMass(h);
-        if (const auto shore = ocean.shoreAt({center.x, center.z}); shore && !shore->reached) continue; // a dry basin
-        Impl::Swimmer& s = impl_->atSea[keyOf(h)];
+    const f32 highest = 2.f * ocean.stats().significantHeight + 2.f * ocean.stats().shoreWaveHeight * std::max(ocean.settings.shore.runup, 1.f);
+    const u32 side = std::clamp(settings.oceanSamples, 1u, 8u);
+    for (const BodyHandle h : physics.bodiesIn({{-kFar, -kFar, -kFar}, {kFar, ocean.level() + highest, kFar}})) {
+        const BodyType type = physics.type(h);
+        if (type == BodyType::Static) continue;
+        const auto [it, added] = swimmers.try_emplace(keyOf(h));
+        Impl::Swimmer& s = it->second;
+        s.seen = true;
         s.body = h;
-        s.depth = std::max(level - physics.bounds(h).min.y, 0.f);
-        if (physics.type(h) != BodyType::Dynamic || !physics.active(h)) continue;
+        const Aabb bounds = physics.bounds(h);
+        const glm::vec3 center = physics.centerOfMass(h);
+        const bool asleep = type == BodyType::Dynamic && !physics.active(h);
+        const OceanSurfacePoint middle = ocean.surfaceAt({center.x, center.z}, ahead);
+        s.depth = middle.wet ? std::max(middle.height - bounds.min.y, 0.f) : 0.f;
+        s.current = s.depth > 0.f ? middle.velocity : glm::vec3(0.f);
+        if (type != BodyType::Dynamic) continue;
+        if (asleep) {
+            // On the ground, or on calm water. Deep down, waves pass by overhead.
+            const bool under = middle.height > bounds.max.y + 0.5f && s.surface > bounds.max.y + 0.5f;
+            if (s.depth <= 0.f || under || std::abs(middle.height - s.surface) < 0.02f) continue;
+            physics.wake(h);
+        }
+        s.surface = middle.height;
+
+        // The plane that fits the water over the body's outline, by least squares: the points lie in a grid.
+        glm::vec3 normal(0.f, 1.f, 0.f), velocity = middle.velocity, point(center.x, middle.height, center.z);
+        const glm::vec3 size = bounds.extent();
+        if (side > 1 && std::max(size.x, size.z) > 1.5f) {
+            const glm::vec3 half = 0.5f * size, origin = bounds.center();
+            glm::vec3 sum(0.f);
+            f32 height = 0.f, weight = 0.f;
+            glm::vec2 slope(0.f), squares(0.f), mean(0.f);
+            struct Sample {
+                glm::vec2 at;
+                f32 height;
+            };
+            std::array<Sample, 64> samples;
+            u32 count = 0;
+            for (u32 z = 0; z < side; ++z) {
+                for (u32 x = 0; x < side; ++x) {
+                    // The middles of side x side parts of the outline.
+                    const glm::vec2 at = ((glm::vec2(x, z) + 0.5f) / static_cast<f32>(side) * 2.f - 1.f) * glm::vec2(half.x, half.z);
+                    const OceanSurfacePoint w = ocean.surfaceAt(glm::vec2(origin.x, origin.z) + at, ahead);
+                    if (!w.wet) continue;
+                    samples[count++] = {at, w.height};
+                    sum += w.velocity;
+                    height += w.height;
+                    mean += at;
+                    weight += 1.f;
+                }
+            }
+            if (count == 0) {
+                s.depth = 0.f;
+                continue;
+            }
+            height /= weight;
+            mean /= weight;
+            velocity = sum / weight;
+            for (u32 i = 0; i < count; ++i) {
+                const glm::vec2 d = samples[i].at - mean;
+                slope += d * (samples[i].height - height);
+                squares += d * d;
+            }
+            if (count == side * side) slope /= glm::max(squares, glm::vec2(1e-6f));
+            else slope = glm::vec2(0.f); // at the waterline
+            normal = glm::normalize(glm::vec3(-slope.x, 1.f, -slope.y));
+            point = {origin.x + mean.x, height, origin.z + mean.y};
+        } else if (middle.wet) {
+            normal = middle.normal;
+        } else {
+            continue;
+        }
         physics.applyBuoyancy(h,
-                              {.point = {center.x, level, center.z},
+                              {.point = point,
+                               .normal = normal,
+                               .velocity = velocity,
                                .density = settings.density,
                                .linearDrag = settings.linearDrag,
                                .angularDrag = settings.angularDrag},
                               dt);
     }
+    std::erase_if(swimmers, [](const auto& s) { return !s.second.seen; });
 }
 
 void WaterPhysics::release(ShallowWater& water) {
@@ -176,6 +257,7 @@ glm::vec3 WaterPhysics::current(BodyHandle body) const {
     for (const auto& [water, swimmers] : impl_->waters) {
         if (const auto it = swimmers.find(keyOf(body)); it != swimmers.end() && it->second.depth > 0.f) return it->second.current;
     }
+    if (const auto it = impl_->atSea.find(keyOf(body)); it != impl_->atSea.end()) return it->second.current;
     return glm::vec3(0.f);
 }
 

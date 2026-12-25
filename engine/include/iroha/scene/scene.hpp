@@ -52,6 +52,7 @@ struct SceneSettings {
     GlobalIlluminationSettings globalIllumination;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
+    CloudSettings clouds;
     Wind wind;
     ReverbSettings reverb; ///< the echo outside every ReverbZone
 };

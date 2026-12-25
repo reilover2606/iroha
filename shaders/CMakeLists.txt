@@ -27,6 +27,7 @@ set(engine_passes
     passes/water_spray.slang
     passes/water_stream.slang
     passes/sun_shafts.slang
+    passes/clouds.slang
     passes/depth_copy.slang
     passes/skinning.slang
     passes/subsurface.slang
@@ -56,6 +57,8 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/scene.slang
     iroha/lighting.slang
     iroha/fog.slang
+    iroha/clouds.slang
+    iroha/cloud_density.slang
     iroha/gi.slang
     iroha/caustics.slang
     iroha/tonemap.slang

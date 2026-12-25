@@ -398,6 +398,47 @@ struct GiPush {
     u32 depth; ///< csScreen: sampled depth buffer
 };
 
+// -- Clouds (iroha/clouds.slang, passes/clouds.slang); scene.slang explains the fields ----
+
+struct CloudLayerData {
+    glm::vec4 shape, form, detail, pattern, cells, regions, billow, fine, motion, lean;
+};
+
+struct CloudSheetData {
+    glm::vec4 shape, pattern, cells, regions, motion;
+};
+
+struct Clouds {
+    glm::mat4 invViewProjNoJitter;
+    CloudLayerData layers[4];
+    CloudSheetData sheets[3];
+    glm::vec4 shells[4];
+    glm::vec4 mapRegion;
+    glm::vec4 albedo; ///< a: multiplier of the sunlight
+    f32 ambientScale, anisotropy, invHaze, maxDistance;
+    f32 invDiameter, groundLevel, stepGrowth, response;
+    u32 layerCount, sheetCount, shellCount, map;
+    u32 shapeNoise, detailNoise, weather, steps;
+    u32 lightSteps, frame, phase, interleaved;
+    glm::uvec2 size, traceSize;
+    glm::uvec2 fullSize;
+    u32 divisor, historyValid;
+    f32 historyScale;
+    u32 color, place, colorOut;
+    u32 placeOut, prevColor, prevPlace, pad;
+};
+static_assert(sizeof(Clouds) == 64 + 4 * 160 + 3 * 80 + 64 + 32 + 16 * 9);
+
+struct CloudPush {
+    u64 globals;
+    u32 depth;
+    u32 color, place;
+    u32 target;
+    u32 size;
+    u32 pad;
+};
+static_assert(sizeof(CloudPush) == 32);
+
 struct SceneGlobals {
     glm::mat4 viewProj;
     glm::mat4 view;
@@ -468,7 +509,7 @@ struct SceneGlobals {
     glm::vec4 prevWindWindow; ///< last frame's
     u32 windMap;              ///< sampled, kNoIndex = none
     u32 prevWindMap;
-    glm::uvec2 pad3;
+    u64 clouds;               ///< Clouds (0 = none)
 };
 static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16 + 48);
 
@@ -506,7 +547,7 @@ struct ScenePush {
     u32 background; ///< sampled index of the refraction background (mipmapped), kNoIndex = none
     u32 layer;      ///< layered shadow passes: the cube face drawn
     u32 backgroundDepth = kNoIndex; ///< sampled depth of the opaque scene behind refracting surfaces, kNoIndex = none
-    u32 pad = 0;
+    u32 clouds = 0; ///< 1 = drawn after the clouds: apply them
 };
 static_assert(sizeof(ScenePush) == 32);
 

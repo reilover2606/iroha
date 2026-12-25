@@ -1,5 +1,6 @@
 #include "iroha/render/gpu_scene.hpp"
 
+#include "cloud_renderer.hpp"
 #include "global_illumination.hpp"
 #include "gpu_scene_types.hpp"
 #include "ray_scene.hpp"
@@ -635,6 +636,8 @@ struct GpuScene::Impl {
     // created when it first runs, freed when it is turned off.
     std::unique_ptr<RayScene> rayScene;
     std::unique_ptr<GlobalIllumination> gi;
+    std::unique_ptr<CloudRenderer> clouds; ///< from the first frame with clouds on
+    bool cloudsLastFrame = false;
     u64 rayDrawsVersion = 0, rayMaterialsVersion = 0; ///< tables the instances were gathered from
     bool rayVegetation = false;
     bool rayFailed = false;
@@ -796,6 +799,7 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.probeGlobals);
         }
         gi.reset();
+        clouds.reset();
         rayScene.reset();
         probePool.forEach([&](ReflectionProbeHandle, ProbeRecord& p) { destroyProbeMaps(p); });
         destroyProbeImages();
@@ -4566,6 +4570,28 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         g.ocean = fb.ocean.address;
     }
 
+    // -- Clouds.
+    bool cloudsOn = false;
+    if (view.clouds.enabled && view.debugView == SceneDebugView::Lit) {
+        if (!s.clouds) s.clouds = std::make_unique<CloudRenderer>(s.renderer, s.config.colorFormat, s.config.velocityFormat);
+        const TextureRecord* map = s.textures.get(view.clouds.map.texture);
+        g.clouds = s.clouds->prepare({.settings = view.clouds,
+                                      .wind = view.wind,
+                                      .invViewProjNoJitter = glm::mat4(glm::inverse(glm::dmat4(viewProj))),
+                                      .camera = cameraPos,
+                                      .screen = {target.width, target.height},
+                                      .time = view.time,
+                                      .preExposure = pre,
+                                      .frame = static_cast<u32>(frame.frameIndex),
+                                      .slot = frame.frameSlot,
+                                      .map = map ? map->image.sampledIndex : gpu::kNoIndex,
+                                      .cut = view.resetHistory});
+        cloudsOn = g.clouds != 0;
+    } else if (s.clouds) {
+        s.clouds->skipped();
+    }
+    s.cloudsLastFrame = cloudsOn;
+
     // -- Reflection probe captures: the camera's globals seen from the capture point, with
     // one light cluster that every pixel reads (the local lights nearest the capture
     // point that reach it), its own sun shadow in place of the cascades, the sky's
@@ -4590,6 +4616,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             cg.flags = 0;
             cg.debugView = 0;
             cg.lightCount = static_cast<u32>(lights.size());
+            cg.clouds = 0;
             cg.fog = fb.probeGlobals.address + Impl::kMaxProbeCaptures * probeStride;
             cg.causticLight = -1;
             cg.probes = 0;
@@ -4984,6 +5011,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             push.background = background;
             push.layer = layer;
             push.backgroundDepth = backgroundDepth;
+            push.clouds = cloudsOn && globals == 0 && first >= 4 ? 1u : 0u; // drawn after the clouds
             ctx.pushConstants(push);
             vkCmdDrawIndexedIndirectCount(
                 ctx.cmd(), commandsBuffer, u64((*layout)[viewIndex].start[bucket]) * sizeof(gpu::DrawCommand), countsBuffer,
@@ -5658,6 +5686,18 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     }
 
+    // -- Clouds, over the opaque scene and the sky. What is drawn later puts them in front of
+    // itself (iroha/clouds.slang).
+    std::array<GraphImage, 2> cloudImages{};
+    if (cloudsOn) {
+        s.clouds->addPasses(graph, fb.globals.address, color, velocity, depth, fogIntegrated);
+        cloudImages = s.clouds->images();
+    }
+    auto cloudReads = [&](PassBuilder& b, ShaderStages stages) {
+        if (!cloudsOn) return;
+        for (GraphImage img : cloudImages) b.sampled(img, stages);
+    };
+
     // -- Application passes after the opaque scene (Renderer::passHooks): before the
     // reflections, the refraction background and transparency, which all see them.
     if (PassHooks& hooks = frame.renderer.passHooks(); !hooks.empty(PassHookPoint::AfterOpaque)) {
@@ -5917,6 +5957,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.color(velocity, LoadOp::Load);
                 b.depth(depth, LoadOp::Load, 0.f, true);
                 shadingReads(b);
+                cloudReads(b, ShaderStages::Fragment);
                 if (hasBackground) b.sampled(background, ShaderStages::Fragment);
                 if (hasBackgroundDepth) b.sampled(backgroundDepth, ShaderStages::Fragment);
             },
@@ -5942,6 +5983,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.color(weight, LoadOp::Clear, glm::vec4(0.f));
                 b.depth(depth, LoadOp::Load, 0.f, false);
                 shadingReads(b);
+                cloudReads(b, ShaderStages::Fragment);
                 if (hasBackground) b.sampled(background, ShaderStages::Fragment);
                 if (hasBackgroundDepth) b.sampled(backgroundDepth, ShaderStages::Fragment);
             },
@@ -5972,6 +6014,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.color(velocity, LoadOp::Load);
                 b.depth(depth, LoadOp::Load, 0.f, false);
                 shadingReads(b);
+                cloudReads(b, ShaderStages::Fragment);
                 if (hasBackground) b.sampled(background, ShaderStages::Fragment);
                 if (hasBackgroundDepth) b.sampled(backgroundDepth, ShaderStages::Fragment);
             },
@@ -6061,6 +6104,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 "scene: sun shaft mask",
                 [&](PassBuilder& b) {
                     b.sampled(depth, ShaderStages::Compute);
+                    cloudReads(b, ShaderStages::Compute);
                     b.storageWrite(mask, ShaderStages::Compute);
                 },
                 [=](PassContext& ctx) {
@@ -6265,6 +6309,10 @@ GpuSceneStats GpuScene::stats() const {
     st.environmentLighting = s.lastEnvironmentLighting;
     st.environmentUpdates = s.environmentUpdates;
     st.sunShafts = s.lastSunShafts;
+    if (s.cloudsLastFrame) {
+        st.cloudLayers = s.clouds->layers();
+        st.cloudSize = s.clouds->size();
+    }
     st.lightSources = s.lastLightSources;
     return st;
 }

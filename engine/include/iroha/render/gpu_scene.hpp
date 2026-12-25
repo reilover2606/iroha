@@ -50,6 +50,8 @@
 #include "iroha/core/expected.hpp"
 #include "iroha/core/math.hpp"
 #include "iroha/core/types.hpp"
+#include "iroha/render/clouds.hpp"
+#include "iroha/render/handles.hpp"
 #include "iroha/render/render_graph.hpp"
 #include "iroha/render/resources.hpp"
 
@@ -70,25 +72,6 @@ namespace iroha {
 
 class Renderer;
 struct FrameContext;
-
-/// @brief Generational handle. `Tag` only distinguishes the handle types.
-template <class Tag>
-struct Handle {
-    static constexpr u32 kInvalid = 0xFFFFFFFFu;
-    u32 index = kInvalid;
-    u32 generation = 0;
-    [[nodiscard]] bool valid() const { return index != kInvalid; }
-    bool operator==(const Handle&) const = default;
-};
-
-using MeshHandle = Handle<struct MeshTag>;
-using TextureHandle = Handle<struct TextureTag>;
-using MaterialHandle = Handle<struct MaterialTag>;
-using InstanceHandle = Handle<struct InstanceTag>;
-using ModelHandle = Handle<struct ModelTag>;
-using LightHandle = Handle<struct LightTag>;
-using FogVolumeHandle = Handle<struct FogVolumeTag>;
-using ReflectionProbeHandle = Handle<struct ReflectionProbeTag>;
 
 /// @brief A texture plus the bindless sampler it is read with.
 struct TextureBinding {
@@ -782,6 +765,7 @@ struct SceneView {
     GlobalIlluminationSettings globalIllumination;
     CausticSettings caustics;
     SunShaftSettings sunShafts;
+    CloudSettings clouds;
     Wind wind;
     /// Clear the color target to this before drawing (nullopt = keep its contents). The
     /// sky, when on, covers every pixel that geometry does not.
@@ -900,6 +884,8 @@ struct GpuSceneStats {
     f32 causticExtent = 0.f;     ///< side of the caustic map's square in meters last frame, 0 = no caustics
     bool environmentLighting = false; ///< last frame's ambient light was image-based
     u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
+    u32 cloudLayers = 0;         ///< layers and sheets of clouds drawn last frame
+    glm::uvec2 cloudSize{0};     ///< resolution of their image
     bool sunShafts = false;      ///< sun shafts were drawn last frame (on, sun in front of the camera)
     u32 lightSources = 0;        ///< point and spot lights in view drawn as emitters (sourceRadius > 0)
     u32 skinnedInstances = 0;    ///< instances of skinned or morphed meshes

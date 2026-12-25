@@ -27,6 +27,8 @@ add_library(iroha STATIC
     src/render/ray_scene.cpp
     src/render/shadow_cache.cpp
     src/render/global_illumination.cpp
+    src/render/clouds.cpp
+    src/render/cloud_renderer.cpp
     src/scene/scene.cpp
     src/scene/animation.cpp
     src/scene/scene_physics.cpp
@@ -37,6 +39,7 @@ add_library(iroha STATIC
     src/render/post_process.cpp
     src/render/ocean.cpp
     src/render/ocean_shore.cpp
+    src/render/ocean_surface.cpp
     src/render/shallow_water.cpp
     src/render/water_spray.cpp
     src/render/water_stream.cpp
@@ -69,9 +72,9 @@ set_source_files_properties(
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
 # miniaudio and stb_vorbis, compiled in one file.
-# Splitting meshes takes ten times as long without optimization.
+# Splitting meshes takes ten times as long without optimization, and the sea is computed all the time.
 if(NOT MSVC)
-    set_source_files_properties(src/assets/mesh_clusters.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+    set_source_files_properties(src/assets/mesh_clusters.cpp src/render/ocean_surface.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
 set_source_files_properties(src/audio/miniaudio_impl.cpp
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")

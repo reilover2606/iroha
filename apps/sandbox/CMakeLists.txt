@@ -5,9 +5,11 @@ iroha_add_shaders(iroha_sandbox_shaders
         shaders/sandbox/hdr_preview.slang
         shaders/sandbox/surface.slang
         shaders/sandbox/hooks.slang
+        shaders/sandbox/ocean_test.slang
+        shaders/sandbox/cloud_test.slang
 )
 
-add_executable(iroha_sandbox main.cpp fly_camera.hpp physics_demo.cpp physics_demo.hpp physics_test.cpp physics_test.hpp ragdoll_demo.cpp ragdoll_demo.hpp ragdoll_test.cpp ragdoll_test.hpp ruins.cpp ruins.hpp sound_demo.cpp sound_demo.hpp vehicle_demo.cpp vehicle_demo.hpp
+add_executable(iroha_sandbox main.cpp cloud_test.cpp cloud_test.hpp float_demo.cpp float_demo.hpp fly_camera.hpp ocean_test.cpp ocean_test.hpp physics_demo.cpp physics_demo.hpp physics_test.cpp physics_test.hpp ragdoll_demo.cpp ragdoll_demo.hpp ragdoll_test.cpp ragdoll_test.hpp ruins.cpp ruins.hpp sound_demo.cpp sound_demo.hpp vehicle_demo.cpp vehicle_demo.hpp
     vehicle_test.cpp vehicle_test.hpp)
 target_link_libraries(iroha_sandbox PRIVATE iroha::iroha)
 target_compile_definitions(iroha_sandbox PRIVATE

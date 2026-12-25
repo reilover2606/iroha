@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M45 (detail levels). On top of the Vulkan core from M1,
+**Status:** milestone M47 (clouds). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -31,7 +31,7 @@ and glTF animations play on the entities, blended in cross-fades and layers (M32
 water flows and splashes (M34, M35), and the world can be heard, with the echo of its rooms and the walls in between (M36, M37), its water, wind and footsteps sounding by themselves (M38).
 What is hidden behind other objects is no longer drawn (M39), and things fall, collide, float and make noise, among characters that walk (M40).
 Lua scripts of an application can reach all of it (M41), cars, trucks and motorcycles drive (M42),
-and characters go limp, fall and get up again (M43). Of detailed meshes, only the parts in sight are drawn (M44), with fewer triangles where nobody can tell (M45).
+and characters go limp, fall and get up again (M43). Of detailed meshes, only the parts in sight are drawn (M44), with fewer triangles where nobody can tell (M45). Boats and crates ride the ocean's waves (M46), under clouds that one can fly through (M47).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -58,6 +58,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - GPU skinning of glTF skins and sparse morph targets: a compute pre-pass poses each instance, culled by pose-driven bounds
 - glTF animation playback (joints, nodes, morph weights): cross-fades, layers and one-shot clips on the scene's entities
 - Subsurface scattering (Burley diffusion profiles, screen space) and diffuse transmission (`KHR_materials_diffuse_transmission`), thin or thick
+- Clouds: volumetric layers of nine types to fly through, high sheets, weather that turns or follows a map, lit by the sun
 - Cloth sheen (`KHR_materials_sheen`): Charlie distribution with energy compensation, lit by lights and the environment
 - Screen-space reflections: Hi-Z ray marching at half resolution, roughness-aware cone filtering, temporal accumulation, falling back to the image-based environment
 - Wind on vegetation: bend over the root on an arc, per-stem flexible sway (lagging tops, a whipping second mode, cross-wind sway), fluid-like gust fronts that curl and break, leaf flutter, full detail near the camera only, in every pass (shadows included), with motion vectors

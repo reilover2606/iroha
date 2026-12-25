@@ -125,6 +125,15 @@ struct OceanShorePoint {
     bool reached = true;  ///< false in basins below sea level that the sea cannot reach
 };
 
+/// @brief The water at a point of the world (Ocean::surfaceAt).
+struct OceanSurfacePoint {
+    f32 height = 0.f;              ///< world y of the surface, waves included
+    glm::vec3 normal{0.f, 1.f, 0.f};
+    glm::vec3 velocity{0.f};       ///< of the water there: round and round with the waves (m/s)
+    f32 depth = 0.f;               ///< of the water under it down to the seabed; OceanSettings::depth without one
+    bool wet = true;               ///< false on dry land and in basins that the sea cannot reach
+};
+
 struct OceanSettings {
     bool paused = false;
     f32 timeScale = 1.f;
@@ -222,6 +231,12 @@ public:
     [[nodiscard]] bool hasSeabed() const;
     /// @brief The seabed at world x, z (interpolated); nothing outside it or without one.
     [[nodiscard]] std::optional<OceanShorePoint> shoreAt(glm::vec2 xz) const;
+
+    /// @brief Where the water is at world x, z, with its waves, `ahead` seconds after the last addPasses. The same waves
+    /// as drawn, computed on the CPU: nothing is late, no matter how many points or where. Without those shorter than
+    /// about 4 m, which hardly move anything. A few microseconds per point; the first call in every eighth of a second of
+    /// the sea's time takes about a millisecond more. Flat water before the first addPasses.
+    [[nodiscard]] OceanSurfacePoint surfaceAt(glm::vec2 xz, f32 ahead = 0.f) const;
 
     [[nodiscard]] MeshHandle mesh() const;
     /// The material: transmissive water (ior 1.33, roughness 0.04) with oceanSurface. Edit

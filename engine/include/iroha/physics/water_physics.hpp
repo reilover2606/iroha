@@ -29,6 +29,9 @@ struct WaterPhysicsSettings {
     f32 density = 1000.f;     ///< kg/m³ (sea water 1025)
     f32 linearDrag = 0.6f;    ///< how firmly the water holds things back and takes them along
     f32 angularDrag = 0.05f;
+    /// Points of the sea looked at per side of the outline of a body longer than 1.5 m, 1 to 8: it lies on the plane that
+    /// fits them best, so that a ship rides over waves shorter than itself. For smaller bodies one point is enough.
+    u32 oceanSamples = 3;
 };
 
 class WaterPhysics {
@@ -44,7 +47,8 @@ public:
     /// Dynamic ones float by their density and drift with the current. Before each step.
     /// `transform`: as given to ShallowWater::addPasses. The water allows 64 bodies: the lowest ones count.
     void couple(ShallowWater& water, const glm::mat4& transform, f32 dt);
-    /// @brief The sea at rest: bodies float at Ocean::level(). (Its waves are known to the GPU alone.)
+    /// @brief The sea with its waves (Ocean::surfaceAt): bodies rise and fall, tilt and move with them. They make none
+    /// themselves. A body asleep on calm water wakes when waves reach it. Any number of bodies, each at every step.
     void couple(const Ocean& ocean, f32 dt);
     /// @brief Take the bodies out of the water. Before a ShallowWater is destroyed.
     void release(ShallowWater& water);

@@ -15,6 +15,7 @@ import iroha.bindless;
 import iroha.scene;
 import iroha.fog;
 import iroha.tonemap;
+import iroha.clouds;
 
 struct SunShaftPush {
     SceneGlobals* globals;
@@ -46,6 +47,9 @@ void csMask(uint3 id: SV_DispatchThreadID) {
         float d = loadTexture2D(pc.source, min(p + int2(i & 1, i >> 1), full)).r;
         sky += d <= 0.0 ? 0.25 : 0.0;
     }
+    // Clouds are between the sky and the haze.
+    if (sky > 0.0 && cloudsEnabled(pc.globals))
+        sky *= cloudsInFront(pc.globals.clouds, (float2(id.xy) + 0.5) / float2(pc.size), 1e9).transmittance;
     storeImage2D(pc.target, id.xy, float4(sky, 0.0, 0.0, 0.0));
 }
 

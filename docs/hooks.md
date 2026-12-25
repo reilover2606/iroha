@@ -1215,6 +1215,7 @@ Per-frame input to `addPasses`:
 | `environment` | `SceneEnvironment`, below. |
 | `shadows` | `ShadowSettings`, below. |
 | `fog` | `VolumetricFogSettings`: see [Volumetric fog](#volumetric-fog). Off by default. |
+| `clouds` | `CloudSettings`: see [Clouds](#clouds). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
 | `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
@@ -2105,6 +2106,103 @@ transmissive surfaces focus as if smooth. The region is a single square: a large
 with spread-out glass gets coarse texels (lower `distance`). Blended materials cast no
 caustics.
 
+### Clouds
+
+Layers of volumetric clouds that the camera can fly through, and thin sheets of high clouds, lit by the sun and
+drifting with the global wind. They hide the sun, and what is behind them, by as much as they let through.
+
+```cpp
+scene.settings.clouds = iroha::CloudSettings::sky(iroha::CloudSky::Scattered); // a whole sky
+scene.settings.clouds.layers[0].coverage = 0.6f;                               // changed
+
+// Or put together:
+iroha::CloudSettings& c = scene.settings.clouds;
+c.enabled = true;
+c.layers = {iroha::CloudLayer::of(iroha::CloudType::Stratocumulus)};
+c.sheets = {iroha::CloudSheet::of(iroha::CloudSheetType::Cirrus)};
+
+// The weather turns, t from 0 to 1 over some minutes:
+scene.settings.clouds = iroha::CloudSettings::mix(fair, storm, t);
+```
+
+Set `SceneView::time` every frame, or the clouds stand still.
+
+**Whole skies** (`CloudSettings::sky`): `Clear`, `Fair`, `Scattered`, `Broken`, `Overcast`, `Rain`, `Storm`, `Mackerel`,
+`Veiled`. They return settings with `enabled` on, to change as you like.
+
+**Layers** (`CloudLayer::of(type)`, up to `kMaxLayers` = 4, which may overlap): `FairCumulus`, `Cumulus`, `ToweringCumulus`,
+`Cumulonimbus`, `Stratocumulus`, `Stratus`, `Nimbostratus`, `Altocumulus`, `Altostratus`. A type is only a set of values:
+
+| Field of `CloudLayer` | Default (cumulus) | Meaning |
+|---|---|---|
+| `base`, `thickness` | 1200, 1800 | Height of the undersides, and from there to the tallest tops (m, world Y). A `Stratus` with its base at the ground is hill fog. |
+| `coverage` | 0.4 | Share of the sky that is cloud, about, seen from right below; toward the horizon tall clouds close the gaps. |
+| `variation` | 0.4 | How much that differs from region to region, each some ten clouds wide. |
+| `size` | 2500 | Width of a typical cloud with its gap (m). Changing it moves the whole pattern. |
+| `density` | 0.05 | Extinction in the core (1/m): 0.01 a thin mist, 0.1 as thick as clouds get. |
+| `relief` | 0.8 | 0 = level tops, 1 = domes and towers. |
+| `bottomFade`, `topFade` | 0.08, 0.45 | Shares of the height over which the base thickens and the top thins out: small = flat. |
+| `softness` | 0.4 | How gradually clouds end to the sides. |
+| `billows`, `detail`, `wisps` | 0.7, 0.5, 0.2 | How deep the large and the small bulges cut, and whether the small ones are round (0) or torn (1). |
+| `anvil` | 0 | How far the tops spread sideways (thunderstorms). |
+| `rain` | 0 | Darker, denser clouds. |
+| `stretch`, `streakDirection` | 1, 0 | Clouds in rows: length over width, and which way (degrees, as `Wind::direction`). |
+| `windScale` | 1.5 | Speed, times the global wind's. |
+| `lean` | 300 | Meters that the tops are ahead of the bases, at 5 m/s of wind. |
+| `followsMap` | true | `CloudSettings::map` applies to it. |
+
+**Sheets** (`CloudSheet::of(type)`, up to 3): `Cirrus`, `Cirrocumulus`, `Cirrostratus`. A curved surface without thickness, so
+nearly free: `height`, `coverage`, `thickness` (optical), `size`, `stretch`, `streakDirection`, `windScale`.
+
+**Your own weather map** (`CloudSettings::map`): a texture over a region of the world (`center`, `size` in meters), for a storm
+over one valley or clear sky over the town. Red is the coverage (in place of the layer's), green the height (times the
+layer's), blue rain (added). It fades into the layers' own values at the edges. Create it with `srgb = false`.
+
+`CloudSettings`, the rest:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `albedo` | 1 | Color of the clouds themselves: ash, dust, another planet. |
+| `sunScale`, `ambientScale` | 1, 1 | Multipliers of the sunlight, and of the light of the sky and the ground, in the clouds. |
+| `anisotropy` | 0.8 | How strongly light goes on forward: the silver lining around the sun. |
+| `hazeDistance` | 45000 | Meters at which a cloud has taken on about two thirds of the color of the sky behind it. 0 = no haze. |
+| `maxDistance` | 120000 | Nothing is drawn beyond (m). |
+| `planetRadius`, `groundLevel` | 6371000, 0 | Clouds sink below the horizon with distance; the ground at that height hides what is below it. |
+| `evolution`, `timeScale` | 1, 1 | How fast clouds change shape; and the speed of that and the drift together (30 = a time-lapse). |
+| `offset` | 0, 0 | Shifts the pattern (m): another sky from the same settings, the same one every time. |
+
+**Quality.** `setQuality(CloudQuality::Low, Medium, High or Cinematic)` sets these, which can also be set one by one:
+
+| Field | Medium | Meaning |
+|---|---|---|
+| `resolutionDivisor` | 2 | The clouds' image is this much smaller than the screen: 1, 2 or 4. |
+| `interleaved` | true | Compute one pixel in four of that image per frame, the others from the last frames. |
+| `steps`, `stepGrowth` | 96, 0.015 | Most samples along a ray, and their distance over that from the camera. |
+| `lightSteps` | 6 | Samples toward the sun from each of them. |
+| `response` | 0.25 | Weight of a new sample over what is there: less is smoother, more follows quick changes of light sooner. |
+
+`Cinematic` is for pictures and films: full resolution, very fine steps. Clouds that fill the screen cost the most, above
+all when flying in and out of them; a clear sky costs next to nothing. The pass `scene: clouds` in the
+[GPU timings](#gpu-timings) says how much. `stats().cloudLayers` and `cloudSize` say what was drawn.
+
+**With the rest of the scene.** Clouds go over the opaque scene and the sky, up to each pixel's surface, so mountains stand
+in them and an airplane's wing stays in front. Transmissive and blended surfaces (water, glass) put the clouds in front of
+themselves, as they do with the fog. A custom shader that is drawn after `AfterOpaque` can do the same:
+
+```hlsl
+import iroha.clouds;
+float4 fog = withClouds(g, fogAtPoint(g, worldPos, pixel, viewDepth), worldPos, viewDepth); // color * fog.a + fog.rgb
+```
+
+Sun shafts, bloom, lens flare and spikes follow the clouds. The light is that of `SceneEnvironment::sunLight` (or the first
+directional light), so a moon that takes its place at night lights them, too. The clouds are drawn in the `Lit` debug view only.
+
+From up there one sees far: the ocean's grid ends 6 km from the camera by default (`OceanDesc::meshExtent`; 60 000 fits
+cameras at some kilometers), and so do terrains and the like.
+
+Limits, for now: they cast no shadows on the ground, and image-based lighting, reflection probes and the ocean's
+reflections still see the sky without them. Point and spot lights do not light them.
+
 ### Sun shafts
 
 Crepuscular rays: haze in front of the sun scatters its light toward the camera, and
@@ -2176,6 +2274,10 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: oit composite` | Graphics, full-screen triangle over `color`: weighted average color with coverage 1 - revealage, straight alpha blending. |
 | `scene: blend` | Graphics, with `orderIndependent` off: the blend buckets alpha blended into `color`, in draw order. |
 | `scene: light sources` | Graphics, additive over `color`, testing `depth` without writing it, when point or spot lights in view have a `sourceRadius`: one camera-facing disk per light (6 vertices, instanced), at the light's radiance (pre-exposed, clamped to 30 000), with fog transmittance. |
+| `scene: cloud noise` | Compute and transfer, in the first frame with clouds: their tiling noise textures and mips. |
+| `scene: clouds` | Compute, with clouds on, after the opaque scene and subsurface scattering: marches a ray per traced pixel. |
+| `scene: clouds resolve` | Compute: gathers this frame's pixels and the last ones into the clouds' image. |
+| `scene: clouds composite` | Graphics, full-screen triangle over `color` and `velocity`: the clouds in front of each pixel, with haze and fog. |
 | `scene: sun shaft mask` | Compute, half resolution, with sun shafts on and the sun in front of the camera: the sky coverage of each 2 × 2 block of depth (reverse-Z 0 = sky), R16F. |
 | `scene: sun shaft blur`, `scene: sun shaft blur (fine)` | Compute, half resolution: the average coverage along the ray toward the sun, jittered per pixel and frame; the second pass steps between the first's samples. |
 | `scene: sun shafts` | Graphics, full-screen triangle over `color`, additive: the haze's in-scattered sunlight times the lit share. |
@@ -2183,7 +2285,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
 lights), `shadowMaps` (cascades, spot maps and point cube maps in use), `pointShadowMaps`, `shadowViews` (one per map, six per cube), `shadowViewsDrawn` (with all their casters) and `shadowViewsSplit` (only the moving ones; the others were kept: `ShadowSettings::reuse`, `splitMoving`), `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
-`environmentLighting`, `environmentUpdates`, `sunShafts`, `lightSources` (point and spot
+`environmentLighting`, `environmentUpdates`, `cloudLayers`, `cloudSize`, `sunShafts`, `lightSources` (point and spot
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `morphTargetsLastFrame` and `morphBytes` (morph
@@ -2325,7 +2427,7 @@ components can live in the same registry (`scene.registry()`).
 | `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, clouds, wind}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -2934,6 +3036,7 @@ API:
 | `create(renderer, scene, desc)` | Creates the cascades' images (displacement and derivatives, `RGBA16F` with mips, imported into `scene` as textures), the grid mesh and the material. Fails with `InvalidArgument` for a resolution that is not 64 to 512 and a power of 2, a cascade count outside 1 to 4, patch sizes that are not positive and decreasing, or a mesh resolution outside 2 to 1024. `scene` must outlive it; destroying it clears the scene's waves. |
 | `addPasses(frame, deltaTime, wind)` | Advance by `deltaTime × timeScale` toward `wind` (regenerating the spectrum when the wind or a spectrum setting changed), update the cascades and hand them to the scene (`GpuScene::setOceanWaves`). Once per frame, before `GpuScene::addPasses`. |
 | `meshTransform(cameraPosition)` | The grid's transform: under the camera, snapped to `meshSpacing`, at the sea level. The shore's window follows the last position given here. |
+| `surfaceAt(xz, ahead = 0)` | Where the water is now, waves included: see [below](#where-is-the-water). |
 | `level()`, `setLevel(y)` | Height of the sea at rest. With a seabed, a change of more than 2 cm recomputes the shores in the next `addPasses`. |
 | `setSeabed(OceanSeabed)`, `clearSeabed()`, `hasSeabed()`, `shoreAt(xz)` | See [Shorelines](#shorelines). |
 | `mesh()`, `material()` | The grid and the material: transmissive (1), `ior` 1.33, roughness 0.04, `oceanSurface`. Edit it with `GpuScene::updateMaterial`, keeping `oceanSurface` and the transmission; its attenuation (what caustics under the water use) follows `settings.absorption`. |
@@ -2965,8 +3068,40 @@ Passes (compute, 8 × 8 groups, unless noted):
 | `ocean: shore waves`, `ocean: shore slopes`, `ocean: shore mips` | With a seabed: the waves at the shore and their foam in the window around the camera, their derivatives, and the mips of both. |
 | `ocean: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
 
-Limitations: no spray, and no interaction with objects other than the seabed (they stand
-in the sea without displacing it); seen from
+### Where is the water?
+
+`surfaceAt` answers for any point of the world, at once: the CPU computes the waves that the graphics
+card draws, from the same spectrum and the same random numbers, so nothing is read back and nothing is
+late. Shore waves, cliffs and dry basins are included.
+
+```cpp
+const iroha::OceanSurfacePoint w = ocean_->surfaceAt({eye.x, eye.z});
+const bool underwater = w.wet && eye.y < w.height;
+```
+
+| `OceanSurfacePoint` | Meaning |
+|---|---|
+| `height` | World y of the surface, waves included. |
+| `normal` | Of the surface. |
+| `velocity` | Of the water there (m/s): with the waves round and round. 0 while the ocean is paused. |
+| `depth` | From the surface to the seabed; `OceanSettings::depth` without one. |
+| `wet` | False on dry land and in basins that the sea cannot reach. |
+
+`ahead` looks into the future (or back) by seconds, for example at where a projectile will land. The time is
+that of the last `addPasses`; before the first one the sea is flat. To let bodies float, use
+[`WaterPhysics`](#floating-waterphysics), which does all this for you.
+
+- A point costs a few microseconds, so hundreds per frame are fine. Eight times per second of the sea's time
+  the next waves are transformed, which takes about a millisecond, and only if somebody asks.
+- Waves shorter than about 4 m are left out (with the default patch sizes), as are the ripples: what is drawn differs by
+  some centimeters, about 4 % of the waves' height at sea and 5 to 10 % in shallow water.
+- A change of the wind reaches `surfaceAt` within a quarter of a second of the drawn waves.
+- Far from the camera the drawn sea is smoother than the true one, and shore waves are drawn only in the window
+  around the camera; `surfaceAt` has them everywhere.
+- Call it from one thread at a time.
+
+Limitations: no spray, and no interaction with objects other than the seabed (they stand or float
+in the sea without displacing it: no wakes, and water shows inside an open boat); seen from
 under the surface it is not shaded as water; the grid is a heightfield displaced
 horizontally, so very choppy settings can fold it over itself.
 
@@ -3282,7 +3417,7 @@ renderer()->passHooks().remove(hookId_);
 
 | `PassHookPoint` | Run by | `color` |
 |---|---|---|
-| `AfterOpaque` | `GpuScene::addPasses`: after opaque and masked geometry, the sky and subsurface scattering; before screen-space reflections, the refraction background, transparency, light sources and sun shafts (which all see the result). | The scene's HDR target (pre-exposed radiance, `GpuSceneConfig::colorFormat`). |
+| `AfterOpaque` | `GpuScene::addPasses`: after opaque and masked geometry, the sky, subsurface scattering and clouds; before screen-space reflections, the refraction background, transparency, light sources and sun shafts (which all see the result). | The scene's HDR target (pre-exposed radiance, `GpuSceneConfig::colorFormat`). |
 | `BeforeTonemap` | `PostProcess::addPasses`, lit view only: after depth of field, TAA and motion blur; before bloom, lens flare, spikes, the histogram and tonemapping. | A copy of the image at that point (RGBA16F, pre-exposed), so the TAA history keeps none of the hooks' work. |
 | `AfterTransparency` | `GpuScene::addPasses`: after transmissive and blended surfaces; before light sources and sun shafts. For particles. | The scene's HDR target. |
 | `AfterTonemap` | `PostProcess::addPasses`, every view: after tonemapping, Oklab grading, FXAA and quantization. | The post output, encoded for `display` (sRGB in SDR, PQ in HDR10, linear scRGB). |
@@ -3942,15 +4077,21 @@ void onFixedUpdate(iroha::f64 dt) override {
 | Method | Notes |
 |---|---|
 | `couple(shallowWater, transform, dt)` | `transform` as given to its `addPasses`. A `ShallowWater` allows 64 bodies: of more, the lowest count. |
-| `couple(ocean, dt)` | At `Ocean::level()`: the GPU alone knows the waves. |
+| `couple(ocean, dt)` | The sea with its waves ([`Ocean::surfaceAt`](#where-is-the-water)): bodies rise, fall, tilt and move with them, and wake when waves reach them. Any number of bodies, everywhere. They make no waves themselves. |
 | `release(shallowWater)` | Before the water is destroyed. |
 | `depth(body)`, `current(body)` | How deep its lowest point is under water, and how the water flows there. |
-| `settings` | `density` (1000), `linearDrag` (0.6), `angularDrag` (0.05). |
+| `settings` | `density` (1000), `linearDrag` (0.6), `angularDrag` (0.05), `oceanSamples` (3): the points per side at which the sea is looked at under a body longer than 1.5 m. More for ships longer than some 20 m, so that they bridge the waves. |
+
+Floating on the sea: a body floats by its density, and a hull is as heavy as its mass over the volume of its
+shapes, for a hollow boat closed boxes of about 250 kg/m³. Lower the center of mass with `BodyDesc::massOffset`, or it
+rolls over. Breaking waves carry things to the beach; for that the ground must be solid: a height field from the same
+heights as `Ocean::setSeabed`. `depth(body)` follows the waves, for swimming. Try the sandbox with `--floaters`, also with
+`--shore` or `--wind 15,0`.
 
 Do not also call `addBody` for the same thing. The basin itself must be solid for things to lie on its
 bed: make a height field from the same heights as `ShallowWaterDesc::bed`.
 
-Limits: the water around a body is known a few frames late, and by its bounds (a ball, a box or a
+Limits: in a `ShallowWater`, the water around a body is known a few frames late, and by its bounds (a ball, a box or a
 capsule).
 
 ### When does it cost what?
@@ -4007,7 +4148,7 @@ If your scripts run in environments of their own (`sol::environment`, `_ENV`), p
 | `physics`, `world` | false: no bodies, characters and rays; no wind and sky. |
 | `global` | The table's name, `"iroha"`. Empty: no global; use `push`. |
 | `model`, `mesh`, `material`, `sound`, `geometry` | A name in a script to a handle. An invalid handle = unknown, an error for the script. Unset: scripts cannot use these. |
-| `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. |
+| `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. At sea: `const auto w = ocean.surfaceAt({p.x, p.z}); return w.wet ? std::max(w.height - p.y, 0.f) : 0.f;` |
 | `pushVector` | Give scripts your own vector type instead of `iroha.vec3`. Taking vectors needs no hook: anything with `x`, `y`, `z` works. |
 | `onError` | Errors in functions the engine called, with traceback. Default: the log. |
 
@@ -4065,8 +4206,8 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and
-  floating on the ocean's waves (today at its level);
+- **Next:** cloud shadows on the ground, clouds in the ambient light and reflections, a moon beside the sun; then cloth.
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and wakes of boats on the ocean;
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,
