@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M45 (detail levels). On top of the Vulkan core from M1,
+**Status:** milestone M46 (floating on the ocean). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -31,7 +31,7 @@ and glTF animations play on the entities, blended in cross-fades and layers (M32
 water flows and splashes (M34, M35), and the world can be heard, with the echo of its rooms and the walls in between (M36, M37), its water, wind and footsteps sounding by themselves (M38).
 What is hidden behind other objects is no longer drawn (M39), and things fall, collide, float and make noise, among characters that walk (M40).
 Lua scripts of an application can reach all of it (M41), cars, trucks and motorcycles drive (M42),
-and characters go limp, fall and get up again (M43). Of detailed meshes, only the parts in sight are drawn (M44), with fewer triangles where nobody can tell (M45).
+and characters go limp, fall and get up again (M43). Of detailed meshes, only the parts in sight are drawn (M44), with fewer triangles where nobody can tell (M45). Boats and crates ride the ocean's waves (M46).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set

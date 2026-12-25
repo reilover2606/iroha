@@ -1129,6 +1129,22 @@ the coast takes over.
 - **Dry basins** are cut out of the surface by a discard in `psTransmission` and the caustic
   pass only, so the opaque entry points stay free of discards (see the depth prepass).
 
+**On the CPU** (`engine/src/render/ocean_surface.cpp`, `Ocean::surfaceAt`, M46). Floating needs the sea's height
+in every physics step. A readback would be frames late, and would have to know beforehand where. Instead the CPU
+repeats the synthesis, which is cheap for the waves that move things:
+
+- Same hash, same spectrum, same rounding of ω, but only the middle 128² wavevectors of the first cascade (and of the
+  next one if that does not resolve waves of 5 m). A change to `passes/ocean.slang` or `ocean_shore.slang` must be made here too;
+  `--ocean-test` fails otherwise.
+- The transforms run for fixed moments, 1/8 s of sea time apart, and only when asked. Four of them, joined by a
+  Catmull-Rom spline, give the height at any time, and the spline's slope the water's velocity. In space the
+  spline is bicubic. The GPU samples texel i at (i + ½)/N, half a texel off where the transform puts it; the CPU follows.
+- The waves move water sideways as well, so the water at x rests elsewhere: up to four fixed-point steps find where.
+- At a coast, the cascades' fades and the cliffs' blocking come from the seabed's fields, and `csShore`'s formula is
+  evaluated at the point. Its velocity is a difference over 50 ms.
+- `WaterPhysics::couple(ocean)` looks ahead by the steps made since the sea's last `addPasses`, fits a plane through the
+  water under a body's outline and gives it to `Physics::applyBuoyancy` with the mean velocity.
+
 ## Skinning (M20) and morph targets (M21)
 
 Skinned and morphed meshes are posed by a compute pre-pass, so nothing downstream knows

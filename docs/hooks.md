@@ -2934,6 +2934,7 @@ API:
 | `create(renderer, scene, desc)` | Creates the cascades' images (displacement and derivatives, `RGBA16F` with mips, imported into `scene` as textures), the grid mesh and the material. Fails with `InvalidArgument` for a resolution that is not 64 to 512 and a power of 2, a cascade count outside 1 to 4, patch sizes that are not positive and decreasing, or a mesh resolution outside 2 to 1024. `scene` must outlive it; destroying it clears the scene's waves. |
 | `addPasses(frame, deltaTime, wind)` | Advance by `deltaTime × timeScale` toward `wind` (regenerating the spectrum when the wind or a spectrum setting changed), update the cascades and hand them to the scene (`GpuScene::setOceanWaves`). Once per frame, before `GpuScene::addPasses`. |
 | `meshTransform(cameraPosition)` | The grid's transform: under the camera, snapped to `meshSpacing`, at the sea level. The shore's window follows the last position given here. |
+| `surfaceAt(xz, ahead = 0)` | Where the water is now, waves included: see [below](#where-is-the-water). |
 | `level()`, `setLevel(y)` | Height of the sea at rest. With a seabed, a change of more than 2 cm recomputes the shores in the next `addPasses`. |
 | `setSeabed(OceanSeabed)`, `clearSeabed()`, `hasSeabed()`, `shoreAt(xz)` | See [Shorelines](#shorelines). |
 | `mesh()`, `material()` | The grid and the material: transmissive (1), `ior` 1.33, roughness 0.04, `oceanSurface`. Edit it with `GpuScene::updateMaterial`, keeping `oceanSurface` and the transmission; its attenuation (what caustics under the water use) follows `settings.absorption`. |
@@ -2965,8 +2966,40 @@ Passes (compute, 8 × 8 groups, unless noted):
 | `ocean: shore waves`, `ocean: shore slopes`, `ocean: shore mips` | With a seabed: the waves at the shore and their foam in the window around the camera, their derivatives, and the mips of both. |
 | `ocean: publish` | Empty: hands the textures to the scene passes (sampled by every stage). |
 
-Limitations: no spray, and no interaction with objects other than the seabed (they stand
-in the sea without displacing it); seen from
+### Where is the water?
+
+`surfaceAt` answers for any point of the world, at once: the CPU computes the waves that the graphics
+card draws, from the same spectrum and the same random numbers, so nothing is read back and nothing is
+late. Shore waves, cliffs and dry basins are included.
+
+```cpp
+const iroha::OceanSurfacePoint w = ocean_->surfaceAt({eye.x, eye.z});
+const bool underwater = w.wet && eye.y < w.height;
+```
+
+| `OceanSurfacePoint` | Meaning |
+|---|---|
+| `height` | World y of the surface, waves included. |
+| `normal` | Of the surface. |
+| `velocity` | Of the water there (m/s): with the waves round and round. 0 while the ocean is paused. |
+| `depth` | From the surface to the seabed; `OceanSettings::depth` without one. |
+| `wet` | False on dry land and in basins that the sea cannot reach. |
+
+`ahead` looks into the future (or back) by seconds, for example at where a projectile will land. The time is
+that of the last `addPasses`; before the first one the sea is flat. To let bodies float, use
+[`WaterPhysics`](#floating-waterphysics), which does all this for you.
+
+- A point costs a few microseconds, so hundreds per frame are fine. Eight times per second of the sea's time
+  the next waves are transformed, which takes about a millisecond, and only if somebody asks.
+- Waves shorter than about 4 m are left out (with the default patch sizes), as are the ripples: what is drawn differs by
+  some centimeters, about 4 % of the waves' height at sea and 5 to 10 % in shallow water.
+- A change of the wind reaches `surfaceAt` within a quarter of a second of the drawn waves.
+- Far from the camera the drawn sea is smoother than the true one, and shore waves are drawn only in the window
+  around the camera; `surfaceAt` has them everywhere.
+- Call it from one thread at a time.
+
+Limitations: no spray, and no interaction with objects other than the seabed (they stand or float
+in the sea without displacing it: no wakes, and water shows inside an open boat); seen from
 under the surface it is not shaded as water; the grid is a heightfield displaced
 horizontally, so very choppy settings can fold it over itself.
 
@@ -3942,15 +3975,21 @@ void onFixedUpdate(iroha::f64 dt) override {
 | Method | Notes |
 |---|---|
 | `couple(shallowWater, transform, dt)` | `transform` as given to its `addPasses`. A `ShallowWater` allows 64 bodies: of more, the lowest count. |
-| `couple(ocean, dt)` | At `Ocean::level()`: the GPU alone knows the waves. |
+| `couple(ocean, dt)` | The sea with its waves ([`Ocean::surfaceAt`](#where-is-the-water)): bodies rise, fall, tilt and move with them, and wake when waves reach them. Any number of bodies, everywhere. They make no waves themselves. |
 | `release(shallowWater)` | Before the water is destroyed. |
 | `depth(body)`, `current(body)` | How deep its lowest point is under water, and how the water flows there. |
-| `settings` | `density` (1000), `linearDrag` (0.6), `angularDrag` (0.05). |
+| `settings` | `density` (1000), `linearDrag` (0.6), `angularDrag` (0.05), `oceanSamples` (3): the points per side at which the sea is looked at under a body longer than 1.5 m. More for ships longer than some 20 m, so that they bridge the waves. |
+
+Floating on the sea: a body floats by its density, and a hull is as heavy as its mass over the volume of its
+shapes, for a hollow boat closed boxes of about 250 kg/m³. Lower the center of mass with `BodyDesc::massOffset`, or it
+rolls over. Breaking waves carry things to the beach; for that the ground must be solid: a height field from the same
+heights as `Ocean::setSeabed`. `depth(body)` follows the waves, for swimming. Try the sandbox with `--floaters`, also with
+`--shore` or `--wind 15,0`.
 
 Do not also call `addBody` for the same thing. The basin itself must be solid for things to lie on its
 bed: make a height field from the same heights as `ShallowWaterDesc::bed`.
 
-Limits: the water around a body is known a few frames late, and by its bounds (a ball, a box or a
+Limits: in a `ShallowWater`, the water around a body is known a few frames late, and by its bounds (a ball, a box or a
 capsule).
 
 ### When does it cost what?
@@ -4007,7 +4046,7 @@ If your scripts run in environments of their own (`sol::environment`, `_ENV`), p
 | `physics`, `world` | false: no bodies, characters and rays; no wind and sky. |
 | `global` | The table's name, `"iroha"`. Empty: no global; use `push`. |
 | `model`, `mesh`, `material`, `sound`, `geometry` | A name in a script to a handle. An invalid handle = unknown, an error for the script. Unset: scripts cannot use these. |
-| `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. |
+| `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. At sea: `const auto w = ocean.surfaceAt({p.x, p.z}); return w.wet ? std::max(w.height - p.y, 0.f) : 0.f;` |
 | `pushVector` | Give scripts your own vector type instead of `iroha.vec3`. Taking vectors needs no hook: anything with `x`, `y`, `z` works. |
 | `onError` | Errors in functions the engine called, with traceback. Default: the log. |
 
@@ -4065,8 +4104,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and
-  floating on the ocean's waves (today at its level);
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and wakes of boats on the ocean;
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,

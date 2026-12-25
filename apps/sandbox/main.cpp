@@ -118,6 +118,9 @@
 //   --no-audio      without sound
 //   --physics       a yard with crates, a wrecking ball, a door, stairs, a lift and a robot that walks
 //                   (arrows: walk it, Space: jump, B: throw a ball)
+//   --floaters      a boat, a raft, crates and buoys on the ocean's waves (implies --ocean; also with --shore)
+//   --ocean-test    check that Ocean::surfaceAt is the sea as drawn and that things float on it (implies
+//                   --floaters --shore). Needs --frames 110
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
@@ -204,7 +207,9 @@
 //                   an SDR view of that signal: exercises the HDR output path anywhere
 //   --hdr-preview-stops S  scale the preview by 2^S (e.g. -2 shows 4x paper white as white)
 
+#include "float_demo.hpp"
 #include "fly_camera.hpp"
+#include "ocean_test.hpp"
 #include "physics_demo.hpp"
 #include "physics_test.hpp"
 #include "ragdoll_demo.hpp"
@@ -413,6 +418,8 @@ struct SandboxOptions {
     bool physics = false;
     bool vehicles = false;
     bool ragdolls = false;
+    bool floaters = false;
+    bool oceanTest = false;
     bool ragdollTest = false;
     std::string script;
     bool sounds = false;
@@ -819,6 +826,12 @@ protected:
             if (!options_.view) lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
 
+        if (options_.floaters) {
+            createFloaters();
+            if (!options_.view) lookFrom(floatersAt() + glm::vec3(5.f, 4.f, -15.f), floatersAt() + glm::vec3(0.f, 0.f, 0.f));
+        }
+        if (options_.oceanTest && ocean_ && afloat_) oceanTest_ = std::make_unique<sandbox::OceanTest>(*renderer(), *scene_, kShorePosition);
+
         if (options_.ragdolls) {
             createStage();
             if (!options_.view) lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
@@ -889,6 +902,7 @@ protected:
             throwFloaters(h);
             waterPhysics_->couple(*pool_, glm::translate(glm::mat4(1.f), kPoolPosition), h);
         }
+        if (ocean_) waterPhysics_->couple(*ocean_, h);
         scene_->stepPhysics(h);
         if (worldSounds_) worldSounds_->from(*physics_);
         if (yard_) yard_->afterStep(h);
@@ -904,6 +918,9 @@ protected:
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
         if (options_.occlusionTest) runOcclusionTestStep();
+        if (oceanTest_ && !oceanTest_->done()) {
+            if (const auto look = oceanTest_->step(*ocean_, *waterPhysics_, *afloat_)) aimAt(*look);
+        }
         if (options_.clusterTest) runClusterTestStep();
         else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
             std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
@@ -1140,6 +1157,10 @@ protected:
         Renderer& r = *renderer();
         reportSteadiness();
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
+        if (oceanTest_) {
+            check(oceanTest_->done() && oceanTest_->failures() == 0, "ocean test (it needs --frames 110)");
+            oceanTest_.reset();
+        }
         if (options_.occlusionTest && !occlusionReported_) log::error("Occlusion test: not finished, it needs --frames 110");
         if (options_.timings || walkViews_.x > 0) reportTimings();
         if (options_.churn.x > 0) reportChurn();
@@ -1184,6 +1205,7 @@ protected:
         }
         if (yard_) yard_->report();
         if (stage_) stage_->report();
+        if (afloat_ && ocean_) afloat_->report(*ocean_, *waterPhysics_);
         if (course_) course_->report();
         if (pool_ && physics_) {
             for (const Floater& f : floaters_) {
@@ -1966,6 +1988,36 @@ private:
         stage_ = std::make_unique<sandbox::RagdollDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kStagePosition);
     }
 
+    /// On the sea's level: off the platform, or off the beach.
+    [[nodiscard]] glm::vec3 floatersAt() const {
+        const glm::vec2 xz = ocean_ && ocean_->hasSeabed() ? kShorePosition + glm::vec2(-52.f, -26.f) : glm::vec2(-32.f, 32.f);
+        return {xz.x, ocean_ ? ocean_->level() : kOceanLevel, xz.y};
+    }
+
+    void createFloaters() {
+        if (afloat_ || !ocean_ || !startPhysics()) return;
+        addShoreGround();
+        afloat_ = std::make_unique<sandbox::FloatDemo>(*scene_, boxMesh(), ballMesh(), floatersAt());
+    }
+
+    /// The shore, for things to run aground on.
+    void addShoreGround() {
+        if (!physics_ || !scene_->valid(shoreEntity_)) return;
+        constexpr u32 kSide = 161;
+        constexpr f32 kCell = kShoreSize / static_cast<f32>(kSide - 1);
+        std::vector<f32> heights;
+        for (u32 j = 0; j < kSide; ++j) {
+            for (u32 i = 0; i < kSide; ++i) heights.push_back(shoreGround(static_cast<f32>(i) * kCell - 0.5f * kShoreSize, static_cast<f32>(j) * kCell - 0.5f * kShoreSize));
+        }
+        const auto ground = physics_->createHeightField({.heights = heights, .size = {kSide, kSide}, .spacing = glm::vec2(kCell)});
+        if (!ground) {
+            log::error("Shore: {}", ground.error().message);
+            return;
+        }
+        BodyDesc solid{.shapes = {PhysicsShape::of(*ground)}, .surface = StepSurface::Sand};
+        scene_->setRigidBody(shoreEntity_, solid);
+    }
+
     void createCourse() {
         if (course_ || !startPhysics()) return;
         course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
@@ -1991,6 +2043,12 @@ private:
             lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
         if (yard_) yard_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Afloat");
+        if (!afloat_ && ocean_ && ImGui::Button("things on the sea")) {
+            createFloaters();
+            lookFrom(floatersAt() + glm::vec3(5.f, 4.f, -15.f), floatersAt());
+        }
+        if (afloat_ && ocean_) afloat_->gui(*ocean_, *waterPhysics_);
         ImGui::SeparatorText("Ragdolls");
         if (!stage_ && ImGui::Button("create stage")) {
             createStage();
@@ -2009,6 +2067,7 @@ private:
         scene_->setPhysics(nullptr);
         yard_.reset();
         stage_.reset();
+        afloat_.reset();
         course_.reset();
         waterPhysics_.reset();
         physics_.reset();
@@ -6449,6 +6508,8 @@ private:
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
     std::unique_ptr<sandbox::RagdollDemo> stage_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
+    std::unique_ptr<sandbox::FloatDemo> afloat_;
+    std::unique_ptr<sandbox::OceanTest> oceanTest_;
     ModelHandle robot_;
 #if SANDBOX_HAS_LUA
     std::unique_ptr<sandbox::ScriptDemo> script_;
@@ -6859,6 +6920,10 @@ int main(int argc, char** argv) {
             options.detail = std::strtof(argv[++i], nullptr);
         } else if (arg == "--no-clusters") {
             options.clusters = false;
+        } else if (arg == "--floaters") {
+            options.floaters = options.ocean = true;
+        } else if (arg == "--ocean-test") {
+            options.oceanTest = options.floaters = options.ocean = options.shore = true;
         } else if (arg == "--cluster-test") {
             options.clusterTest = options.ruins = options.paused = true;
             options.antiAliasing = AntiAliasing::None;

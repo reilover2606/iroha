@@ -251,6 +251,8 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--vehicle-test` | Accelerate, brake, turn, climb, jump and lean without a window or a GPU, then exit (4 if a check fails). Takes a second. |
 | `--script F` | Run a Lua file with the engine's functions ([scripting.md](scripting.md)). `apps/sandbox/assets/scripts/guard.lua` is a guard who walks his round, sees a visitor and runs after him. Its globals `eye` and `target` place the camera. Exits with 4 after an error in the script. |
 | `--script-test` | Check vectors, events, timers, sounds, errors and lifetimes of the Lua functions without a window or a GPU, then exit (4 if a check fails). `--self-test` checks the rest. |
+| `--floaters` | Implies `--ocean`. Add a boat, a raft, crates and buoys that ride the waves; with `--shore` off its beach. |
+| `--ocean-test` | Implies `--floaters --shore`. Compare `Ocean::surfaceAt` with the sea as drawn, at sea, in a storm, in the shallows, in the surf and at cliffs, and check that things float on it, then exit (4 if a check fails). Needs `--frames 110`. |
 | `--physics-test` | Drop, stack, walk, float and measure without a window or a GPU, then exit (4 if a check fails). Takes seconds. |
 | `--wading` | Add a pool with a robot wading through it, and balls and crates that float in it (`WaterBody`, `WaterPhysics`, `WaterSpray`). The camera starts there. |
 | `--faucet` | Add a tap running into a sink (`WaterStream` pouring into a `ShallowWater` with a drain). The camera starts there. |

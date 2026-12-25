@@ -4,6 +4,7 @@
 #include "iroha/render/pipeline.hpp"
 #include "iroha/render/renderer.hpp"
 #include "ocean_shore.hpp"
+#include "ocean_surface.hpp"
 
 #include <glm/common.hpp>
 #include <glm/exponential.hpp>
@@ -204,6 +205,8 @@ struct Ocean::Impl {
     f32 shoreFrequency = 0.f; ///< waves per second, 0 = not set yet
     f32 shoreWavelength = 0.f;
     mutable glm::vec2 cameraXz{0.f}; ///< from the last meshTransform
+    std::unique_ptr<sea::Waves> seaWaves; ///< surfaceAt's
+    sea::Shore shoreNow;
 
     Impl(Renderer& r, GpuScene& s, const OceanDesc& d) : renderer(r), device(r.device()), scene(s), desc(d) {}
 
@@ -237,6 +240,15 @@ struct Ocean::Impl {
     Expected<void> init() {
         const u32 n = desc.resolution;
         logSize = static_cast<u32>(std::countr_zero(n));
+        // surfaceAt: the cascades of the waves that move things.
+        std::vector<sea::Tile> tiles;
+        for (u32 c = 0; c < desc.cascadeCount; ++c) {
+            const f32 size = desc.patchSizes[static_cast<int>(c)];
+            const glm::vec2 b = band(c);
+            tiles.push_back({size, b.x, b.y, n, c});
+            if (size <= 5.f * 64.f || tiles.size() == 2) break; // sea::Waves has 128 texels: down to 5 m
+        }
+        seaWaves = std::make_unique<sea::Waves>(std::move(tiles));
         PipelineManager& pm = renderer.pipelines();
         struct Entry {
             PipelineHandle* handle;
@@ -543,6 +555,99 @@ std::optional<OceanShorePoint> Ocean::shoreAt(glm::vec2 xz) const {
                            .reached = sample(s.shoreFields.surface).y > -0.5f};
 }
 
+OceanSurfacePoint Ocean::surfaceAt(glm::vec2 xz, f32 ahead) const {
+    const Impl& s = *impl_;
+    OceanSurfacePoint out;
+    out.height = s.desc.level;
+    out.depth = std::max(settings.depth, 0.1f);
+    if (!std::isfinite(xz.x) || !std::isfinite(xz.y) || !s.spectrumValid) return out;
+    const f32 later = settings.paused || !std::isfinite(ahead) ? 0.f : ahead * std::max(settings.timeScale, 0.f);
+    s.seaWaves->setTime(s.time + static_cast<f64>(later));
+    const f32 choppiness = std::clamp(settings.choppiness, 0.f, 2.f);
+    const bool coast = s.hasSeabed() && !s.shoreFields.surface.empty();
+    const glm::vec2 cells = glm::vec2(s.seabedResolution);
+    const glm::vec2 extent = cells * s.seabedCell;
+    const bool shoreWaves = coast && s.shoreNow.frequency > 0.f;
+
+    // oceanShore of scene.slang.
+    struct Ground {
+        f32 depth;
+        glm::vec4 field;
+    };
+    const auto ground = [&](glm::vec2 at) {
+        const glm::vec2 uv = (at - s.seabedCenter) / extent + 0.5f;
+        Ground g{0.f, sea::sampleField(s.shoreFields.surface, s.seabedResolution, uv)};
+        const glm::vec2 beyond = glm::max(glm::abs(uv - 0.5f) - 0.5f, glm::vec2(0.f)) * extent;
+        g.depth = g.field.x > 0.f ? g.field.x + 0.1f * glm::length(beyond) : g.field.x;
+        return g;
+    };
+    // oceanDisplacement: the water that rests at `at`.
+    const auto moved = [&](glm::vec2 at) {
+        sea::Motion sum;
+        const Ground g = coast ? ground(at) : Ground{};
+        for (usize i = 0; i < s.seaWaves->tileCount(); ++i) {
+            sea::Motion m = s.seaWaves->sample(i, at);
+            f32 share = 1.f;
+            if (coast) {
+                const u32 c = s.seaWaves->tile(i).index;
+                const f32 fade = c == 0 ? s.stats.shoreDepth : std::min(s.stats.shoreDepth, s.desc.patchSizes[static_cast<int>(c)] / 12.f);
+                share = glm::smoothstep(0.f, std::max(fade, 1e-3f), g.depth);
+            }
+            const glm::vec3 scale = share * glm::vec3(choppiness, 1.f, choppiness);
+            sum.offset += m.offset * scale;
+            sum.velocity += m.velocity * scale;
+        }
+        if (!coast) return sum;
+        // Solid shores: the water rises against them instead of moving through them.
+        const glm::vec2 blocked(g.field.z, g.field.w);
+        const f32 share = glm::length(blocked), gain = 1.f + std::max(g.field.y, 0.f);
+        for (glm::vec3* v : {&sum.offset, &sum.velocity}) {
+            v->y *= gain;
+            if (share <= 1e-4f) continue;
+            const glm::vec2 stopped = blocked * (glm::dot(glm::vec2(v->x, v->z), blocked) / share);
+            *v -= glm::vec3(stopped.x, 0.f, stopped.y);
+        }
+        if (shoreWaves) {
+            constexpr f32 kStep = 0.05f;
+            const glm::vec3 now = sea::shoreOffset(s.shoreNow, s.shoreFields, s.seabedResolution, at, later * s.shoreNow.frequency);
+            sum.offset += now;
+            if (now != glm::vec3(0.f) && !settings.paused) {
+                const glm::vec3 before =
+                    sea::shoreOffset(s.shoreNow, s.shoreFields, s.seabedResolution, at, (later - kStep) * s.shoreNow.frequency);
+                // A crest that jumps from wave to wave is not a current.
+                sum.velocity += glm::clamp((now - before) / kStep, glm::vec3(-10.f), glm::vec3(10.f));
+            }
+        }
+        return sum;
+    };
+    // The water at xz rests elsewhere: the one that the waves have moved here. Converges where they do not fold over.
+    const auto heightAt = [&](glm::vec2 at, glm::vec2& rest, sea::Motion& m) {
+        for (int i = 0; i < 4; ++i) {
+            m = moved(rest);
+            const glm::vec2 off = rest + glm::vec2(m.offset.x, m.offset.z) - at;
+            if (glm::dot(off, off) < 1e-6f) break;
+            rest -= off;
+        }
+        return m.offset.y;
+    };
+    glm::vec2 rest = xz;
+    sea::Motion here;
+    out.height += heightAt(xz, rest, here);
+    out.velocity = here.velocity * (settings.paused ? 0.f : std::max(settings.timeScale, 0.f));
+    constexpr f32 kApart = 0.5f;
+    glm::vec2 restX = rest + glm::vec2(kApart, 0.f), restZ = rest + glm::vec2(0.f, kApart);
+    sea::Motion unused;
+    const f32 dx = heightAt(xz + glm::vec2(kApart, 0.f), restX, unused) - here.offset.y;
+    const f32 dz = heightAt(xz + glm::vec2(0.f, kApart), restZ, unused) - here.offset.y;
+    out.normal = glm::normalize(glm::vec3(-dx, kApart, -dz));
+    if (coast) {
+        const Ground g = ground(xz);
+        out.depth = std::max(out.height - s.desc.level + g.depth, 0.f);
+        out.wet = out.depth > 0.f && g.field.y > -0.5f;
+    }
+    return out;
+}
+
 MeshHandle Ocean::mesh() const { return impl_->mesh; }
 MaterialHandle Ocean::material() const { return impl_->material; }
 const OceanDesc& Ocean::desc() const { return impl_->desc; }
@@ -590,6 +695,21 @@ void Ocean::addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind) {
         regenerate = std::abs(key[i] - s.spectrumKey[i]) > 1e-5f * std::max(1.f, std::abs(key[i]));
     }
     if (regenerate) {
+        bool jump = !s.spectrumValid || dt <= 0.f;
+        for (usize i = 0; i < key.size() && !jump; ++i) jump = std::abs(key[i] - s.spectrumKey[i]) > 0.02f * std::max(1.f, std::abs(key[i]));
+        s.seaWaves->setSpectrum({.windSpeed = speed,
+                              .windAngle = angle,
+                              .depth = std::max(st.depth, 0.1f),
+                              .alpha = alpha,
+                              .peakOmega = peak,
+                              .tailOmega = tailOmega,
+                              .gamma = gamma,
+                              .swell = std::max(st.swell, 0.f),
+                              .shortWavesFade = std::max(st.shortWavesFade, 0.f),
+                              .amplitude = std::max(st.amplitude, 0.f),
+                              .period = period,
+                              .seed = s.desc.seed},
+                             jump);
         s.spectrumKey = key;
         s.spectrumValid = true;
         ++s.stats.spectrumUpdates;
@@ -789,6 +909,18 @@ void Ocean::addPasses(FrameContext& frame, f32 deltaTime, const Wind& wind) {
         vmaFlushAllocation(s.device.allocator(), s.shoreParams[slot].allocation, 0, VK_WHOLE_SIZE);
         s.shoreBase = corner;
         s.shoreHistory = true;
+        s.shoreNow = {.region = sp.region,
+                      .wind = sp.wind,
+                      .center = sp.center,
+                      .lean = sp.lean,
+                      .phase = sp.phase,
+                      .frequency = sp.frequency,
+                      .height = sp.height,
+                      .wavelength = sp.wavelength,
+                      .depth = sp.depth,
+                      .runup = sp.runup,
+                      .variation = sp.variation,
+                      .leeExposure = sp.leeExposure};
 
         const GraphBuffer shoreBuffer = graph.importBuffer("ocean shore params", s.shoreParams[slot]);
         shoreDisp = graph.importImage("ocean shore displacement", s.shoreDisplacement, kRead);
