@@ -69,7 +69,12 @@ inline constexpr u32 kSkyTexture = 2;
 inline constexpr u32 kAmbientHemisphere = 0;
 inline constexpr u32 kAmbientEnvironment = 1;
 
-inline constexpr u32 kCountStride = 8; ///< counters per view (6 buckets, padded)
+// Counters per view: the commands in each bucket, then those below.
+inline constexpr u32 kCountStride = 24;
+inline constexpr u32 kCountReserved = 8;   ///< + bucket (of the first four): commands promised to clustered draws
+inline constexpr u32 kCountTriangles = 12; ///< drawn
+inline constexpr u32 kCountClusters = 13;  ///< drawn
+inline constexpr u32 kCountDraws = 16;     ///< + bucket: draws, whatever number of commands each has
 
 // Fog::flags
 inline constexpr u32 kFogEnabled = 1u << 0;
@@ -152,9 +157,33 @@ struct Draw {
     u32 prevBaseVertex;     ///< vertices of the previous frame (skinned draws), else baseVertex
     f32 strandRootWidth;    ///< strand meshes: ribbon width at the root (mesh units), 0 = not strands
     f32 strandTipWidth;     ///< at the tip
-    u32 pad;
+    u32 clusters;           ///< 1 + the slot of its ClusterHeader in the vertex buffer, 0 = drawn as a whole
 };
 static_assert(sizeof(Draw) == 192);
+
+/// Before a mesh's MeshClusters, in the vertex buffer, each in the place of a vertex.
+struct ClusterHeader {
+    u32 count;
+    u32 pad[11];
+};
+static_assert(sizeof(ClusterHeader) == 48);
+
+/// passes/cull.slang: up to 64 clusters of a draw, to be tested for a view.
+struct ClusterTask {
+    u32 draw;
+    u32 view;
+    u32 first;
+    u32 mask[2];
+};
+static_assert(sizeof(ClusterTask) == 20);
+
+/// The head of the task buffer: for each of the two steps, the groups to dispatch and the tasks there are.
+struct ClusterWork {
+    u32 groups[3];
+    u32 count;
+};
+static_assert(sizeof(ClusterWork) == 16);
+inline constexpr u32 kClusterTaskRow = 128;
 
 struct DrawCommand {
     u32 indexCount;
@@ -177,8 +206,9 @@ struct View {
     /// the world origin (shadow views: anchored near the camera or light). w: shadow views
     /// skip draws fewer texels across (ShadowSettings::minCasterTexels).
     glm::vec4 origin;
+    glm::uvec4 clusterCommands; ///< room for commands of clusters in each of the first four buckets
 };
-static_assert(sizeof(View) == 208);
+static_assert(sizeof(View) == 224);
 
 struct Light {
     glm::vec3 position;
@@ -480,6 +510,8 @@ inline constexpr u32 kCullHistory = 1u << 1;      ///< the pyramid holds the las
 inline constexpr u32 kCullOrthographic = 1u << 2;
 inline constexpr u32 kCullOpaque = 1u << 3;       ///< the depth prepass has the opaque buckets
 inline constexpr u32 kCullMasked = 1u << 4;       ///< and the masked ones
+inline constexpr u32 kCullClusters = 1u << 5; ///< cluster by cluster (SceneView::clusterCulling)
+inline constexpr u32 kCullLate = 1u << 6;     ///< csClusters: the tasks of the late step
 
 struct CullPush {
     u64 globals;
@@ -491,9 +523,12 @@ struct CullPush {
     u32 levels;
     u32 flags;             ///< kCull*
     u32 lateView;
+    u32 marks;             ///< where the marks of occlusion culling are, in commands
+    u64 clusterWork;       ///< two ClusterWork, then the ClusterTasks
+    u32 lateTasks;         ///< the first ClusterTask of the late step
     u32 pad;
 };
-static_assert(sizeof(CullPush) == 112);
+static_assert(sizeof(CullPush) == 128);
 
 struct OcclusionPyramidPush {
     u64 pyramid;

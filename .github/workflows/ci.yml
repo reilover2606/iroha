@@ -173,6 +173,9 @@ jobs:
           ${{ matrix.sandbox }} --frames 128 --strict --no-gui --shadow-test --preset night --no-fog --no-caustics --no-reflections --size 320x180
           # Occlusion culling: the same image with and without it
           ${{ matrix.sandbox }} --frames 110 --strict --no-gui --occlusion-test --no-fog --no-caustics --no-reflections --size 320x180
+          # Cluster culling: the same images with and without; then too few commands for all clusters
+          ${{ matrix.sandbox }} --frames 110 --strict --no-gui --cluster-test --no-fog --no-reflections --size 320x180
+          ${{ matrix.sandbox }} --frames 110 --strict --no-gui --cluster-test --cluster-commands 3000 --no-fog --no-reflections --size 320x180
           # Ray-traced global illumination (the sky alone where lavapipe has no ray queries)
           ${{ matrix.sandbox }} --frames 6 --strict --no-gui --probes --gi-probes --size 640x360
           ${{ matrix.sandbox }} --frames 8 --strict --no-gui --hall --preset night --gi --gi-grids 2 --gi-rays 32 --steadiness 3 --hall-dark 5 --timings --size 640x360

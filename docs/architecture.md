@@ -246,7 +246,22 @@ Each layer may depend only on the layers below it.
   tangents in x and y), and compared at the finest level where 4 × 4 texels cover it: hidden when its
   nearest point is farther than all of them. The jitter of TAA is part of the projection.
   `--occlusion-test` compares every pixel with and without it on a path of turns, cuts and moving objects.
-- **Clusters.** 16 × 9 tiles in screen space times 24 exponential depth slices between
+- **Cluster culling (M44).** `buildMeshClusters` (meshoptimizer) sorts a mesh's triangles into clusters of up to 128, each a
+  run of indices with a bounding sphere and a cone that holds its normals (`MeshCluster`, stored among the vertices like
+  skins). Everything else stays indexed drawing: no mesh shaders, the same pipelines and vertex shaders.
+  `csCull` turns a visible draw with clusters into tasks of 64, `csClusters` runs one group per task (indirect dispatch), tests
+  each cluster and writes one command per run of visible neighbors. For the camera, clusters that the last frame hides become a task
+  for the late step, a mask telling which, so the two phases of occlusion culling hold for clusters as they do for draws.
+  The facing test takes place in object space: the side a triangle shows does not change with the transform, but a cone does
+  under uneven scale.
+  Each bucket of each view has room for all draws as a whole and for a fixed number of cluster commands. A draw reserves one per
+  cluster before it is split, and is drawn whole if there is no room: too small a budget costs speed, never triangles.
+  The mesh's own triangles stay as they were given, for acceleration structures (which address them by number), blending
+  and whole draws. Shadow maps draw both sides of every triangle, so facing away does not help there. Leaving away-facing clusters
+  of closed meshes out saved only 8 % (rough surfaces face every way within a cluster) and changed pixels along
+  shadow edges, where slope-scaled bias differs between the two sides.
+  `--cluster-test` compares every pixel with and without: single- and double-sided, masked, swaying, mirrored and unevenly scaled walls.
+- **Clusters (of lights).** 16 × 9 tiles in screen space times 24 exponential depth slices between
   `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
   outside the camera frustum and puts directional lights first; the cluster pass tests
   each light's bounding sphere (a cone's tight sphere for spots) against the cluster's

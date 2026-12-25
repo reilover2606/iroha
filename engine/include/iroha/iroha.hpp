@@ -12,6 +12,7 @@
 #include "iroha/core/time.hpp"
 #include "iroha/core/types.hpp"
 #include "iroha/assets/image.hpp"
+#include "iroha/assets/mesh_clusters.hpp"
 #include "iroha/assets/model.hpp"
 #include "iroha/assets/palette.hpp"
 #include "iroha/assets/sound.hpp"

@@ -928,6 +928,7 @@ buffers) and `.glb`. Blender's glTF exporter output loads as-is.
 
 | `GltfLoadOptions` | Default | Meaning |
 |---|---|---|
+| `clusters` | true | Split large static meshes for [cluster culling](#cluster-culling) on the loading thread. |
 | `generateTangents` | true | Compute tangents for primitives that have UVs but no `TANGENT`. |
 | `generateNormals` | true | Flat normals for primitives without `NORMAL`. |
 | `decodeThreads` | 0 | Image decode threads (0 = hardware concurrency). |
@@ -1084,6 +1085,7 @@ class Game : public iroha::Application {
 | `reflectionProbeShadowResolution` | 1024 | Size of the sun shadow map each probe capture renders (one per capture of a frame, at most 4). |
 | `giProbes` | (20, 10, 20) | Probes of each [global illumination](#global-illumination) grid (x, height, z; at least 4). About 1.6 KB per probe and grid, for 6 grids (38 MB), created when it first runs. |
 | `rayTrianglesPerFrame` | 2000000 | Triangles whose acceleration structures are built per frame, at least one mesh. |
+| `maxClusterCommands` | 262144 | For [cluster culling](#cluster-culling): the most clusters of the objects a view sees, per kind of material: the camera; half as many for a sun cascade, an eighth for other views. Objects beyond that are drawn as a whole. 20 bytes each, taken only as far as the scene has clusters. 0 = no clusters. |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
@@ -1100,7 +1102,7 @@ returns false.
 
 | Method | Notes |
 |---|---|
-| `createMesh(vertices, indices, name, skin = {}, morphTargets = {})` | Upload a triangle list into the shared buffers, without waiting for the GPU. Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). |
+| `createMesh(vertices, indices, name, skin = {}, morphTargets = {}, clusters = nullptr)` | Upload a triangle list into the shared buffers, without waiting for the GPU. Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). `clusters`: see [Cluster culling](#cluster-culling). |
 | `createGridMesh(vertices, size, uvMin = 0, uvMax = 1, name)` | A flat grid in the XZ plane facing +Y: `vertices.x` × `vertices.y` vertices (at least 2 each) spanning `size` meters, centered on the origin, UVs from `uvMin` to `uvMax` (u along +X, v along +Z), tangents along +X. For [displacement-mapped](#displacement-maps) surfaces put `uvMin` and `uvMax` at the centers of the map's first and last texels, so every vertex samples exactly one texel. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
@@ -1313,8 +1315,8 @@ nothing to prepare or bake.
 
 - **What hides:** opaque and alpha-masked surfaces of the depth prepass (`opaqueDepthPrepass`,
   `maskedDepthPrepass`). Glass and blended surfaces hide nothing, but are left out when hidden.
-- **What is left out:** whole instances. So a town merged into one mesh gains nothing, and one
-  mesh per house, with its furniture as instances of its own, gains most. Bounds are
+- **What is left out:** whole instances, and [clusters](#cluster-culling) of large static ones. Skinned, morphed
+  and small meshes have no clusters: there, one mesh per thing gains most. Bounds are
   spheres: long thin objects count as larger than they are, and are drawn more often.
 - **Bounds must be true.** Surface shaders of your own that move vertices need
   `Material::displacementBound`, as for the frustum. Objects that reach out of their bounds used to vanish at
@@ -1324,6 +1326,47 @@ nothing to prepare or bake.
   and compare `Renderer`'s GPU timings.
 - `stats()`: `occlusionLastFrame`, `occludedDraws` (in the frustum, hidden), `lateDraws`
   (came into sight in that frame). `totalVisibleDraws` counts what was drawn.
+
+### Cluster culling
+
+On by default (`SceneView::clusterCulling`). Static meshes of 512 triangles and more are split into clusters of
+about 128 neighboring triangles, and each view draws only the clusters it sees. The image is the same.
+
+| View | Left out |
+|---|---|
+| The camera | Clusters outside the frustum, facing away, or hidden behind others (with [occlusion culling](#occlusion-culling)) |
+| Sun, spot and point shadow maps | Clusters outside the map |
+| Reflection probe captures | Clusters outside the view or facing away |
+
+It is made for meshes of many triangles: detailed walls, ruins, rocks, scanned objects. In the sandbox's `--ruins`
+the camera, close to a wall, draws 0.04 instead of 1.1 million triangles. Shadow maps gain less: a map sees most of what
+is near.
+
+**Nothing has to be done for it.** `loadGltf` splits meshes as it loads. For a mesh that the application makes, `createMesh`
+returns at once and a background thread splits it: half a second for a million triangles in a release build. Until
+then it is drawn as a whole. To have the clusters from the first frame on, split it on a thread of your own:
+
+```cpp
+#include <iroha/assets/mesh_clusters.hpp>
+
+// On any thread:
+iroha::MeshClusters clusters = iroha::buildMeshClusters(vertices, indices);
+// On the main thread:
+auto wall = gpuScene->createMesh(vertices, indices, "wall", {}, {}, &clusters);
+```
+
+`createMesh` checks that the clusters belong to these vertices and indices, and makes new ones if you changed the mesh in between.
+Empty clusters (`iroha::MeshClusters whole;`) say that a mesh shall always be drawn as a whole.
+
+- **Without clusters:** meshes with a skin or morph targets, strands, grids (`createGridMesh`), the ocean, and
+  instances with a blended or transmissive material. These are drawn as before.
+- **Double-sided materials** keep their back faces, so `doubleSided = false` where nobody sees them saves up to half.
+  Materials that move vertices (wind, displacement) keep them, too.
+- **Bounds:** as for occlusion culling, a surface shader that moves vertices needs `Material::displacementBound`.
+- **Memory:** the triangles once more, sorted (12 bytes each), and 48 bytes a cluster.
+- **Replacing a mesh every frame?** Pass empty clusters, or the background thread never catches up.
+- `stats()`: `clusteredMeshes`, `clustersPending`, `clusters` (of all instances), `clustersTested` and `clustersDrawn` (the camera's),
+  `trianglesDrawn` (the camera's) and `shadowTriangles`: compare them with `clusterCulling` on and off.
 
 ### Image-based lighting
 
@@ -2068,6 +2111,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
 | `scene: skinning` | Compute, when skinned or morphed instances changed pose or weights this frame or last frame: one dispatch per instance (64 threads per group, one thread per vertex) blends its morph targets, applies its joints, and writes the posed vertices and last frame's positions into its own ranges of the vertex buffer. The pass orders its writes against earlier frames' readers and makes them visible to every later stage itself (the ranges live outside the graph). |
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones; then, per probe captured this frame, six face views (opaque and masked only) and its sun shadow view. Skipped when there are no instances. |
+| `scene: cull clusters` | Compute, with `clusterCulling` and meshes that have clusters: one group per up to 64 clusters of a draw that `scene: cull` found visible (indirect dispatch); tests each and appends one command per run of visible neighbors. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map that has to be drawn (maps whose content is unchanged are kept: `ShadowSettings::reuse`): depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
 | `scene: probe sun shadow` | Graphics, one per probe captured this frame, with a sun: depth of the opaque and masked buckets from the sun, an orthographic box around the capture sphere. |
@@ -2085,6 +2129,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: depth prepass` | Graphics into `depth` only, on frames with opaque draws and `SceneView::opaqueDepthPrepass` or alpha-masked draws and `maskedDepthPrepass` (both default): the opaque buckets with `vsMesh` and no fragment shader, then the masked ones with `vsMesh` and `psMaskedDepth` (the alpha test), depth writes on. Clears `depth` in place of `scene: draw` when it runs. |
 | `scene: occlusion pyramid` | Compute, with `occlusionCulling`, after the prepass: the farthest depth of each 4 × 4 pixels, then of each 2 × 2 of the level above, into a buffer. |
 | `scene: cull hidden` | Compute, one thread per draw: tests the draws that `scene: cull` found hidden in the last frame's pyramid, and all blended and transmissive ones, against this frame's; appends the visible ones to a view of their own. |
+| `scene: cull hidden clusters` | Compute, like `scene: cull clusters`: the clusters of those draws, and those hidden in the last frame's pyramid, against this frame's. |
 | `scene: depth prepass (late)` | Graphics into `depth`: the opaque and masked draws that test found visible after all. |
 | `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). After the depth prepass, they are shaded at depth `EQUAL` with writes off and no discard (only the visible layer is lit); without it, with depth writes, the masked ones with discard. On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |

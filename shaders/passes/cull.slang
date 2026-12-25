@@ -21,6 +21,12 @@
 //                those not hidden to the late view, which a second prepass draws; blended
 //                and transmissive draws are tested here only
 //
+// Meshes that are split into clusters (GpuDraw.clusters) take one more step, csClusters after each of
+// the two: a draw that passes becomes tasks of up to 64 clusters, and each cluster is tested by its
+// own bounds and by where its triangles face. Clusters that the last frame hides wait for the late step
+// like draws. Visible neighbors go into one command. A bucket has room for so many commands
+// of clusters; a draw that finds none left is drawn as a whole, so nothing is ever missing.
+//
 // So a draw is left out only when something drawn this frame covers it, however the camera
 // or the objects moved.
 
@@ -32,6 +38,23 @@ static const uint CULL_HISTORY = 1u << 1;      // the pyramid holds the last fra
 static const uint CULL_ORTHOGRAPHIC = 1u << 2; // of the camera below
 static const uint CULL_OPAQUE = 1u << 3;       // the depth prepass has the opaque buckets
 static const uint CULL_MASKED = 1u << 4;       // and the masked ones
+static const uint CULL_CLUSTERS = 1u << 5;     // cluster by cluster
+static const uint CULL_LATE = 1u << 6;         // csClusters: the tasks of the late step
+
+/// Up to 64 clusters of a draw.
+struct ClusterTask {
+    uint draw;
+    uint view;
+    uint first;
+    uint mask[2]; // of the 64, which ones
+};
+
+/// How many tasks there are, and the groups to dispatch for them: rows of TASK_ROW.
+struct ClusterWork {
+    uint groups[3];
+    uint count;
+};
+static const uint TASK_ROW = 128;
 
 /// The camera to test from: the last frame's for csCull, this frame's for csCullLate.
 struct CullPush {
@@ -44,6 +67,9 @@ struct CullPush {
     uint levels;
     uint flags;         // CULL_*
     uint lateView;
+    uint marks;         // where the occlusion marks are, in commands
+    ClusterWork* work;  // [2], then the tasks
+    uint lateTasks;     // the first task of the late step
     uint pad;
 };
 
@@ -136,7 +162,7 @@ bool occluded(float3 center, float radius) {
 
 /// One uint per draw after the commands of all views: 1 = the late pass decides.
 uint* occlusionMarks(SceneGlobals* g) {
-    return (uint*)(g.commands + g.viewCount * g.drawCount);
+    return (uint*)(g.commands + gPush.marks);
 }
 
 float boundsRadius(GpuDraw draw, GpuMaterial* material) {
@@ -148,18 +174,62 @@ uint bucketOf(GpuMaterial* material) {
            ((material.flags & MATERIAL_DOUBLE_SIDED) != 0 ? 1 : 0);
 }
 
-void append(SceneGlobals* g, uint commandBase, uint countBase, uint bucket, GpuDraw draw, uint index) {
+/// Draw `indexCount` indices of a draw from `firstIndex` on. There is always room: for each draw as a
+/// whole, and for as many clusters as were reserved.
+void append(SceneGlobals* g, GpuView view, uint bucket, uint index, uint firstIndex, uint indexCount) {
     uint slot;
-    InterlockedAdd(g.counts[countBase + bucket], 1u, slot);
-    // Each draw lands in a bucket at most once per view, so slot < bucket size always holds.
+    InterlockedAdd(g.counts[view.countBase + bucket], 1u, slot);
+    InterlockedAdd(g.counts[view.countBase + COUNT_TRIANGLES], indexCount / 3);
 
     DrawCommand cmd;
-    cmd.indexCount = draw.indexCount;
+    cmd.indexCount = indexCount;
     cmd.instanceCount = 1;
-    cmd.firstIndex = draw.firstIndex;
+    cmd.firstIndex = firstIndex;
     cmd.vertexOffset = 0;
     cmd.firstInstance = index;
-    g.commands[commandBase + g.bucketOffset[bucket] + slot] = cmd;
+    uint start = view.commandBase + g.bucketOffset[bucket];
+    for (uint b = 0; b < min(bucket, 4); ++b) start += view.clusterCommands[b];
+    g.commands[start + slot] = cmd;
+}
+
+ClusterTask* clusterTasks(bool late) {
+    return (ClusterTask*)(gPush.work + 2) + (late ? gPush.lateTasks : 0);
+}
+
+void addTask(ClusterTask task, bool late) {
+    ClusterWork* work = gPush.work + (late ? 1 : 0);
+    uint slot;
+    InterlockedAdd(work.count, 1u, slot);
+    if (slot % TASK_ROW == 0) InterlockedAdd(work.groups[1], 1u);
+    clusterTasks(late)[slot] = task;
+}
+
+/// A draw that is visible: as a whole, or as tasks for its clusters if there is room for their commands.
+void appendDraw(SceneGlobals* g, GpuView view, uint viewIndex, uint bucket, GpuDraw draw, uint index, bool late) {
+    InterlockedAdd(g.counts[view.countBase + COUNT_DRAWS + bucket], 1u);
+    uint room = bucket < 4 ? view.clusterCommands[bucket] : 0;
+    if (room > 0 && draw.clusters != 0 && (gPush.flags & CULL_CLUSTERS) != 0) {
+        uint count = ((GpuClusterHeader*)(g.vertices + (draw.clusters - 1))).count;
+        // The late view shares the camera's count: a cluster is in one of them.
+        uint reserved;
+        uint counter = (late ? 0 : view.countBase) + COUNT_RESERVED + bucket;
+        InterlockedAdd(g.counts[counter], count, reserved);
+        if (reserved < room && count <= room - reserved) {
+            for (uint first = 0; first < count; first += 64) {
+                uint n = min(count - first, 64);
+                ClusterTask task;
+                task.draw = index;
+                task.view = viewIndex;
+                task.first = first;
+                task.mask[0] = n >= 32 ? ~0u : (1u << n) - 1;
+                task.mask[1] = n >= 64 ? ~0u : n > 32 ? (1u << (n - 32)) - 1 : 0;
+                addTask(task, late);
+            }
+            return;
+        }
+        InterlockedAdd(g.counts[counter], 0u - count);
+    }
+    append(g, view, bucket, index, draw.firstIndex, draw.indexCount);
 }
 
 bool sphereVisible(GpuView view, float3 center, float radius) {
@@ -218,7 +288,7 @@ void csCull(uint3 id: SV_DispatchThreadID) {
             return;
         }
     }
-    append(g, view.commandBase, view.countBase, bucket, draw, index);
+    appendDraw(g, view, viewIndex, bucket, draw, index, false);
 }
 
 /// One thread per draw: those csCull left, against what the prepass drew.
@@ -230,11 +300,93 @@ void csCullLate(uint3 id: SV_DispatchThreadID) {
     if (index >= g.drawCount || occlusionMarks(g)[index] == 0) return;
     GpuDraw draw = g.draws[index];
     GpuMaterial* material = g.materials + materialIndex(draw);
-    uint commandBase = g.views[gPush.lateView].commandBase;
-    uint countBase = g.views[gPush.lateView].countBase;
+    GpuView view = g.views[gPush.lateView];
     if (occluded(transformPoint(draw, draw.boundsSphere.xyz), boundsRadius(draw, material))) {
-        InterlockedAdd(g.counts[countBase + COUNT_STRIDE], 1u); // statistics, after the last view's counts
+        InterlockedAdd(g.counts[view.countBase + COUNT_STRIDE], 1u); // statistics, after the last view's counts
         return;
     }
-    append(g, commandBase, countBase, bucketOf(material), draw, index);
+    appendDraw(g, view, gPush.lateView, bucketOf(material), draw, index, true);
+}
+
+/// The viewer in a draw's object space, scaled: w = 1 its position, w = 0 the direction toward it.
+/// Which side of a triangle it is on is the same there, whatever the scale.
+float4 objectEye(GpuDraw draw, float4 eye) {
+    float3 v = eye.w > 0.5 ? eye.xyz - float3(draw.model[0].w, draw.model[1].w, draw.model[2].w) : eye.xyz;
+    return float4(draw.normalMatrix[0].xyz * v.x + draw.normalMatrix[1].xyz * v.y + draw.normalMatrix[2].xyz * v.z, eye.w);
+}
+
+/// Whether all triangles of a cluster face away from the viewer. A little is left for rounding.
+bool facesAway(GpuCluster c, float4 eye) {
+    if (c.coneCutoff >= 1.0) return false;
+    float3 d = eye.w > 0.5 ? c.center - eye.xyz : -eye.xyz;
+    float reach = eye.w > 0.5 ? c.radius : 0.0;
+    return dot(d, c.coneAxis) >= (c.coneCutoff + 1e-3) * length(d) + reach;
+}
+
+/// Whether triangles that face away from the viewer are not drawn: not in shadow maps, which draw both
+/// sides, nor if the material is double-sided. Mirrored objects turn them round.
+bool backFacesCulled(GpuView view, GpuDraw draw, GpuMaterial* material) {
+    return (material.flags & MATERIAL_DOUBLE_SIDED) == 0 && (view.flags & (VIEW_SHADOW | VIEW_CAUSTIC)) == 0 &&
+           dot(cross(draw.model[0].xyz, draw.model[1].xyz), draw.model[2].xyz) > 0.0;
+}
+
+groupshared uint gsVisible[2]; // clusters to draw
+groupshared uint gsHidden[2];  // clusters for the late step
+
+bool visibleBit(uint i) {
+    return i < 64 && ((gsVisible[i >> 5] >> (i & 31)) & 1) != 0;
+}
+
+/// One group per task, one thread per cluster.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csClusters(uint3 group: SV_GroupID, uint i: SV_GroupIndex) {
+    SceneGlobals* g = gPush.globals;
+    bool late = (gPush.flags & CULL_LATE) != 0;
+    uint taskIndex = group.y * TASK_ROW + group.x;
+    if (taskIndex >= gPush.work[late ? 1 : 0].count) return;
+    if (i < 2) {
+        gsVisible[i] = 0;
+        gsHidden[i] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    ClusterTask task = clusterTasks(late)[taskIndex];
+    GpuView view = g.views[task.view];
+    GpuDraw draw = g.draws[task.draw];
+    GpuMaterial* material = g.materials + materialIndex(draw);
+    uint bucket = bucketOf(material);
+    GpuCluster* clusters = (GpuCluster*)(g.vertices + draw.clusters) + task.first;
+    if (((task.mask[i >> 5] >> (i & 31)) & 1) != 0) {
+        GpuCluster c = clusters[i];
+        float3 center = transformPoint(draw, c.center);
+        float moved = material.displacementBound + windBound(material, draw);
+        float radius = (c.radius + moved) * maxScale(draw);
+        bool visible = sphereVisible(view, center, radius);
+        if (visible && moved == 0.0 && backFacesCulled(view, draw, material)) visible = !facesAway(c, objectEye(draw, view.eye));
+        if (visible) {
+            bool camera = late || (task.view == 0 && (gPush.flags & CULL_OCCLUSION) != 0);
+            bool hidden = camera && (late || (gPush.flags & CULL_HISTORY) != 0) && occluded(center, radius);
+            uint bit = 1u << (i & 31);
+            if (!hidden) InterlockedOr(gsVisible[i >> 5], bit);
+            else if (!late) InterlockedOr(gsHidden[i >> 5], bit);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // The first cluster of each run of visible ones draws them all: their indices follow one another.
+    if (visibleBit(i) && (i == 0 || !visibleBit(i - 1))) {
+        uint end = i + 1;
+        while (visibleBit(end)) ++end;
+        uint first = clusters[i].firstIndex;
+        uint last = clusters[end - 1].firstIndex + clusters[end - 1].indexCount;
+        append(g, view, bucket, task.draw, draw.firstIndex + first, last - first);
+        InterlockedAdd(g.counts[view.countBase + COUNT_CLUSTERS], end - i);
+    }
+    if (i == 0 && (gsHidden[0] | gsHidden[1]) != 0) {
+        task.view = gPush.lateView;
+        task.mask[0] = gsHidden[0];
+        task.mask[1] = gsHidden[1];
+        addTask(task, true);
+    }
 }

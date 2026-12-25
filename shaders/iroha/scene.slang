@@ -6,7 +6,13 @@ import iroha.bindless;
 
 public static const uint DRAW_BUCKET_COUNT = 8; // (opaque, mask, blend, transmissive) x doubleSided
 public static const uint BUCKET_TRANSMISSIVE = 6;
-public static const uint COUNT_STRIDE = 8;      // draw counters per view
+
+// Counters per view: the commands in each bucket, then those below.
+public static const uint COUNT_STRIDE = 24;
+public static const uint COUNT_RESERVED = 8;   // + bucket (of the first four): commands promised to clustered draws
+public static const uint COUNT_TRIANGLES = 12; // drawn
+public static const uint COUNT_CLUSTERS = 13;  // drawn
+public static const uint COUNT_DRAWS = 16;     // + bucket: draws, whatever number of commands each has
 
 public static const uint ALPHA_OPAQUE = 0;
 public static const uint ALPHA_MASK = 1;
@@ -160,7 +166,23 @@ public struct GpuDraw {
     public uint prevBaseVertex;   // the previous frame's vertices (skinned draws), else baseVertex
     public float strandRootWidth; // strand meshes: ribbon width at the root (mesh units), 0 = not strands
     public float strandTipWidth;  // at the tip
-    public uint pad0;
+    public uint clusters;         // 1 + the slot of its GpuClusterHeader in SceneGlobals.vertices, 0 = drawn as a whole
+};
+
+// Clusters of a mesh's triangles (MeshCluster in C++), after a header, each in the place of a vertex.
+public struct GpuClusterHeader {
+    public uint count;
+    public uint pad[11];
+};
+
+public struct GpuCluster {
+    public float3 center;         // bounding sphere, object space
+    public float radius;
+    public float3 coneAxis;       // see MeshCluster::coneAxis
+    public float coneCutoff;
+    public uint firstIndex;       // from GpuDraw.firstIndex
+    public uint indexCount;
+    public uint pad[2];
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand
@@ -181,6 +203,7 @@ public struct GpuView {
     public uint flags;            // VIEW_*
     public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
     public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin; w: shadow views skip draws fewer texels across
+    public uint4 clusterCommands; // room for commands of clusters in each of the first four buckets, before those of whole draws
 };
 
 public struct GpuLight {

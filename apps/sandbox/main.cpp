@@ -169,6 +169,12 @@
 //   --occlusion-test  move and cut a camera through the town (implies --town --paused) with
 //                   occlusion culling, then again without, and compare every frame; needs
 //                   --frames 110. Exits with code 4 when a pixel differs
+//   --ruins         walls of rough bricks, 3 million triangles, for cluster culling
+//   --cluster-test  move and cut a camera through the ruins (implies --ruins --paused) with cluster
+//                   culling, then again without, and compare every frame, lit and as normals;
+//                   needs --frames 110. Exits with code 4 when a pixel differs
+//   --cluster-commands N  GpuSceneConfig::maxClusterCommands: few of them, and meshes are drawn as a whole
+//   --no-clusters   draw meshes as a whole (SceneView::clusterCulling)
 //   --shadow-test   change one thing at a time in the hall (implies --hall --paused) and check
 //                   that the shadow maps it touches, and no others, are drawn again
 //   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
@@ -200,6 +206,7 @@
 #include "physics_test.hpp"
 #include "ragdoll_demo.hpp"
 #include "ragdoll_test.hpp"
+#include "ruins.hpp"
 #include "vehicle_demo.hpp"
 #include "vehicle_test.hpp"
 #include "sound_demo.hpp"
@@ -230,6 +237,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -355,6 +363,8 @@ struct SandboxOptions {
     bool maskedPrepass = true;
     bool opaquePrepass = true;
     bool occlusion = true;
+    bool clusters = true;
+    std::optional<u32> clusterCommands;
     bool shadowReuse = true;
     glm::vec2 walk{0.f}; ///< meters and degrees per frame
     glm::ivec2 churn{0, -1}; ///< patches replaced every frame, and until which frame (-1 = always)
@@ -433,6 +443,8 @@ struct SandboxOptions {
     bool hall = false;
     bool town = false;
     bool occlusionTest = false;
+    bool ruins = false;
+    bool clusterTest = false;
     std::optional<u64> hallDark;
     bool shadowTest = false;
     u32 steadiness = 0;
@@ -514,6 +526,7 @@ protected:
                   VK_API_VERSION_PATCH(gpu.apiVersion));
 
         GpuSceneConfig sceneConfig{.colorFormat = kHdrFormat};
+        if (options_.clusterCommands) sceneConfig.maxClusterCommands = *options_.clusterCommands;
         if (options_.selfTest) {
             // Tiny geometry buffers force the grow-and-copy path on the first upload.
             sceneConfig.initialVertexCapacity = 1024;
@@ -593,6 +606,7 @@ protected:
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
         occlusion_ = options_.occlusion;
+        clusters_ = options_.clusters;
         maskedPrepass_ = options_.maskedPrepass;
         opaquePrepass_ = options_.opaquePrepass;
         scene_->settings.shadows.enabled = options_.shadows;
@@ -707,6 +721,12 @@ protected:
         if (options_.town) {
             createTown();
             if (!options_.view) aimTownCamera({10.f, 1.7f, 1.f}, 70.f);
+        }
+        if (options_.ruins) {
+            Aabb bounds = sceneBounds();
+            if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+            ruins_ = std::make_unique<sandbox::Ruins>(*scene_, glm::vec3(bounds.center().x, bounds.min.y, bounds.min.z - 60.f));
+            if (!options_.view) aimAt(ruins_->pose(2));
         }
         if (options_.characters > 0) {
             createCharacters();
@@ -875,6 +895,7 @@ protected:
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
         if (options_.occlusionTest) runOcclusionTestStep();
+        if (options_.clusterTest) runClusterTestStep();
         if (options_.walk != glm::vec2(0.f)) walk();
         if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
@@ -959,6 +980,7 @@ protected:
         view.debugView = debugView_;
         view.frustumCulling = culling_;
         view.occlusionCulling = occlusion_;
+        view.clusterCulling = clusters_;
         view.maskedDepthPrepass = maskedPrepass_;
         view.opaqueDepthPrepass = opaquePrepass_;
         if (freezeCulling_) {
@@ -1105,6 +1127,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
+        if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 110");
         if (options_.occlusionTest && !occlusionReported_) log::error("Occlusion test: not finished, it needs --frames 110");
         if (options_.timings || walkViews_.x > 0) reportTimings();
         if (options_.churn.x > 0) reportChurn();
@@ -2527,6 +2550,93 @@ private:
         check(occludedSeen_ > 100 && orthoOccludedSeen_ > 20 && lateSeen_ > 0, "occlusion test: draws were hidden, and came into sight");
     }
 
+    // -- Cluster culling (--cluster-test) -------------------------------------------------------
+
+    void aimAt(const glm::mat4& cameraToWorld) {
+        fly_.setFromTransform(cameraToWorld);
+        scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+        scene_->setActiveCamera(editorCamera_);
+    }
+
+    /// The same poses with and without cluster culling must give the same image: lit, for the shadow
+    /// maps, then the normals.
+    void runClusterTestStep() {
+        constexpr u32 kFirst = 10, kPoses = sandbox::Ruins::kPoses;
+        if (!ruins_ || !ruins_->valid()) return;
+        const u32 frame = clusterFrame_++;
+        if (gpu_->stats().clustersPending > 0) std::this_thread::sleep_for(std::chrono::milliseconds(700)); // the background thread
+        if (frame == 0) {
+            // Nothing that depends on the frames before.
+            scene_->settings.fog.enabled = false;
+            scene_->settings.reflections.enabled = false;
+            scene_->settings.shadows.reuse = false;
+            scene_->settings.shadows.cascadeMargin = 0.f;
+            post_->settings.motionBlur.enabled = false;
+        }
+        if (frame < kFirst) return;
+        const u32 step = frame - kFirst;
+        const u32 part = step / kPoses, pose = step % kPoses;
+        if (step == 0) {
+            check(sandbox::testMeshClusters(*gpu_) == 0, "cluster test: the clusters are right");
+            const GpuSceneStats st = gpu_->stats();
+            check(st.clusteredMeshes >= 3 && st.clusters * 128 >= ruins_->triangles(), "cluster test: the walls are clustered");
+        }
+        if (step > 2 && part < 4) {
+            const GpuSceneStats st = gpu_->stats();
+            const u32 before = (step - 3) / kPoses; // the statistics are of some frames ago
+            if (before == part) {
+                auto& sums = clusterSums_[part % 2];
+                sums[0] += st.trianglesDrawn;
+                sums[1] += st.shadowTriangles;
+                clustersTested_ += st.clustersTested;
+                clustersDrawn_ += st.clustersDrawn;
+                clusterLate_ = std::max(clusterLate_, st.lateDraws);
+            }
+        }
+        if (part >= 4) {
+            clusters_ = options_.clusters;
+            return;
+        }
+        clusters_ = part % 2 == 0;
+        debugView_ = part < 2 ? SceneDebugView::Lit : SceneDebugView::Normals;
+        aimAt(ruins_->pose(pose));
+        scene_->patch<Camera>(editorCamera_, [&](Camera& c) {
+            c.projection = pose >= 21 ? Projection::Orthographic : Projection::Perspective;
+            c.orthoHeight = 14.f;
+        });
+        auto requested = renderer()->requestScreenshot({.onComplete = [this, part, pose](const Expected<Screenshot>& shot) {
+            if (!shot) return;
+            if (part % 2 == 0) {
+                clusterImages_.push_back(shot->pixels);
+                return;
+            }
+            u32 differ = 0;
+            const auto& with = clusterImages_[pose];
+            for (usize i = 0; i + 3 < with.size() && i < shot->pixels.size(); i += 4) {
+                int most = 0; // dithering changes a value by one
+                for (usize c = 0; c < 3; ++c) most = std::max(most, std::abs(int(with[i + c]) - int(shot->pixels[i + c])));
+                differ += most > 2 ? 1 : 0;
+            }
+            if (differ) log::error("Cluster test: {} pose {}: {} pixels differ", part == 1 ? "lit" : "normals", pose, differ);
+            check(differ == 0, "cluster test: the same image");
+            if (pose + 1 < kPoses) return;
+            clusterImages_.clear();
+            if (part == 3) reportClusterTest();
+        }});
+        if (!requested) log::error("--cluster-test: {}", requested.error().message);
+    }
+
+    void reportClusterTest() {
+        clusterReported_ = true;
+        const auto millions = [](u64 n) { return static_cast<f64>(n) / 1e6 / (2.0 * (sandbox::Ruins::kPoses - 3)); };
+        log::info("Cluster test: camera {:.2f} M triangles a frame instead of {:.2f}, shadows {:.2f} instead of {:.2f}; {} of {} clusters drawn",
+                  millions(clusterSums_[0][0]), millions(clusterSums_[1][0]), millions(clusterSums_[0][1]), millions(clusterSums_[1][1]),
+                  clustersDrawn_, clustersTested_);
+        if (options_.clusterCommands) return; // too few of them, perhaps
+        check(clusterSums_[0][0] * 2 < clusterSums_[1][0], "cluster test: less than half of the camera's triangles");
+        check(clusterSums_[0][1] < clusterSums_[1][1], "cluster test: fewer triangles in the shadow maps");
+    }
+
     // -- Shadow reuse (--shadow-test) -----------------------------------------------------------
 
     /// Every third frame changes one thing; the next must draw the shadow maps that show it,
@@ -2801,6 +2911,8 @@ private:
         if (st.globalIllumination)
             log::info("Global illumination: {} of {} probes lit, {:.3f} M rays, {} lights, {} instances of {} meshes", st.giProbesLit,
                       st.giProbesUpdated, static_cast<f64>(st.giRays) / 1e6, st.giLights, st.rayInstances, st.rayGeometries);
+        if (st.trianglesDrawn > 0) log::info("Triangles: camera {:.3f} M, shadow maps {:.3f} M; {} of {} clusters drawn", static_cast<f64>(st.trianglesDrawn) / 1e6,
+                  static_cast<f64>(st.shadowTriangles) / 1e6, st.clustersDrawn, st.clustersTested);
         log::info("GPU time: {:.2f} ms over {} frames", total, timedFrames_);
         for (const auto& [name, ms] : passTimes_) log::info("  {:8.3f} ms  {}", ms / timedFrames_, name);
         // How often the shaders ran in the latest frame: fragments per pixel is the overdraw.
@@ -4745,6 +4857,7 @@ private:
         }
         ImGui::Checkbox("frustum culling", &culling_);
         ImGui::Checkbox("occlusion culling", &occlusion_);
+        ImGui::Checkbox("cluster culling", &clusters_);
         ImGui::Checkbox("opaque depth prepass", &opaquePrepass_);
         ImGui::SameLine();
         ImGui::Checkbox("masked", &maskedPrepass_);
@@ -5600,6 +5713,9 @@ private:
                     static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
                     textureCompressionName(textureCompression()));
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
+        if (st.clusters > 0)
+            ImGui::Text("clusters: %u of %u drawn (%u meshes); %.2f M triangles, shadows %.2f M", st.clustersDrawn, st.clustersTested,
+                        st.clusteredMeshes, static_cast<f64>(st.trianglesDrawn) / 1e6, static_cast<f64>(st.shadowTriangles) / 1e6);
         if (st.occlusionLastFrame) ImGui::Text("occlusion culling: %u hidden draws left out, %u drawn late", st.occludedDraws, st.lateDraws);
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
@@ -6139,6 +6255,13 @@ private:
     SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
     bool occlusion_ = true;
+    bool clusters_ = true;
+    std::unique_ptr<sandbox::Ruins> ruins_;
+    u32 clusterFrame_ = 0, clusterLate_ = 0;
+    bool clusterReported_ = false;
+    u64 clustersTested_ = 0, clustersDrawn_ = 0;
+    std::array<std::array<u64, 2>, 2> clusterSums_{}; ///< --cluster-test: with and without: triangles of the camera, the shadows
+    std::vector<std::vector<u8>> clusterImages_;
     bool maskedPrepass_ = true;
     bool opaquePrepass_ = true;
     bool freezeCulling_ = false;
@@ -6665,6 +6788,15 @@ int main(int argc, char** argv) {
             options.town = true;
         } else if (arg == "--occlusion-test") {
             options.occlusionTest = options.town = options.paused = true;
+            options.antiAliasing = AntiAliasing::None;
+        } else if (arg == "--ruins") {
+            options.ruins = true;
+        } else if (arg == "--cluster-commands" && i + 1 < argc) {
+            options.clusterCommands = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--no-clusters") {
+            options.clusters = false;
+        } else if (arg == "--cluster-test") {
+            options.clusterTest = options.ruins = options.paused = true;
             options.antiAliasing = AntiAliasing::None;
         } else if (arg == "--shadow-test") {
             options.shadowTest = options.hall = options.paused = true;

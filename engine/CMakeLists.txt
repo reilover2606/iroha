@@ -48,6 +48,7 @@ add_library(iroha STATIC
     src/render/vulkan_utils.cpp
     src/assets/gltf_loader.cpp
     src/assets/image.cpp
+    src/assets/mesh_clusters.cpp
     src/assets/palette.cpp
     src/assets/ktx.cpp
     src/app/application.cpp
@@ -108,6 +109,7 @@ target_link_libraries(iroha
         fastgltf::fastgltf
         simdjson::simdjson
         stb::stb
+        meshoptimizer::meshoptimizer
         KTX::ktx)
 
 target_compile_definitions(iroha

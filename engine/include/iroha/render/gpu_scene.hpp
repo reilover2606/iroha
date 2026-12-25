@@ -759,6 +759,10 @@ struct SceneView {
     /// maskedDepthPrepass, and no cullViewProj). The image is the same. Saves most in towns,
     /// interiors and forests; costs a little where nothing hides anything.
     bool occlusionCulling = true;
+    /// Large static meshes are split into clusters of about 128 triangles (MeshClusters); draw only
+    /// the clusters that the view sees (the camera, each shadow map and probe capture): not those
+    /// outside it, facing away or, for the camera, hidden. The image is the same.
+    bool clusterCulling = true;
     /// Cull against this world-to-clip matrix instead of proj * view (to inspect culling
     /// from outside the frustum).
     std::optional<glm::mat4> cullViewProj;
@@ -848,6 +852,10 @@ struct GpuSceneConfig {
     /// Triangles whose acceleration structures are built per frame (at least one mesh):
     /// spreads the work of loading a scene. Meshes not built yet block and bounce no light.
     u32 rayTrianglesPerFrame = 2'000'000;
+    /// Most draw commands of mesh clusters per view and material kind: the camera; a sun cascade
+    /// gets half as many, any other view an eighth. Meshes beyond that are drawn as a whole. 20 bytes
+    /// each, taken only as far as the scene has clusters.
+    u32 maxClusterCommands = 1u << 18;
 };
 
 struct GpuSceneStats {
@@ -861,6 +869,13 @@ struct GpuSceneStats {
     u64 indicesUsed = 0, indexCapacity = 0;
     u64 textureBytes = 0;
     u32 compressedTextures = 0;  ///< block-compressed (BCn / ASTC / ETC2) textures
+    u32 clusteredMeshes = 0;     ///< meshes split into clusters (SceneView::clusterCulling)
+    u32 clustersPending = 0;     ///< meshes that the background thread is still to split: drawn as a whole until then
+    u64 clusters = 0;            ///< of all visible instances
+    u32 clustersTested = 0;      ///< of the draws the camera sees (two frames late, as all below)
+    u32 clustersDrawn = 0;       ///< for the camera
+    u64 trianglesDrawn = 0;      ///< for the camera: once, though the prepass and the shading pass each draw them
+    u64 shadowTriangles = 0;     ///< in the shadow views drawn
     /// Draws that survived culling, per bucket, read back from the GPU two frames late.
     std::array<u32, 8> visibleDraws{};
     u32 totalVisibleDraws = 0;
@@ -960,10 +975,14 @@ public:
     /// (each array empty or one per vertex, or per MorphTarget::vertices entry) make each
     /// instance blend them by its weights (setMorphWeights), before skinning. Only the vertices a
     /// target moves are kept.
+    /// `clusters`: the mesh in clusters, made beforehand (buildMeshClusters). Without them (or if they
+    /// are of another mesh) they are made in the background if the mesh is large, not skinned and has no
+    /// morph targets. Empty ones: always draw it as a whole.
     [[nodiscard]] Expected<MeshHandle> createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
                                                   std::string_view name = {},
                                                   std::span<const SkinVertex> skin = {},
-                                                  std::span<const MorphTarget> morphTargets = {});
+                                                  std::span<const MorphTarget> morphTargets = {},
+                                                  const MeshClusters* clusters = nullptr);
     /// @brief A flat grid in the XZ plane facing +Y: vertices.x by vertices.y vertices
     /// (at least 2 each) spanning `size` meters, centered on the origin, with UVs from
     /// uvMin to uvMax (u along +X, v along +Z) and tangents along +X. For displacement-
