@@ -52,7 +52,8 @@ glm::quat turn(const glm::vec3& axis, f32 degrees) { return glm::angleAxis(glm::
 
 } // namespace
 
-VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, const glm::vec3& origin) : scene_(scene), box_(box), drum_(makeDrum(scene.gpu())), origin_(origin) {
+VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, ModelHandle robot, const glm::vec3& origin)
+    : scene_(scene), box_(box), drum_(makeDrum(scene.gpu())), origin_(origin), robot_(robot) {
     asphalt_ = paint("asphalt", {0.09f, 0.09f, 0.095f}, 0.9f);
     line_ = paint("road paint", {0.75f, 0.73f, 0.66f}, 0.7f);
     gravel_ = paint("gravel", {0.33f, 0.28f, 0.21f}, 1.f);
@@ -189,14 +190,7 @@ void VehicleDemo::makeBike() {
     part(d.entity, dark_, {0.f, 0.83f, 0.42f}, {0.22f, 0.1f, 0.7f});
     part(d.entity, steel_, {0.f, 0.68f, -0.58f}, {0.12f, 0.75f, 0.06f}, turn({1.f, 0.f, 0.f}, 24.f));
     part(d.entity, dark_, {0.f, 1.03f, -0.42f}, {0.68f, 0.04f, 0.04f});
-    // The rider.
-    part(d.entity, dark_, {0.f, 1.1f, 0.2f}, {0.36f, 0.56f, 0.24f}, turn({1.f, 0.f, 0.f}, -25.f));
-    part(d.entity, white_, {0.f, 1.52f, 0.02f}, glm::vec3(0.24f));
-    for (const f32 x : {-0.21f, 0.21f}) {
-        part(d.entity, dark_, {x, 0.78f, 0.08f}, {0.13f, 0.14f, 0.5f}, turn({1.f, 0.f, 0.f}, -12.f));
-        part(d.entity, dark_, {x, 0.52f, -0.02f}, {0.12f, 0.45f, 0.13f}, turn({1.f, 0.f, 0.f}, -25.f));
-        part(d.entity, dark_, {1.2f * x, 1.18f, -0.16f}, {0.09f, 0.09f, 0.55f}, turn({1.f, 0.f, 0.f}, -20.f));
-    }
+    seatRider();
     brakeLights_.push_back(part(d.entity, tail_, {0.f, 0.84f, 0.78f}, {0.16f, 0.07f, 0.03f}));
     d.body = {.type = BodyType::Dynamic,
               .shapes = {PhysicsShape::box({0.16f, 0.26f, 0.6f}, {0.f, 0.68f, 0.05f}), PhysicsShape::ball(0.24f, {0.f, 1.3f, 0.1f})},
@@ -210,6 +204,43 @@ void VehicleDemo::makeBike() {
     addWheel(d, {.position = {0.f, 0.31f, -0.74f}, .radius = 0.31f, .width = 0.1f, .steer = 0.52f, .springFrequency = 2.f, .suspension = {0.f, -1.f, -0.45f}, .mass = 8.f});
     addWheel(d, {.position = {0.f, 0.31f, 0.7f}, .radius = 0.31f, .width = 0.14f, .drive = 1.f, .handBrake = 1.f, .springFrequency = 2.f, .mass = 10.f});
     place(d);
+}
+
+/// On the saddle, hands on the bars.
+void VehicleDemo::seatRider() {
+    const Entity bike = drivers_[1].entity;
+    if (rider_ == kNullEntity) {
+        rider_ = scene_.instantiate(robot_);
+        if (!scene_.valid(rider_)) return;
+        scene_.setRagdoll(rider_);
+    }
+    scene_.recover(rider_, 0.f);
+    scene_.setParent(rider_, bike);
+    scene_.setTransform(rider_, {.position = {0.f, 0.1f, 0.34f}, .rotation = turn({0.f, 1.f, 0.f}, 180.f)});
+    std::vector<Entity> all{rider_};
+    for (usize k = 0; k < all.size(); ++k) {
+        for (const Entity c : scene_.children(all[k])) all.push_back(c);
+        const std::string_view name = scene_.name(all[k]);
+        const f32 out = name.ends_with("L") ? 1.f : -1.f;
+        const auto bend = [&](f32 forward, f32 outward = 0.f) { scene_.setRotation(all[k], turn({1.f, 0.f, 0.f}, -forward) * turn({0.f, 0.f, 1.f}, out * outward)); };
+        if (name == "spine") bend(-42.f);
+        else if (name == "neck") bend(34.f);
+        else if (name.starts_with("arm")) bend(92.f, 3.f);
+        else if (name.starts_with("forearm")) bend(8.f);
+        else if (name.starts_with("thigh")) bend(58.f, 9.f);
+        else if (name.starts_with("shin")) bend(-82.f);
+    }
+    riding_ = true;
+}
+
+void VehicleDemo::throwRider() {
+    if (!riding_) return;
+    riding_ = false;
+    ++thrown_;
+    (void)scene_.goLimp(rider_, {.muscles = 0.15f, .off = drivers_[1].entity});
+    const glm::mat4 there = scene_.worldMatrix(rider_);
+    scene_.setParent(rider_, kNullEntity);
+    scene_.setWorldMatrix(rider_, there);
 }
 
 void VehicleDemo::makeTruck() {
@@ -329,6 +360,7 @@ VehicleInput VehicleDemo::follow(const Driver& d) const {
 
 void VehicleDemo::beforeStep(f32 dt) {
     time_ += dt;
+    if (const BodyHandle b = scene_.body(drivers_[1].entity); b.valid()) bikeVelocity_ = scene_.physics()->velocity(b);
     hitch();
     for (usize k = 0; k < drivers_.size(); ++k) {
         const Driver& d = drivers_[k];
@@ -342,6 +374,11 @@ void VehicleDemo::beforeStep(f32 dt) {
 
 void VehicleDemo::afterStep(f32 dt) {
     const Physics& p = *scene_.physics();
+    // A blow or a fall throws the rider off, who goes on as fast as before it.
+    if (const BodyHandle b = scene_.body(drivers_[1].entity); riding_ && b.valid()) {
+        const glm::vec3 change = (p.velocity(b) - bikeVelocity_) * glm::vec3(1.f, 0.f, 1.f);
+        if (glm::length(change) > 3.5f || (p.pose(b).rotation * glm::vec3(0.f, 1.f, 0.f)).y < 0.35f) throwRider();
+    }
     usize light = 0;
     for (usize k = 0; k < drivers_.size() + 1; ++k) {
         Driver& d = k < drivers_.size() ? drivers_[k] : trailer_;
@@ -367,7 +404,9 @@ void VehicleDemo::update(Input& input) {
     const auto down = [&](Key k) { return input.isKeyDown(k) ? 1.f : 0.f; };
     input_ = {.throttle = down(Key::Up) - down(Key::Down), .steer = down(Key::Right) - down(Key::Left), .handBrake = down(Key::Space)};
     if (input_.throttle != 0.f || input_.steer != 0.f || input_.handBrake != 0.f) manual_[watched_] = true;
+    if (input.wasKeyPressed(Key::T)) throwRider();
     if (input.wasKeyPressed(Key::R)) {
+        if (watched_ == 1) seatRider();
         // Back on its wheels, where it is.
         const Driver& d = drivers_[watched_];
         const glm::vec3 ahead = scene_.transform(d.entity).rotation * glm::vec3(0.f, 0.f, -1.f);
@@ -404,6 +443,7 @@ void VehicleDemo::reset() {
     hitch_ = {};
     for (Driver& d : drivers_) place(d);
     place(trailer_);
+    seatRider();
     for (const Thing& t : things_) {
         scene_.setTransform(t.entity, t.start);
         scene_.setRigidBody(t.entity, t.desc);
@@ -426,7 +466,7 @@ void VehicleDemo::report() const {
 }
 
 void VehicleDemo::gui() {
-    ImGui::TextWrapped("Arrows: drive, Space: hand brake, R: back on the wheels, C: the next one");
+    ImGui::TextWrapped("Arrows: drive, Space: hand brake, R: back on the wheels, C: the next one, T: throw the rider off the motorcycle");
     static constexpr const char* kNames[] = {"car", "motorcycle", "truck", "free camera"};
     int shown = static_cast<int>(watched_);
     if (ImGui::Combo("look at", &shown, kNames, IM_ARRAYSIZE(kNames))) {

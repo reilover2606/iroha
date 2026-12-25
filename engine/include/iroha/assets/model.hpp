@@ -18,6 +18,7 @@
 /// @endcode
 
 #include "iroha/assets/image.hpp"
+#include "iroha/assets/mesh_clusters.hpp"
 #include "iroha/core/expected.hpp"
 #include "iroha/core/math.hpp"
 #include "iroha/core/types.hpp"
@@ -81,6 +82,9 @@ struct MeshData {
     std::vector<SkinVertex> skin;
     /// Morph targets, blended (with their weights) before skinning. Empty = none.
     std::vector<MorphTarget> morphTargets;
+    /// The mesh in clusters (buildMeshClusters). May be empty, or outdated by changes of the
+    /// vertices: createMesh notices.
+    MeshClusters clusters;
 };
 
 /// @brief A glTF skin: the joints (nodes) that deform the meshes of nodes that use it.
@@ -263,6 +267,9 @@ struct GltfLoadOptions {
     u32 decodeThreads = 0;
     /// Transcode target for KHR_texture_basisu (KTX2) images: GpuScene::textureCompression().
     TextureCompression textureCompression = TextureCompression::Bc;
+    /// Split large static meshes into clusters here, on the loading thread, to have them from the first frame
+    /// on. Takes about 4 seconds for a million triangles. Otherwise GpuScene does it in the background.
+    bool clusters = false;
 };
 
 /// @brief Load a glTF 2.0 file (.gltf with external or embedded buffers, or .glb).

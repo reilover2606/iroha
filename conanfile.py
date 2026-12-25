@@ -38,6 +38,8 @@ class IrohaConan(ConanFile):
         self.requires("joltphysics/5.6.0")
         if self.options.with_lua:
             self.requires("lua/5.4.8")
+        # Splits meshes into clusters (cluster culling).
+        self.requires("meshoptimizer/1.3")
         # KTX2 textures and the Basis Universal transcoder.
         self.requires("ktx/4.4.2")
 

@@ -30,6 +30,7 @@ add_library(iroha STATIC
     src/scene/scene.cpp
     src/scene/animation.cpp
     src/scene/scene_physics.cpp
+    src/scene/scene_ragdoll.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
     src/render/pipeline.cpp
@@ -47,6 +48,7 @@ add_library(iroha STATIC
     src/render/vulkan_utils.cpp
     src/assets/gltf_loader.cpp
     src/assets/image.cpp
+    src/assets/mesh_clusters.cpp
     src/assets/palette.cpp
     src/assets/ktx.cpp
     src/app/application.cpp
@@ -67,6 +69,10 @@ set_source_files_properties(
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
 # miniaudio and stb_vorbis, compiled in one file.
+# Splitting meshes takes ten times as long without optimization.
+if(NOT MSVC)
+    set_source_files_properties(src/assets/mesh_clusters.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
 set_source_files_properties(src/audio/miniaudio_impl.cpp
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
@@ -107,6 +113,7 @@ target_link_libraries(iroha
         fastgltf::fastgltf
         simdjson::simdjson
         stb::stb
+        meshoptimizer::meshoptimizer
         KTX::ktx)
 
 target_compile_definitions(iroha

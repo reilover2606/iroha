@@ -433,7 +433,8 @@ struct Ocean::Impl {
                 for (u32 k : {a, b, c, c, b, d}) indices.push_back(k);
             }
         }
-        auto m = scene.createMesh(vertices, indices, desc.name + " surface");
+        const MeshClusters whole; // the waves move its triangles too far for clusters
+        auto m = scene.createMesh(vertices, indices, desc.name + " surface", {}, {}, &whole);
         if (!m) return Unexpected(m.error());
         mesh = *m;
         return {};

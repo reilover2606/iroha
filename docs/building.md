@@ -93,6 +93,9 @@ Physics (M40) uses Jolt Physics from ConanCenter. Its prebuilt package needs a p
 (Intel since 2013, AMD since 2015). After updating iroha from before M40, run `conan install` again: without it,
 CMake stops with "Could not find a package configuration file provided by Jolt".
 
+Splitting meshes into clusters (M44) uses meshoptimizer from ConanCenter: after updating iroha from before M44, run
+`conan install` again.
+
 ### Lua
 
 `iroha::lua` (M41) is the engine's functions for Lua scripts, a library of its own. Conan installs Lua 5.4.8 for it; after
@@ -197,6 +200,13 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--walk M,D` | The camera walks M meters and turns D degrees every frame, whatever the frame rate; logs how many shadow views the walk drew. For timings and comparisons: `--walk 0.08,1` is a brisk walk at 60 frames a second. |
 | `--town` | Add a hundred houses with things in them, 1900 draws, and start the camera in a street: a case for occlusion culling. |
 | `--occlusion-test` | Implies `--town --paused --aa none`. Move, turn and cut the camera through the town while objects move, with occlusion culling and then again without it, and compare all frames. Exits with code 4 when a pixel differs. Use with `--frames 110`. |
+| `--ruins` | Add walls of rough bricks, 3 million triangles in 11 draws, and start the camera at one: a case for cluster culling. |
+| `--ruins-pose N` | Start at one of the 24 places of `--cluster-test`, and wait for the background threads that split the meshes. |
+| `--cluster-test` | Implies `--ruins --paused --aa none`. Move, turn and cut the camera through the ruins with cluster culling and then again without it, lit and as normals, and compare all frames; then with detail levels, which must be nearly the same. Exits with code 4 when they differ. Use with `--frames 160`. |
+| `--detail N` | `SceneView::detailError` and `ShadowSettings::detailError`: pixels and shadow texels that detail levels may be off. 0 = all triangles. |
+| `--shadow-detail N` | `ShadowSettings::detailError` alone. |
+| `--no-clusters` | Draw meshes as a whole (`SceneView::clusterCulling`). |
+| `--cluster-commands N` | `GpuSceneConfig::maxClusterCommands`. |
 | `--shadow-test` | Implies `--hall --paused`. Change one thing every third frame (a figure, its material, a candle, the camera) and check that the shadow maps showing it, and no others, are drawn again; then let a figure pace, move a wall behind it, turn the sun slowly and walk the camera. Exits with code 4 if too much or too little is drawn. Use with `--frames 128`, with `--preset night` for the strictest checks. |
 | `--hall-dark N` | Put the candles out at frame N. |
 | `--steadiness N` | Over the last N frames, measure how much 16 × 16 pixel patches of the image change, and log it at the end (with `--hall-dark`, also the mean light of each frame). Use with `--frames` and `--paused`. |
@@ -236,6 +246,8 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--sound-demo F` | Mix three minutes of examples into the WAV file `F`, then exit. |
 | `--physics` | Add a yard with crates, a brick wall and a wrecking ball, a door, stairs, a lift, a seesaw, a pad that lights up, and a robot that walks through it by itself. Arrows walk it (right Shift runs), Space jumps, X ducks, B throws a ball from the camera. The "Physics" panel starts over, blasts, changes gravity and draws the outlines of what collides. Add `--sounds` to hear it. The camera starts there. |
 | `--vehicles` | Add a course with a car, a motorcycle and a truck with a trailer that drive round by themselves, over a jump, through crates, gravel and snow. The camera follows one: C changes to the next, then flies freely. Arrows drive it, Space is the hand brake, R puts it back on its wheels. The "Physics" panel tunes it. Add `--sounds` to hear it. |
+| `--ragdolls` | Add a stage where robots go their rounds, are knocked down by balls, fall down stairs, and get up again; one hangs from a bar, one has a limp arm. V throws a ball, K knocks everybody down. In `--vehicles`, a crash (or T) throws the rider off the motorcycle; R puts them back. |
+| `--ragdoll-test` | Check ragdolls and exit (4 if a check fails). Needs a GPU, as models do; part of `--self-test`. |
 | `--vehicle-test` | Accelerate, brake, turn, climb, jump and lean without a window or a GPU, then exit (4 if a check fails). Takes a second. |
 | `--script F` | Run a Lua file with the engine's functions ([scripting.md](scripting.md)). `apps/sandbox/assets/scripts/guard.lua` is a guard who walks his round, sees a visitor and runs after him. Its globals `eye` and `target` place the camera. Exits with 4 after an error in the script. |
 | `--script-test` | Check vectors, events, timers, sounds, errors and lifetimes of the Lua functions without a window or a GPU, then exit (4 if a check fails). `--self-test` checks the rest. |
@@ -366,3 +378,6 @@ caustics, the ambient debug view and a run with the hemispheric ambient, quantiz
 transparency, refraction and caustics are on in every run but their own. The captured frame is uploaded as a build
 artifact. The Conan cache is
 kept between runs.
+
+When the sandbox crashes there, the step "Stack trace of a crash" prints where, for every thread, and uploads it as
+`crash-<system>`. Linux only: Windows runs just the tests that need no GPU.

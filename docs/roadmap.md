@@ -47,6 +47,10 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M40** | Physics (on Jolt Physics): rigid bodies, joints, motors, sensors, characters on foot, ray casts and sweeps; entities moved by it; bodies that float and drift in the engine's water; the sounds of things knocking together | done |
 | **M41** | Lua: the engine's functions for scripts, added to the Lua state an application has: entities, animation, physics, characters, sound, input, timers, collisions | done |
 | **M42** | Vehicles: cars, trucks, trailers and motorcycles with springs, gearbox, tires by surface and driving aids; wheels of a model that steer and roll; the sound of engines and tires; for scripts too | done |
+| **M43** | Ragdolls: measured from a model's skeleton and skin; limp or with muscles that follow the animation, whole or from one bone down; hits, getting up; characters notice what hits them; for scripts too | done |
+| **M44** | Cluster culling: large static meshes are split into clusters of 128 triangles, and the camera and each shadow map draw only those they see | done |
+| **M45** | Detail levels of clusters: far parts of a mesh, and all of it in coarse shadow maps, with fewer triangles, by less than a pixel or a shadow map texel | done |
+| **M46** | Things that float on the ocean's waves | planned |
 
 ## Later
 

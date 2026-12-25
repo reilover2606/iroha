@@ -30,6 +30,10 @@ struct Checks {
         ++failed;
         log::error("physics test: {} ({})", what, value);
     }
+    bool good(bool ok, std::string_view what) {
+        (*this)(ok, what);
+        return ok;
+    }
 };
 
 std::unique_ptr<Physics> makeWorld(i32 threads = 2) {
@@ -404,6 +408,71 @@ void testJoints(Checks& check) {
     check(!p.createJoint({.a = floorOf(p)}), "nor the ground to the world");
 }
 
+/// What ragdolls are made of: muscles, and bodies that ignore each other.
+void testMuscles(Checks& check) {
+    const auto world = makeWorld();
+    if (!world) return check(false, "a world");
+    Physics& p = *world;
+    const BodyHandle hook = put(p, {.shapes = {PhysicsShape::ball(0.05f)}, .position = {0.f, 5.f, 0.f}});
+    const BodyHandle arm = put(p, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::capsule(0.05f, 0.25f, {0.f, -0.35f, 0.f})}, .position = {0.f, 5.f, 0.f}, .mass = 2.f});
+    const auto joint = p.createJoint({.type = JointType::Cone, .a = arm, .b = hook, .anchor = {0.f, 5.f, 0.f}, .axis = {0.f, 1.f, 0.f}, .min = -1.f, .max = 1.f, .coneAngle = 2.f});
+    if (!joint) return check(false, "a cone joint");
+    const auto off = [&](const glm::quat& want) { return 2.f * std::acos(std::min(std::abs(glm::dot(p.pose(arm).rotation, want)), 1.f)); };
+    const glm::quat out = glm::angleAxis(1.4f, glm::vec3(0.f, 0.f, 1.f)) * glm::angleAxis(0.6f, glm::vec3(0.f, 1.f, 0.f));
+    p.setMotorTarget(*joint, out, 40.f);
+    run(p, 2.f);
+    check(off(out) < 0.06f, "a muscle holds an arm out, turned", off(out));
+    p.setMotorTarget(*joint, out, 1.f);
+    run(p, 3.f);
+    check(off(out) > 0.5f, "a weak one does not", off(out));
+    p.setMotorTarget(*joint, {kNan, 0.f, 0.f, 0.f}, 40.f);
+    p.setMotorTarget(*joint, glm::angleAxis(1.f, glm::vec3(1.f, 0.f, 0.f)), 40.f);
+    run(p, 2.f);
+    p.motorOff(*joint);
+    run(p, 0.05f);
+    check(p.active(arm), "without one it falls");
+    run(p, 0.4f);
+    check(p.pose(arm).rotation.w > 0.9f, "back down", p.pose(arm).rotation.w);
+
+    floorOf(p);
+    const BodyHandle a = crate(p, {10.f, 0.5f, 0.f}), b = crate(p, {10.f, 2.f, 0.f});
+    p.setCollide(a, b, false);
+    p.setCollide(a, b, false);
+    run(p, 1.5f);
+    check(std::abs(p.pose(b).position.y - 0.5f) < 0.05f, "one falls through the other, onto the floor", p.pose(b).position.y);
+    const auto in = p.overlap(a), without = p.overlap(a, {.ignoreAlso = {b}});
+    check(std::ranges::find(in, b) != in.end() && std::ranges::find(in, a) == in.end(), "in which it stands, as asked");
+    check(std::ranges::find(without, b) == without.end(), "or not asked");
+    check(p.bodiesIn({glm::vec3(9.f, 0.1f, -1.f), glm::vec3(11.f, 1.f, 1.f)}, {.ignoreAlso = {a, b}}).empty(), "nor in a box");
+    p.setCollide(a, b, true);
+    run(p, 1.f);
+    check(glm::distance(p.pose(a).position, p.pose(b).position) > 0.9f, "until they collide again");
+    p.setCollide(a, b, false);
+    p.destroyBody(a);
+    const BodyHandle c = crate(p, {10.f, 5.f, 0.f});
+    p.setPose(b, {.position = {10.f, 0.5f, 0.f}});
+    run(p, 2.f);
+    check(p.pose(c).position.y > 1.4f, "a new body in the place of one that went does collide", p.pose(c).position.y);
+    p.setCollide(b, b, false);
+    p.setCollide(b, {}, false);
+
+    const BodyHandle front = crate(p, {20.f, 1.f, 0.f}), behind = crate(p, {20.f, 1.f, -3.f});
+    const auto hit = p.raycast({20.f, 1.f, 5.f}, {0.f, 0.f, -1.f}, 20.f, {.ignoreAlso = {front}});
+    check(hit && hit->body == behind, "a ray past several");
+
+    const auto walker = p.createCharacter({.position = {30.f, 0.f, 0.f}});
+    const BodyHandle post = put(p, {.shapes = {PhysicsShape::box({0.2f, 2.f, 2.f})}, .position = {32.f, 1.f, 0.f}});
+    if (!check.good(walker.has_value(), "a walker")) return;
+    p.setInput(*walker, {.velocity = {2.f, 0.f, 0.f}});
+    run(p, 2.f);
+    check(p.state(*walker).position.x < 31.9f, "a character stops at a post", p.state(*walker).position.x);
+    p.setCollide(p.state(*walker).body, post, false);
+    run(p, 1.5f);
+    check(p.state(*walker).position.x > 32.5f, "and passes one it does not collide with", p.state(*walker).position.x);
+    p.destroyCharacter(*walker);
+    p.destroyBody(post);
+}
+
 void testCharacter(Checks& check) {
     auto world = makeWorld();
     if (!world) return;
@@ -536,6 +605,34 @@ void testCharacter(Checks& check) {
     check(seen && seen->body == s.body && p.characterOf(seen->body) == c, "a ray hits it");
     check(!p.raycast(s.position + glm::vec3(0.f, 1.f, 5.f), {0.f, 0.f, -1.f}, 10.f, {.ignore = s.body}), "unless told to ignore it");
 
+    // Hit: by balls, which bounce off, and by something heavy, which does not.
+    for (const f32 speed : {4.f, 13.f, 40.f}) {
+        for (const bool heavy : {false, true}) {
+            p.setPosition(c, {0.f, 0.02f, 40.f});
+            p.setInput(c, {});
+            run(p, 0.5f);
+            const BodyHandle ball = put(p, {.type = BodyType::Dynamic, .shapes = {PhysicsShape::ball(0.2f)}, .position = {0.f, 1.f, 42.f}, .velocity = {0.f, 1.f, -speed},
+                                            .mass = heavy ? 900.f : 5.f, .gravityFactor = 0.f, .continuous = speed > 20.f});
+            int began = 0, ended = 0;
+            Contact hit;
+            for (int k = 0; k < 90; ++k) {
+                p.step(kStep);
+                for (const Contact& e : p.contacts()) {
+                    if (e.a != ball && e.b != ball) continue;
+                    if (e.began && began++ == 0) hit = e;
+                    ended += !e.began;
+                }
+            }
+            check(began >= 1 && began <= 2 && p.characterOf(hit.a == ball ? hit.b : hit.a) == c, heavy ? "a heavy ball reports whom it hit" : "a ball reports whom it hit", speed);
+            check(std::abs(hit.speed - speed) < 0.2f * speed && std::abs(hit.position.z - 40.25f) < 0.3f, "how fast, and where", hit.speed);
+            check(ended == began && !p.touching(ball, p.state(c).body), "and that it is over", static_cast<f32>(ended));
+            const f32 z = p.state(c).position.z;
+            if (heavy) check(p.velocity(ball).z < -0.8f * speed && z < 39.8f, speed > 20.f ? "the heavy one pushes on, fast" : "the heavy one pushes on", p.velocity(ball).z);
+            else check(p.pose(ball).position.z > 40.4f && std::abs(z - 40.f) < 0.3f, "the light one bounces off", z);
+            p.destroyBody(ball);
+        }
+    }
+
     // Swimming, being thrown, a second one in the way.
     p.setPosition(c, {0.f, 10.f, 60.f});
     p.setInput(c, {.velocity = {0.f, 1.f, 0.f}, .floating = true});
@@ -635,6 +732,7 @@ int testPhysics() {
     testGeometry(check);
     testContacts(check);
     testJoints(check);
+    testMuscles(check);
     testCharacter(check);
     testBuoyancy(check);
     testRepeat(check);

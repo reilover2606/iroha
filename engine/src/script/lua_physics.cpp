@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <string>
+#include <utility>
 
 namespace iroha::script {
 
@@ -110,6 +113,10 @@ Moving moving(Call& c, Entity e) {
 
 int getVelocity(Call& c) {
     const Entity e = self(c);
+    if (c.vm.scene().ragdollState(e).whole) { // of its hips
+        pushVector(c.vm, c.L, c.vm.physics().velocity(c.vm.scene().ragdollBody(e)));
+        return 1;
+    }
     const Moving m = moving(c, e);
     glm::vec3 v{0.f};
     if (!m.rigid) v = m.body.valid() ? m.physics->state(m.character->character).velocity : glm::vec3(0.f);
@@ -425,6 +432,109 @@ int vehicle(Call& c) {
     return 1;
 }
 
+// -- Ragdolls -------------------------------------------------------------------------------------
+
+Ragdoll& ragdollOf(Call& c) {
+    const Entity e = self(c);
+    Ragdoll* r = c.vm.scene().registry().try_get<Ragdoll>(e);
+    if (!r) fail("'{}' has no ragdoll (see entity:setRagdoll)", c.vm.scene().name(e));
+    return *r;
+}
+int setRagdoll(Call& c) {
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    if (c.count() >= 2 && lua_isnil(c.L, 2)) {
+        s.removeRagdoll(e);
+        lua_pushboolean(c.L, 1);
+        return 1;
+    }
+    RagdollDesc d;
+    Options o(c, 2);
+    o.get("mass", d.mass);
+    o.get("stiffness", d.stiffness);
+    o.get("friction", d.friction);
+    o.get("bounce", d.bounce);
+    o.get("layer", d.layer);
+    o.get("solid", d.solid);
+    o.get("forward", d.forward);
+    o.done();
+    if (d.layer >= kPhysicsLayers) fail("layer must be 0 to {}", kPhysicsLayers - 1);
+    if (d.mass < 0.f || d.stiffness < 0.f) fail("mass and stiffness cannot be below 0");
+    lua_pushboolean(c.L, s.setRagdoll(e, std::move(d)));
+    return 1;
+}
+int goLimp(Call& c) {
+    (void)ragdollOf(c);
+    RagdollFall how;
+    std::string bone;
+    Options o(c, 2);
+    o.get("bone", bone);
+    o.get("muscles", how.muscles);
+    o.get("velocity", how.velocity);
+    o.get("off", how.off);
+    o.done();
+    if (how.muscles < 0.f) fail("muscles cannot be below 0");
+    how.bone = bone;
+    lua_pushboolean(c.L, c.vm.scene().goLimp(self(c), how));
+    return 1;
+}
+int recover(Call& c) {
+    (void)ragdollOf(c);
+    const f32 seconds = numberOr(c, 2, 0.5f, "the seconds");
+    lua_pushboolean(c.L, c.vm.scene().recover(self(c), seconds));
+    return 1;
+}
+int setMuscles(Call& c) {
+    Ragdoll& r = ragdollOf(c);
+    const f32 muscles = number(c, 2, "the muscles");
+    if (muscles < 0.f) fail("muscles cannot be below 0");
+    r.muscles = muscles;
+    return 0;
+}
+/// entity:hit(impulse, point) or entity:hit(impulse, "head").
+int hit(Call& c) {
+    (void)ragdollOf(c);
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    const glm::vec3 impulse = vector(c, 2, "the impulse");
+    Physics& p = c.vm.physics();
+    BodyHandle body;
+    if (c.count() >= 3 && lua_type(c.L, 3) == LUA_TSTRING) {
+        body = s.ragdollBody(e, lua_tostring(c.L, 3));
+        if (p.valid(body)) p.addImpulse(body, impulse);
+    } else if (!missing(c, 3)) {
+        const glm::vec3 at = vector(c, 3, "the point");
+        f32 least = std::numeric_limits<f32>::max();
+        for (const BodyHandle b : s.ragdollBodies(e)) {
+            if (const f32 d = glm::distance(p.centerOfMass(b), at); d < least) {
+                least = d;
+                body = b;
+            }
+        }
+        if (p.valid(body)) p.addImpulse(body, impulse, at);
+    } else {
+        body = s.ragdollBody(e);
+        if (p.valid(body)) p.addImpulse(body, impulse);
+    }
+    lua_pushboolean(c.L, p.valid(body) && p.type(body) == BodyType::Dynamic);
+    return 1;
+}
+int ragdoll(Call& c) {
+    const Entity e = self(c);
+    if (!c.vm.scene().registry().all_of<Ragdoll>(e)) return 0;
+    const RagdollState s = c.vm.scene().ragdollState(e);
+    lua_newtable(c.L);
+    setField(c.L, "limp", s.limp);
+    setField(c.L, "whole", s.whole);
+    setField(c.L, "recovering", s.recovering);
+    setField(c.L, "still", static_cast<f64>(s.still));
+    setField(c.vm, c.L, "position", s.position);
+    setField(c.L, "upright", s.upright);
+    setField(c.L, "faceUp", s.faceUp);
+    setField(c.vm, c.L, "facing", s.facing);
+    return 1;
+}
+
 // -- Queries --------------------------------------------------------------------------------------
 
 QueryFilter readFilter(Call& c, int index) {
@@ -432,7 +542,10 @@ QueryFilter readFilter(Call& c, int index) {
     Options o(c, index);
     o.get("sensors", f.sensors);
     Entity ignore = kNullEntity;
-    if (o.get("ignore", ignore)) f.ignore = c.vm.scene().body(ignore);
+    if (o.get("ignore", ignore)) {
+        f.ignore = c.vm.scene().body(ignore);
+        f.ignoreAlso = c.vm.scene().ragdollBodies(ignore);
+    }
     if (o.field("layers")) {
         if (!lua_istable(c.L, -1)) fail("layers must be a list of numbers, like {{0, 2}}");
         f.layers = 0;
@@ -451,6 +564,7 @@ int giveHit(Call& c, const std::optional<RayHit>& hit) {
     if (!hit) return 0;
     lua_newtable(c.L);
     setField(c.vm, c.L, "entity", c.vm.scene().entityOf(hit->body));
+    if (const Entity bone = c.vm.scene().boneOf(hit->body); bone != kNullEntity) setField(c.L, "bone", std::string_view(c.vm.scene().name(bone)));
     setField(c.vm, c.L, "position", hit->position);
     setField(c.vm, c.L, "normal", hit->normal);
     setField(c.L, "distance", static_cast<f64>(hit->distance));
@@ -709,6 +823,7 @@ void updatePhysics(Vm& vm) {
     for (const Contact& c : now) {
         const LuaEvent event = c.began ? LuaEvent::Touch : LuaEvent::TouchEnd;
         const Entity a = s.entityOf(c.a), b = s.entityOf(c.b);
+        if (a == b && a != kNullEntity) continue; // a ragdoll's own limbs
         const bool wanted = heard(event, kNullEntity) || (a != kNullEntity && heard(event, a)) || (b != kNullEntity && heard(event, b));
         if (wanted) all.push_back({c, a, b});
     }
@@ -767,7 +882,13 @@ void installPhysics(lua_State* L, Vm& vm) {
                                          {"setVehicle", call<setVehicle>},
                                          {"drive", call<drive>},
                                          {"shift", call<shift>},
-                                         {"vehicle", call<vehicle>}};
+                                         {"vehicle", call<vehicle>},
+                                         {"setRagdoll", call<setRagdoll>},
+                                         {"goLimp", call<goLimp>},
+                                         {"recover", call<recover>},
+                                         {"setMuscles", call<setMuscles>},
+                                         {"hit", call<hit>},
+                                         {"ragdoll", call<ragdoll>}};
     static constexpr Entry kGetters[] = {{"velocity", call<getVelocity>}, {"angularVelocity", call<getSpin>}, {"mass", call<getMass>}};
     static constexpr Entry kSetters[] = {{"velocity", call<setVelocity>}, {"angularVelocity", call<setSpin>}};
     static constexpr Entry kJoint[] = {{"valid", call<jointValid>},   {"value", call<jointValue>},     {"motor", call<jointMotor>},

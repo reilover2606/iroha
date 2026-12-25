@@ -2,7 +2,7 @@
 
 A 3D rendering and simulation engine built directly on Vulkan 1.3, in C++20, for Windows and Linux.
 
-**Status:** milestone M42 (vehicles). On top of the Vulkan core from M1,
+**Status:** milestone M45 (detail levels). On top of the Vulkan core from M1,
 the GPU-driven glTF renderer from M2, the scene, Forward+ lights and shadows from M3, the
 physical exposure, tonemapping and TAA of M4, the lens effects of M5 (depth of field,
 motion blur, bloom), the froxel volumetric fog of M6, the order-independent transparency
@@ -30,7 +30,8 @@ sway with the global wind, each blade a flexible stem of its own, gust fronts cu
 and glTF animations play on the entities, blended in cross-fades and layers (M32),
 water flows and splashes (M34, M35), and the world can be heard, with the echo of its rooms and the walls in between (M36, M37), its water, wind and footsteps sounding by themselves (M38).
 What is hidden behind other objects is no longer drawn (M39), and things fall, collide, float and make noise, among characters that walk (M40).
-Lua scripts of an application can reach all of it (M41), and cars, trucks and motorcycles drive (M42).
+Lua scripts of an application can reach all of it (M41), cars, trucks and motorcycles drive (M42),
+and characters go limp, fall and get up again (M43). Of detailed meshes, only the parts in sight are drawn (M44), with fewer triangles where nobody can tell (M45).
 See [docs/roadmap.md](docs/roadmap.md).
 
 ## Feature set
@@ -47,6 +48,9 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Flowing water: rivers with currents, rapids and foam, and taps, jets and waterfalls that pour into them
 - Objects in water: they displace it, make waves and wakes, float and throw up spray and mist
 - Physics (Jolt): rigid bodies, joints with motors and limits, sensors, characters that climb stairs and ride lifts, ray casts and sweeps, terrain and mesh colliders, coupled to the water and the sound
+- Cluster culling: of detailed static meshes, the camera and each shadow map draw only the parts they see
+- Detail levels made by themselves: each part of a mesh with as many triangles as a pixel, or a texel of the shadow map, can show
+- Ragdolls: from any humanoid or other skeleton, limp or with muscles, whole or a single arm, and back into the animation
 - Vehicles: springs, gearbox, tires by surface, driving aids, trailers, motorcycles that lean, with engine and tire sounds
 - Lua: functions for the scripts of an application, added to its own Lua state: entities, animation, physics, characters, sound, input, timers, collisions
 - 2D shallow water simulation (wetting and drying, sources and splashes, wind drift) rendered with displacement-mapped meshes, with gravity-capillary wind ripples in the shading and caustics

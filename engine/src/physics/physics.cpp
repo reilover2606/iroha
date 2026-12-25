@@ -219,6 +219,7 @@ struct BodySlot {
     bool sensor = false;
     u64 userData = 0;
     std::vector<JointHandle> joints;
+    std::vector<BodyHandle> strangers; ///< bodies set not to collide with it
     std::optional<BodyPose> target; ///< kinematic, for the next step
     CharacterHandle character;
     VehicleHandle vehicle;
@@ -245,6 +246,12 @@ struct CharacterSlot {
     f32 height = 1.8f;
     f32 jumpFor = 0.f;       ///< seconds during which a wanted jump still counts
     bool onGround = false;
+    /// Bodies it met, as Impl::pairs counts them. It steps aside before Jolt's own contacts see them.
+    struct Met {
+        u64 pair = 0;
+        f32 since = 0.f; ///< seconds
+    };
+    std::vector<Met> met;
 };
 
 /// Stays where it is: Jolt calls back into it during a step.
@@ -314,9 +321,16 @@ glm::vec3 pieceScale(const PhysicsShape& s, const glm::vec3& scale) {
 }
 
 struct SolidFilter final : JPH::BodyFilter {
-    JPH::BodyID ignore;
+    std::vector<JPH::BodyID> ignore;
     bool sensors = false;
-    [[nodiscard]] bool ShouldCollide(const JPH::BodyID& id) const override { return id != ignore; }
+    SolidFilter() = default;
+    SolidFilter(const Slots<BodySlot, BodyHandle>& slots, const QueryFilter& filter) : sensors(filter.sensors) {
+        if (const BodySlot* s = slots.get(filter.ignore)) ignore.push_back(s->id);
+        for (const BodyHandle h : filter.ignoreAlso) {
+            if (const BodySlot* s = slots.get(h)) ignore.push_back(s->id);
+        }
+    }
+    [[nodiscard]] bool ShouldCollide(const JPH::BodyID& id) const override { return std::ranges::find(ignore, id) == ignore.end(); }
     [[nodiscard]] bool ShouldCollideLocked(const JPH::Body& body) const override { return sensors || !body.IsSensor(); }
 };
 
@@ -558,12 +572,25 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
                 if (j->pair != 0) bodies->InvalidateContactCache(s->id);
             }
         }
-        if (j->pair != 0) {
-            if (const auto it = apart.find(j->pair); it != apart.end() && --it->second == 0) apart.erase(it);
-        }
+        if (j->pair != 0) rejoin(j->pair);
         system.RemoveConstraint(j->constraint);
         std::erase(breakable, h);
         joints.remove(h);
+    }
+
+    void rejoin(u64 pair) {
+        if (const auto it = apart.find(pair); it != apart.end() && --it->second == 0) apart.erase(it);
+    }
+    /// Before a body goes.
+    void forget(BodyHandle h) {
+        BodySlot& s = *slots.get(h);
+        for (const BodyHandle o : s.strangers) {
+            if (BodySlot* other = slots.get(o)) {
+                std::erase(other->strangers, h);
+                rejoin(pairKey(s.id, other->id));
+            }
+        }
+        s.strangers.clear();
     }
 
     // -- Vehicles ---------------------------------------------------------------------------
@@ -590,7 +617,24 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
                                                                               : JPH::ValidateResult::AcceptAllContactsForThisBodyPair;
     }
 
+    /// A character does not stop what is heavier than it: a car goes on.
+    void runOver(const JPH::Body& a, const JPH::Body& b, JPH::ContactSettings& settings) const {
+        const auto over = [&](const JPH::Body& body, const JPH::Body& other) {
+            const BodySlot *s = slots.get(handle(body)), *o = slots.get(handle(other));
+            const CharacterSlot* c = s && o ? characters.get(o->character) : nullptr;
+            const JPH::Vec3 way = other.GetCenterOfMassPosition() - body.GetCenterOfMassPosition();
+            return c && s->type == BodyType::Dynamic && s->mass > c->desc.mass && body.GetLinearVelocity().Dot(way) > 2.5f * way.Length();
+        };
+        if (over(a, b)) settings.mInvMassScale1 = settings.mInvInertiaScale1 = 0.f;
+        if (over(b, a)) settings.mInvMassScale2 = settings.mInvInertiaScale2 = 0.f;
+    }
+
+    void OnContactPersisted(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold&, JPH::ContactSettings& settings) override {
+        runOver(a, b, settings);
+    }
+
     void OnContactAdded(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold& manifold, JPH::ContactSettings& settings) override {
+        runOver(a, b, settings);
         const u64 key = pairKey(a.GetID(), b.GetID());
         const std::lock_guard lock(contactMutex);
         Pair& p = pairs[key];
@@ -619,9 +663,7 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
         c.surfaceB = surfaceOf(b.GetShape()->GetMaterial(manifold.mSubShapeID2), c.b);
     }
 
-    void OnContactRemoved(const JPH::SubShapeIDPair& pair) override {
-        const u64 key = pairKey(pair.GetBody1ID(), pair.GetBody2ID());
-        const std::lock_guard lock(contactMutex);
+    void part(u64 key) {
         const auto it = pairs.find(key);
         if (it == pairs.end()) return;
         --it->second.places;
@@ -629,6 +671,71 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener {
             it->second.changed = true;
             changed.push_back(key);
         }
+    }
+
+    /// What a character ran into, or was run into by, in its last move. `velocity`: its own before that.
+    void meet(CharacterSlot& c, const glm::vec3& velocity, f32 dt) {
+        for (CharacterSlot::Met& m : c.met) m.since += dt;
+        const BodyHandle self = c.body;
+        const JPH::BodyID id = slots.get(self)->id;
+        for (const JPH::CharacterContact& k : c.character->GetActiveContacts()) {
+            if (!k.mHadCollision || k.mIsSensorB || k.mBodyB.IsInvalid() || k.mMotionTypeB == JPH::EMotionType::Static) continue;
+            const BodyHandle other = handle(k.mBodyB);
+            const BodySlot* s = slots.get(other);
+            if (!s) continue;
+            const u64 key = pairKey(id, k.mBodyB);
+            if (const auto it = std::ranges::find(c.met, key, &CharacterSlot::Met::pair); it != c.met.end()) {
+                it->since = 0.f;
+                continue;
+            }
+            c.met.push_back({key, 0.f});
+            Pair& p = pairs[key];
+            ++p.places;
+            if (!p.changed) {
+                p.changed = true;
+                changed.push_back(key);
+            }
+            if (p.begun) continue;
+            p.idA = id;
+            p.idB = k.mBodyB;
+            const f32 mass = s->type == BodyType::Dynamic ? s->mass : std::numeric_limits<f32>::max();
+            p.contact = {.a = self,
+                         .b = other,
+                         .position = fromJolt(k.mPosition),
+                         .normal = -fromJolt(k.mContactNormal),
+                         .speed = std::max(glm::dot(fromJolt(k.mLinearVelocity) - velocity, fromJolt(k.mContactNormal)), 0.f),
+                         .mass = std::min(mass, c.desc.mass),
+                         .surfaceA = StepSurface::Dirt,
+                         .surfaceB = surfaceOf(k.mMaterial, other)};
+        }
+        std::erase_if(c.met, [&](const CharacterSlot::Met& m) {
+            if (m.since < 0.1f) return false; // it may only have bounced
+            part(m.pair);
+            return true;
+        });
+    }
+
+    /// Light things that fly at a character. They bounce off its inner body, instead of it making way.
+    void leaveFlying(const CharacterSlot& c, f32 dt, std::vector<BodyHandle>& out) const {
+        const glm::vec3 feet = c.now, half(c.desc.radius + 0.1f, 0.5f * c.height + 0.1f, c.desc.radius + 0.1f), middle = feet + glm::vec3(0.f, 0.5f * c.height, 0.f);
+        const f32 reach = 60.f * dt;
+        JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> all;
+        system.GetBroadPhaseQuery().CollideAABox(JPH::AABox(toJolt(middle - half - reach), toJolt(middle + half + reach)), all);
+        for (const JPH::BodyID id : all.mHits) {
+            const BodyHandle h = handle(id);
+            const BodySlot* s = slots.get(h);
+            if (!s || s->type != BodyType::Dynamic || s->sensor || s->mass > c.desc.mass) continue;
+            const glm::vec3 velocity = fromJolt(bodies->GetLinearVelocity(id)) - c.velocity;
+            glm::vec3 way = middle - fromJolt(bodies->GetCenterOfMassPosition(id));
+            way.y -= std::clamp(way.y, c.desc.radius - 0.5f * c.height, 0.5f * c.height - c.desc.radius); // to its axis
+            const f32 distance = glm::length(way);
+            if (distance > 1e-3f && glm::dot(velocity, way) > 2.5f * distance) out.push_back(h);
+        }
+    }
+
+    void OnContactRemoved(const JPH::SubShapeIDPair& pair) override {
+        const std::lock_guard lock(contactMutex);
+        part(pairKey(pair.GetBody1ID(), pair.GetBody2ID()));
     }
 
     /// Turn what happened in the many places into one event for each two bodies.
@@ -857,6 +964,7 @@ void Physics::destroyBody(BodyHandle body) {
     const std::vector<JointHandle> attached = s->joints;
     for (const JointHandle j : attached) d.removeJoint(j);
     destroyVehicle(s->vehicle);
+    d.forget(body);
     d.wakeAround(s->id);
     d.bodies->RemoveBody(s->id);
     d.bodies->DestroyBody(s->id);
@@ -1096,6 +1204,27 @@ VehicleHandle Physics::vehicleOf(BodyHandle body) const {
     return s ? s->vehicle : VehicleHandle{};
 }
 
+void Physics::setCollide(BodyHandle a, BodyHandle b, bool collide) {
+    Impl& d = *impl_;
+    BodySlot *x = d.slots.get(a), *y = d.slots.get(b);
+    if (!x || !y || x == y) return;
+    const bool now = std::ranges::find(x->strangers, b) == x->strangers.end();
+    if (now == collide) return;
+    if (collide) {
+        std::erase(x->strangers, b);
+        std::erase(y->strangers, a);
+        d.rejoin(pairKey(x->id, y->id));
+    } else {
+        x->strangers.push_back(b);
+        y->strangers.push_back(a);
+        ++d.apart[pairKey(x->id, y->id)];
+    }
+    for (const BodySlot* s : {x, y}) {
+        d.bodies->InvalidateContactCache(s->id);
+        if (s->type == BodyType::Dynamic) d.bodies->ActivateBody(s->id);
+    }
+}
+
 CharacterHandle Physics::characterOf(BodyHandle body) const {
     const BodySlot* s = impl_->get(body);
     return s ? s->character : CharacterHandle{};
@@ -1187,6 +1316,11 @@ Expected<JointHandle> Physics::createJoint(const JointDesc& desc) {
     j.desc = desc;
     j.constraint = d.bodies->CreateConstraint(settings, first, second);
     if (!j.constraint) return makeError(ErrorCode::Unknown, "Physics::createJoint: Jolt refused the joint");
+    if (desc.iterations > 0) {
+        const u32 steps = std::min(desc.iterations, 255u);
+        j.constraint->SetNumVelocityStepsOverride(steps);
+        j.constraint->SetNumPositionStepsOverride(std::max(steps / 4, 2u));
+    }
     d.system.AddConstraint(j.constraint);
     if (b && !desc.collide) {
         j.pair = pairKey(a->id, b->id);
@@ -1258,9 +1392,43 @@ void Physics::setMotorTarget(JointHandle joint, f32 value, f32 strength, f32 fre
     impl_->bodies->ActivateConstraint(j->constraint);
 }
 
+void Physics::setMotorTarget(JointHandle joint, const glm::quat& rotation, f32 strength, f32 give, f32 time) {
+    JointSlot* j = impl_->joints.get(joint);
+    if (!j || !finite(rotation) || !finite(strength) || !finite(give) || !finite(time)) return;
+    const f32 stiffness = std::max(strength, 0.f) / std::max(give, 1e-3f);
+    const JPH::SpringSettings spring(JPH::ESpringMode::StiffnessAndDamping, stiffness, stiffness * std::max(time, 0.f));
+    const auto set = [&](JPH::MotorSettings& m) {
+        m.mSpringSettings = spring;
+        m.SetTorqueLimit(std::max(strength, 0.f));
+    };
+    const JPH::Quat target = toJolt(glm::normalize(rotation));
+    if (j->desc.type == JointType::Cone) {
+        auto* c = static_cast<JPH::SwingTwistConstraint*>(j->constraint.GetPtr());
+        set(c->GetSwingMotorSettings());
+        set(c->GetTwistMotorSettings());
+        c->SetTargetOrientationBS(target);
+        const auto on = stiffness > 0.f ? JPH::EMotorState::Position : JPH::EMotorState::Off;
+        c->SetSwingMotorState(on);
+        c->SetTwistMotorState(on);
+    } else if (j->desc.type == JointType::Hinge) {
+        auto* c = static_cast<JPH::HingeConstraint*>(j->constraint.GetPtr());
+        set(c->GetMotorSettings());
+        c->SetTargetOrientationBS(target);
+        c->SetMotorState(stiffness > 0.f ? JPH::EMotorState::Position : JPH::EMotorState::Off);
+    } else {
+        return;
+    }
+    impl_->bodies->ActivateConstraint(j->constraint);
+}
+
 void Physics::motorOff(JointHandle joint) {
     JointSlot* j = impl_->joints.get(joint);
     if (!j) return;
+    if (j->desc.type == JointType::Cone) {
+        auto* c = static_cast<JPH::SwingTwistConstraint*>(j->constraint.GetPtr());
+        c->SetSwingMotorState(JPH::EMotorState::Off);
+        c->SetTwistMotorState(JPH::EMotorState::Off);
+    }
     if (j->desc.type == JointType::Hinge) static_cast<JPH::HingeConstraint*>(j->constraint.GetPtr())->SetMotorState(JPH::EMotorState::Off);
     if (j->desc.type == JointType::Slider) static_cast<JPH::SliderConstraint*>(j->constraint.GetPtr())->SetMotorState(JPH::EMotorState::Off);
     impl_->bodies->ActivateConstraint(j->constraint);
@@ -1320,6 +1488,8 @@ void Physics::destroyCharacter(CharacterHandle character) {
     if (!c) return;
     const BodyHandle body = c->body;
     d.wakeAround(d.slots.get(body)->id);
+    d.forget(body);
+    for (const CharacterSlot::Met& m : c->met) d.part(m.pair);
     d.characters.remove(character);
     d.slots.remove(body);
     d.woke = true;
@@ -1969,7 +2139,7 @@ glm::vec3 approach(const glm::vec3& from, const glm::vec3& to, f32 most) {
     return length <= most ? to : from + way * (most / length);
 }
 
-void moveCharacter(JPH::PhysicsSystem& system, JPH::TempAllocator& temporary, CharacterSlot& c, f32 dt) {
+void moveCharacter(JPH::PhysicsSystem& system, JPH::TempAllocator& temporary, CharacterSlot& c, const JPH::BodyFilter& others, f32 dt) {
     JPH::CharacterVirtual& v = *c.character;
     const glm::vec3 gravity = fromJolt(system.GetGravity());
     v.UpdateGroundVelocity();
@@ -2031,7 +2201,7 @@ void moveCharacter(JPH::PhysicsSystem& system, JPH::TempAllocator& temporary, Ch
     how.mStickToFloorStepDown = JPH::Vec3(0.f, -step, 0.f);
     how.mWalkStairsStepUp = JPH::Vec3(0.f, step, 0.f);
     v.SetLinearVelocity(toJolt(velocity));
-    v.ExtendedUpdate(dt, toJolt(gravity), how, system.GetDefaultBroadPhaseLayerFilter(layer), system.GetDefaultLayerFilter(layer), {}, {}, temporary);
+    v.ExtendedUpdate(dt, toJolt(gravity), how, system.GetDefaultBroadPhaseLayerFilter(layer), system.GetDefaultLayerFilter(layer), others, {}, temporary);
 
     c.before = c.now;
     c.now = fromJolt(v.GetPosition());
@@ -2094,7 +2264,13 @@ void Physics::step(f32 dt) {
         if (BodySlot* s = d.get(h)) s->before = s->now;
     }
     for (auto& c : d.characters.slots) {
-        if (c.used) moveCharacter(d.system, d.temporary, c.value, dt);
+        if (!c.used) continue;
+        QueryFilter others{.sensors = true}; // Jolt leaves out sensors itself
+        others.ignoreAlso = d.slots.get(c.value.body)->strangers;
+        d.leaveFlying(c.value, dt, others.ignoreAlso);
+        const glm::vec3 velocity = c.value.velocity;
+        moveCharacter(d.system, d.temporary, c.value, SolidFilter(d.slots, others), dt);
+        d.meet(c.value, velocity, dt);
     }
     const int substeps = std::clamp(static_cast<int>(std::ceil(dt * 60.f - 0.01f)), 1, 8);
     for (auto& v : d.vehicles.slots) {
@@ -2211,9 +2387,7 @@ std::optional<RayHit> Physics::raycast(const glm::vec3& origin, const glm::vec3&
     const f32 length = glm::length(direction);
     if (!finite(origin) || !finite(direction) || !(length > 1e-9f) || !(maxDistance > 0.f)) return std::nullopt;
     const glm::vec3 way = direction * (std::min(maxDistance, 1e5f) / length);
-    SolidFilter solid;
-    solid.sensors = filter.sensors;
-    if (const BodySlot* s = d.slots.get(filter.ignore)) solid.ignore = s->id;
+    const SolidFilter solid(d.slots, filter);
     const JPH::RRayCast ray(toJolt(origin), toJolt(way));
     JPH::RayCastSettings settings;
     settings.mBackFaceModeTriangles = JPH::EBackFaceMode::CollideWithBackFaces; // walls stop sight from both sides
@@ -2234,9 +2408,7 @@ std::optional<RayHit> Physics::sweep(const PhysicsShape& shape, const BodyPose& 
     const auto s = d.shape(std::span(&shape, 1), glm::vec3(1.f));
     if (!s || (*s)->MustBeStatic()) return std::nullopt;
     const f32 reach = std::min(maxDistance, 1e5f);
-    SolidFilter solid;
-    solid.sensors = filter.sensors;
-    if (const BodySlot* b = d.slots.get(filter.ignore)) solid.ignore = b->id;
+    const SolidFilter solid(d.slots, filter);
     const JPH::RShapeCast cast = JPH::RShapeCast::sFromWorldTransform(*s, JPH::Vec3::sOne(),
         JPH::RMat44::sRotationTranslation(toJolt(pose.rotation), toJolt(pose.position)), toJolt(direction * (reach / length)));
     JPH::ShapeCastSettings settings;
@@ -2251,25 +2423,23 @@ std::optional<RayHit> Physics::sweep(const PhysicsShape& shape, const BodyPose& 
     return hit;
 }
 
-std::vector<BodyHandle> Physics::overlap(const PhysicsShape& shape, const BodyPose& pose, const QueryFilter& filter) const {
-    const Impl& d = *impl_;
+namespace {
+
+template <class World>
+std::vector<BodyHandle> overlapping(const World& d, const JPH::Shape& shape, const BodyPose& pose, const QueryFilter& filter) {
     std::vector<BodyHandle> out;
-    if (!finite(pose.position) || !finite(pose.rotation)) return out;
-    const auto s = d.shape(std::span(&shape, 1), glm::vec3(1.f));
-    if (!s || (*s)->MustBeStatic()) return out;
+    if (shape.MustBeStatic()) return out;
     struct Collector final : JPH::CollideShapeCollector {
         JPH::Array<JPH::BodyID> ids;
         void AddHit(const JPH::CollideShapeResult& r) override {
             if (ids.empty() || ids.back() != r.mBodyID2) ids.push_back(r.mBodyID2);
         }
     } all;
-    SolidFilter solid;
-    solid.sensors = filter.sensors;
-    if (const BodySlot* b = d.slots.get(filter.ignore)) solid.ignore = b->id;
+    const SolidFilter solid(d.slots, filter);
     JPH::CollideShapeSettings settings;
     settings.mBackFaceMode = JPH::EBackFaceMode::CollideWithBackFaces;
-    const JPH::RMat44 place = JPH::RMat44::sRotationTranslation(toJolt(pose.rotation), toJolt(pose.position)).PreTranslated((*s)->GetCenterOfMass());
-    d.system.GetNarrowPhaseQuery().CollideShape(*s, JPH::Vec3::sOne(), place, settings, toJolt(pose.position), all, {}, MaskFilter(filter.layers), solid);
+    const JPH::RMat44 place = JPH::RMat44::sRotationTranslation(toJolt(pose.rotation), toJolt(pose.position)).PreTranslated(shape.GetCenterOfMass());
+    d.system.GetNarrowPhaseQuery().CollideShape(&shape, JPH::Vec3::sOne(), place, settings, toJolt(pose.position), all, {}, MaskFilter(filter.layers), solid);
     for (const JPH::BodyID id : all.ids) {
         if (const BodyHandle h = d.handle(id); h.valid()) out.push_back(h);
     }
@@ -2279,17 +2449,34 @@ std::vector<BodyHandle> Physics::overlap(const PhysicsShape& shape, const BodyPo
     return out;
 }
 
+} // namespace
+
+std::vector<BodyHandle> Physics::overlap(const PhysicsShape& shape, const BodyPose& pose, const QueryFilter& filter) const {
+    if (!finite(pose.position) || !finite(pose.rotation)) return {};
+    const auto s = impl_->shape(std::span(&shape, 1), glm::vec3(1.f));
+    return s ? overlapping(*impl_, **s, pose, filter) : std::vector<BodyHandle>{};
+}
+
+std::vector<BodyHandle> Physics::overlap(BodyHandle body, const QueryFilter& filter) const {
+    const BodySlot* s = impl_->get(body);
+    if (!s) return {};
+    std::vector<BodyHandle> out = overlapping(*impl_, *impl_->bodies->GetShape(s->id), pose(body), filter);
+    std::erase(out, body);
+    return out;
+}
+
 std::vector<BodyHandle> Physics::bodiesIn(const Aabb& box, const QueryFilter& filter) const {
     const Impl& d = *impl_;
     std::vector<BodyHandle> out;
     if (!finite(box.min) || !finite(box.max)) return out;
+    const SolidFilter solid(d.slots, filter);
     JPH::AllHitCollisionCollector<JPH::CollideShapeBodyCollector> all;
     d.system.GetBroadPhaseQuery().CollideAABox(JPH::AABox(toJolt(glm::min(box.min, box.max)), toJolt(glm::max(box.min, box.max))), all, {},
                                                MaskFilter(filter.layers));
     for (const JPH::BodyID id : all.mHits) {
         const BodyHandle h = d.handle(id);
         const BodySlot* s = d.slots.get(h);
-        if (s && h != filter.ignore && (filter.sensors || !s->sensor)) out.push_back(h);
+        if (s && solid.ShouldCollide(id) && (filter.sensors || !s->sensor)) out.push_back(h);
     }
     std::ranges::sort(out, {}, &BodyHandle::index);
     return out;

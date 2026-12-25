@@ -828,6 +828,11 @@ Expected<ModelData> loadGltf(const fs::path& path, const GltfLoadOptions& option
                 model.warnings.push_back(loaded.error().message + " (skipped)");
                 continue;
             }
+            const bool blended = loaded->material >= 0 && static_cast<usize>(loaded->material) < model.materials.size() &&
+                                 model.materials[loaded->material].alphaMode == AlphaMode::Blend;
+            if (options.clusters && !blended && loaded->skin.empty() && loaded->morphTargets.empty()) {
+                loaded->clusters = buildMeshClusters(loaded->vertices, loaded->indices);
+            }
             meshPrimitives[m].push_back(static_cast<u32>(model.meshes.size()));
             model.meshes.push_back(std::move(*loaded));
         }

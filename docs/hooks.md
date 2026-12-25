@@ -928,6 +928,7 @@ buffers) and `.glb`. Blender's glTF exporter output loads as-is.
 
 | `GltfLoadOptions` | Default | Meaning |
 |---|---|---|
+| `clusters` | false | Split large static meshes for [cluster culling](#cluster-culling) here, on the loading thread, rather than in the background after upload. |
 | `generateTangents` | true | Compute tangents for primitives that have UVs but no `TANGENT`. |
 | `generateNormals` | true | Flat normals for primitives without `NORMAL`. |
 | `decodeThreads` | 0 | Image decode threads (0 = hardware concurrency). |
@@ -1084,6 +1085,7 @@ class Game : public iroha::Application {
 | `reflectionProbeShadowResolution` | 1024 | Size of the sun shadow map each probe capture renders (one per capture of a frame, at most 4). |
 | `giProbes` | (20, 10, 20) | Probes of each [global illumination](#global-illumination) grid (x, height, z; at least 4). About 1.6 KB per probe and grid, for 6 grids (38 MB), created when it first runs. |
 | `rayTrianglesPerFrame` | 2000000 | Triangles whose acceleration structures are built per frame, at least one mesh. |
+| `maxClusterCommands` | 262144 | For [cluster culling](#cluster-culling): the most clusters of the objects a view sees, per kind of material: the camera; half as many for a sun cascade, an eighth for other views. Objects beyond that are drawn as a whole. 20 bytes each, taken only as far as the scene has clusters. 0 = no clusters. |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
@@ -1100,7 +1102,7 @@ returns false.
 
 | Method | Notes |
 |---|---|
-| `createMesh(vertices, indices, name, skin = {}, morphTargets = {})` | Upload a triangle list into the shared buffers, without waiting for the GPU. Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). |
+| `createMesh(vertices, indices, name, skin = {}, morphTargets = {}, clusters = nullptr)` | Upload a triangle list into the shared buffers, without waiting for the GPU. Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). `clusters`: see [Cluster culling](#cluster-culling). |
 | `createGridMesh(vertices, size, uvMin = 0, uvMax = 1, name)` | A flat grid in the XZ plane facing +Y: `vertices.x` × `vertices.y` vertices (at least 2 each) spanning `size` meters, centered on the origin, UVs from `uvMin` to `uvMax` (u along +X, v along +Z), tangents along +X. For [displacement-mapped](#displacement-maps) surfaces put `uvMin` and `uvMax` at the centers of the map's first and last texels, so every vertex samples exactly one texel. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
@@ -1206,6 +1208,7 @@ Per-frame input to `addPasses`:
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `opaqueDepthPrepass` | `true`: opaque surfaces get a depth prepass (`scene: depth prepass`, vertex shader only) and are then shaded at depth `EQUAL`, so each pixel is lit once however many surfaces overlap in it (grass, forests, rooms behind walls). `false`: one pass; saves the vertex shader's second run where little overlaps. The image is the same either way. |
 | `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (in the same pass, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
+| `detailError` | 1: draw parts of large static meshes with fewer triangles where that moves nothing by more than this many pixels: see [Detail levels](#detail-levels). 0 = always all triangles. |
 | `occlusionCulling` | `true`: leave out draws hidden behind others: see [Occlusion culling](#occlusion-culling). Needs a depth prepass. The image is the same either way. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. Turns occlusion culling off. |
 | `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). `GlobalIllumination` is the light of the ray-traced probes alone. |
@@ -1254,6 +1257,7 @@ Per-frame input to `addPasses`:
 | `normalBias` | 1 | Receiver offset along the surface normal, in shadow-map texels. Raise it for acne, lower it for peter-panning. |
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
+| `detailError` | 1 | How far, in texels of the map, shadows may be off to save triangles: see [Detail levels](#detail-levels). 0 = all triangles. |
 | `minCasterTexels` | 2 | Casters whose bounding sphere is less than this many shadow-map texels across are left out of that map (each cascade, spot map and cube face judges by its own texel size; for spot and point lights at the caster's distance from the light). They would leave a speck at most, and the far cascades are full of them. `GpuSceneStats::shadowDraws` shows the saving. 0 = draw every caster; raise it in scenes full of small props. |
 | `reuse` | true | Keep each shadow map until something it shows changes, instead of drawing all of them every frame. The image is the same. See below. |
 | `splitMoving` | true | Where a map keeps being drawn from the same place, keep its still casters in a second map and draw only the moving ones over a copy of it. The image is the same. See below. |
@@ -1313,8 +1317,8 @@ nothing to prepare or bake.
 
 - **What hides:** opaque and alpha-masked surfaces of the depth prepass (`opaqueDepthPrepass`,
   `maskedDepthPrepass`). Glass and blended surfaces hide nothing, but are left out when hidden.
-- **What is left out:** whole instances. So a town merged into one mesh gains nothing, and one
-  mesh per house, with its furniture as instances of its own, gains most. Bounds are
+- **What is left out:** whole instances, and [clusters](#cluster-culling) of large static ones. Skinned, morphed
+  and small meshes have no clusters: there, one mesh per thing gains most. Bounds are
   spheres: long thin objects count as larger than they are, and are drawn more often.
 - **Bounds must be true.** Surface shaders of your own that move vertices need
   `Material::displacementBound`, as for the frustum. Objects that reach out of their bounds used to vanish at
@@ -1324,6 +1328,76 @@ nothing to prepare or bake.
   and compare `Renderer`'s GPU timings.
 - `stats()`: `occlusionLastFrame`, `occludedDraws` (in the frustum, hidden), `lateDraws`
   (came into sight in that frame). `totalVisibleDraws` counts what was drawn.
+
+### Cluster culling
+
+On by default (`SceneView::clusterCulling`). Static meshes of 512 triangles and more are split into clusters of
+about 128 neighboring triangles, and each view draws only the clusters it sees. That alone leaves the image the same.
+
+| View | Left out |
+|---|---|
+| The camera | Clusters outside the frustum, facing away, or hidden behind others (with [occlusion culling](#occlusion-culling)) |
+| Sun, spot and point shadow maps | Clusters outside the map |
+| Reflection probe captures | Clusters outside the view or facing away |
+
+With [detail levels](#detail-levels) (also on by default) the clusters far away have fewer triangles, too.
+
+It is made for meshes of many triangles: detailed walls, ruins, rocks, scanned objects. In the sandbox's `--ruins`
+the camera, close to a wall, draws 0.04 instead of 1.1 million triangles. Shadow maps gain less: a map sees most of what
+is near.
+
+**Nothing has to be done for it.** `createMesh` and `uploadModel` return at once, and up to four background threads split the meshes:
+about 4 seconds of one thread for a million triangles in a release build. Until then a mesh is drawn as a whole. To have the
+clusters from the first frame on, set `GltfLoadOptions::clusters`, or split a mesh on a thread of your own:
+
+```cpp
+#include <iroha/assets/mesh_clusters.hpp>
+
+// On any thread:
+iroha::MeshClusters clusters = iroha::buildMeshClusters(vertices, indices);
+// On the main thread:
+auto wall = gpuScene->createMesh(vertices, indices, "wall", {}, {}, &clusters);
+```
+
+`createMesh` checks that the clusters belong to these vertices and indices, and makes new ones if you changed the mesh in between.
+Empty clusters (`iroha::MeshClusters whole;`) say that a mesh shall always be drawn as a whole.
+
+- **Without clusters:** meshes with a skin or morph targets, strands, grids (`createGridMesh`), the ocean, and
+  instances with a blended or transmissive material. These are drawn as before.
+- **Double-sided materials** keep their back faces, so `doubleSided = false` where nobody sees them saves up to half.
+  Materials that move vertices (wind, displacement) keep them, too.
+- **Bounds:** as for occlusion culling, a surface shader that moves vertices needs `Material::displacementBound`.
+- **Memory:** the triangles twice more, sorted and with their detail levels (24 bytes per triangle of the mesh), and about 1 byte per
+  triangle for the clusters. The vertices are shared.
+- **Replacing a mesh every frame?** Pass empty clusters, or the background thread never catches up.
+- `stats()`: `clusteredMeshes`, `clustersPending`, `clusters` (of all instances), `clustersTested` and `clustersDrawn` (the camera's),
+  `trianglesDrawn` (the camera's) and `shadowTriangles`: compare them with `clusterCulling` on and off.
+
+### Detail levels
+
+On by default, for all meshes that have [clusters](#cluster-culling). Groups of neighboring clusters are simplified together to
+half their triangles, those again, and so on. Each view draws every part of a mesh at the coarsest level whose error it cannot
+see. So one large wall is fine near the camera and coarse at its far end, and each shadow map takes no more triangles than it can show.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SceneView::detailError` | 1 | How far, in pixels, the image may be off. Counts the shape, the texture's place and turned normals. 0 = all triangles, always. |
+| `ShadowSettings::detailError` | 1 | How far, in texels of the map, a shadow may be off: the shape alone. 0 = all triangles. |
+
+In the sandbox's `--ruins` (3 million triangles), over 24 views: the camera draws 0.40 million triangles, 0.69 without detail levels,
+1.98 without clusters; the shadow maps 1.6, 5.7 and 8.6 million.
+
+- **Shadows stay sharp:** the resolution of the maps does not change, and an edge moves by less than a texel, which the filter covers.
+  A sun cascade's level depends on its texel size alone, so nothing changes as the camera or the sun moves.
+- **No gaps, no popping parts:** levels meet at the same vertices, and the borders of open meshes (tiles of a floor, a terrain) stay as they are. A
+  part changes its level where the difference is below a pixel.
+- **Your own LOD** can stay: each of its meshes gets detail levels. But one mesh with detail levels often does as well.
+- **All triangles** are drawn of materials that move vertices (`displacementBound`, wind), as the pieces between them would bend differently, and are used for
+  ray-traced global illumination.
+- A **surface shader** that takes something else from vertices than position, normal, tangent and UV interpolates it over larger triangles.
+- **Faster still:** in still pictures of the ruins, 2 looks the same as 1, in both settings. If fine relief looks smoother than it should in the distance, use 0.5.
+- `buildMeshClusters(vertices, indices, false)` makes clusters without detail levels, about eight times as fast and with half the triangles in memory: for the one mesh that must
+  always be exact, or that changes often.
 
 ### Image-based lighting
 
@@ -2068,6 +2142,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: reset counts` | Transfer: zero the bucket counters of every view. |
 | `scene: skinning` | Compute, when skinned or morphed instances changed pose or weights this frame or last frame: one dispatch per instance (64 threads per group, one thread per vertex) blends its morph targets, applies its joints, and writes the posed vertices and last frame's positions into its own ranges of the vertex buffer. The pass orders its writes against earlier frames' readers and makes them visible to every later stage itself (the ranges live outside the graph). |
 | `scene: cull` | Compute: one thread per draw record and view (the camera, then each sun cascade, then each spot shadow, then the six faces of each point shadow); frustum test; append a `VkDrawIndexedIndirectCommand` to the view's bucket. Shadow views skip blended and transmissive materials and instances that do not cast shadows; the caustic view (last, when caustics run) skips blended materials and opaque instances that do not cast shadows, and keeps the transmissive ones; then, per probe captured this frame, six face views (opaque and masked only) and its sun shadow view. Skipped when there are no instances. |
+| `scene: cull clusters` | Compute, with `clusterCulling` and meshes that have clusters: one group per up to 64 clusters of a draw that `scene: cull` found visible (indirect dispatch); tests each and appends one command per run of visible neighbors. |
 | `scene: light clusters` | Compute: one thread per cluster; builds its view-space box and lists the point and spot lights whose bounding spheres touch it. |
 | `scene: sun shadow cascade` / `scene: spot shadow` / `scene: point shadow` | Graphics, one pass per shadow map that has to be drawn (maps whose content is unchanged are kept: `ShadowSettings::reuse`): depth-only indirect-count draws of the opaque and masked buckets of that view (masked materials alpha-test). Cascades use depth clamping so casters behind the near plane still cast. A point shadow renders its cube map's six layers in one layered pass, each face's draws from its own view. |
 | `scene: probe sun shadow` | Graphics, one per probe captured this frame, with a sun: depth of the opaque and masked buckets from the sun, an orthographic box around the capture sphere. |
@@ -2085,6 +2160,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: depth prepass` | Graphics into `depth` only, on frames with opaque draws and `SceneView::opaqueDepthPrepass` or alpha-masked draws and `maskedDepthPrepass` (both default): the opaque buckets with `vsMesh` and no fragment shader, then the masked ones with `vsMesh` and `psMaskedDepth` (the alpha test), depth writes on. Clears `depth` in place of `scene: draw` when it runs. |
 | `scene: occlusion pyramid` | Compute, with `occlusionCulling`, after the prepass: the farthest depth of each 4 × 4 pixels, then of each 2 × 2 of the level above, into a buffer. |
 | `scene: cull hidden` | Compute, one thread per draw: tests the draws that `scene: cull` found hidden in the last frame's pyramid, and all blended and transmissive ones, against this frame's; appends the visible ones to a view of their own. |
+| `scene: cull hidden clusters` | Compute, like `scene: cull clusters`: the clusters of those draws, and those hidden in the last frame's pyramid, against this frame's. |
 | `scene: depth prepass (late)` | Graphics into `depth`: the opaque and masked draws that test found visible after all. |
 | `scene: draw` | Graphics into `color` + `velocity` + `depth`, sampling the shadow maps, the caustic map and the integrated fog: one `vkCmdDrawIndexedIndirectCount` per bucket in the order opaque, opaque double-sided, masked, masked double-sided, then the sky (a fullscreen triangle at the far plane). After the depth prepass, they are shaded at depth `EQUAL` with writes off and no discard (only the visible layer is lit); without it, with depth writes, the masked ones with discard. On frames with subsurface materials, also into a cleared `RGBA16F` target (their scattering light) and an `R32F` target (their draw index + 1), which the sky leaves untouched. With screen-space reflections, two more after those: an `A2B10G10R10` target (the shading normal) and an `RGBA16F` one (the reflectance of the ambient specular term, fogged, and the roughness; 0 where reflections do not apply), which the sky leaves untouched too. |
 | `scene: subsurface` | Graphics, full-screen triangle over `color`, additive, on those frames: spreads the scattering light of each subsurface pixel by its material's profile (sampling both targets and `depth`). |
@@ -2207,9 +2283,10 @@ the first four components below to every entity.
 | `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
 | `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
-| `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
+| `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint), `outlines` (per joint, the outermost vertices that move with it; for ragdolls, may be empty) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
 | `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
+| `Ragdoll` | `desc` (a `RagdollDesc`), `muscles` | The model can go limp. The rest is managed. See [Ragdolls](#ragdolls). |
 | `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
@@ -2245,7 +2322,7 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
-| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
+| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, wind}`, copied into every view. |
@@ -3565,6 +3642,7 @@ ornament: it is faster, and characters do not catch on details.
 | `addImpulse(b, kgMetersPerSecond[, point])` | A knock: explosions, shots. |
 | `applyBuoyancy(b, FluidPlane, dt)` | Lift and drag of a fluid of your own, by how much of the body is under its surface. For the engine's water use `WaterPhysics`. |
 | `mass`, `volume`, `centerOfMass`, `active`, `bounds`, `localBounds`, `type`, `surface`, `shapes` | |
+| `setCollide(a, b, collide)` | Whether these two bodies collide, whatever their layers say. One may be a character's. |
 | `wake`, `setType`, `setLayer`, `setFriction`, `setBounce`, `setGravityFactor`, `setScale`, `setUserData` | `setType(b, Kinematic)` while the player carries it, then back. |
 
 ### Bodies in a scene
@@ -3619,7 +3697,12 @@ two still collide with each other.
 `setMotorSpeed(joint, speed, strength)` drives a hinge or slider, and brakes it with speed 0.
 `setMotorTarget(joint, value, strength, frequency, damping)` pulls it to a place like a spring: a
 door that falls shut. `motorOff(joint)`. `jointValue(joint)` is where it is now. A joint that weighs
-much less than what hangs on it stretches a little: keep neighbors within a factor of about 100.
+much less than what hangs on it stretches a little: keep neighbors within a factor of about 100, or raise
+`JointDesc::iterations` (20 for a chain of ten).
+
+`setMotorTarget(joint, rotation, strength, give, time)` is a muscle, for `Cone` and `Hinge`: it turns `a` to where its
+rotation is that of `b` times `rotation`, with at most `strength` N·m, which it reaches when `give` radians off, in about
+`time` seconds. `friction` works for `Cone` too.
 
 ### Characters
 
@@ -3646,6 +3729,74 @@ is no room to stand up.
 
 Others meet a character through its `body`: it is in `contacts()` and ray hits, and
 `characterOf(body)` tells it from things. Give it as `QueryFilter::ignore` to a ray that starts inside.
+What is lighter than the character and flies at it bounces off; what is heavier, like a car, pushes it out of the
+way and goes on. Both are in `contacts()`, with the speed at which they met: enough to decide who falls (see below).
+
+### Ragdolls
+
+A model with bones can go limp: shot, hit by a car, fallen off a roof. Its bones become bodies with joints between them that bend
+as far as a person's, and later it gets up again.
+
+```cpp
+const iroha::Entity npc = scene_->instantiate(model, {.position = start});
+scene_->setCharacter(npc, {});
+scene_->setRagdoll(npc, {.mass = 75.f});            // measured from its skeleton and skin
+
+// In onFixedUpdate, after stepPhysics:
+for (const iroha::Contact& c : physics_->contacts()) {
+    if (!c.began || c.speed < 5.f || c.mass < 3.f || scene_->entityOf(c.b) != npc) continue;   // and the same for c.a
+    scene_->goLimp(npc);                             // falls with the speed it had
+    physics_->addImpulse(scene_->ragdollBody(npc, "head"), 5.f * c.speed * c.normal);
+}
+const iroha::RagdollState s = scene_->ragdollState(npc);
+if (s.whole && s.still > 1.5f) scene_->recover(npc, 0.8f);                                      // up again
+```
+
+| Method of `Scene` | Notes |
+|---|---|
+| `setRagdoll(entity, desc)`, `removeRagdoll(entity)` | `entity`: the one `instantiate` returned. False, with a log, if it has no bones. |
+| `measureRagdoll(entity, desc)` | A `RagdollDesc` with its `parts` filled in, to look at, change, and give to `setRagdoll`; also for other instances. |
+| `goLimp(entity, {bone, muscles, velocity, off})` | At once: `ragdollBody` is valid when it returns, for impulses and joints. `bone`: only this one and what is below it, while the rest goes on: a shot arm. `off`: an entity it does not collide with, e.g. the motorcycle it is thrown from. |
+| `recover(entity, seconds)` | Blends from how it lies into what the `Animator` plays. |
+| `ragdollState(entity)` | `limp` (some of it), `whole` (all of it), `recovering`, `still` (seconds since it came to rest), `position` (of the hips), `upright`, `faceUp`, `facing` (where it will look when up). |
+| `ragdollBody(entity, bone)`, `ragdollBodies(entity)` | Of a bone, by default the hips. A bone without a body of its own, like a finger, stands for the part it belongs to. |
+| `boneOf(body)` | The bone entity; `entityOf(body)` is the model. For ray hits and contacts. |
+
+While all of it is limp, the entity stays on the ground below the hips, so what follows it still finds it; its
+`CharacterController` has no capsule, and gets one back when it recovers. `body(entity)` is that of the hips. The entity should have a
+`CharacterController` or no body of its own, not a `RigidBody`.
+
+**Muscles.** With `muscles` above 0 the joints turn toward the pose that the `Animator` plays (or that you set on the bones):
+about 0.15 falls less like a sack, 1 holds an arm out, 0 is limp. Play a clip of flailing arms for a long fall. Change
+`registry().get<Ragdoll>(entity).muscles` at any time, for example down to 0 as someone faints.
+
+**Getting up.** `recover` turns the entity the way it lies and blends the bones. For a clip of getting up, start it right before
+`recover`, from the back or the belly by `faceUp`, and blend for 0.3 s or so.
+
+**Aiming.** With `desc.solid = true` the bones have bodies all the time, that follow the animation: a ray then tells the
+head from a leg. Put them on a `layer` of their own, and leave the layer of the character's capsule out of the ray's `layers`.
+
+`RagdollDesc`, beside `parts`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mass`, `density` | 0, 985 | kg in all; 0 = by volume. |
+| `forward` | +Z | Which way the model looks: which way knees and elbows bend. |
+| `stiffness` | 1 | Friction in the joints: 0 = a string puppet, 3 = a stiff doll. |
+| `friction`, `bounce`, `layer`, `surface` | 0.6, 0, 0, Dirt | Of its bodies. `surface`: the sound as it lands. |
+| `solid` | false | Bodies while animated, too. |
+
+`RagdollPart`: `bone` and `parent` (names; parents first), `shapes` (in the bone's space), `mass`, `joint` (`Ball`, `Hinge`, `Fixed`),
+`middle` (the bone's rotation in its parent's, from which the limits count), `axis`, `swing`, `min`, `max`.
+
+How it measures: bones are recognized by the usual names (Mixamo, Blender, Unreal, VRM: hips or pelvis, spine or chest, neck, head,
+upper and lower arms and legs, hands, feet); fingers, toes and twist bones belong to the part above them. A bone with another
+name gets a body if it is larger than an eighth of the model, with a ball joint: tails, wings, animals. Shapes
+enclose the skin that moves mostly with the bone, or, for a model of rigid pieces, its meshes. **A limb bends the wrong way?** Check
+`forward`. **Something odd?** The "outlines of what collides" in the sandbox show the shapes; change `parts`.
+
+Limits: limbs do not stretch, so a part that is torn at hard is drawn a little beside its body; no cloth, no tearing
+off; a scale changed while limp is not followed. A person costs up to 0.1 ms a step while falling and nothing while lying still.
 
 ### Vehicles
 
@@ -3759,7 +3910,7 @@ squeezed. `contacts()` tells of the chassis only.
 | `overlap(shape, pose, filter)` | The bodies a shape would touch: who is in the blast. |
 | `bodiesIn(box, filter)` | By their bounds: faster, and a little too many. |
 
-`QueryFilter{layers, sensors, ignore}`. Bodies made by `Scene::setRigidBody` are found from the next
+`overlap(body, filter)` does it for a body where it stands. `QueryFilter{layers, sensors, ignore, ignoreAlso}`; `ignoreAlso` is a list, e.g. `Scene::ragdollBodies`. Bodies made by `Scene::setRigidBody` are found from the next
 `stepPhysics` on.
 
 `debugLines(out, center, radius)` gives the outlines of what collides, to draw over the picture (the
@@ -3914,7 +4065,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, ragdolls from a model's skeleton, vehicles on tracks, soft bodies, and
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and
   floating on the ocean's waves (today at its level);
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse

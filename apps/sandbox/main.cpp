@@ -118,6 +118,8 @@
 //   --no-audio      without sound
 //   --physics       a yard with crates, a wrecking ball, a door, stairs, a lift and a robot that walks
 //                   (arrows: walk it, Space: jump, B: throw a ball)
+//   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
+//   --ragdoll-test  check ragdolls (needs a graphics card), and quit
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
 //                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
@@ -167,6 +169,15 @@
 //   --occlusion-test  move and cut a camera through the town (implies --town --paused) with
 //                   occlusion culling, then again without, and compare every frame; needs
 //                   --frames 110. Exits with code 4 when a pixel differs
+//   --ruins         walls of rough bricks, 3 million triangles, for cluster culling
+//   --cluster-test  move and cut a camera through the ruins (implies --ruins --paused) with cluster
+//                   culling, then again without, and compare every frame, lit and as normals;
+//                   needs --frames 110. Exits with code 4 when a pixel differs
+//   --cluster-commands N  GpuSceneConfig::maxClusterCommands: few of them, and meshes are drawn as a whole
+//   --no-clusters   draw meshes as a whole (SceneView::clusterCulling)
+//   --ruins-pose N  start at one of the 24 places of --cluster-test
+//   --detail N      SceneView::detailError and ShadowSettings::detailError, 0 = all triangles
+//   --shadow-detail N   the latter alone
 //   --shadow-test   change one thing at a time in the hall (implies --hall --paused) and check
 //                   that the shadow maps it touches, and no others, are drawn again
 //   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
@@ -196,6 +207,9 @@
 #include "fly_camera.hpp"
 #include "physics_demo.hpp"
 #include "physics_test.hpp"
+#include "ragdoll_demo.hpp"
+#include "ragdoll_test.hpp"
+#include "ruins.hpp"
 #include "vehicle_demo.hpp"
 #include "vehicle_test.hpp"
 #include "sound_demo.hpp"
@@ -226,6 +240,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -305,6 +320,8 @@ const glm::vec3 kWaterPondPosition(0.f, 0.f, -9.5f);
 const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 /// Center of the --physics yard.
 const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
+/// Center of the --ragdolls stage.
+const glm::vec3 kStagePosition(-90.f, 0.f, 45.f);
 /// Center of the --vehicles course.
 const glm::vec3 kCoursePosition(-90.f, 0.f, -90.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
@@ -336,6 +353,8 @@ constexpr LightingPreset kPresetValues[] = {
     {40.f, {0.65f, 0.75f, 1.f}, 0.25f, 0.03f, 0.02f, 150.f, 1.4f, 1.f / 8.f, 3200.f, 0.015f},
 };
 
+constexpr u32 kNoPose = ~0u;
+
 struct SandboxOptions {
     std::vector<std::filesystem::path> models;
     u32 grid = 1;
@@ -349,6 +368,10 @@ struct SandboxOptions {
     bool maskedPrepass = true;
     bool opaquePrepass = true;
     bool occlusion = true;
+    bool clusters = true;
+    std::optional<u32> clusterCommands;
+    std::optional<f32> detail, shadowDetail;
+    u32 ruinsPose = kNoPose;
     bool shadowReuse = true;
     glm::vec2 walk{0.f}; ///< meters and degrees per frame
     glm::ivec2 churn{0, -1}; ///< patches replaced every frame, and until which frame (-1 = always)
@@ -389,6 +412,8 @@ struct SandboxOptions {
     bool wading = false;
     bool physics = false;
     bool vehicles = false;
+    bool ragdolls = false;
+    bool ragdollTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -425,6 +450,8 @@ struct SandboxOptions {
     bool hall = false;
     bool town = false;
     bool occlusionTest = false;
+    bool ruins = false;
+    bool clusterTest = false;
     std::optional<u64> hallDark;
     bool shadowTest = false;
     u32 steadiness = 0;
@@ -506,6 +533,7 @@ protected:
                   VK_API_VERSION_PATCH(gpu.apiVersion));
 
         GpuSceneConfig sceneConfig{.colorFormat = kHdrFormat};
+        if (options_.clusterCommands) sceneConfig.maxClusterCommands = *options_.clusterCommands;
         if (options_.selfTest) {
             // Tiny geometry buffers force the grow-and-copy path on the first upload.
             sceneConfig.initialVertexCapacity = 1024;
@@ -518,6 +546,11 @@ protected:
         }
         gpu_ = std::move(*gpuScene);
         scene_ = std::make_unique<Scene>(*gpu_);
+        if (options_.ragdollTest) {
+            const bool good = testSceneRagdolls();
+            requestQuit(good ? 0 : 4);
+            return true;
+        }
 
         auto post = PostProcess::create(r, PostProcessConfig{.hdrFormat = kHdrFormat});
         if (!post) {
@@ -580,6 +613,9 @@ protected:
         debugView_ = static_cast<SceneDebugView>(std::min(options_.debugView, kDebugViewCount - 1));
         culling_ = options_.culling;
         occlusion_ = options_.occlusion;
+        clusters_ = options_.clusters;
+        if (options_.detail) scene_->settings.shadows.detailError = detail_ = *options_.detail;
+        if (options_.shadowDetail) scene_->settings.shadows.detailError = *options_.shadowDetail;
         maskedPrepass_ = options_.maskedPrepass;
         opaquePrepass_ = options_.opaquePrepass;
         scene_->settings.shadows.enabled = options_.shadows;
@@ -695,6 +731,12 @@ protected:
             createTown();
             if (!options_.view) aimTownCamera({10.f, 1.7f, 1.f}, 70.f);
         }
+        if (options_.ruins) {
+            Aabb bounds = sceneBounds();
+            if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+            ruins_ = std::make_unique<sandbox::Ruins>(*scene_, glm::vec3(bounds.center().x, bounds.min.y, bounds.min.z - 60.f));
+            if (!options_.view) aimAt(ruins_->pose(options_.ruinsPose == kNoPose ? 2 : options_.ruinsPose));
+        }
         if (options_.characters > 0) {
             createCharacters();
             if (!options_.view) {
@@ -777,6 +819,11 @@ protected:
             if (!options_.view) lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
 
+        if (options_.ragdolls) {
+            createStage();
+            if (!options_.view) lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
+        }
+
         if (options_.vehicles) {
             createCourse();
             if (course_ && options_.view) course_->free();
@@ -836,6 +883,7 @@ protected:
         if (!physics_ || options_.selfTest) return;
         const auto h = static_cast<f32>(dt);
         if (yard_) yard_->beforeStep(h);
+        if (stage_) stage_->beforeStep(h);
         if (course_) course_->beforeStep(h);
         if (pool_) {
             throwFloaters(h);
@@ -844,6 +892,7 @@ protected:
         scene_->stepPhysics(h);
         if (worldSounds_) worldSounds_->from(*physics_);
         if (yard_) yard_->afterStep(h);
+        if (stage_) stage_->afterStep(h);
         if (course_) course_->afterStep(h);
 #if SANDBOX_HAS_LUA
         if (script_) script_->fixedUpdate(h);
@@ -855,6 +904,9 @@ protected:
         if (options_.selfTest) runSelfTestStep();
         if (options_.shadowTest) runShadowTestStep();
         if (options_.occlusionTest) runOcclusionTestStep();
+        if (options_.clusterTest) runClusterTestStep();
+        else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
+            std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
         if (options_.walk != glm::vec2(0.f)) walk();
         if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
@@ -866,6 +918,7 @@ protected:
         // After the sandbox's own motion: clips win where both move something.
         if (!options_.selfTest) {
             if (yard_) yard_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
+            if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
@@ -938,6 +991,8 @@ protected:
         view.debugView = debugView_;
         view.frustumCulling = culling_;
         view.occlusionCulling = occlusion_;
+        view.clusterCulling = clusters_;
+        view.detailError = detail_;
         view.maskedDepthPrepass = maskedPrepass_;
         view.opaqueDepthPrepass = opaquePrepass_;
         if (freezeCulling_) {
@@ -1084,6 +1139,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
+        if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (options_.occlusionTest && !occlusionReported_) log::error("Occlusion test: not finished, it needs --frames 110");
         if (options_.timings || walkViews_.x > 0) reportTimings();
         if (options_.churn.x > 0) reportChurn();
@@ -1127,6 +1183,7 @@ protected:
                       ws.volume, ws.simulatedTime, ws.maxDepth, ws.maxSpeed, ws.substeps, ws.timeStep * 1000.f);
         }
         if (yard_) yard_->report();
+        if (stage_) stage_->report();
         if (course_) course_->report();
         if (pool_ && physics_) {
             for (const Floater& f : floaters_) {
@@ -1890,17 +1947,28 @@ private:
         return true;
     }
 
-    void createYard() {
-        if (yard_ || !startPhysics()) return;
+    /// character.glb, for the demos of physics.
+    ModelHandle robotModel() {
+        if (robot_.valid()) return robot_;
         const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
         const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
-        if (!robot) log::error("--physics: {}", robot.error().message);
-        yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robot.value_or(ModelHandle{}), kYardPosition);
+        if (!robot) log::error("character.glb: {}", robot.error().message);
+        return robot_ = robot.value_or(ModelHandle{});
+    }
+
+    void createYard() {
+        if (yard_ || !startPhysics()) return;
+        yard_ = std::make_unique<sandbox::PhysicsDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kYardPosition);
+    }
+
+    void createStage() {
+        if (stage_ || !startPhysics()) return;
+        stage_ = std::make_unique<sandbox::RagdollDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kStagePosition);
     }
 
     void createCourse() {
         if (course_ || !startPhysics()) return;
-        course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), kCoursePosition);
+        course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
     }
 
 #if SANDBOX_HAS_LUA
@@ -1923,6 +1991,12 @@ private:
             lookFrom(kYardPosition + glm::vec3(1.5f, 6.5f, 15.5f), kYardPosition + glm::vec3(-0.5f, 0.f, 0.f));
         }
         if (yard_) yard_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Ragdolls");
+        if (!stage_ && ImGui::Button("create stage")) {
+            createStage();
+            lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
+        }
+        if (stage_) stage_->gui(scene_->worldMatrix(scene_->activeCamera()));
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
@@ -1934,6 +2008,7 @@ private:
         if (audio()) audio()->setOcclusionQuery({});
         scene_->setPhysics(nullptr);
         yard_.reset();
+        stage_.reset();
         course_.reset();
         waterPhysics_.reset();
         physics_.reset();
@@ -2487,6 +2562,124 @@ private:
         check(occludedSeen_ > 100 && orthoOccludedSeen_ > 20 && lateSeen_ > 0, "occlusion test: draws were hidden, and came into sight");
     }
 
+    // -- Cluster culling (--cluster-test) -------------------------------------------------------
+
+    void aimAt(const glm::mat4& cameraToWorld) {
+        fly_.setFromTransform(cameraToWorld);
+        scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+        scene_->setActiveCamera(editorCamera_);
+    }
+
+    /// The same poses with and without cluster culling must give the same image: lit, for the shadow
+    /// maps, then the normals. Then with detail levels: nearly the same.
+    void runClusterTestStep() {
+        constexpr u32 kFirst = 10, kPoses = sandbox::Ruins::kPoses;
+        if (!ruins_ || !ruins_->valid()) return;
+        const u32 frame = clusterFrame_++;
+        if (gpu_->stats().clustersPending > 0) std::this_thread::sleep_for(std::chrono::seconds(4)); // the background threads
+        if (frame == 0) {
+            // Nothing that depends on the frames before.
+            scene_->settings.fog.enabled = false;
+            scene_->settings.reflections.enabled = false;
+            scene_->settings.shadows.reuse = false;
+            scene_->settings.shadows.cascadeMargin = 0.f;
+            post_->settings.motionBlur.enabled = false;
+        }
+        if (frame < kFirst) return;
+        const u32 step = frame - kFirst;
+        const u32 part = step / kPoses, pose = step % kPoses;
+        if (step == 0) {
+            check(sandbox::testMeshClusters(*gpu_) == 0, "cluster test: the clusters are right");
+            const GpuSceneStats st = gpu_->stats();
+            check(st.clusteredMeshes >= 3 && st.clusters * 128 >= ruins_->triangles(), "cluster test: the walls are clustered");
+        }
+        if (step > 2 && part < 6) {
+            const GpuSceneStats st = gpu_->stats();
+            const u32 before = (step - 3) / kPoses; // the statistics are of some frames ago
+            if (before == part) {
+                auto& sums = clusterSums_[part < 4 ? part % 2 : 2];
+                sums[0] += st.trianglesDrawn;
+                sums[1] += st.shadowTriangles;
+                clustersTested_ += st.clustersTested;
+                clustersDrawn_ += st.clustersDrawn;
+                clusterLate_ = std::max(clusterLate_, st.lateDraws);
+            }
+        }
+        const f32 detail = options_.detail.value_or(SceneView{}.detailError);
+        scene_->settings.shadows.detailError = detail_ = part < 4 ? 0.f : detail;
+        clusters_ = part % 2 == 0 || part >= 4;
+        if (part >= 6) {
+            clusters_ = options_.clusters;
+            return;
+        }
+        debugView_ = part < 2 || part == 4 ? SceneDebugView::Lit : SceneDebugView::Normals;
+        aimAt(ruins_->pose(pose));
+        scene_->patch<Camera>(editorCamera_, [&](Camera& c) {
+            c.projection = pose >= 21 ? Projection::Orthographic : Projection::Perspective;
+            c.orthoHeight = 14.f;
+        });
+        auto requested = renderer()->requestScreenshot({.onComplete = [this, part, pose](const Expected<Screenshot>& shot) {
+            if (!shot) return;
+            if (part >= 4) {
+                compareDetail(part, pose, *shot);
+                return;
+            }
+            if (part % 2 == 0) {
+                clusterImages_.push_back(shot->pixels);
+                return;
+            }
+            clusterReference_.push_back(shot->pixels);
+            u32 differ = 0;
+            const auto& with = clusterImages_[pose];
+            for (usize i = 0; i + 3 < with.size() && i < shot->pixels.size(); i += 4) {
+                int most = 0; // dithering changes a value by one
+                for (usize c = 0; c < 3; ++c) most = std::max(most, std::abs(int(with[i + c]) - int(shot->pixels[i + c])));
+                differ += most > 2 ? 1 : 0;
+            }
+            if (differ) log::error("Cluster test: {} pose {}: {} pixels differ", part == 1 ? "lit" : "normals", pose, differ);
+            check(differ == 0, "cluster test: the same image");
+            if (pose + 1 < kPoses) return;
+            clusterImages_.clear();
+        }});
+        if (!requested) log::error("--cluster-test: {}", requested.error().message);
+    }
+
+    /// Fewer triangles may change the image a little, but leave no gaps, and nothing out of its place.
+    void compareDetail(u32 part, u32 pose, const Screenshot& shot) {
+        const auto& all = clusterReference_[(part - 4) * sandbox::Ruins::kPoses + pose];
+        u64 sum = 0;
+        u32 off = 0, pixels = 0;
+        for (usize i = 0; i + 3 < all.size() && i < shot.pixels.size(); i += 4, ++pixels) {
+            int most = 0;
+            for (usize c = 0; c < 3; ++c) most = std::max(most, std::abs(int(all[i + c]) - int(shot.pixels[i + c])));
+            sum += static_cast<u64>(most);
+            off += most > 48 ? 1 : 0;
+        }
+        const f64 mean = static_cast<f64>(sum) / std::max(pixels, 1u), share = static_cast<f64>(off) / std::max(pixels, 1u);
+        auto& worst = detailWorst_[part - 4];
+        worst = {std::max(worst[0], mean), std::max(worst[1], share)};
+        if (part == 5 && pose + 1 == sandbox::Ruins::kPoses) reportClusterTest();
+    }
+
+    void reportClusterTest() {
+        clusterReported_ = true;
+        const auto millions = [](u64 n) { return static_cast<f64>(n) / 1e6 / (2.0 * (sandbox::Ruins::kPoses - 3)); };
+        log::info("Cluster test: camera {:.2f} M triangles a frame instead of {:.2f}, shadows {:.2f} instead of {:.2f}; {} of {} clusters drawn",
+                  millions(clusterSums_[0][0]), millions(clusterSums_[1][0]), millions(clusterSums_[0][1]), millions(clusterSums_[1][1]),
+                  clustersDrawn_, clustersTested_);
+        log::info("Cluster test: with detail levels camera {:.2f}, shadows {:.2f}; lit image off by {:.2f} of 255 on average, {:.2f} % of pixels by more than 48; normals {:.2f}, {:.2f} %",
+                  millions(clusterSums_[2][0]), millions(clusterSums_[2][1]), detailWorst_[0][0], detailWorst_[0][1] * 100.0, detailWorst_[1][0],
+                  detailWorst_[1][1] * 100.0);
+        clusterReference_.clear();
+        if (options_.clusterCommands) return; // too few of them, perhaps
+        check(clusterSums_[0][0] * 2 < clusterSums_[1][0], "cluster test: less than half of the camera's triangles");
+        check(clusterSums_[0][1] < clusterSums_[1][1], "cluster test: fewer triangles in the shadow maps");
+        if (options_.detail) return;
+        check(clusterSums_[2][0] < clusterSums_[0][0] && clusterSums_[2][1] * 5 < clusterSums_[1][1] * 2, "cluster test: fewer still with detail levels");
+        // Small pictures of rough walls, without anti-aliasing: an edge that moves by a part of a pixel changes it.
+        check(detailWorst_[0][0] < 2.0 && detailWorst_[0][1] < 0.02, "cluster test: nearly the same image with detail levels");
+    }
+
     // -- Shadow reuse (--shadow-test) -----------------------------------------------------------
 
     /// Every third frame changes one thing; the next must draw the shadow maps that show it,
@@ -2761,6 +2954,8 @@ private:
         if (st.globalIllumination)
             log::info("Global illumination: {} of {} probes lit, {:.3f} M rays, {} lights, {} instances of {} meshes", st.giProbesLit,
                       st.giProbesUpdated, static_cast<f64>(st.giRays) / 1e6, st.giLights, st.rayInstances, st.rayGeometries);
+        if (st.trianglesDrawn > 0) log::info("Triangles: camera {:.3f} M, shadow maps {:.3f} M; {} of {} clusters drawn", static_cast<f64>(st.trianglesDrawn) / 1e6,
+                  static_cast<f64>(st.shadowTriangles) / 1e6, st.clustersDrawn, st.clustersTested);
         log::info("GPU time: {:.2f} ms over {} frames", total, timedFrames_);
         for (const auto& [name, ms] : passTimes_) log::info("  {:8.3f} ms  {}", ms / timedFrames_, name);
         // How often the shaders ran in the latest frame: fragments per pixel is the overdraw.
@@ -2834,7 +3029,16 @@ private:
         audio()->destroy(testSoundShort_);
     }
 
-    /// Entities with bodies: made, moved both ways, parented, scaled, destroyed. In a Physics of its own.
+    bool testSceneRagdolls() {
+        const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
+        const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
+        if (!check(robot.has_value(), "a model for ragdolls")) return false;
+        const bool good = check(sandbox::testRagdolls(*scene_, *robot) == 0, "ragdolls in a scene");
+        gpu_->destroyModel(*robot);
+        scene_->setPhysics(physics_.get());
+        return good;
+    }
+
 #if SANDBOX_HAS_LUA
     void testSceneLua() {
         const auto data = assets::loadGltf(std::filesystem::path(SANDBOX_ASSET_DIR) / "character.glb");
@@ -2916,6 +3120,7 @@ private:
         check(p.stats().vehicles == 0, "gone with its entity");
     }
 
+    /// Entities with bodies: made, moved both ways, parented, scaled, destroyed. In a Physics of its own.
     void testScenePhysics() {
         auto made = Physics::create({.threads = 1});
         if (!check(made.has_value(), "physics")) return;
@@ -4516,6 +4721,7 @@ private:
         case 38:
             testSceneSoundStart();
             testScenePhysics();
+            testSceneRagdolls();
 #if SANDBOX_HAS_LUA
             testSceneLua();
 #endif
@@ -4694,6 +4900,9 @@ private:
         }
         ImGui::Checkbox("frustum culling", &culling_);
         ImGui::Checkbox("occlusion culling", &occlusion_);
+        ImGui::Checkbox("cluster culling", &clusters_);
+        ImGui::SliderFloat("detail error (pixels)", &detail_, 0.f, 8.f);
+        ImGui::SliderFloat("detail error (shadow texels)", &scene_->settings.shadows.detailError, 0.f, 8.f);
         ImGui::Checkbox("opaque depth prepass", &opaquePrepass_);
         ImGui::SameLine();
         ImGui::Checkbox("masked", &maskedPrepass_);
@@ -5549,6 +5758,9 @@ private:
                     static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
                     textureCompressionName(textureCompression()));
         ImGui::Text("GPU culling: %u of %u draws visible", st.totalVisibleDraws, st.drawRecords);
+        if (st.clusters > 0)
+            ImGui::Text("clusters: %u of %u drawn (%u meshes); %.2f M triangles, shadows %.2f M", st.clustersDrawn, st.clustersTested,
+                        st.clusteredMeshes, static_cast<f64>(st.trianglesDrawn) / 1e6, static_cast<f64>(st.shadowTriangles) / 1e6);
         if (st.occlusionLastFrame) ImGui::Text("occlusion culling: %u hidden draws left out, %u drawn late", st.occludedDraws, st.lateDraws);
         ImGui::Text("skinning: %u skinned instances, %u posed last frame (%.1f k vertices)", st.skinnedInstances,
                     st.skinnedLastFrame, static_cast<f64>(st.skinnedVertices) / 1e3);
@@ -6088,6 +6300,15 @@ private:
     SceneDebugView testDebugView_ = SceneDebugView::Lit; ///< restored after the self-test's clear coat view
     bool culling_ = true;
     bool occlusion_ = true;
+    bool clusters_ = true;
+    f32 detail_ = SceneView{}.detailError;
+    std::unique_ptr<sandbox::Ruins> ruins_;
+    u32 clusterFrame_ = 0, clusterLate_ = 0;
+    bool clusterReported_ = false;
+    u64 clustersTested_ = 0, clustersDrawn_ = 0;
+    std::array<std::array<u64, 2>, 3> clusterSums_{}; ///< --cluster-test: with, without, with detail levels: triangles of the camera, the shadows
+    std::array<std::array<f64, 2>, 2> detailWorst_{}; ///< lit, normals: how far off the image is on average, share of pixels far off
+    std::vector<std::vector<u8>> clusterImages_, clusterReference_;
     bool maskedPrepass_ = true;
     bool opaquePrepass_ = true;
     bool freezeCulling_ = false;
@@ -6215,7 +6436,9 @@ private:
     std::unique_ptr<Physics> physics_; ///< of the yard and the pool
     std::unique_ptr<WaterPhysics> waterPhysics_;
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
+    std::unique_ptr<sandbox::RagdollDemo> stage_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
+    ModelHandle robot_;
 #if SANDBOX_HAS_LUA
     std::unique_ptr<sandbox::ScriptDemo> script_;
 #endif
@@ -6291,6 +6514,7 @@ int main(int argc, char** argv) {
     };
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
+        bool known = true; // MSVC nests an else-if chain at most 128 deep, so there are two
         if (arg == "--frames" && i + 1 < argc) {
             parseNumber(argv[++i], config.maxFrames);
         } else if (arg == "--size" && i + 1 < argc) {
@@ -6471,7 +6695,11 @@ int main(int argc, char** argv) {
             options.oklab.enabled = true;
         } else if (arg == "--no-gamut-mapping") {
             options.oklab.gamutMapping = false;
-        } else if (arg == "--river") {
+        } else {
+            known = false;
+        }
+        if (known) continue;
+        if (arg == "--river") {
             options.river = true;
         } else if (arg == "--sounds") {
             options.sounds = true;
@@ -6493,6 +6721,10 @@ int main(int argc, char** argv) {
             return sandbox::renderSoundDemo(argv[++i]);
         } else if (arg == "--vehicle-test") {
             return sandbox::testVehicles() == 0 ? 0 : 4;
+        } else if (arg == "--ragdolls") {
+            options.ragdolls = true;
+        } else if (arg == "--ragdoll-test") {
+            options.ragdollTest = true;
         } else if (arg == "--vehicles") {
             options.vehicles = true;
         } else if (arg == "--physics") {
@@ -6603,6 +6835,21 @@ int main(int argc, char** argv) {
             options.town = true;
         } else if (arg == "--occlusion-test") {
             options.occlusionTest = options.town = options.paused = true;
+            options.antiAliasing = AntiAliasing::None;
+        } else if (arg == "--ruins") {
+            options.ruins = true;
+        } else if (arg == "--cluster-commands" && i + 1 < argc) {
+            options.clusterCommands = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--shadow-detail" && i + 1 < argc) {
+            options.shadowDetail = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--ruins-pose" && i + 1 < argc) {
+            options.ruinsPose = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--detail" && i + 1 < argc) {
+            options.detail = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--no-clusters") {
+            options.clusters = false;
+        } else if (arg == "--cluster-test") {
+            options.clusterTest = options.ruins = options.paused = true;
             options.antiAliasing = AntiAliasing::None;
         } else if (arg == "--shadow-test") {
             options.shadowTest = options.hall = options.paused = true;

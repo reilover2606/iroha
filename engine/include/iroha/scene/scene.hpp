@@ -30,6 +30,7 @@
 #include "iroha/render/gpu_scene.hpp"
 #include "iroha/scene/animation.hpp"
 #include "iroha/scene/components.hpp"
+#include "iroha/scene/ragdoll.hpp"
 
 #include <entt/entity/registry.hpp>
 
@@ -188,7 +189,31 @@ public:
     /// @brief Position, radius and width of a wheel, from the meshes of `wheel` and all below it; the
     /// rest as in WheelDesc. `wheel` is an entity below `vehicle`, e.g. a node of its model.
     [[nodiscard]] WheelDesc measureWheel(Entity vehicle, Entity wheel) const;
-    /// @brief Its body, once made: for forces, joints and queries. Of a character, too.
+
+    // -- Ragdolls (see ragdoll.hpp) ---------------------------------------------------------
+    /// @brief Let this model (the root `instantiate` returned) go limp when told to. Without `desc.parts` they are
+    /// measured now, from its skeleton at rest and its skin. False (with a log) if it has no bones.
+    bool setRagdoll(Entity entity, RagdollDesc desc = {});
+    void removeRagdoll(Entity entity);
+    /// @brief `how` with its parts filled in: hips, back, head, arms and legs by the usual names of bones, anything else by
+    /// size. Reuse it for other instances of the model, or change it: parts, limits, masses.
+    [[nodiscard]] RagdollDesc measureRagdoll(Entity entity, RagdollDesc how = {}) const;
+    /// @brief From animation to falling, at once: the bodies are there when it returns, for impulses. Again, for another
+    /// bone: more of it. False if it has no Ragdoll, no such part, or there is no Physics.
+    bool goLimp(Entity entity, const RagdollFall& how = {});
+    /// @brief Back to the animation within `seconds`. If all of it was limp, the entity stands where the hips lie,
+    /// turned to RagdollState::facing. False if it was not limp.
+    bool recover(Entity entity, f32 seconds = 0.5f);
+    [[nodiscard]] RagdollState ragdollState(Entity entity) const;
+    /// @brief The body of a bone, while there is one (empty: of the hips). A bone too small for one of its own, like
+    /// a finger, stands for the part it belongs to, here and in RagdollFall.
+    [[nodiscard]] BodyHandle ragdollBody(Entity entity, std::string_view bone = {}) const;
+    /// @brief All of them, e.g. for QueryFilter::ignoreAlso.
+    [[nodiscard]] std::vector<BodyHandle> ragdollBodies(Entity entity) const;
+    /// @brief The bone with this body, or kNullEntity. entityOf gives the model it belongs to.
+    [[nodiscard]] Entity boneOf(BodyHandle body) const;
+
+    /// @brief Its body, once made: for forces, joints and queries. Of a character, too, and the hips' of a ragdoll.
     [[nodiscard]] BodyHandle body(Entity entity) const;
     /// @brief The entity with this body, or kNullEntity: for contacts and ray hits.
     [[nodiscard]] Entity entityOf(BodyHandle body) const;
@@ -268,6 +293,20 @@ private:
     void onRigidBodyDestroyed(entt::registry& r, Entity e);
     void onCharacterDestroyed(entt::registry& r, Entity e);
     void onVehicleDestroyed(entt::registry& r, Entity e);
+    void onRagdollDestroyed(entt::registry& r, Entity e);
+    void dropRagdollBodies(Ragdoll& r);
+    bool makeRagdollBodies(Entity e, Ragdoll& r);
+    void makeRagdollJoint(Ragdoll& r, Ragdoll::Bone& bone);
+    void readRagdoll(Ragdoll& r);
+    void driveRagdoll(Ragdoll& r);
+    void syncRagdolls();
+    void settleRagdolls(f32 dt);
+    void poseRagdolls();
+    void poseRagdoll(Entity e, Ragdoll& r);
+    void trackRagdolls();
+    [[nodiscard]] i32 ragdollPart(const Ragdoll& r, std::string_view bone) const;
+    [[nodiscard]] bool wholeLimp(Entity e) const;
+    [[nodiscard]] f64 drawnTime() const { return physicsTime_ - (1.0 - physicsAlpha_) * physicsStep_; }
     void syncVehicles();
     void poseWheels(f32 alpha);
     [[nodiscard]] glm::mat4 matrixBelow(Entity ancestor, Entity e) const;
@@ -284,6 +323,8 @@ private:
     Entity activeCamera_ = kNullEntity;
     Audio* audio_ = nullptr;
     Physics* physics_ = nullptr;
+    f64 physicsTime_ = 0.0;   ///< s stepped so far
+    f32 physicsStep_ = 0.f, physicsAlpha_ = 1.f; ///< of the last stepPhysics and applyPhysics
     Entity listener_ = kNullEntity;
     std::vector<Entity> cameraOrder_;
 };

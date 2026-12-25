@@ -6,7 +6,13 @@ import iroha.bindless;
 
 public static const uint DRAW_BUCKET_COUNT = 8; // (opaque, mask, blend, transmissive) x doubleSided
 public static const uint BUCKET_TRANSMISSIVE = 6;
-public static const uint COUNT_STRIDE = 8;      // draw counters per view
+
+// Counters per view: the commands in each bucket, then those below.
+public static const uint COUNT_STRIDE = 24;
+public static const uint COUNT_RESERVED = 8;   // + bucket (of the first four): commands promised to clustered draws
+public static const uint COUNT_TRIANGLES = 12; // drawn
+public static const uint COUNT_CLUSTERS = 13;  // drawn
+public static const uint COUNT_DRAWS = 16;     // + bucket: draws, whatever number of commands each has
 
 public static const uint ALPHA_OPAQUE = 0;
 public static const uint ALPHA_MASK = 1;
@@ -160,7 +166,45 @@ public struct GpuDraw {
     public uint prevBaseVertex;   // the previous frame's vertices (skinned draws), else baseVertex
     public float strandRootWidth; // strand meshes: ribbon width at the root (mesh units), 0 = not strands
     public float strandTipWidth;  // at the tip
-    public uint pad0;
+    public uint clusters;         // 1 + the slot of its GpuClusterHeader in SceneGlobals.vertices, 0 = drawn as a whole
+};
+
+// Clusters of a mesh's triangles (MeshClusters in C++), among the vertices: a header, the levels, the clusters
+// level by level, and the groups, each kind beginning in the place of a vertex.
+public struct GpuClusterHeader {
+    public float4 sphere;         // around those of all groups, object space
+    public uint levels;
+    public uint firstCluster;     // in vertices from the header
+    public uint firstGroup;
+    public uint pad[5];
+};
+
+public struct GpuClusterLevel {
+    public uint firstCluster;
+    public uint clusterCount;
+    public float minError;        // the least error of its clusters' `group`
+    public float maxError;        // the largest of their `coarser`
+    public float minShadingError;
+    public float maxShadingError;
+    public float pad[2];
+};
+
+public struct GpuClusterGroup {   // simplified together
+    public float4 sphere;
+    public float error;           // of the shape, object space: for shadow maps
+    public float shadingError;    // of normals and UVs, too: for all other views
+    public float pad[2];
+};
+
+public struct GpuCluster {
+    public float3 center;         // bounding sphere, object space
+    public float radius;
+    public float3 coneAxis;       // see MeshCluster::coneAxis
+    public float coneCutoff;
+    public uint firstIndex;       // from GpuDraw.firstIndex
+    public uint indexCount;
+    public uint group;            // the simplified triangles it is of, 0 = original ones
+    public uint coarser;          // the group that takes its place farther away
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand
@@ -181,6 +225,9 @@ public struct GpuView {
     public uint flags;            // VIEW_*
     public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
     public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin; w: shadow views skip draws fewer texels across
+    public uint4 clusterCommands; // room for commands of clusters in each of the first four buckets, before those of whole draws
+    public float detail;          // errors of clusters up to this go unseen, world size (perspective: at unit distance)
+    public uint pad[3];
 };
 
 public struct GpuLight {

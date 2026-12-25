@@ -246,7 +246,33 @@ Each layer may depend only on the layers below it.
   tangents in x and y), and compared at the finest level where 4 × 4 texels cover it: hidden when its
   nearest point is farther than all of them. The jitter of TAA is part of the projection.
   `--occlusion-test` compares every pixel with and without it on a path of turns, cuts and moving objects.
-- **Clusters.** 16 × 9 tiles in screen space times 24 exponential depth slices between
+- **Cluster culling (M44).** `buildMeshClusters` (meshoptimizer) sorts a mesh's triangles into clusters of up to 128, each a
+  run of indices with a bounding sphere and a cone that holds its normals (`MeshCluster`, stored among the vertices like
+  skins). Everything else stays indexed drawing: no mesh shaders, the same pipelines and vertex shaders.
+  `csCull` turns a visible draw with clusters into tasks of 64, `csClusters` runs one group per task (indirect dispatch), tests
+  each cluster and writes one command per run of visible neighbors. For the camera, clusters that the last frame hides become a task
+  for the late step, a mask telling which, so the two phases of occlusion culling hold for clusters as they do for draws.
+  The facing test takes place in object space: the side a triangle shows does not change with the transform, but a cone does
+  under uneven scale.
+  Each bucket of each view has room for all draws as a whole and for a fixed number of cluster commands. A draw reserves one per
+  cluster before it is split, and is drawn whole if there is no room: too small a budget costs speed, never triangles.
+  The mesh's own triangles stay as they were given, for acceleration structures (which address them by number), blending
+  and whole draws. Shadow maps draw both sides of every triangle, so facing away does not help there. Leaving away-facing clusters
+  of closed meshes out saved only 8 % (rough surfaces face every way within a cluster) and changed pixels along
+  shadow edges, where slope-scaled bias differs between the two sides.
+  `--cluster-test` compares every pixel with and without: single- and double-sided, masked, swaying, mirrored and unevenly scaled walls.
+- **Detail levels (M45).** `buildMeshClusters` groups neighboring clusters by 16 (`meshopt_partitionClusters`), simplifies each group to half its triangles
+  with the vertices that it shares with other groups locked, splits the result into clusters anew, and goes on with those until one is left. New groups have
+  borders in other places, so nothing stays locked for good. All levels use the mesh's own vertices; there is no second vertex buffer.
+  Each cluster knows the group whose simplification made it and the group that it was simplified in, and is drawn where the first's
+  error goes unseen and the second's does not. The test uses the group's sphere and error, which hold those of all groups below, so
+  all clusters of a group agree, without looking at each other, and every place is drawn once. That happens in `csClusters`, per view; `csCull` first
+  leaves out whole levels that are too fine or too coarse for the draw's distance.
+  The errors are measured, not the simplifier's estimate, which is an average: for each vertex of the finer surface the nearest point of the coarser one.
+  There are two. Shadow maps go by the shape alone. The camera counts turned normals, too, times the size of the triangle that shows them:
+  going by shape alone, bricks kept their edges within a pixel but got visible smears of light and shade. Of the shading errors the 95th percentile counts, as one bad vertex would
+  hold back two thousand triangles.
+- **Clusters (of lights).** 16 × 9 tiles in screen space times 24 exponential depth slices between
   `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
   outside the camera frustum and puts directional lights first; the cluster pass tests
   each light's bounding sphere (a cone's tight sphere for spots) against the cluster's
@@ -1707,6 +1733,33 @@ of a `MeshData` or `ModelData`), `water_physics.cpp` and `scene_physics.cpp` onl
   every step from where the body is now. Taking the force itself from the water made light things swing.
 - **Knocks.** `WorldSounds::from(Physics)` takes the loudness from the energy, mass x speed², where the mass is
   that of the lighter body, and the pitch from the mass. Pairs that rattle are heard at most twelve times a second.
+
+### Ragdolls (M43)
+
+`scene_ragdoll.cpp`, on the bodies and joints of `Physics`; nothing in it knows Jolt.
+
+- **Measuring** happens at rest (`Animator::Node::rest`), whatever plays. `GpuScene::uploadModel` keeps, for each joint of a skin, the
+  outermost vertices in 26 directions among those that move mostly with it (`ModelInfo::skinOutlines`, copied to `Skin::outlines`): a few hundred
+  points that say how thick a limb is, though the vertices themselves are on the GPU only. `kindOf` guesses from the name what a bone is; small
+  and unnamed ones give their points to the part above. Boxes for wide parts, capsules for limbs.
+- **Joints** are Jolt's swing-twist and hinge constraints. Their limits count from how the bodies stand when a joint is made, so
+  `makeRagdollJoint` stands a body in `middle` for a moment, and widens the limits where the animation is already beyond them. 20 iterations keep
+  a neck of a heavy head together.
+- **Two poses for each bone**: `animated`, what the Animator wants, and `drawn`, what the ragdoll made of it. Whatever is not `drawn` any more has
+  been written by the Animator or the application, and becomes `animated` (`readRagdoll`). So neither needs to know of the other, and the order of
+  `applyPhysics` and `animate` does not matter: `update` poses the ragdolls once more.
+- **Bones take only rotations** from the bodies, the hips their position too: a skin never tears when a joint gives.
+- **The speed it falls with** comes from where the bones were drawn in the last two frames (`trackRagdolls`): it works for whatever moved
+  it, a clip, a character, or a motorcycle it sat on.
+- **Muscles** are Jolt's position motors with stiffness and damping instead of a frequency, whose torque is a multiple of what it takes to
+  hold the limb out straight.
+- Parts that overlap when it goes limp (thighs, usually) do not collide with each other until it recovers.
+
+Characters used to step out of the way of what flew at them before Jolt noticed a contact. Now `leaveFlying` lets light, fast bodies hit the
+inner body, from which they bounce, and `meet` puts what the character ran into among the contacts.
+
+`--ragdoll-test` checks it on `character.glb`: parts and masses, falling, lying still, getting up without a jump, speeds, scaled and turned parents,
+muscles, one arm, bodies while animated, a heap of eight dropped at 17 m/s.
 
 ### Vehicles (M42)
 
