@@ -2644,18 +2644,29 @@ private:
         if (!requested) log::error("--cluster-test: {}", requested.error().message);
     }
 
-    /// Fewer triangles may change the image a little, but leave no gaps, and nothing out of its place.
+    /// Fewer triangles may change the image a little, but leave no gaps, and nothing out of its place. Compares averages
+    /// of 4 x 4 pixels: single ones are a sample each of relief finer than they are, without anti-aliasing.
     void compareDetail(u32 part, u32 pose, const Screenshot& shot) {
+        constexpr u32 kBlock = 4;
         const auto& all = clusterReference_[(part - 4) * sandbox::Ruins::kPoses + pose];
         u64 sum = 0;
-        u32 off = 0, pixels = 0;
-        for (usize i = 0; i + 3 < all.size() && i < shot.pixels.size(); i += 4, ++pixels) {
-            int most = 0;
-            for (usize c = 0; c < 3; ++c) most = std::max(most, std::abs(int(all[i + c]) - int(shot.pixels[i + c])));
-            sum += static_cast<u64>(most);
-            off += most > 48 ? 1 : 0;
+        u32 off = 0, blocks = 0;
+        for (u32 y = 0; y + kBlock <= shot.extent.y; y += kBlock) {
+            for (u32 x = 0; x + kBlock <= shot.extent.x; x += kBlock, ++blocks) {
+                int most = 0;
+                for (usize c = 0; c < 3; ++c) {
+                    int d = 0;
+                    for (u32 k = 0; k < kBlock * kBlock; ++k) {
+                        const usize at = (usize(y + k / kBlock) * shot.extent.x + x + k % kBlock) * 4 + c;
+                        d += int(all[at]) - int(shot.pixels[at]);
+                    }
+                    most = std::max(most, std::abs(d));
+                }
+                sum += static_cast<u64>(most);
+                off += most > 24 * static_cast<int>(kBlock * kBlock) ? 1 : 0;
+            }
         }
-        const f64 mean = static_cast<f64>(sum) / std::max(pixels, 1u), share = static_cast<f64>(off) / std::max(pixels, 1u);
+        const f64 mean = static_cast<f64>(sum) / (kBlock * kBlock) / std::max(blocks, 1u), share = static_cast<f64>(off) / std::max(blocks, 1u);
         auto& worst = detailWorst_[part - 4];
         worst = {std::max(worst[0], mean), std::max(worst[1], share)};
         if (part == 5 && pose + 1 == sandbox::Ruins::kPoses) reportClusterTest();
@@ -2667,7 +2678,7 @@ private:
         log::info("Cluster test: camera {:.2f} M triangles a frame instead of {:.2f}, shadows {:.2f} instead of {:.2f}; {} of {} clusters drawn",
                   millions(clusterSums_[0][0]), millions(clusterSums_[1][0]), millions(clusterSums_[0][1]), millions(clusterSums_[1][1]),
                   clustersDrawn_, clustersTested_);
-        log::info("Cluster test: with detail levels camera {:.2f}, shadows {:.2f}; lit image off by {:.2f} of 255 on average, {:.2f} % of pixels by more than 48; normals {:.2f}, {:.2f} %",
+        log::info("Cluster test: with detail levels camera {:.2f}, shadows {:.2f}; lit image off by {:.2f} of 255 on average, {:.2f} % of blocks by more than 24; normals {:.2f}, {:.2f} %",
                   millions(clusterSums_[2][0]), millions(clusterSums_[2][1]), detailWorst_[0][0], detailWorst_[0][1] * 100.0, detailWorst_[1][0],
                   detailWorst_[1][1] * 100.0);
         clusterReference_.clear();
@@ -2676,8 +2687,8 @@ private:
         check(clusterSums_[0][1] < clusterSums_[1][1], "cluster test: fewer triangles in the shadow maps");
         if (options_.detail) return;
         check(clusterSums_[2][0] < clusterSums_[0][0] && clusterSums_[2][1] * 5 < clusterSums_[1][1] * 2, "cluster test: fewer still with detail levels");
-        // Small pictures of rough walls, without anti-aliasing: an edge that moves by a part of a pixel changes it.
-        check(detailWorst_[0][0] < 2.0 && detailWorst_[0][1] < 0.02, "cluster test: nearly the same image with detail levels");
+        // About 1 and 0.001 from 240x135 to 640x360; with errors of 12 pixels allowed 5 and 0.04.
+        check(detailWorst_[0][0] < 2.0 && detailWorst_[0][1] < 0.005, "cluster test: nearly the same image with detail levels");
     }
 
     // -- Shadow reuse (--shadow-test) -----------------------------------------------------------
