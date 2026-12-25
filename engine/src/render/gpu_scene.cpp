@@ -188,6 +188,7 @@ struct MeshRecord {
     std::vector<u32> morphFirstBlock;   ///< per target, kNoMorph = moves nothing
     std::vector<MorphTargetInfo> morphTargets;
     u64 firstClusterSlot = 0, clusterSlots = 0;    ///< a ClusterHeader and the MeshClusters, in the vertex buffer
+    u32 clusterCount = 0;                          ///< of all levels
     u64 firstClusterIndex = 0, clusterIndices = 0; ///< the triangles once more, cluster by cluster
     // Strand meshes (createStrandMesh): ribbon widths, root and tip; 0 = not strands.
     f32 strandRootWidth = 0.f, strandTipWidth = 0.f;
@@ -247,12 +248,12 @@ struct InstanceRecord {
     [[nodiscard]] bool deformed() const { return skinnedVertex != kNoSkin; }
 };
 
-/// Splits meshes into clusters on a thread of its own, in the order they come.
+/// Splits meshes into clusters on threads of its own, a mesh each. They start when there is something to do.
 class ClusterBuilder {
 public:
     struct Job {
         MeshHandle mesh;
-        std::vector<glm::vec3> positions;
+        std::vector<Vertex> vertices;
         std::vector<u32> indices;
         MeshClusters clusters; ///< the result
     };
@@ -263,7 +264,7 @@ public:
             stop_ = true;
         }
         wake_.notify_all();
-        if (thread_.joinable()) thread_.join();
+        for (std::thread& t : threads_) t.join();
     }
 
     void add(Job job) {
@@ -272,7 +273,9 @@ public:
             waiting_.push_back(std::move(job));
         }
         ++pending_;
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        // Some of the processor is the game's.
+        const u32 most = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
+        if (threads_.size() < std::min(most, pending_)) threads_.emplace_back([this] { run(); });
         wake_.notify_one();
     }
 
@@ -298,8 +301,8 @@ private:
             Job job = std::move(waiting_.front());
             waiting_.pop_front();
             lock.unlock();
-            job.clusters = buildMeshClusters(job.positions, job.indices);
-            job.positions = {};
+            job.clusters = buildMeshClusters(job.vertices, job.indices);
+            job.vertices = {};
             job.indices = {};
             lock.lock();
             done_.push_back(std::move(job));
@@ -312,7 +315,7 @@ private:
     std::vector<Job> done_;
     bool stop_ = false;
     u32 pending_ = 0; ///< of the main thread
-    std::thread thread_;
+    std::vector<std::thread> threads_;
 };
 
 struct ModelRecord {
@@ -485,6 +488,7 @@ struct GpuScene::Impl {
     ClusterBuilder clusterBuilder;
     Buffer clusterWork;                     ///< passes/cull.slang: ClusterWork x 2, then ClusterTasks
     std::array<u64, 4> bucketClusters{};    ///< clusters of the draws in the first four buckets
+    u64 clusteredDraws = 0;
     RangeAllocator vertexRanges, indexRanges;
     std::vector<PendingRangeFree> pendingFrees;
 
@@ -1845,6 +1849,7 @@ struct GpuScene::Impl {
         strandDraws = 0;
         windDraws = 0;
         bucketClusters = {};
+        clusteredDraws = 0;
         for (usize i = 0; i < draws.size(); ++i) {
             const gpu::Draw& d = draws[i];
             const u32 mi = d.material & gpu::kDrawMaterialMask;
@@ -1856,7 +1861,8 @@ struct GpuScene::Impl {
             if (d.clusters != 0 && bucket < 4) {
                 const InstanceRecord* inst = instances.get(drawOwners[i]);
                 const MeshRecord* mesh = inst ? meshes.get(inst->mesh) : nullptr;
-                if (mesh) bucketClusters[bucket] += mesh->clusterSlots - 1;
+                if (mesh) bucketClusters[bucket] += mesh->clusterCount;
+                ++clusteredDraws;
             }
             if (m.alphaMode == static_cast<u32>(AlphaMode::Blend) && m.transmission > 0.f) blendedTransmission = true;
             if (m.flags & gpu::kMaterialSubsurface) ++subsurfaceDraws;
@@ -1972,7 +1978,12 @@ struct GpuScene::Impl {
     Expected<void> attachClusters(MeshHandle handle, const MeshClusters& clusters) {
         MeshRecord* rec = meshes.get(handle);
         if (!rec || clusters.empty()) return {};
-        const u64 slots = 1 + clusters.clusters.size();
+        // Each kind begins in a slot of its own.
+        static_assert(sizeof(MeshCluster) == sizeof(Vertex) && sizeof(gpu::ClusterHeader) == sizeof(Vertex));
+        constexpr u64 kSlot = sizeof(Vertex);
+        const u64 firstCluster = 1 + (std::span(clusters.levels).size_bytes() + kSlot - 1) / kSlot;
+        const u64 firstGroup = firstCluster + clusters.clusters.size();
+        const u64 slots = firstGroup + (std::span(clusters.groups).size_bytes() + kSlot - 1) / kSlot;
         auto slot = allocateRange(true, slots);
         if (!slot) return Unexpected(slot.error());
         auto index = allocateRange(false, clusters.indices.size());
@@ -1980,15 +1991,24 @@ struct GpuScene::Impl {
             vertexRanges.release(*slot, slots);
             return Unexpected(index.error());
         }
-        static_assert(sizeof(MeshCluster) == sizeof(Vertex) && sizeof(gpu::ClusterHeader) == sizeof(Vertex));
-        std::vector<MeshCluster> packed(slots);
-        packed[0] = std::bit_cast<MeshCluster>(gpu::ClusterHeader{static_cast<u32>(clusters.clusters.size()), {}});
-        for (usize i = 0; i < clusters.clusters.size(); ++i) {
-            packed[i + 1] = clusters.clusters[i];
-            // From the mesh's first index on; may wrap around, and the sum in the shader back.
-            packed[i + 1].firstIndex += static_cast<u32>(*index) - static_cast<u32>(rec->firstIndex);
+        gpu::ClusterHeader header{};
+        header.levels = static_cast<u32>(clusters.levels.size());
+        header.firstCluster = static_cast<u32>(firstCluster);
+        header.firstGroup = static_cast<u32>(firstGroup);
+        header.sphere = glm::vec4(glm::vec3(rec->sphere), 0.f);
+        for (const MeshClusterGroup& g : clusters.groups) {
+            if (&g - clusters.groups.data() < 2) continue; // the original triangles, and none
+            header.sphere.w = std::max(header.sphere.w, glm::distance(glm::vec3(header.sphere), g.center) + g.radius);
         }
-        auto up = device.uploadBuffer(vertexBuffer, packed.data(), slots * sizeof(MeshCluster), *slot * sizeof(Vertex));
+        std::vector<MeshCluster> list = clusters.clusters;
+        // From the mesh's first index on; may wrap around, and the sum in the shader back.
+        for (MeshCluster& c : list) c.firstIndex += static_cast<u32>(*index) - static_cast<u32>(rec->firstIndex);
+        std::vector<u8> packed(slots * kSlot);
+        std::memcpy(packed.data(), &header, sizeof(header));
+        std::memcpy(packed.data() + kSlot, clusters.levels.data(), std::span(clusters.levels).size_bytes());
+        std::memcpy(packed.data() + firstCluster * kSlot, list.data(), std::span(list).size_bytes());
+        std::memcpy(packed.data() + firstGroup * kSlot, clusters.groups.data(), std::span(clusters.groups).size_bytes());
+        auto up = device.uploadBuffer(vertexBuffer, packed.data(), packed.size(), *slot * kSlot);
         if (up) up = device.uploadBuffer(indexBuffer, clusters.indices.data(), clusters.indices.size() * sizeof(u32), *index * sizeof(u32));
         if (!up) {
             vertexRanges.release(*slot, slots);
@@ -1997,6 +2017,7 @@ struct GpuScene::Impl {
         }
         rec->firstClusterSlot = *slot;
         rec->clusterSlots = slots;
+        rec->clusterCount = static_cast<u32>(clusters.clusters.size());
         rec->firstClusterIndex = *index;
         rec->clusterIndices = clusters.indices.size();
         return {};
@@ -2587,10 +2608,7 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
             return Unexpected(r.error());
         }
     } else if (splits) {
-        ClusterBuilder::Job job{handle, {}, {indices.begin(), indices.end()}, {}};
-        job.positions.reserve(vertices.size());
-        for (const Vertex& v : vertices) job.positions.push_back(v.position);
-        s.clusterBuilder.add(std::move(job));
+        s.clusterBuilder.add({handle, {vertices.begin(), vertices.end()}, {indices.begin(), indices.end()}, {}});
     }
     return handle;
 }
@@ -3578,7 +3596,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // orthographic); strand meshes turn their ribbons toward it.
     // `origin`: viewProj maps (world position - origin), see shadowAnchor.
     const f32 minCasterTexels = std::max(view.shadows.minCasterTexels, 0.f);
-    auto makeView = [minCasterTexels](const glm::mat4& vp, const std::array<glm::vec4, 6>& planes, u32 flags, const glm::vec4& eye,
+    const f32 viewDetail = std::max(view.detailError, 0.f), shadowDetail = std::max(view.shadows.detailError, 0.f);
+    auto makeView = [minCasterTexels, viewDetail, shadowDetail](const glm::mat4& vp, const std::array<glm::vec4, 6>& planes, u32 flags, const glm::vec4& eye,
                        f32 texelSize = 0.f, const glm::vec4& origin = glm::vec4(0.f)) {
         gpu::View v{};
         v.viewProj = vp;
@@ -3587,12 +3606,14 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         v.flags = flags;
         v.texelSize = texelSize;
         v.origin = glm::vec4(glm::vec3(origin), (flags & gpu::kViewShadow) != 0 ? minCasterTexels : 0.f);
+        v.detail = texelSize * ((flags & gpu::kViewShadow) != 0 ? shadowDetail : viewDetail);
         return v;
     };
     const glm::vec4 cameraEye = ortho ? glm::vec4(glm::normalize(glm::vec3(invView[2])), 0.f) : glm::vec4(cameraPos, 1.f);
     std::vector<gpu::View> views;
     views.push_back(makeView(viewProj, view.cullViewProj ? frustumPlanes(*view.cullViewProj) : cameraPlanes,
-                             view.frustumCulling ? 0u : gpu::kViewNoCull, cameraEye));
+                             view.frustumCulling ? 0u : gpu::kViewNoCull, cameraEye,
+                             2.f / (std::abs(view.proj[1][1]) * static_cast<f32>(std::max(graph.desc(depth).height, 1u)))));
     std::vector<gpu::Shadow> shadows;
     // One entry per shadow map: a cascade or spot map has one view, a point light's cube
     // map six (one per face, layered).
@@ -3755,7 +3776,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 const bool fits = held.radius > 0.f && reach <= room &&
                                   held.radius <= covered * 1.1f && // zoomed in: finer texels
                                   held.texel == 2.f * held.radius / static_cast<f32>(res) &&
-                                  held.view.origin.w == sh.minCasterTexels;
+                                  held.view.origin.w == sh.minCasterTexels && held.view.detail == shadowDetail * held.texel;
                 const bool due = sunDue || reach > room - 0.15 * f64(held.radius - radius);
                 if (!fits || sunLeft || (due && !movedEarly)) {
                     movedEarly |= fits && !sunLeft;
@@ -4155,7 +4176,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool clusterCulling = view.clusterCulling && s.config.maxClusterCommands > 0 &&
                                 std::any_of(s.bucketClusters.begin(), s.bucketClusters.end(), [](u64 n) { return n > 0; });
     u64 commandCount = 0;
-    u64 clusterTasks = 0, lateClusterTasks = 0; // a task is of 64 clusters or the rest of a mesh of 4 or more
+    u64 clusterTasks = 0, lateClusterTasks = 0; // a task is of 64 clusters or the rest of a draw
     for (u32 v = 0; v < viewCount; ++v) {
         const bool camera = v == 0 || (occlusion && v == lateView);
         u64 room = 0;
@@ -4169,8 +4190,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         views[v].commandBase = static_cast<u32>(commandCount);
         views[v].countBase = v * gpu::kCountStride;
         commandCount += drawCount + room;
-        if (v == 0) lateClusterTasks = room / 4 + 1;
-        if (v == 0 || !camera) clusterTasks += room / 4 + 1;
+        const u64 tasks = std::min(room, room / 64 + s.clusteredDraws) + 1;
+        if (v == 0) lateClusterTasks = tasks;
+        if (v == 0 || !camera) clusterTasks += tasks;
     }
     const u32 occlusionMarks = static_cast<u32>(commandCount);
     auto room = s.ensureCommandCapacity(std::max<u64>(commandCount + (occlusion ? drawCount : 0), 1));

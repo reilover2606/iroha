@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace sandbox {
@@ -189,7 +190,7 @@ u32 testMeshClusters(GpuScene& gpu) {
     };
     MeshData wall = ruinedWall({4.f, 3.f, 0.5f}, 0.08f, 4.f);
     const MeshClusters clusters = buildMeshClusters(wall.vertices, wall.indices);
-    check(clusters.clusters.size() * 128 >= wall.indices.size() / 3 && clusters.indices.size() == wall.indices.size(), "all triangles are in clusters");
+    check(clusters.clusters.size() * 128 >= wall.indices.size() / 3 && clusters.levels[0].clusterCount * 32 <= wall.indices.size() / 3, "all triangles are in clusters");
     const auto sorted = [](const std::vector<u32>& indices) {
         std::vector<std::array<u32, 3>> t;
         for (usize i = 0; i + 2 < indices.size(); i += 3) {
@@ -200,7 +201,38 @@ u32 testMeshClusters(GpuScene& gpu) {
         std::sort(t.begin(), t.end());
         return t;
     };
-    check(sorted(clusters.indices) == sorted(wall.indices), "the same triangles, the same way round");
+    // What is drawn where errors up to `detail` go unseen.
+    const auto drawn = [&](f32 detail) {
+        std::vector<u32> out;
+        for (const MeshCluster& c : clusters.clusters) {
+            if (clusters.groups[c.group].error > detail || clusters.groups[c.coarser].error <= detail) continue;
+            out.insert(out.end(), clusters.indices.begin() + c.firstIndex, clusters.indices.begin() + c.firstIndex + c.indexCount);
+        }
+        return out;
+    };
+    check(sorted(drawn(0.f)) == sorted(wall.indices), "the same triangles, the same way round");
+    // Each edge has a triangle on either side, or as many as the mesh has there.
+    const auto openEdges = [&](const std::vector<u32>& indices) {
+        std::map<std::pair<u32, u32>, int> edges;
+        for (usize i = 0; i < indices.size(); i += 3) {
+            for (u32 k = 0; k < 3; ++k) {
+                const u32 a = indices[i + k], b = indices[i + (k + 1) % 3];
+                edges[std::minmax(a, b)] += a < b ? 1 : -1;
+            }
+        }
+        return std::count_if(edges.begin(), edges.end(), [](const auto& e) { return e.second != 0; });
+    };
+    usize before = wall.indices.size();
+    bool closed = openEdges(wall.indices) == 0, fewer = true;
+    for (const f32 detail : {0.002f, 0.01f, 0.05f, 0.2f}) {
+        const std::vector<u32> indices = drawn(detail);
+        closed = closed && openEdges(indices) == 0;
+        fewer = fewer && !indices.empty() && indices.size() <= before;
+        before = indices.size();
+    }
+    check(closed, "levels fit together without gaps");
+    check(fewer && before * 10 < wall.indices.size(), "farther away, fewer triangles");
+    check(buildMeshClusters(wall.vertices, wall.indices, false).levels.size() == 1, "detail levels can be left out");
     bool inside = true, joined = true, facing = true;
     u32 next = 0, cones = 0;
     for (const MeshCluster& c : clusters.clusters) {
@@ -224,19 +256,19 @@ u32 testMeshClusters(GpuScene& gpu) {
     check(buildMeshClusters(std::span(wall.vertices).first(3), std::span(wall.indices).first(3)).empty(), "a triangle stays whole");
 
     const auto settled = [&] { return gpu.stats().clustersPending; };
-    const u32 pending = settled(), before = gpu.stats().clusteredMeshes;
+    const u32 pending = settled(), split = gpu.stats().clusteredMeshes;
     const auto own = gpu.createMesh(wall.vertices, wall.indices, "own clusters", {}, {}, &clusters);
-    check(own && gpu.stats().clusteredMeshes == before + 1 && settled() == pending, "clusters made beforehand are used at once");
+    check(own && gpu.stats().clusteredMeshes == split + 1 && settled() == pending, "clusters made beforehand are used at once");
     const MeshClusters none;
     const auto whole = gpu.createMesh(wall.vertices, wall.indices, "whole", {}, {}, &none);
     check(whole && settled() == pending, "empty clusters: whole");
     wall.vertices[10].position.y += 0.5f;
     check(!clusters.matches(wall.vertices, wall.indices), "a moved vertex is noticed");
     const auto outdated = gpu.createMesh(wall.vertices, wall.indices, "outdated clusters", {}, {}, &clusters);
-    check(outdated && gpu.stats().clusteredMeshes == before + 1 && settled() == pending + 1, "outdated clusters are made anew");
+    check(outdated && gpu.stats().clusteredMeshes == split + 1 && settled() == pending + 1, "outdated clusters are made anew");
     for (const auto& m : {own, whole, outdated})
         if (m) gpu.destroyMesh(*m); // the last while it is split
-    check(gpu.stats().clusteredMeshes == before, "gone");
+    check(gpu.stats().clusteredMeshes == split, "gone");
     return failed;
 }
 

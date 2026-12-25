@@ -420,6 +420,8 @@ struct ShadowSettings {
     /// (sun cascades, spot and point lights): they would leave a speck at most, and far
     /// cascades are full of them. 0 = draw every caster.
     f32 minCasterTexels = 2.f;
+    /// Like SceneView::detailError, for shadow maps: in texels of the map.
+    f32 detailError = 1.f;
     /// Keep each shadow map (each face of a point light's) until its light or a caster it
     /// sees changes, instead of drawing all of them every frame. The image is the same.
     bool reuse = true;
@@ -763,6 +765,9 @@ struct SceneView {
     /// the clusters that the view sees (the camera, each shadow map and probe capture): not those
     /// outside it, facing away or, for the camera, hidden. The image is the same.
     bool clusterCulling = true;
+    /// Draw parts of those meshes with fewer triangles where that moves nothing on screen by more
+    /// than about this many pixels. 0 = always all triangles. Not for materials that move vertices (wind, displacement).
+    f32 detailError = 1.f;
     /// Cull against this world-to-clip matrix instead of proj * view (to inspect culling
     /// from outside the frustum).
     std::optional<glm::mat4> cullViewProj;

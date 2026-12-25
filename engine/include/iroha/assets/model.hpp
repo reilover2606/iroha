@@ -267,9 +267,9 @@ struct GltfLoadOptions {
     u32 decodeThreads = 0;
     /// Transcode target for KHR_texture_basisu (KTX2) images: GpuScene::textureCompression().
     TextureCompression textureCompression = TextureCompression::Bc;
-    /// Split large static meshes into clusters here, on the loading thread, rather than when they
-    /// are uploaded.
-    bool clusters = true;
+    /// Split large static meshes into clusters here, on the loading thread, to have them from the first frame
+    /// on. Takes about 4 seconds for a million triangles. Otherwise GpuScene does it in the background.
+    bool clusters = false;
 };
 
 /// @brief Load a glTF 2.0 file (.gltf with external or embedded buffers, or .glb).

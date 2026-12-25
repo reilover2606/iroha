@@ -928,7 +928,7 @@ buffers) and `.glb`. Blender's glTF exporter output loads as-is.
 
 | `GltfLoadOptions` | Default | Meaning |
 |---|---|---|
-| `clusters` | true | Split large static meshes for [cluster culling](#cluster-culling) on the loading thread. |
+| `clusters` | false | Split large static meshes for [cluster culling](#cluster-culling) here, on the loading thread, rather than in the background after upload. |
 | `generateTangents` | true | Compute tangents for primitives that have UVs but no `TANGENT`. |
 | `generateNormals` | true | Flat normals for primitives without `NORMAL`. |
 | `decodeThreads` | 0 | Image decode threads (0 = hardware concurrency). |
@@ -1208,6 +1208,7 @@ Per-frame input to `addPasses`:
 | `frustumCulling` | GPU frustum culling on (default) or off. Shadow views are always culled. |
 | `opaqueDepthPrepass` | `true`: opaque surfaces get a depth prepass (`scene: depth prepass`, vertex shader only) and are then shaded at depth `EQUAL`, so each pixel is lit once however many surfaces overlap in it (grass, forests, rooms behind walls). `false`: one pass; saves the vertex shader's second run where little overlaps. The image is the same either way. |
 | `maskedDepthPrepass` | `true`: alpha-masked surfaces get a depth prepass (in the same pass, vertex shader and alpha test) and are then shaded at depth `EQUAL` without discard, so hidden layers (hair cards, foliage) are not lit. `false`: one pass with discard and depth writes. The image is the same either way. |
+| `detailError` | 1: draw parts of large static meshes with fewer triangles where that moves nothing by more than this many pixels: see [Detail levels](#detail-levels). 0 = always all triangles. |
 | `occlusionCulling` | `true`: leave out draws hidden behind others: see [Occlusion culling](#occlusion-culling). Needs a depth prepass. The image is the same either way. |
 | `cullViewProj` | Cull the camera view against this matrix instead of `proj * view`, to look at culling from outside. Turns occlusion culling off. |
 | `debugView` | `SceneDebugView::Lit`, `BaseColor`, `Normals`, `Metallic`, `Roughness`, `Occlusion`, `Emissive`, `UV`, `DrawId`, `MaterialId`, `LightCount` (lights per cluster as a heat map, log scale), `ShadowCascades` (tinted by sun cascade), `Clusters` (one color per cluster), `FogTransmittance` (the fraction of a surface's or the sky's light that gets through the fog; white = no fog), `Caustics` (the caustic light's visibility at each surface without its shadow maps, halved: grey = direct light, black = blocked, brighter = focused light, colors = dispersion), `Ambient` (the ambient light alone: image-based or hemispheric, diffuse plus reflections), `Subsurface` (the light that travelled under or through surfaces alone: subsurface materials' scattered light after diffusion, and diffuse transmission), `Sheen` (the sheen lobe alone, direct and ambient light; black where there is none), `Direction` (the anisotropy direction, which is also hair's strand direction, as a color: xyz × 0.5 + 0.5), `Reflections` (what screen-space reflections see, times their confidence, alone over the whole image; black where they do not apply or found nothing; transparent surfaces are drawn over it), `ReflectionProbes` (what a mirror at each surface would reflect of the [reflection probes](#reflection-probes) and the sky, without screen-space reflections; black without image-based ambient light), `Clearcoat` (the [clear coat](#clear-coat) lobe alone, direct and ambient light; black where there is none). `GlobalIllumination` is the light of the ray-traced probes alone. |
@@ -1256,6 +1257,7 @@ Per-frame input to `addPasses`:
 | `normalBias` | 1 | Receiver offset along the surface normal, in shadow-map texels. Raise it for acne, lower it for peter-panning. |
 | `filterRadius` | 1 | PCF footprint (3 × 3 tent) in texels. |
 | `cascadeFade` | 0.1 | Fraction of the last cascade over which sun shadows fade out. |
+| `detailError` | 1 | How far, in texels of the map, shadows may be off to save triangles: see [Detail levels](#detail-levels). 0 = all triangles. |
 | `minCasterTexels` | 2 | Casters whose bounding sphere is less than this many shadow-map texels across are left out of that map (each cascade, spot map and cube face judges by its own texel size; for spot and point lights at the caster's distance from the light). They would leave a speck at most, and the far cascades are full of them. `GpuSceneStats::shadowDraws` shows the saving. 0 = draw every caster; raise it in scenes full of small props. |
 | `reuse` | true | Keep each shadow map until something it shows changes, instead of drawing all of them every frame. The image is the same. See below. |
 | `splitMoving` | true | Where a map keeps being drawn from the same place, keep its still casters in a second map and draw only the moving ones over a copy of it. The image is the same. See below. |
@@ -1330,7 +1332,7 @@ nothing to prepare or bake.
 ### Cluster culling
 
 On by default (`SceneView::clusterCulling`). Static meshes of 512 triangles and more are split into clusters of
-about 128 neighboring triangles, and each view draws only the clusters it sees. The image is the same.
+about 128 neighboring triangles, and each view draws only the clusters it sees. That alone leaves the image the same.
 
 | View | Left out |
 |---|---|
@@ -1338,13 +1340,15 @@ about 128 neighboring triangles, and each view draws only the clusters it sees. 
 | Sun, spot and point shadow maps | Clusters outside the map |
 | Reflection probe captures | Clusters outside the view or facing away |
 
+With [detail levels](#detail-levels) (also on by default) the clusters far away have fewer triangles, too.
+
 It is made for meshes of many triangles: detailed walls, ruins, rocks, scanned objects. In the sandbox's `--ruins`
 the camera, close to a wall, draws 0.04 instead of 1.1 million triangles. Shadow maps gain less: a map sees most of what
 is near.
 
-**Nothing has to be done for it.** `loadGltf` splits meshes as it loads. For a mesh that the application makes, `createMesh`
-returns at once and a background thread splits it: half a second for a million triangles in a release build. Until
-then it is drawn as a whole. To have the clusters from the first frame on, split it on a thread of your own:
+**Nothing has to be done for it.** `createMesh` and `uploadModel` return at once, and up to four background threads split the meshes:
+about 4 seconds of one thread for a million triangles in a release build. Until then a mesh is drawn as a whole. To have the
+clusters from the first frame on, set `GltfLoadOptions::clusters`, or split a mesh on a thread of your own:
 
 ```cpp
 #include <iroha/assets/mesh_clusters.hpp>
@@ -1363,10 +1367,37 @@ Empty clusters (`iroha::MeshClusters whole;`) say that a mesh shall always be dr
 - **Double-sided materials** keep their back faces, so `doubleSided = false` where nobody sees them saves up to half.
   Materials that move vertices (wind, displacement) keep them, too.
 - **Bounds:** as for occlusion culling, a surface shader that moves vertices needs `Material::displacementBound`.
-- **Memory:** the triangles once more, sorted (12 bytes each), and 48 bytes a cluster.
+- **Memory:** the triangles twice more, sorted and with their detail levels (24 bytes per triangle of the mesh), and about 1 byte per
+  triangle for the clusters. The vertices are shared.
 - **Replacing a mesh every frame?** Pass empty clusters, or the background thread never catches up.
 - `stats()`: `clusteredMeshes`, `clustersPending`, `clusters` (of all instances), `clustersTested` and `clustersDrawn` (the camera's),
   `trianglesDrawn` (the camera's) and `shadowTriangles`: compare them with `clusterCulling` on and off.
+
+### Detail levels
+
+On by default, for all meshes that have [clusters](#cluster-culling). Groups of neighboring clusters are simplified together to
+half their triangles, those again, and so on. Each view draws every part of a mesh at the coarsest level whose error it cannot
+see. So one large wall is fine near the camera and coarse at its far end, and each shadow map takes no more triangles than it can show.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SceneView::detailError` | 1 | How far, in pixels, the image may be off. Counts the shape, the texture's place and turned normals. 0 = all triangles, always. |
+| `ShadowSettings::detailError` | 1 | How far, in texels of the map, a shadow may be off: the shape alone. 0 = all triangles. |
+
+In the sandbox's `--ruins` (3 million triangles), over 24 views: the camera draws 0.40 million triangles, 0.69 without detail levels,
+1.98 without clusters; the shadow maps 1.6, 5.7 and 8.6 million.
+
+- **Shadows stay sharp:** the resolution of the maps does not change, and an edge moves by less than a texel, which the filter covers.
+  A sun cascade's level depends on its texel size alone, so nothing changes as the camera or the sun moves.
+- **No gaps, no popping parts:** levels meet at the same vertices, and the borders of open meshes (tiles of a floor, a terrain) stay as they are. A
+  part changes its level where the difference is below a pixel.
+- **Your own LOD** can stay: each of its meshes gets detail levels. But one mesh with detail levels often does as well.
+- **All triangles** are drawn of materials that move vertices (`displacementBound`, wind), as the pieces between them would bend differently, and are used for
+  ray-traced global illumination.
+- A **surface shader** that takes something else from vertices than position, normal, tangent and UV interpolates it over larger triangles.
+- **Faster still:** in still pictures of the ruins, 2 looks the same as 1, in both settings. If fine relief looks smoother than it should in the distance, use 0.5.
+- `buildMeshClusters(vertices, indices, false)` makes clusters without detail levels, about eight times as fast and with half the triangles in memory: for the one mesh that must
+  always be exact, or that changes often.
 
 ### Image-based lighting
 

@@ -162,9 +162,13 @@ struct Draw {
 static_assert(sizeof(Draw) == 192);
 
 /// Before a mesh's MeshClusters, in the vertex buffer, each in the place of a vertex.
+/// Then its MeshClusterLevels, MeshClusters and MeshClusterGroups, each kind from a slot of its own on.
 struct ClusterHeader {
-    u32 count;
-    u32 pad[11];
+    glm::vec4 sphere;  ///< around those of all groups
+    u32 levels;
+    u32 firstCluster;  ///< in slots from the header
+    u32 firstGroup;
+    u32 pad[5];
 };
 static_assert(sizeof(ClusterHeader) == 48);
 
@@ -207,8 +211,10 @@ struct View {
     /// skip draws fewer texels across (ShadowSettings::minCasterTexels).
     glm::vec4 origin;
     glm::uvec4 clusterCommands; ///< room for commands of clusters in each of the first four buckets
+    f32 detail; ///< errors of clusters up to this go unseen, world size (w = 1 eyes: at unit distance)
+    u32 pad[3];
 };
-static_assert(sizeof(View) == 224);
+static_assert(sizeof(View) == 240);
 
 struct Light {
     glm::vec3 position;

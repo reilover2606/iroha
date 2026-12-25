@@ -169,10 +169,31 @@ public struct GpuDraw {
     public uint clusters;         // 1 + the slot of its GpuClusterHeader in SceneGlobals.vertices, 0 = drawn as a whole
 };
 
-// Clusters of a mesh's triangles (MeshCluster in C++), after a header, each in the place of a vertex.
+// Clusters of a mesh's triangles (MeshClusters in C++), among the vertices: a header, the levels, the clusters
+// level by level, and the groups, each kind beginning in the place of a vertex.
 public struct GpuClusterHeader {
-    public uint count;
-    public uint pad[11];
+    public float4 sphere;         // around those of all groups, object space
+    public uint levels;
+    public uint firstCluster;     // in vertices from the header
+    public uint firstGroup;
+    public uint pad[5];
+};
+
+public struct GpuClusterLevel {
+    public uint firstCluster;
+    public uint clusterCount;
+    public float minError;        // the least error of its clusters' `group`
+    public float maxError;        // the largest of their `coarser`
+    public float minShadingError;
+    public float maxShadingError;
+    public float pad[2];
+};
+
+public struct GpuClusterGroup {   // simplified together
+    public float4 sphere;
+    public float error;           // of the shape, object space: for shadow maps
+    public float shadingError;    // of normals and UVs, too: for all other views
+    public float pad[2];
 };
 
 public struct GpuCluster {
@@ -182,7 +203,8 @@ public struct GpuCluster {
     public float coneCutoff;
     public uint firstIndex;       // from GpuDraw.firstIndex
     public uint indexCount;
-    public uint pad[2];
+    public uint group;            // the simplified triangles it is of, 0 = original ones
+    public uint coarser;          // the group that takes its place farther away
 };
 
 public struct DrawCommand {       // VkDrawIndexedIndirectCommand
@@ -204,6 +226,8 @@ public struct GpuView {
     public float texelSize;       // shadow and caustic views: a texel's world size (perspective: at unit distance)
     public float4 origin;         // viewProj maps (world position - origin.xyz): small numbers far from the world origin; w: shadow views skip draws fewer texels across
     public uint4 clusterCommands; // room for commands of clusters in each of the first four buckets, before those of whole draws
+    public float detail;          // errors of clusters up to this go unseen, world size (perspective: at unit distance)
+    public uint pad[3];
 };
 
 public struct GpuLight {

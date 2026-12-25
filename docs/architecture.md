@@ -261,6 +261,17 @@ Each layer may depend only on the layers below it.
   of closed meshes out saved only 8 % (rough surfaces face every way within a cluster) and changed pixels along
   shadow edges, where slope-scaled bias differs between the two sides.
   `--cluster-test` compares every pixel with and without: single- and double-sided, masked, swaying, mirrored and unevenly scaled walls.
+- **Detail levels (M45).** `buildMeshClusters` groups neighboring clusters by 16 (`meshopt_partitionClusters`), simplifies each group to half its triangles
+  with the vertices that it shares with other groups locked, splits the result into clusters anew, and goes on with those until one is left. New groups have
+  borders in other places, so nothing stays locked for good. All levels use the mesh's own vertices; there is no second vertex buffer.
+  Each cluster knows the group whose simplification made it and the group that it was simplified in, and is drawn where the first's
+  error goes unseen and the second's does not. The test uses the group's sphere and error, which hold those of all groups below, so
+  all clusters of a group agree, without looking at each other, and every place is drawn once. That happens in `csClusters`, per view; `csCull` first
+  leaves out whole levels that are too fine or too coarse for the draw's distance.
+  The errors are measured, not the simplifier's estimate, which is an average: for each vertex of the finer surface the nearest point of the coarser one.
+  There are two. Shadow maps go by the shape alone. The camera counts turned normals, too, times the size of the triangle that shows them:
+  going by shape alone, bricks kept their edges within a pixel but got visible smears of light and shade. Of the shading errors the 95th percentile counts, as one bad vertex would
+  hold back two thousand triangles.
 - **Clusters (of lights).** 16 × 9 tiles in screen space times 24 exponential depth slices between
   `zNear` and `clusterDepthRange` (the last slice reaches infinity). The CPU drops lights
   outside the camera frustum and puts directional lights first; the cluster pass tests

@@ -201,7 +201,10 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--town` | Add a hundred houses with things in them, 1900 draws, and start the camera in a street: a case for occlusion culling. |
 | `--occlusion-test` | Implies `--town --paused --aa none`. Move, turn and cut the camera through the town while objects move, with occlusion culling and then again without it, and compare all frames. Exits with code 4 when a pixel differs. Use with `--frames 110`. |
 | `--ruins` | Add walls of rough bricks, 3 million triangles in 11 draws, and start the camera at one: a case for cluster culling. |
-| `--cluster-test` | Implies `--ruins --paused --aa none`. Move, turn and cut the camera through the ruins with cluster culling and then again without it, lit and as normals, and compare all frames. Exits with code 4 when a pixel differs. Use with `--frames 110`. |
+| `--ruins-pose N` | Start at one of the 24 places of `--cluster-test`, and wait for the background threads that split the meshes. |
+| `--cluster-test` | Implies `--ruins --paused --aa none`. Move, turn and cut the camera through the ruins with cluster culling and then again without it, lit and as normals, and compare all frames; then with detail levels, which must be nearly the same. Exits with code 4 when they differ. Use with `--frames 160`. |
+| `--detail N` | `SceneView::detailError` and `ShadowSettings::detailError`: pixels and shadow texels that detail levels may be off. 0 = all triangles. |
+| `--shadow-detail N` | `ShadowSettings::detailError` alone. |
 | `--no-clusters` | Draw meshes as a whole (`SceneView::clusterCulling`). |
 | `--cluster-commands N` | `GpuSceneConfig::maxClusterCommands`. |
 | `--shadow-test` | Implies `--hall --paused`. Change one thing every third frame (a figure, its material, a candle, the camera) and check that the shadow maps showing it, and no others, are drawn again; then let a figure pace, move a wall behind it, turn the sun slowly and walk the camera. Exits with code 4 if too much or too little is drawn. Use with `--frames 128`, with `--preset night` for the strictest checks. |

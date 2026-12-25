@@ -27,6 +27,11 @@
 // like draws. Visible neighbors go into one command. A bucket has room for so many commands
 // of clusters; a draw that finds none left is drawn as a whole, so nothing is ever missing.
 //
+// Clusters come in detail levels: groups of neighbors, simplified together, are the clusters of the next one.
+// A cluster is drawn where the error of its own group goes unseen (GpuView.detail) and that of the group that takes
+// its place does not. Both are tested by the group's sphere, not the cluster's, so all its clusters agree, and the
+// error of a coarser group is never the smaller one: every place of a mesh is drawn once, without gaps.
+//
 // So a draw is left out only when something drawn this frame covers it, however the camera
 // or the objects moved.
 
@@ -204,12 +209,51 @@ void addTask(ClusterTask task, bool late) {
     clusterTasks(late)[slot] = task;
 }
 
+/// Whether the error of a group goes unseen: it is not larger than `detail` at the place of its sphere that is
+/// nearest to the viewer.
+bool unseen(GpuView view, GpuDraw draw, float detail, GpuClusterGroup group) {
+    float4 sphere = group.sphere;
+    float error = (view.flags & VIEW_SHADOW) != 0 ? group.error : group.shadingError;
+    float scale = maxScale(draw);
+    float d = view.eye.w > 0.5 ? max(length(transformPoint(draw, sphere.xyz) - view.eye.xyz) - sphere.w * scale, 0.0) : 1.0;
+    return error * scale <= detail * d;
+}
+
+/// How far the material moves vertices. Then only the original triangles will do.
+float movedBy(GpuDraw draw, GpuMaterial* material) {
+    return material.displacementBound + windBound(material, draw);
+}
+
+/// The clusters that a view may need: of all levels where some are neither too coarse nor too fine.
+uint2 clusterRange(GpuView view, GpuDraw draw, GpuMaterial* material, GpuClusterHeader* header) {
+    GpuClusterLevel* levels = (GpuClusterLevel*)(header + 1);
+    float detail = movedBy(draw, material) == 0.0 ? view.detail : 0.0;
+    float scale = maxScale(draw);
+    bool shape = (view.flags & VIEW_SHADOW) != 0;
+    float2 reach = 1.0; // the least and the most distance of a group
+    if (view.eye.w > 0.5) {
+        float d = length(transformPoint(draw, header.sphere.xyz) - view.eye.xyz);
+        float r = header.sphere.w * scale + 1e-4 * d;
+        reach = float2(max(d - r, 0.0), d + r);
+    }
+    uint first = ~0u, end = 0;
+    for (uint i = 0; i < header.levels; ++i) {
+        float least = shape ? levels[i].minError : levels[i].minShadingError;
+        float most = shape ? levels[i].maxError : levels[i].maxShadingError;
+        if (least * scale > detail * reach.y || most * scale <= detail * reach.x) continue;
+        first = min(first, levels[i].firstCluster);
+        end = levels[i].firstCluster + levels[i].clusterCount;
+    }
+    return uint2(first, end);
+}
+
 /// A draw that is visible: as a whole, or as tasks for its clusters if there is room for their commands.
 void appendDraw(SceneGlobals* g, GpuView view, uint viewIndex, uint bucket, GpuDraw draw, uint index, bool late) {
     InterlockedAdd(g.counts[view.countBase + COUNT_DRAWS + bucket], 1u);
     uint room = bucket < 4 ? view.clusterCommands[bucket] : 0;
     if (room > 0 && draw.clusters != 0 && (gPush.flags & CULL_CLUSTERS) != 0) {
-        uint count = ((GpuClusterHeader*)(g.vertices + (draw.clusters - 1))).count;
+        uint2 range = clusterRange(view, draw, g.materials + materialIndex(draw), (GpuClusterHeader*)(g.vertices + (draw.clusters - 1)));
+        uint count = range.y - range.x;
         // The late view shares the camera's count: a cluster is in one of them.
         uint reserved;
         uint counter = (late ? 0 : view.countBase) + COUNT_RESERVED + bucket;
@@ -220,7 +264,7 @@ void appendDraw(SceneGlobals* g, GpuView view, uint viewIndex, uint bucket, GpuD
                 ClusterTask task;
                 task.draw = index;
                 task.view = viewIndex;
-                task.first = first;
+                task.first = range.x + first;
                 task.mask[0] = n >= 32 ? ~0u : (1u << n) - 1;
                 task.mask[1] = n >= 64 ? ~0u : n > 32 ? (1u << (n - 32)) - 1 : 0;
                 addTask(task, late);
@@ -356,13 +400,17 @@ void csClusters(uint3 group: SV_GroupID, uint i: SV_GroupIndex) {
     GpuDraw draw = g.draws[task.draw];
     GpuMaterial* material = g.materials + materialIndex(draw);
     uint bucket = bucketOf(material);
-    GpuCluster* clusters = (GpuCluster*)(g.vertices + draw.clusters) + task.first;
+    GpuClusterHeader* header = (GpuClusterHeader*)(g.vertices + (draw.clusters - 1));
+    GpuCluster* clusters = (GpuCluster*)(header + header.firstCluster) + task.first;
+    GpuClusterGroup* groups = (GpuClusterGroup*)(header + header.firstGroup);
     if (((task.mask[i >> 5] >> (i & 31)) & 1) != 0) {
         GpuCluster c = clusters[i];
         float3 center = transformPoint(draw, c.center);
-        float moved = material.displacementBound + windBound(material, draw);
+        float moved = movedBy(draw, material);
         float radius = (c.radius + moved) * maxScale(draw);
-        bool visible = sphereVisible(view, center, radius);
+        float detail = moved == 0.0 ? view.detail : 0.0;
+        bool visible = unseen(view, draw, detail, groups[c.group]) && !unseen(view, draw, detail, groups[c.coarser]) &&
+                       sphereVisible(view, center, radius);
         if (visible && moved == 0.0 && backFacesCulled(view, draw, material)) visible = !facesAway(c, objectEye(draw, view.eye));
         if (visible) {
             bool camera = late || (task.view == 0 && (gPush.flags & CULL_OCCLUSION) != 0);

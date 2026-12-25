@@ -175,6 +175,9 @@
 //                   needs --frames 110. Exits with code 4 when a pixel differs
 //   --cluster-commands N  GpuSceneConfig::maxClusterCommands: few of them, and meshes are drawn as a whole
 //   --no-clusters   draw meshes as a whole (SceneView::clusterCulling)
+//   --ruins-pose N  start at one of the 24 places of --cluster-test
+//   --detail N      SceneView::detailError and ShadowSettings::detailError, 0 = all triangles
+//   --shadow-detail N   the latter alone
 //   --shadow-test   change one thing at a time in the hall (implies --hall --paused) and check
 //                   that the shadow maps it touches, and no others, are drawn again
 //   --steadiness N  over the last N frames, measure how much 16 x 16 pixel patches of the image
@@ -350,6 +353,8 @@ constexpr LightingPreset kPresetValues[] = {
     {40.f, {0.65f, 0.75f, 1.f}, 0.25f, 0.03f, 0.02f, 150.f, 1.4f, 1.f / 8.f, 3200.f, 0.015f},
 };
 
+constexpr u32 kNoPose = ~0u;
+
 struct SandboxOptions {
     std::vector<std::filesystem::path> models;
     u32 grid = 1;
@@ -365,6 +370,8 @@ struct SandboxOptions {
     bool occlusion = true;
     bool clusters = true;
     std::optional<u32> clusterCommands;
+    std::optional<f32> detail, shadowDetail;
+    u32 ruinsPose = kNoPose;
     bool shadowReuse = true;
     glm::vec2 walk{0.f}; ///< meters and degrees per frame
     glm::ivec2 churn{0, -1}; ///< patches replaced every frame, and until which frame (-1 = always)
@@ -607,6 +614,8 @@ protected:
         culling_ = options_.culling;
         occlusion_ = options_.occlusion;
         clusters_ = options_.clusters;
+        if (options_.detail) scene_->settings.shadows.detailError = detail_ = *options_.detail;
+        if (options_.shadowDetail) scene_->settings.shadows.detailError = *options_.shadowDetail;
         maskedPrepass_ = options_.maskedPrepass;
         opaquePrepass_ = options_.opaquePrepass;
         scene_->settings.shadows.enabled = options_.shadows;
@@ -726,7 +735,7 @@ protected:
             Aabb bounds = sceneBounds();
             if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
             ruins_ = std::make_unique<sandbox::Ruins>(*scene_, glm::vec3(bounds.center().x, bounds.min.y, bounds.min.z - 60.f));
-            if (!options_.view) aimAt(ruins_->pose(2));
+            if (!options_.view) aimAt(ruins_->pose(options_.ruinsPose == kNoPose ? 2 : options_.ruinsPose));
         }
         if (options_.characters > 0) {
             createCharacters();
@@ -896,6 +905,8 @@ protected:
         if (options_.shadowTest) runShadowTestStep();
         if (options_.occlusionTest) runOcclusionTestStep();
         if (options_.clusterTest) runClusterTestStep();
+        else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
+            std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
         if (options_.walk != glm::vec2(0.f)) walk();
         if (options_.churn.x > 0) churn();
         driveCamera(static_cast<f32>(time().unscaledDelta)); // the camera ignores pause
@@ -981,6 +992,7 @@ protected:
         view.frustumCulling = culling_;
         view.occlusionCulling = occlusion_;
         view.clusterCulling = clusters_;
+        view.detailError = detail_;
         view.maskedDepthPrepass = maskedPrepass_;
         view.opaqueDepthPrepass = opaquePrepass_;
         if (freezeCulling_) {
@@ -1127,7 +1139,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
-        if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 110");
+        if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (options_.occlusionTest && !occlusionReported_) log::error("Occlusion test: not finished, it needs --frames 110");
         if (options_.timings || walkViews_.x > 0) reportTimings();
         if (options_.churn.x > 0) reportChurn();
@@ -2559,12 +2571,12 @@ private:
     }
 
     /// The same poses with and without cluster culling must give the same image: lit, for the shadow
-    /// maps, then the normals.
+    /// maps, then the normals. Then with detail levels: nearly the same.
     void runClusterTestStep() {
         constexpr u32 kFirst = 10, kPoses = sandbox::Ruins::kPoses;
         if (!ruins_ || !ruins_->valid()) return;
         const u32 frame = clusterFrame_++;
-        if (gpu_->stats().clustersPending > 0) std::this_thread::sleep_for(std::chrono::milliseconds(700)); // the background thread
+        if (gpu_->stats().clustersPending > 0) std::this_thread::sleep_for(std::chrono::seconds(4)); // the background threads
         if (frame == 0) {
             // Nothing that depends on the frames before.
             scene_->settings.fog.enabled = false;
@@ -2581,11 +2593,11 @@ private:
             const GpuSceneStats st = gpu_->stats();
             check(st.clusteredMeshes >= 3 && st.clusters * 128 >= ruins_->triangles(), "cluster test: the walls are clustered");
         }
-        if (step > 2 && part < 4) {
+        if (step > 2 && part < 6) {
             const GpuSceneStats st = gpu_->stats();
             const u32 before = (step - 3) / kPoses; // the statistics are of some frames ago
             if (before == part) {
-                auto& sums = clusterSums_[part % 2];
+                auto& sums = clusterSums_[part < 4 ? part % 2 : 2];
                 sums[0] += st.trianglesDrawn;
                 sums[1] += st.shadowTriangles;
                 clustersTested_ += st.clustersTested;
@@ -2593,12 +2605,14 @@ private:
                 clusterLate_ = std::max(clusterLate_, st.lateDraws);
             }
         }
-        if (part >= 4) {
+        const f32 detail = options_.detail.value_or(SceneView{}.detailError);
+        scene_->settings.shadows.detailError = detail_ = part < 4 ? 0.f : detail;
+        clusters_ = part % 2 == 0 || part >= 4;
+        if (part >= 6) {
             clusters_ = options_.clusters;
             return;
         }
-        clusters_ = part % 2 == 0;
-        debugView_ = part < 2 ? SceneDebugView::Lit : SceneDebugView::Normals;
+        debugView_ = part < 2 || part == 4 ? SceneDebugView::Lit : SceneDebugView::Normals;
         aimAt(ruins_->pose(pose));
         scene_->patch<Camera>(editorCamera_, [&](Camera& c) {
             c.projection = pose >= 21 ? Projection::Orthographic : Projection::Perspective;
@@ -2606,10 +2620,15 @@ private:
         });
         auto requested = renderer()->requestScreenshot({.onComplete = [this, part, pose](const Expected<Screenshot>& shot) {
             if (!shot) return;
+            if (part >= 4) {
+                compareDetail(part, pose, *shot);
+                return;
+            }
             if (part % 2 == 0) {
                 clusterImages_.push_back(shot->pixels);
                 return;
             }
+            clusterReference_.push_back(shot->pixels);
             u32 differ = 0;
             const auto& with = clusterImages_[pose];
             for (usize i = 0; i + 3 < with.size() && i < shot->pixels.size(); i += 4) {
@@ -2621,9 +2640,25 @@ private:
             check(differ == 0, "cluster test: the same image");
             if (pose + 1 < kPoses) return;
             clusterImages_.clear();
-            if (part == 3) reportClusterTest();
         }});
         if (!requested) log::error("--cluster-test: {}", requested.error().message);
+    }
+
+    /// Fewer triangles may change the image a little, but leave no gaps, and nothing out of its place.
+    void compareDetail(u32 part, u32 pose, const Screenshot& shot) {
+        const auto& all = clusterReference_[(part - 4) * sandbox::Ruins::kPoses + pose];
+        u64 sum = 0;
+        u32 off = 0, pixels = 0;
+        for (usize i = 0; i + 3 < all.size() && i < shot.pixels.size(); i += 4, ++pixels) {
+            int most = 0;
+            for (usize c = 0; c < 3; ++c) most = std::max(most, std::abs(int(all[i + c]) - int(shot.pixels[i + c])));
+            sum += static_cast<u64>(most);
+            off += most > 48 ? 1 : 0;
+        }
+        const f64 mean = static_cast<f64>(sum) / std::max(pixels, 1u), share = static_cast<f64>(off) / std::max(pixels, 1u);
+        auto& worst = detailWorst_[part - 4];
+        worst = {std::max(worst[0], mean), std::max(worst[1], share)};
+        if (part == 5 && pose + 1 == sandbox::Ruins::kPoses) reportClusterTest();
     }
 
     void reportClusterTest() {
@@ -2632,9 +2667,17 @@ private:
         log::info("Cluster test: camera {:.2f} M triangles a frame instead of {:.2f}, shadows {:.2f} instead of {:.2f}; {} of {} clusters drawn",
                   millions(clusterSums_[0][0]), millions(clusterSums_[1][0]), millions(clusterSums_[0][1]), millions(clusterSums_[1][1]),
                   clustersDrawn_, clustersTested_);
+        log::info("Cluster test: with detail levels camera {:.2f}, shadows {:.2f}; lit image off by {:.2f} of 255 on average, {:.2f} % of pixels by more than 48; normals {:.2f}, {:.2f} %",
+                  millions(clusterSums_[2][0]), millions(clusterSums_[2][1]), detailWorst_[0][0], detailWorst_[0][1] * 100.0, detailWorst_[1][0],
+                  detailWorst_[1][1] * 100.0);
+        clusterReference_.clear();
         if (options_.clusterCommands) return; // too few of them, perhaps
         check(clusterSums_[0][0] * 2 < clusterSums_[1][0], "cluster test: less than half of the camera's triangles");
         check(clusterSums_[0][1] < clusterSums_[1][1], "cluster test: fewer triangles in the shadow maps");
+        if (options_.detail) return;
+        check(clusterSums_[2][0] < clusterSums_[0][0] && clusterSums_[2][1] * 5 < clusterSums_[1][1] * 2, "cluster test: fewer still with detail levels");
+        // Small pictures of rough walls, without anti-aliasing: an edge that moves by a part of a pixel changes it.
+        check(detailWorst_[0][0] < 2.0 && detailWorst_[0][1] < 0.02, "cluster test: nearly the same image with detail levels");
     }
 
     // -- Shadow reuse (--shadow-test) -----------------------------------------------------------
@@ -4858,6 +4901,8 @@ private:
         ImGui::Checkbox("frustum culling", &culling_);
         ImGui::Checkbox("occlusion culling", &occlusion_);
         ImGui::Checkbox("cluster culling", &clusters_);
+        ImGui::SliderFloat("detail error (pixels)", &detail_, 0.f, 8.f);
+        ImGui::SliderFloat("detail error (shadow texels)", &scene_->settings.shadows.detailError, 0.f, 8.f);
         ImGui::Checkbox("opaque depth prepass", &opaquePrepass_);
         ImGui::SameLine();
         ImGui::Checkbox("masked", &maskedPrepass_);
@@ -6256,12 +6301,14 @@ private:
     bool culling_ = true;
     bool occlusion_ = true;
     bool clusters_ = true;
+    f32 detail_ = SceneView{}.detailError;
     std::unique_ptr<sandbox::Ruins> ruins_;
     u32 clusterFrame_ = 0, clusterLate_ = 0;
     bool clusterReported_ = false;
     u64 clustersTested_ = 0, clustersDrawn_ = 0;
-    std::array<std::array<u64, 2>, 2> clusterSums_{}; ///< --cluster-test: with and without: triangles of the camera, the shadows
-    std::vector<std::vector<u8>> clusterImages_;
+    std::array<std::array<u64, 2>, 3> clusterSums_{}; ///< --cluster-test: with, without, with detail levels: triangles of the camera, the shadows
+    std::array<std::array<f64, 2>, 2> detailWorst_{}; ///< lit, normals: how far off the image is on average, share of pixels far off
+    std::vector<std::vector<u8>> clusterImages_, clusterReference_;
     bool maskedPrepass_ = true;
     bool opaquePrepass_ = true;
     bool freezeCulling_ = false;
@@ -6793,6 +6840,12 @@ int main(int argc, char** argv) {
             options.ruins = true;
         } else if (arg == "--cluster-commands" && i + 1 < argc) {
             options.clusterCommands = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--shadow-detail" && i + 1 < argc) {
+            options.shadowDetail = std::strtof(argv[++i], nullptr);
+        } else if (arg == "--ruins-pose" && i + 1 < argc) {
+            options.ruinsPose = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--detail" && i + 1 < argc) {
+            options.detail = std::strtof(argv[++i], nullptr);
         } else if (arg == "--no-clusters") {
             options.clusters = false;
         } else if (arg == "--cluster-test") {
