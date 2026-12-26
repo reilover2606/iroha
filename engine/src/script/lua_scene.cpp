@@ -11,21 +11,6 @@
 
 namespace iroha::script {
 
-namespace {
-
-constexpr std::string_view kLightNames[] = {"directional", "point", "spot"};
-
-Entity self(Call& c) { return entity(c, 1, "the entity"); }
-
-template <class Handle>
-Handle named(const std::function<Handle(std::string_view)>& find, std::string_view kind, std::string_view name) {
-    if (!find) fail("this application gives scripts no {}s", kind);
-    const Handle h = find(name);
-    if (!h.valid()) fail("there is no {} '{}'", kind, name);
-    return h;
-}
-
-/// position, rotation or angles, scale.
 void readPlace(Options& o, Transform& t) {
     o.get("position", t.position);
     glm::vec3 a{0.f};
@@ -36,6 +21,12 @@ void readPlace(Options& o, Transform& t) {
         lua_pop(o.call().L, 1);
     }
 }
+
+namespace {
+
+constexpr std::string_view kLightNames[] = {"directional", "point", "spot"};
+
+Entity self(Call& c) { return entity(c, 1, "the entity"); }
 
 template <class T>
 void pushList(Vm& vm, lua_State* L, const T& entities) {

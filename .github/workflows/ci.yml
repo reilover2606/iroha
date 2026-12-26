@@ -73,6 +73,8 @@ jobs:
           build\bin\Debug\iroha_sandbox.exe --physics-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           build\bin\Debug\iroha_sandbox.exe --vehicle-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build\bin\Debug\iroha_sandbox.exe --cloth-test
 
       - name: Script test
         if: runner.os == 'Windows'
@@ -156,6 +158,10 @@ jobs:
           # Ragdolls: checked, then robots that fall and get up
           ${{ matrix.sandbox }} --ragdoll-test --strict --no-gui
           ${{ matrix.sandbox }} --frames 40 --strict --no-gui --ragdolls --max-frame-delta 0.1 --size 640x360
+          # Cloth: measured, as an entity, then a stage of it
+          ${{ matrix.sandbox }} --cloth-test
+          ${{ matrix.sandbox }} --cloth-scene-test --strict --no-gui
+          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --cloth --max-frame-delta 0.1 --size 640x360
           # The engine's functions for Lua, measured; then a script that uses them
           ${{ matrix.sandbox }} --script-test
           ${{ matrix.sandbox }} --frames 60 --strict --no-gui --script apps/sandbox/assets/scripts/guard.lua --max-frame-delta 0.1 --size 640x360

@@ -1851,6 +1851,37 @@ step) and `readVehicle` (after it):
 `--vehicle-test` measures without a GPU: standing, accelerating, braking distances, corners, slopes, jumps,
 leaning, trailers, and the same drive with one thread and four.
 
+### Cloth (M49)
+
+On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own. `cloth_solver.cpp` adds what they lack.
+
+- **Units.** Threads are springs along the edges with the stiffness of a meter of fabric, softer on the bias, and hinges between triangles
+  with the bending stiffness that laboratories measure. Diagonals of `clothSheet` alternate, or it would fold more easily one way.
+- **No sagging.** From each particle to the nearest fixed pin, the way along the cloth is a limit (long range attachments), so few iterations
+  do for fabrics that hardly stretch. That holds only on the cloth's side, so it is not used for pins whose force counts.
+  Pins that come and go give the soft body new threads (`reweave`), particles and speeds stay.
+- **Air.** Each triangle is a plate in a stream: 1.28 ½ρv² along its normal, a little along its surface. At a slant that is lift and drag, and
+  the flag waves by itself. It is solved for the speed at the end of the step, so silk in a storm takes on the storm's speed and no more, and
+  a falling sheet sails. The wind is asked at eight corners and interpolated.
+- **Damping** acts between neighbors, along the threads, and a little against what is not one motion of the whole; not against moving as such,
+  which would hold back a cape on a rider.
+- **Two ways to step.** Cloth on fixed or kinematic pins is Jolt's: prepared in parallel, stepped with the bodies. Cloth that pulls on
+  something, may tear or lies on itself is `fine`: Jolt's own update runs once per iteration, after the bodies' step. Between two of these, its
+  holders move on as rigid bodies would under the pull so far (their mass, inertia and lever arm), and in the end get the sum as
+  velocity and displacement. Applying the pull once per step instead was a spring that acts too late: heavy loads bounced ever higher.
+- **The pull** is what a held particle is short of the speed it was given. It weighs only 20 times as much as its neighbors: speeds are differences of
+  positions, and their rounding errors count times the mass. What hangs on cloth stops bouncing because the pull leads its own change a
+  little, as a damper beside the spring would.
+- **Folds.** Particles against triangles, found with a hash grid and kept while nothing has moved far. Each pair remembers the side on which the particle
+  was, so one that got through goes back. Edges against edges are left out. With particles against particles, folds slipped through the gaps.
+- **Waking.** Jolt wakes soft bodies that something touches. For the fine ones that is the signal; the step it took with them touches nothing and is
+  undone.
+- **Drawing.** A dynamic mesh is an instance with vertices of its own in the scene's vertex buffer, like a skinned one, but copied from the CPU
+  instead of posed: now and one frame before.
+
+`--cloth-test` measures without a GPU: length and weight of what hangs, draping, wind, loads, tearing, a curtain with someone walking through,
+folds that cross, a balloon, and the same result for any number of threads.
+
 `--physics-test` runs without a GPU and measures against known results: fall times, bounce heights,
 friction angles, floating depths, a jump's height, the walk on stairs and slopes, and that one thread and
 four give the same heap to the last bit.

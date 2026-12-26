@@ -68,4 +68,44 @@ std::function<f32(const glm::vec3&, const glm::vec3&)> soundOcclusion(const Phys
     };
 }
 
+// -- Cloth ----------------------------------------------------------------------------------------
+
+MeshData clothSheet(const glm::vec2& size, const glm::uvec2& cells) {
+    const glm::uvec2 n = glm::max(cells, glm::uvec2(1));
+    MeshData mesh;
+    mesh.name = "cloth";
+    for (u32 y = 0; y <= n.y; ++y) {
+        for (u32 x = 0; x <= n.x; ++x) {
+            const glm::vec2 uv(static_cast<f32>(x) / static_cast<f32>(n.x), static_cast<f32>(y) / static_cast<f32>(n.y));
+            Vertex v;
+            v.position = {(uv.x - 0.5f) * size.x, -uv.y * size.y, 0.f};
+            v.normal = {0.f, 0.f, 1.f};
+            v.tangent = {1.f, 0.f, 0.f, 1.f};
+            v.uv = uv;
+            mesh.vertices.push_back(v);
+            mesh.bounds.expand(v.position);
+        }
+    }
+    const u32 row = n.x + 1;
+    for (u32 y = 0; y < n.y; ++y) {
+        for (u32 x = 0; x < n.x; ++x) {
+            const u32 a = y * row + x, b = a + 1, c = a + row, d = c + 1;
+            // The diagonals alternate, or the cloth would fold more easily one way than the other.
+            if ((x + y) % 2 == 0) mesh.indices.insert(mesh.indices.end(), {a, c, b, b, c, d});
+            else mesh.indices.insert(mesh.indices.end(), {a, c, d, a, d, b});
+        }
+    }
+    return mesh;
+}
+
+ClothDesc ClothDesc::of(const MeshData& mesh) {
+    ClothDesc desc;
+    desc.vertices.reserve(mesh.vertices.size());
+    for (const Vertex& v : mesh.vertices) desc.vertices.push_back(v.position);
+    desc.indices = mesh.indices;
+    return desc;
+}
+
+ClothDesc ClothDesc::sheet(const glm::vec2& size, const glm::uvec2& cells) { return of(clothSheet(size, cells)); }
+
 } // namespace iroha

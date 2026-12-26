@@ -128,6 +128,7 @@
 //   --cloud-quality N   0 = low, 1 = medium (default), 2 = high, 3 = cinematic
 //   --cloud-test    check that the clouds cover, light, hide and hold still as they should. Needs --frames 500
 //   --cloud-gallery DIR   a picture of each kind of sky into DIR. Needs --frames 200
+//   --cloth         a flag, washing, a curtain, a laid table, a hammock and a cart under sail, in the wind
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
@@ -135,6 +136,8 @@
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
 //   --script-test   check those functions as far as they need no scene, and exit (no window)
 //   --physics-test  drop, stack, walk, float and measure, and exit (no window)
+//   --cloth-test    hang, drape, blow, pull and tear cloth, and exit (no window)
+//   --cloth-scene-test  check cloth that is an entity, and what is drawn of it, and exit; part of --self-test
 //   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
 //   --sound-demo F  mix three minutes of examples into the WAV file F and exit
@@ -214,6 +217,8 @@
 //                   an SDR view of that signal: exercises the HDR output path anywhere
 //   --hdr-preview-stops S  scale the preview by 2^S (e.g. -2 shows 4x paper white as white)
 
+#include "cloth_demo.hpp"
+#include "cloth_test.hpp"
 #include "cloud_test.hpp"
 #include "float_demo.hpp"
 #include "fly_camera.hpp"
@@ -337,6 +342,8 @@ const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
 /// Center of the --ragdolls stage.
 const glm::vec3 kStagePosition(-90.f, 0.f, 45.f);
+/// Center of the --cloth stage.
+const glm::vec3 kLinenPosition(-90.f, 0.f, 80.f);
 /// Center of the --vehicles course.
 const glm::vec3 kCoursePosition(-90.f, 0.f, -90.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
@@ -428,6 +435,7 @@ struct SandboxOptions {
     bool physics = false;
     bool vehicles = false;
     bool ragdolls = false;
+    bool cloth = false;
     bool floaters = false;
     bool oceanTest = false;
     std::optional<CloudSky> clouds;
@@ -438,6 +446,7 @@ struct SandboxOptions {
     bool cloudTest = false;
     std::filesystem::path cloudGallery;
     bool ragdollTest = false;
+    bool clothSceneTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -574,6 +583,11 @@ protected:
         if (options_.ragdollTest) {
             const bool good = testSceneRagdolls();
             requestQuit(good ? 0 : 4);
+            return true;
+        }
+
+        if (options_.clothSceneTest) {
+            requestQuit(sandbox::testSceneCloth(*scene_) == 0 ? 0 : 4);
             return true;
         }
 
@@ -870,6 +884,11 @@ protected:
             if (!options_.view) lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
         }
 
+        if (options_.cloth) {
+            createLinen();
+            if (!options_.view) lookFrom(kLinenPosition + glm::vec3(0.5f, 4.f, 13.f), kLinenPosition + glm::vec3(0.f, 1.2f, -1.f));
+        }
+
         if (options_.vehicles) {
             createCourse();
             if (course_ && options_.view) course_->free();
@@ -930,6 +949,7 @@ protected:
         const auto h = static_cast<f32>(dt);
         if (yard_) yard_->beforeStep(h);
         if (stage_) stage_->beforeStep(h);
+        if (linen_) linen_->beforeStep(h);
         if (course_) course_->beforeStep(h);
         if (pool_) {
             throwFloaters(h);
@@ -940,6 +960,7 @@ protected:
         if (worldSounds_) worldSounds_->from(*physics_);
         if (yard_) yard_->afterStep(h);
         if (stage_) stage_->afterStep(h);
+        if (linen_) linen_->afterStep(h);
         if (course_) course_->afterStep(h);
 #if SANDBOX_HAS_LUA
         if (script_) script_->fixedUpdate(h);
@@ -975,6 +996,7 @@ protected:
         if (!options_.selfTest) {
             if (yard_) yard_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
+            if (linen_) linen_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
@@ -1252,6 +1274,7 @@ protected:
         }
         if (yard_) yard_->report();
         if (stage_) stage_->report();
+        if (linen_) linen_->report();
         if (afloat_ && ocean_) afloat_->report(*ocean_, *waterPhysics_);
         if (course_) course_->report();
         if (pool_ && physics_) {
@@ -2035,6 +2058,12 @@ private:
         stage_ = std::make_unique<sandbox::RagdollDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kStagePosition);
     }
 
+    void createLinen() {
+        if (linen_ || !startPhysics()) return;
+        if (!options_.wind) scene_->settings.wind.direction = 35.f;
+        linen_ = std::make_unique<sandbox::ClothDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kLinenPosition);
+    }
+
     /// On the sea's level: off the platform, or off the beach.
     [[nodiscard]] glm::vec3 floatersAt() const {
         const glm::vec2 xz = ocean_ && ocean_->hasSeabed() ? kShorePosition + glm::vec2(-52.f, -26.f) : glm::vec2(-32.f, 32.f);
@@ -2102,6 +2131,12 @@ private:
             lookFrom(kStagePosition + glm::vec3(3.f, 4.2f, 10.5f), kStagePosition + glm::vec3(-1.f, 0.6f, -2.f));
         }
         if (stage_) stage_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Cloth");
+        if (!linen_ && ImGui::Button("hang out the washing")) {
+            createLinen();
+            lookFrom(kLinenPosition + glm::vec3(0.5f, 4.f, 13.f), kLinenPosition + glm::vec3(0.f, 1.2f, -1.f));
+        }
+        if (linen_) linen_->gui(scene_->worldMatrix(scene_->activeCamera()));
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
@@ -2114,6 +2149,7 @@ private:
         scene_->setPhysics(nullptr);
         yard_.reset();
         stage_.reset();
+        linen_.reset();
         afloat_.reset();
         course_.reset();
         waterPhysics_.reset();
@@ -4876,6 +4912,7 @@ private:
             testSceneSoundStart();
             testScenePhysics();
             testSceneRagdolls();
+            check(sandbox::testSceneCloth(*scene_) == 0, "cloth in a scene");
 #if SANDBOX_HAS_LUA
             testSceneLua();
 #endif
@@ -6681,6 +6718,7 @@ private:
     std::unique_ptr<WaterPhysics> waterPhysics_;
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
     std::unique_ptr<sandbox::RagdollDemo> stage_;
+    std::unique_ptr<sandbox::ClothDemo> linen_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
@@ -6957,6 +6995,8 @@ int main(int argc, char** argv) {
             config.audio.enabled = false;
         } else if (arg == "--physics-test") {
             return sandbox::testPhysics() == 0 ? 0 : 4;
+        } else if (arg == "--cloth-test") {
+            return sandbox::testCloth() == 0 ? 0 : 4;
         } else if (arg == "--script-test" || (arg == "--script" && i + 1 < argc)) {
 #if SANDBOX_HAS_LUA
             if (arg == "--script-test") return sandbox::testScripts() == 0 ? 0 : 4;
@@ -6971,8 +7011,12 @@ int main(int argc, char** argv) {
             return sandbox::renderSoundDemo(argv[++i]);
         } else if (arg == "--vehicle-test") {
             return sandbox::testVehicles() == 0 ? 0 : 4;
+        } else if (arg == "--cloth") {
+            options.cloth = true;
         } else if (arg == "--ragdolls") {
             options.ragdolls = true;
+        } else if (arg == "--cloth-scene-test") {
+            options.clothSceneTest = true;
         } else if (arg == "--ragdoll-test") {
             options.ragdollTest = true;
         } else if (arg == "--vehicles") {

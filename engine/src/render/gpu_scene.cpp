@@ -194,7 +194,9 @@ struct MeshRecord {
     // Strand meshes (createStrandMesh): ribbon widths, root and tip; 0 = not strands.
     f32 strandRootWidth = 0.f, strandTipWidth = 0.f;
 
-    [[nodiscard]] bool deformable() const { return jointCount > 0 || !morphTargets.empty(); }
+    std::vector<Vertex> supplied; ///< createDynamicMesh: what new instances start with
+
+    [[nodiscard]] bool deformable() const { return jointCount > 0 || !morphTargets.empty() || !supplied.empty(); }
 };
 
 constexpr u32 kNoMorph = 0xFFFFFFFFu;
@@ -236,6 +238,8 @@ struct InstanceRecord {
     u64 skinnedVertex = kNoSkin;
     std::vector<glm::mat4> pose, prevPose; ///< joint matrices, mesh space to posed object space
     std::vector<f32> weights, prevWeights; ///< morph target weights
+    std::vector<Vertex> own;               ///< of a dynamic mesh: its vertices, and where they were
+    std::vector<glm::vec3> ownBefore;
     Sphere skinnedSphere{0.f};             ///< object-space bounds of the current pose
     u32 skinFrames = 0; ///< frames left to skin: 2 after a change (the change, then prev = current)
     bool posed = false; ///< pose or weights changed since the last rendered frame
@@ -533,6 +537,7 @@ struct GpuScene::Impl {
         Buffer gi;            ///< gpu::Gi x 3 (shading's, the rays', one that is off), then the rays' light list
         Buffer probes;        ///< gpu::Probe x maxReflectionProbes: the probes blended this frame
         Buffer probeGlobals;  ///< per capture: SceneGlobals and its shadows (probeGlobalsStride); then a Fog that is off
+        Buffer supplied;          ///< vertices the application set since the last frame
         Buffer skinPalette;       ///< joint matrices of the instances skinned this frame
         u64 skinPaletteRows = 0;  ///< capacity in vec4 rows
         u64 drawsVersion = 0, materialsVersion = 0;
@@ -798,6 +803,7 @@ struct GpuScene::Impl {
             device.destroyBuffer(f.ocean);
             device.destroyBuffer(f.gi);
             device.destroyBuffer(f.skinPalette);
+            device.destroyBuffer(f.supplied);
             device.destroyBuffer(f.probes);
             device.destroyBuffer(f.probeGlobals);
         }
@@ -2279,12 +2285,26 @@ struct GpuScene::Impl {
         return Sphere(center, radius);
     }
 
+    static void keepOwn(InstanceRecord& inst) {
+        for (usize v = 0; v < inst.own.size(); ++v) inst.ownBefore[v] = inst.own[v].position;
+    }
+
+    static Sphere boundsOf(const std::vector<Vertex>& vertices) {
+        Aabb box;
+        for (const Vertex& v : vertices) box.expand(v.position);
+        const glm::vec3 center = box.center();
+        f32 r2 = 0.f;
+        for (const Vertex& v : vertices) r2 = std::max(r2, glm::dot(v.position - center, v.position - center));
+        return Sphere(center, std::sqrt(r2));
+    }
+
     /// Before a pose or weight change: what was drawn last frame becomes the previous
     /// state (velocity), once per frame.
     void beginDeform(InstanceRecord& inst) {
         if (inst.posed) return;
         inst.prevPose = inst.pose;
         inst.prevWeights = inst.weights;
+        keepOwn(inst);
         inst.posed = true;
     }
 
@@ -2294,9 +2314,11 @@ struct GpuScene::Impl {
             // No motion from a state never shown.
             inst.prevPose = inst.pose;
             inst.prevWeights = inst.weights;
+            keepOwn(inst);
         }
         inst.skinFrames = 2;
-        if (const MeshRecord* mesh = meshes.get(inst.mesh)) inst.skinnedSphere = skinnedBounds(*mesh, inst.pose, inst.weights);
+        if (!inst.own.empty()) inst.skinnedSphere = boundsOf(inst.own);
+        else if (const MeshRecord* mesh = meshes.get(inst.mesh)) inst.skinnedSphere = skinnedBounds(*mesh, inst.pose, inst.weights);
         refreshDraw(inst, true);
     }
 
@@ -2466,6 +2488,13 @@ Expected<MeshHandle> GpuScene::createGridMesh(glm::uvec2 vertices, glm::vec2 siz
     }
     const MeshClusters whole; // displaced, as a rule
     return createMesh(verts, indices, name, {}, {}, &whole);
+}
+
+Expected<MeshHandle> GpuScene::createDynamicMesh(std::span<const Vertex> vertices, std::span<const u32> indices, std::string_view name) {
+    const MeshClusters whole;
+    auto mesh = createMesh(vertices, indices, name, {}, {}, &whole);
+    if (mesh) impl_->meshes.get(*mesh)->supplied.assign(vertices.begin(), vertices.end());
+    return mesh;
 }
 
 Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std::span<const u32> indices,
@@ -2920,6 +2949,9 @@ Expected<InstanceHandle> GpuScene::addInstance(MeshHandle mesh, MaterialHandle m
         for (const MorphTargetInfo& t : m.morphTargets) rec.weights.push_back(t.defaultWeight);
         rec.prevWeights = rec.weights;
         rec.skinnedSphere = Impl::skinnedBounds(m, rec.pose, rec.weights);
+        rec.own = m.supplied;
+        rec.ownBefore.resize(rec.own.size());
+        Impl::keepOwn(rec);
         rec.skinFrames = 2;
     }
     InstanceHandle h = s.instances.add(rec);
@@ -2948,6 +2980,19 @@ bool GpuScene::setMorphWeights(InstanceHandle instance, std::span<const f32> wei
     if (std::equal(weights.begin(), weights.begin() + static_cast<std::ptrdiff_t>(n), inst->weights.begin())) return true;
     s.beginDeform(*inst);
     std::copy_n(weights.begin(), n, inst->weights.begin());
+    s.endDeform(*inst);
+    return true;
+}
+
+bool GpuScene::setVertices(InstanceHandle instance, std::span<const glm::vec3> positions, std::span<const glm::vec3> normals,
+                           std::span<const glm::vec4> tangents) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    if (!inst || inst->own.empty() || positions.size() != inst->own.size()) return false;
+    s.beginDeform(*inst);
+    for (usize v = 0; v < positions.size(); ++v) inst->own[v].position = positions[v];
+    for (usize v = 0; v < std::min(normals.size(), inst->own.size()); ++v) inst->own[v].normal = normals[v];
+    for (usize v = 0; v < std::min(tangents.size(), inst->own.size()); ++v) inst->own[v].tangent = tangents[v];
     s.endDeform(*inst);
     return true;
 }
@@ -3493,11 +3538,22 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     // run makes the previous positions equal the current ones). Joint matrices go to this
     // slot's palette buffer as 3x4 rows: this frame's, then last frame's.
     std::vector<gpu::SkinPush> skinJobs;
+    std::vector<VkBufferCopy> supplied; // and the vertices of dynamic meshes, as they are
     {
-        u64 rows = 0;
+        u64 rows = 0, own = 0;
         for (InstanceHandle h : s.skinnedInstances) {
             const InstanceRecord* inst = s.instances.get(h);
             if (inst && inst->skinFrames > 0) rows += inst->pose.size() * 6 + inst->weights.size();
+            if (inst && inst->skinFrames > 0) own += inst->own.size() * 2 * sizeof(Vertex);
+        }
+        if (own > fb.supplied.size) {
+            auto made = s.device.createBuffer({own + own / 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryUsage::CpuToGpu, "scene supplied vertices"});
+            if (made) {
+                s.device.destroyBuffer(fb.supplied);
+                fb.supplied = *made;
+            } else {
+                log::warn("GpuScene: vertices of dynamic meshes: {}", made.error().message);
+            }
         }
         if (rows > fb.skinPaletteRows) {
             const u64 capacity = std::max<u64>(rows * 2, 6 * 256);
@@ -3513,6 +3569,31 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         }
         s.skinnedVerticesLastFrame = 0;
         s.morphTargetsLastFrame = 0;
+        if (own > 0 && own <= fb.supplied.size) {
+            auto* out = static_cast<Vertex*>(fb.supplied.mapped);
+            u64 at = 0;
+            for (InstanceHandle h : s.skinnedInstances) {
+                InstanceRecord* inst = s.instances.get(h);
+                if (!inst || inst->own.empty()) continue;
+                inst->rayPosed = inst->skinFrames > 0;
+                if (inst->skinFrames == 0) continue;
+                const u64 count = inst->own.size();
+                supplied.push_back({at * sizeof(Vertex), inst->skinnedVertex * sizeof(Vertex), 2 * count * sizeof(Vertex)});
+                std::memcpy(out + at, inst->own.data(), count * sizeof(Vertex));
+                for (u64 v = 0; v < count; ++v) {
+                    Vertex before;
+                    before.position = inst->ownBefore[v];
+                    out[at + count + v] = before;
+                }
+                at += 2 * count;
+                s.skinnedVerticesLastFrame += count;
+                Impl::keepOwn(*inst);
+                inst->posed = false;
+                inst->drawnPose = true;
+                --inst->skinFrames;
+            }
+            vmaFlushAllocation(s.device.allocator(), fb.supplied.allocation, 0, VK_WHOLE_SIZE);
+        }
         if (rows > 0 && rows <= fb.skinPaletteRows) {
             auto* out = static_cast<glm::vec4*>(fb.skinPalette.mapped);
             u32 row = 0;
@@ -3526,6 +3607,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             for (InstanceHandle h : s.skinnedInstances) {
                 InstanceRecord* inst = s.instances.get(h);
                 const MeshRecord* mesh = inst ? s.meshes.get(inst->mesh) : nullptr;
+                if (inst && !inst->own.empty()) continue;
                 if (inst) inst->rayPosed = false;
                 if (!inst || !mesh || inst->skinFrames == 0) continue;
                 inst->rayPosed = true;
@@ -3561,7 +3643,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             }
             vmaFlushAllocation(s.device.allocator(), fb.skinPalette.allocation, 0, VK_WHOLE_SIZE);
         }
-        s.skinnedLastFrame = static_cast<u32>(skinJobs.size());
+        s.skinnedLastFrame = static_cast<u32>(skinJobs.size() + supplied.size());
     }
 
     if (view.resetHistory) {
@@ -4136,7 +4218,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         giOn = s.gi->ensure();
     }
     if (giOn) {
-        const bool posed = !skinJobs.empty();
+        const bool posed = !skinJobs.empty() || !supplied.empty();
         if (s.rayScene->address() == 0 || s.rayScene->pending() || posed || s.rayPosesMissed ||
             s.rayDrawsVersion != s.drawsVersion || s.rayMaterialsVersion != s.materialsVersion || s.rayVegetation != gis.vegetation) {
             auto work = s.rayScene->update(frame.frameSlot, s.gatherRayInstances(gis.vegetation, posed, s.rayPosesMissed),
@@ -5010,10 +5092,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         });
     }
 
-    if (!skinJobs.empty()) {
+    if (!skinJobs.empty() || !supplied.empty()) {
         // The posed ranges live outside the graph, read by every pass that pulls vertices:
         // this pass orders its own writes against earlier frames' readers and later ones.
-        graph.addComputePass("scene: skinning", [](PassBuilder&) {}, [jobs = std::move(skinJobs), pso = s.skinPso](
+        graph.addComputePass("scene: skinning", [](PassBuilder&) {}, [jobs = std::move(skinJobs), copies = std::move(supplied), from = fb.supplied.buffer, to = s.vertexBuffer.buffer, pso = s.skinPso](
                                                                          PassContext& ctx) {
             auto barrier = [&ctx](VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
                                   VkAccessFlags2 dstAccess) {
@@ -5029,13 +5111,16 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             };
             constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             constexpr VkAccessFlags2 kReadWrite = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, kCompute, kReadWrite);
-            ctx.bindPipeline(pso);
+            constexpr VkPipelineStageFlags2 kCopy = VK_PIPELINE_STAGE_2_COPY_BIT;
+            barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, kCompute | kCopy,
+                    kReadWrite | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            if (!copies.empty()) vkCmdCopyBuffer(ctx.cmd(), from, to, static_cast<u32>(copies.size()), copies.data());
+            if (!jobs.empty()) ctx.bindPipeline(pso);
             for (const gpu::SkinPush& job : jobs) {
                 ctx.pushConstants(job);
                 ctx.dispatch((job.count + 63) / 64);
             }
-            barrier(kCompute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            barrier(kCompute | kCopy, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT);
         });
     }

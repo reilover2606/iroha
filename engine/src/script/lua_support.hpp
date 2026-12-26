@@ -17,6 +17,7 @@
 #include <concepts>
 #include <cstdio>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -254,6 +255,18 @@ private:
     std::vector<std::string_view> asked_;
 };
 
+/// What the application calls by this name.
+template <class Handle>
+Handle named(const std::function<Handle(std::string_view)>& find, std::string_view kind, std::string_view name) {
+    if (!find) fail("this application gives scripts no {}s", kind);
+    const Handle h = find(name);
+    if (!h.valid()) fail("there is no {} '{}'", kind, name);
+    return h;
+}
+
+/// position, rotation or angles, scale.
+void readPlace(Options& o, Transform& t);
+
 inline constexpr std::string_view kSurfaceNames[] = {"grass", "dirt", "sand", "gravel", "stone", "wood", "metal", "snow", "water"};
 inline constexpr std::string_view kBusNames[] = {"effects", "music", "ambience", "speech", "interface"};
 
@@ -287,6 +300,7 @@ void pushObject(lua_State* L, const T& value, int metaRef) {
 void installMath(lua_State* L, Vm& vm);
 void installScene(lua_State* L, Vm& vm);   ///< and entities
 void installPhysics(lua_State* L, Vm& vm); ///< and what entities do with it: after installScene
+void installCloth(lua_State* L, Vm& vm);   ///< likewise
 void installSound(lua_State* L, Vm& vm);   ///< likewise
 void installInput(lua_State* L, Vm& vm);
 void installWorld(lua_State* L, Vm& vm);

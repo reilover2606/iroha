@@ -157,6 +157,7 @@ int install(lua_State* L) {
         addFunctions(L, vm, kOn);
         lua_pop(L, 1);
         if (vm.desc.physics) installPhysics(L, vm);
+        if (vm.desc.physics) installCloth(L, vm);
         if (vm.desc.world) installWorld(L, vm);
     }
     if (vm.desc.audio) installSound(L, vm);

@@ -541,6 +541,7 @@ QueryFilter readFilter(Call& c, int index) {
     QueryFilter f;
     Options o(c, index);
     o.get("sensors", f.sensors);
+    o.get("cloth", f.cloth);
     Entity ignore = kNullEntity;
     if (o.get("ignore", ignore)) {
         f.ignore = c.vm.scene().body(ignore);
@@ -563,7 +564,7 @@ QueryFilter readFilter(Call& c, int index) {
 int giveHit(Call& c, const std::optional<RayHit>& hit) {
     if (!hit) return 0;
     lua_newtable(c.L);
-    setField(c.vm, c.L, "entity", c.vm.scene().entityOf(hit->body));
+    setField(c.vm, c.L, "entity", hit->cloth.valid() ? c.vm.scene().entityOf(hit->cloth) : c.vm.scene().entityOf(hit->body));
     if (const Entity bone = c.vm.scene().boneOf(hit->body); bone != kNullEntity) setField(c.L, "bone", std::string_view(c.vm.scene().name(bone)));
     setField(c.vm, c.L, "position", hit->position);
     setField(c.vm, c.L, "normal", hit->normal);

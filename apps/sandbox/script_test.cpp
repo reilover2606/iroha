@@ -599,6 +599,15 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
                 check(robot:stop(clip, 0), "stopped")
                 robot.visible = true
 
+                -- Cloth.
+                flag = iroha.scene.cloth("flag", {width = 1, height = 0.7, cell = 0.05, fabric = "nylon", pins = "left", position = origin + {5, 4, 0}})
+                banner = iroha.scene.cloth("banner", {width = 0.5, height = 1, pins = {{0, 0}, {1, 0}}, by = door, breakForce = 50, position = origin + {-5, 4, 0}})
+                check(flag:cloth().vertices == 0 and robot:cloth() == nil, "cloth from the next step on")
+                fails("unknown cloth", "fabric must be one of", iroha.scene.cloth, "x", {fabric = "steel"})
+                fails("pinned elsewhere", "from 0 to 1", iroha.scene.cloth, "x", {pins = {{0, 2}}})
+                fails("a robot of cloth", "is no cloth", robot.letGo, robot)
+                iroha.world.setWind{speed = 6, direction = 0}
+
                 -- Limp, and up again.
                 check(robot:ragdoll() == nil, "no ragdoll yet")
                 fails("limp without a ragdoll", "has no ragdoll", robot.goLimp, robot)
@@ -625,6 +634,16 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             )lua");
             step(4.f);
             s.run(R"lua(
+                local f = flag:cloth()
+                check(f.vertices == 21 * 15 and f.pins == 15 and f.active and f.center.x > origin.x + 4.7, "a flag flies: " .. tostring(f.center) .. f.pins)
+                check(banner:cloth().pins == 2, "a banner on the door")
+                local hit = iroha.physics.raycast(f.center + {0, 0, 2}, {0, 0, -1}, 4, {cloth = true})
+                check(hit and hit.entity == flag, "a ray finds it")
+                flag:pushCloth({0, 0, -0.2}, f.center)
+                check(flag:letGo(origin + {4.5, 4, 0}) >= 1 and flag:letGo() >= 10 and flag:cloth().pins == 0, "let go")
+                check(flag:hold(f.center) and flag:cloth().pins == 1, "held by its middle")
+                flag:destroy()
+                banner:destroy()
                 local r = robot:ragdoll()
                 check(not r.upright and r.position.y < 0.4 and r.still > 0.3 and robot.position.x > origin.x + 0.1, "it lies there: " .. tostring(r.position))
                 check(floorTouches >= 3 and selfTouches == 0, "it touched the floor, not itself: " .. floorTouches)
