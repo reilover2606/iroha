@@ -12,6 +12,7 @@ module fog;
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
+import iroha.cloud_shadows;
 
 /// View depth of slice coordinate t (0..1).
 public float fogSliceDepth(GpuFog* f, float t) { return f.range * t * t; }
@@ -65,7 +66,7 @@ public float3 farFogRadiance(SceneGlobals* g, GpuFog* f, float3 dir) {
     float3 light = ambientAverage(g) * f.ambientScale;
     for (uint i = 0; i < g.directionalCount; ++i) {
         GpuLight l = g.lights[i];
-        light += l.color * henyeyGreenstein(-dot(l.direction, dir), f.anisotropy);
+        light += l.color * cloudShadowMean(g, i) * henyeyGreenstein(-dot(l.direction, dir), f.anisotropy);
     }
     return f.albedo * light;
 }
@@ -90,6 +91,11 @@ public float4 evaluateFog(SceneGlobals* g, float2 uv, float3 origin, float3 dir,
     // maxDistance).
     float start = f.range * rayLength / max(viewDepth, 1e-4);
     float end = min(rayLength, f.maxDistance);
+    // Seen from high up, the fog lies at the far end of a long way down: count that one's last part.
+    if (dir.y < 0.0 && rayLength > f.maxDistance && rayLength < 1e7) {
+        end = rayLength;
+        start = max(start, rayLength - f.maxDistance);
+    }
     if (end <= start) return near;
     float tau = heightFogOpticalDepth(f, origin.y + dir.y * start, origin.y + dir.y * end, end - start);
     float transmittance = exp(-tau);

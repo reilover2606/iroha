@@ -156,6 +156,16 @@ struct CloudSettings {
     f32 timeScale = 1.f;         ///< speed of drift and change, e.g. 30 for a time-lapse
     glm::vec2 offset{0.f};       ///< shifts the pattern (m): another sky from the same settings
 
+    // -- On the rest of the scene.
+    bool shadows = true;         ///< the clouds dim the sun and the moon on the ground, in the fog, on the water...
+    f32 shadowStrength = 1.f;    ///< 0..1
+    /// Half the side (m) of the area around the camera whose shadows have the full resolution. Eight
+    /// times as far they are coarse, and beyond, the ground gets the average.
+    f32 shadowDistance = 8000.f;
+    u32 shadowResolution = 512;  ///< texels along that side: 128 to 2048
+    /// The clouds are part of the sky's ambient light and reflections (AmbientMode::Environment).
+    bool lightEnvironment = true;
+
     // -- Quality. See setQuality.
     u32 resolutionDivisor = 2;   ///< the clouds' image is this much smaller than the screen: 1, 2 or 4
     /// Compute one pixel in four of that image per frame, and take the others from the last frames.

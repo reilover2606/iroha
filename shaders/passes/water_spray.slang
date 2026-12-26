@@ -10,6 +10,7 @@
 
 import iroha.common;
 import iroha.scene;
+import iroha.cloud_shadows;
 import iroha.lighting;
 import iroha.fog;
 
@@ -162,6 +163,7 @@ float3 sprayLight(SceneGlobals* g, float3 p, float2 pixel, float viewDepth, floa
     for (uint i = 0; i < g.directionalCount; ++i) {
         GpuLight l = g.lights[i];
         float shadow = int(i) == g.sunShadowLight ? sunShadowVolume(g, p, viewDepth) : 1.0;
+        shadow *= cloudShadow(g, i, p);
         light += l.color * (shadow * (0.12 + forward * henyeyGreenstein(dot(l.direction, toEye), 0.6)));
     }
     uint cluster = clusterIndex(g, pixel, viewDepth);

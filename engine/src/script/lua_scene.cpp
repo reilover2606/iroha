@@ -564,6 +564,18 @@ int setSky(Call& c) {
     c.vm.scene().settings.environment = e;
     return 0;
 }
+int cloudDensity(Call& c) {
+    lua_pushnumber(c.L, static_cast<f64>(c.vm.scene().gpu().cloudDensity(vector(c, 1, "the point"))));
+    return 1;
+}
+int cloudSunlight(Call& c) {
+    lua_pushnumber(c.L, static_cast<f64>(c.vm.scene().gpu().cloudSunlight(vector(c, 1, "the point"))));
+    return 1;
+}
+int cloudTransmittance(Call& c) {
+    lua_pushnumber(c.L, static_cast<f64>(c.vm.scene().gpu().cloudTransmittance(vector(c, 1, "the first point"), vector(c, 2, "the second point"))));
+    return 1;
+}
 int waterDepth(Call& c) {
     lua_pushnumber(c.L, c.vm.desc.waterDepth(vector(c, 1, "the point")));
     return 1;
@@ -671,7 +683,8 @@ void installScene(lua_State* L, Vm& vm) {
 }
 
 void installWorld(lua_State* L, Vm& vm) {
-    static constexpr Entry kWorld[] = {{"wind", call<wind>}, {"setWind", call<setWind>}, {"sky", call<sky>}, {"setSky", call<setSky>}};
+    static constexpr Entry kWorld[] = {{"wind", call<wind>}, {"setWind", call<setWind>}, {"sky", call<sky>}, {"setSky", call<setSky>},
+                                       {"cloudDensity", call<cloudDensity>}, {"cloudSunlight", call<cloudSunlight>}, {"cloudTransmittance", call<cloudTransmittance>}};
     static constexpr Entry kWater[] = {{"waterDepth", call<waterDepth>}};
     lua_newtable(L);
     addFunctions(L, vm, kWorld);

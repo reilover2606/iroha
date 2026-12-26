@@ -1,7 +1,8 @@
 // Image-based lighting: the sky rendered into a cube map and filtered for ambient light.
 //
 //   csCapture     the sky without the sun (a light) into mip 0 of the source cube, divided
-//                 by the sky intensity so the maps hold relative radiance
+//                 by the sky intensity so the maps hold relative radiance; with clouds, once
+//                 without them (for the light inside them) and once with them
 //   csDownsample  2 x 2 box filter: source mip k - 1 into mip k
 //   csPrefilter   GGX-prefiltered specular cube, one mip per roughness step, by filtered
 //                 importance sampling of the source mips (Krivanek and Colbert 2008)
@@ -76,7 +77,14 @@ void csCapture(uint3 id: SV_DispatchThreadID) {
     if (any(id.xy >= gPush.size)) return;
     SceneGlobals* g = gPush.globals;
     float3 dir = normalize(texelDirection(id, gPush.size));
-    float3 c = skyBackground(g, dir, gPush.lod) / max(g.skyZenith.w, 1e-20);
+    float3 c;
+    if (gPush.source != NO_INDEX) {
+        // With the clouds, and the ground below them as bright as they let it be.
+        float4 clouds = sampleTextureCubeLevel(gPush.source, SAMPLER_LINEAR_CLAMP, dir, 0.0);
+        c = skyBackground(g, dir, gPush.lod) / max(g.skyZenith.w, 1e-20) * clouds.a + clouds.rgb;
+    } else {
+        c = skyClear(g, dir, gPush.lod) / max(g.skyZenith.w, 1e-20);
+    }
     storeImage2DArray(gPush.target, id, float4(min(c, float3(65000.0)), 1.0));
 }
 
@@ -89,7 +97,9 @@ void csProbeCopy(uint3 id: SV_DispatchThreadID) {
     // Texel centers, read with the nearest sampler: the capture's own texels.
     float depth = sampleTextureCubeLevel(gPush.depth, SAMPLER_NEAREST_CLAMP, dir, 0.0).r;
     float3 c = depth > 0.0 ? sampleTextureCubeLevel(gPush.source, SAMPLER_NEAREST_CLAMP, dir, 0.0).rgb
-                           : skyBackground(g, dir, gPush.lod);
+                 : uint64_t(g.clouds) != 0 && g.environmentCube != NO_INDEX
+                     ? sampleTextureCubeLevel(g.environmentCube, SAMPLER_LINEAR_CLAMP, dir, 0.0).rgb * g.skyZenith.w
+                     : skyBackground(g, dir, gPush.lod);
     if (any(isnan(c))) c = float3(0.0);
     storeImage2DArray(gPush.target, id, float4(clamp(c, float3(0.0), float3(65000.0)), 1.0));
 }

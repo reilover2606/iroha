@@ -24,6 +24,7 @@ inline constexpr u32 kOceanMaxCascades = 4;
 
 // SceneGlobals::flags
 inline constexpr u32 kSceneOrthographic = 1u << 0;
+inline constexpr u32 kSceneCapture = 1u << 1; ///< a reflection probe's picture
 
 // GpuView::flags
 inline constexpr u32 kViewShadow = 1u << 0;  ///< no blended draws, no non-casters
@@ -425,9 +426,25 @@ struct Clouds {
     u32 divisor, historyValid;
     f32 historyScale;
     u32 color, place, colorOut;
-    u32 placeOut, prevColor, prevPlace, pad;
+    u32 placeOut, prevColor, prevPlace, lightCount;
+    glm::vec4 toLight[2];
+    glm::vec4 lightColor[2];
+    glm::vec4 shadowPlane;
+    glm::vec4 shadowWindow[2];
+    glm::ivec4 shadowShift;
+    glm::uvec4 shadowAnchor;
+    u32 shadowMap, shadowBefore, shadowOut, shadowSize;
+    u32 shadowPhases, shadowPhase, shadowValid, shadowLight;
+    f32 shadowSheets;
+    u32 cubeOut, cubeSize, cubeFace;
+    u64 skySH; ///< vec4 x 9
+    u64 state; ///< CloudState
 };
-static_assert(sizeof(Clouds) == 64 + 4 * 160 + 3 * 80 + 64 + 32 + 16 * 9);
+static_assert(sizeof(Clouds) == 64 + 4 * 160 + 3 * 80 + 64 + 32 + 16 * 9 + 16 * 9 + 16 * 4);
+
+struct CloudState {
+    f32 sun, ground, valid, pad;
+};
 
 struct CloudPush {
     u64 globals;
@@ -436,8 +453,10 @@ struct CloudPush {
     u32 target;
     u32 size;
     u32 pad;
+    u64 clouds;   ///< csCube: the clouds with fewer steps
+    u64 readback; ///< csState: CloudState; csMap: u32 x size²
 };
-static_assert(sizeof(CloudPush) == 32);
+static_assert(sizeof(CloudPush) == 48);
 
 struct SceneGlobals {
     glm::mat4 viewProj;
@@ -510,8 +529,14 @@ struct SceneGlobals {
     u32 windMap;              ///< sampled, kNoIndex = none
     u32 prevWindMap;
     u64 clouds;               ///< Clouds (0 = none)
+    glm::vec4 sunDisk;
+    glm::vec4 sunDiskColor;
+    glm::vec4 moonDisk;
+    glm::vec4 moonDiskColor;
+    u32 moonTexture;
+    u32 pad1[3];
 };
-static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16 + 48);
+static_assert(sizeof(SceneGlobals) == 64 * 6 + 16 * 14 + 8 * 16 + 4 * 12 + 4 * 10 + 32 + 48 + 16 + 48 + 80);
 
 /// A local reflection probe as shading reads it (lighting.slang, ambientRadiance).
 struct Probe {

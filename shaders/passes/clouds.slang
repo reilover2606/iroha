@@ -4,6 +4,10 @@
 //   csTrace      marches a ray per pixel of a small image (half the screen, and of that one pixel in
 //                four by default) through the layers, up to the farthest surface in the pixel
 //   csResolve    puts them together with the last frames' into the clouds' image (history)
+//   csShadow     the light that gets through to the ground, seen along it (iroha/cloud_shadows.slang)
+//   csState      its mean around the camera
+//   csMap        the application's weather map, for the CPU
+//   csCube       the clouds all around in a small cube map, for the ambient light and reflections
 //   psComposite  over the opaque scene and the sky, at full resolution: color, and the motion of
 //                the clouds where they cover what is behind them
 //
@@ -20,6 +24,7 @@ import iroha.lighting;
 import iroha.fog;
 import iroha.clouds;
 import iroha.cloud_density;
+import iroha.cloud_shadows;
 import iroha.tonemap;
 
 struct CloudPush {
@@ -30,6 +35,8 @@ struct CloudPush {
     uint target;     // storage: the noise written
     uint size;       // its side
     uint pad;
+    GpuClouds* clouds; // csCube: the clouds with fewer steps
+    uint* readback;    // csState, csMap
 };
 [[vk::push_constant]] ConstantBuffer<CloudPush> gPush;
 
@@ -203,13 +210,14 @@ bool lowerThan(float y, float b, float a, float height, out float2 span) {
     return true;
 }
 
-/// Sunlight and light from above and below, in the cloud.
+/// Sunlight, moonlight and light from above and below, in the cloud.
 struct CloudLight {
-    float3 toSun;
-    float3 sun;       // pre-exposed illuminance
-    float3 above;     // mean radiance of the upper and the lower half
+    uint count;
+    float3 to[2];
+    float3 color[2];   // pre-exposed illuminance
+    float3 above;      // mean radiance of the upper and the lower half
     float3 below;
-    float phases[4];
+    float phases[2][4];
 };
 
 float cloudPhase(float cosTheta, float g) {
@@ -219,23 +227,22 @@ float cloudPhase(float cosTheta, float g) {
 
 CloudLight cloudLight(SceneGlobals* g, GpuClouds* c, float3 dir) {
     CloudLight l;
-    l.toSun = float3(0.0, 1.0, 0.0);
-    l.sun = float3(0.0);
-    uint index = g.sunLight != NO_INDEX ? g.sunLight : 0u;
-    if (g.directionalCount > 0) {
-        l.toSun = -normalize(g.lights[index].direction);
-        l.sun = g.lights[index].color * c.albedo.a;
-    }
-    float cosTheta = dot(dir, l.toSun);
-    float aniso = c.anisotropy;
-    for (uint i = 0; i < 4; ++i) {
-        l.phases[i] = cloudPhase(cosTheta, aniso);
-        aniso *= 0.35;
+    l.count = min(c.lightCount, 2u);
+    for (uint k = 0; k < 2; ++k) {
+        l.to[k] = c.toLight[k].xyz;
+        l.color[k] = c.lightColor[k].rgb;
+        float cosTheta = dot(dir, l.to[k]);
+        float aniso = c.anisotropy;
+        for (uint i = 0; i < 4; ++i) {
+            l.phases[k][i] = cloudPhase(cosTheta, aniso);
+            aniso *= 0.35;
+        }
     }
     float3 up = float3(0.0, 1.0, 0.0);
-    if (g.ambientMode == AMBIENT_ENVIRONMENT) {
-        l.above = environmentIrradiance(g, up);
-        l.below = environmentIrradiance(g, -up);
+    if (uint64_t(c.skySH) != 0) {
+        // The sky without clouds: how much of it they hide from each other is in the formula below.
+        l.above = shIrradiance(c.skySH, up) * g.environment.x;
+        l.below = shIrradiance(c.skySH, -up) * g.environment.x;
     } else if (g.skyMode == SKY_PROCEDURAL) {
         l.above = 0.5 * (g.skyZenith.rgb + g.skyHorizon.rgb);
         l.below = g.skyGround.rgb;
@@ -244,7 +251,7 @@ CloudLight cloudLight(SceneGlobals* g, GpuClouds* c, float3 dir) {
         l.below = g.ambientGround.rgb;
     }
     l.above *= c.ambientScale;
-    l.below *= c.ambientScale;
+    l.below *= c.ambientScale * c.state.ground;
     return l;
 }
 
@@ -271,20 +278,24 @@ float sunDepth(SceneGlobals* g, GpuClouds* c, CloudTextures x, float3 rel, float
     return tau;
 }
 
-/// Light scattered toward the camera per unit of extinction.
-float3 scattered(GpuClouds* c, CloudLight l, float tau, CloudSample s) {
-    float sun = 0.0;
-    float a = 1.0, b = 1.0;
-    for (uint i = 0; i < 4; ++i) {
-        sun += a * l.phases[i] * exp(-tau * b);
-        a *= 0.9;
-        b *= 0.35;
+/// Light scattered toward the camera per unit of extinction. `tau`: optical depth toward each light.
+float3 scattered(GpuClouds* c, CloudLight l, float2 tau, CloudSample s) {
+    float3 direct = float3(0.0);
+    for (uint k = 0; k < 2; ++k) {
+        float sum = 0.0;
+        float a = 1.0, b = 1.0;
+        for (uint i = 0; i < 4; ++i) {
+            sum += a * l.phases[k][i] * exp(-tau[k] * b);
+            a *= 0.9;
+            b *= 0.35;
+        }
+        direct += l.color[k] * sum;
     }
     // Rain: large drops scatter less of it back out.
-    sun *= 1.0 - 0.45 * s.rain;
+    direct *= 1.0 - 0.45 * s.rain;
     // The sky reaches the tops, the ground's light the bottoms.
     float3 ambient = 0.5 * (l.above * lerp(0.35, 1.0, s.height) + l.below * lerp(1.0, 0.35, s.height)) * (1.0 - 0.3 * s.rain);
-    return c.albedo.rgb * (l.sun * sun + ambient);
+    return c.albedo.rgb * (direct + ambient);
 }
 
 struct March {
@@ -308,19 +319,7 @@ void addCloud(inout March m, float3 radiance, float t, float opacity) {
 void crossSheet(SceneGlobals* g, GpuClouds* c, CloudTextures x, GpuCloudSheet* s, CloudLight light, float3 rel, float3 dir, float t, float pixelWidth, inout March m) {
     float slope = abs(dir.y + 2.0 * c.invDiameter * dot(rel.xz, dir.xz));
     float width = pixelWidth * t / max(slope, 0.05);
-    float2 q = float2(dot(s.pattern.xy, rel.xz), dot(s.pattern.zw, rel.xz));
-    float lod = log2(max(width * s.cells.z * 512.0, 1.0));
-    float4 cells = sampleWeather(x, s.cells.xy + q * s.cells.z, lod);
-    float regionLod = log2(max(width * s.regions.z * 512.0, 1.0));
-    float region = sampleWeather(x, s.regions.xy + q * s.regions.z, regionLod).g;
-    uint kind = uint(s.shape.w);
-    float coverage = s.shape.y;
-    float local = saturate(coverage + (region * 2.0 - 1.0) * min(coverage, 1.0 - coverage) * 1.2);
-    float v = kind == 0 ? cells.b : kind == 1 ? cells.a : 0.5 + 0.5 * cells.b;
-    float soft = kind == 1 ? 0.45 : 0.8;
-    float density = saturate((v - (1.0 - local * (1.0 + soft))) / soft);
-    density *= density;
-    float vertical = s.shape.z * density;
+    float vertical = sheetDepth(x, s, rel, width);
     if (vertical <= 0.0) return;
     // Fades as the camera goes through, where the sheet would be a line.
     float near = saturate(t / 400.0);
@@ -329,7 +328,7 @@ void crossSheet(SceneGlobals* g, GpuClouds* c, CloudTextures x, GpuCloudSheet* s
     here.extinction = 1.0;
     here.height = 0.8;
     here.rain = 0.0;
-    float3 radiance = scattered(c, light, vertical * 0.5 / max(abs(light.toSun.y), 0.1), here);
+    float3 radiance = scattered(c, light, vertical * 0.5 / max(abs(float2(light.to[0].y, light.to[1].y)), 0.1), here);
     addCloud(m, radiance, t, 1.0 - exp(-tau));
 }
 
@@ -444,7 +443,8 @@ March traceClouds(SceneGlobals* g, GpuClouds* c, CloudTextures x, ViewRay ray, f
                 if (++empty > 3) inside = false;
             } else {
                 empty = 0;
-                float tau = sunDepth(g, c, x, p, light.toSun, width, jitter);
+                float2 tau = float2(0.0);
+                for (uint k = 0; k < light.count; ++k) tau[k] = sunDepth(g, c, x, p, light.to[k], width, jitter);
                 float3 radiance = scattered(c, light, tau, s);
                 addCloud(m, radiance, t, 1.0 - exp(-s.extinction * min(ds, spans[i].y - t + 0.5 * ds)));
             }
@@ -479,6 +479,163 @@ void csTrace(uint3 id: SV_DispatchThreadID) {
     float middle = m.weights > 0.0 ? m.weighted / m.weights : end;
     storeImage2D(gPush.color, id.xy, float4(min(m.light, 30000.0), m.transmittance));
     storeImage2D(gPush.place, id.xy, float4(float3(m.weights > 0.0 ? m.first : middle, middle, end) * 0.001, 1.0));
+}
+
+// -- Light on the rest of the scene ------------------------------------------------------
+
+/// Whether a texel (of the world) has its turn.
+bool hasTurn(GpuClouds* c, uint2 texel) {
+    if (c.shadowPhases >= 16) {
+        // In an order that leaves no lines.
+        uint i = (texel.x & 3) | ((texel.y & 3) << 2);
+        return ((i * 7u) & 15u) == (c.shadowPhase & 15u);
+    }
+    return c.shadowPhases <= 1 || ((texel.x & 1) | ((texel.y & 1) << 1)) == (c.shadowPhase & 3u);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csShadow(uint3 id: SV_DispatchThreadID) {
+    SceneGlobals* g = gPush.globals;
+    GpuClouds* c = g.clouds;
+    CloudTextures x = cloudTextures(c);
+    uint n = c.shadowSize;
+    uint k = id.x >= n ? 1 : 0;
+    uint2 p = uint2(id.x - k * n, id.y);
+    int2 shift = k == 0 ? c.shadowShift.xy : c.shadowShift.zw;
+    uint2 anchor = k == 0 ? c.shadowAnchor.xy : c.shadowAnchor.zw;
+    int2 before = int2(p) + shift;
+    bool known = c.shadowValid != 0 && all(before >= 0) && all(before < int(n));
+    bool work = !known || hasTurn(c, p + anchor);
+    float4 result = float4(1.0, 0.001, 0.0, 1.0);
+    float2 slope = c.shadowPlane.xy;
+    float4 window = c.shadowWindow[k];
+    float2 q = window.xy + (float2(p) + 0.5) * window.w;
+    float path = length(float3(slope.x, 1.0, slope.y));
+    float cameraY = g.cameraPosition.y;
+    uint shellCount = min(c.shellCount, MAX_CLOUD_LAYERS);
+    uint sheetCount = min(c.sheetCount, MAX_CLOUD_SHEETS);
+    float total = 0.0;
+    for (uint i = 0; i < shellCount; ++i) total += c.shells[i].y - c.shells[i].x;
+    if (work) {
+        // Up through the layers, in steps that are shorter in thin ones.
+        const uint steps = 20;
+        float ds = total / float(steps);
+        float tau = 0.0;
+        float top = 0.0, bottom = 1e9;
+        uint shell = 0;
+        float at = 0.5 * ds; // above the shell's foot
+        for (uint i = 0; i < steps && shellCount > 0; ++i) {
+            float4 s = c.shells[min(shell, MAX_CLOUD_LAYERS - 1)];
+            while (at > s.y - s.x && shell + 1 < shellCount) {
+                at -= s.y - s.x;
+                ++shell;
+                s = c.shells[min(shell, MAX_CLOUD_LAYERS - 1)];
+            }
+            float altitude = s.x + at;
+            float3 rel;
+            rel.xz = q + slope * (altitude - c.shadowPlane.z);
+            rel.y = altitude - cameraY - dot(rel.xz, rel.xz) * c.invDiameter;
+            float e = cloudsAt(g, c, x, rel, max(window.w, ds * 0.35), false, false).extinction;
+            if (e > 0.0) {
+                tau += e * ds * path;
+                top = altitude + 0.5 * ds;
+                bottom = min(bottom, altitude - 0.5 * ds);
+            }
+            at += ds;
+        }
+        float thin = 0.0;
+        for (uint i = 0; i < sheetCount; ++i) {
+            float altitude = c.sheets[i].shape.x;
+            float3 rel;
+            rel.xz = q + slope * (altitude - c.shadowPlane.z);
+            rel.y = altitude - cameraY - dot(rel.xz, rel.xz) * c.invDiameter;
+            thin += sheetDepth(x, &c.sheets[i], rel, window.w) * min(path, 8.0);
+        }
+        // Forward scattering keeps most of what thin clouds take on its way.
+        if (tau <= 0.0) {
+            top = shellCount > 0 ? c.shells[shellCount - 1].y : 1.0;
+            bottom = shellCount > 0 ? c.shells[0].x : 0.0;
+        }
+        result = float4(exp(-tau), top * 0.001, bottom * 0.001, exp(-thin * 0.5));
+    } else {
+        result = loadTexture2D(c.shadowBefore, int2(before.x + int(k * n), before.y));
+    }
+    storeImage2D(c.shadowOut, id.xy, result);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void csState() {
+    SceneGlobals* g = gPush.globals;
+    GpuClouds* c = g.clouds;
+    float through = 1.0;
+    if (c.shadowLight != NO_INDEX) {
+        through = 0.0;
+        for (uint i = 0; i < 256; ++i) {
+            float2 uv = (float2(i & 15, i >> 4) + 0.5) / 16.0 * 0.6 + 0.2;
+            float4 v = sampleTexture2DLevel(c.shadowMap, SAMPLER_LINEAR_CLAMP, float2(uv.x * 0.5, uv.y), 0.0);
+            through += v.x * v.w / 256.0;
+        }
+    }
+    GpuCloudState s = c.state[0];
+    float rate = s.valid <= 0.0 || c.shadowValid == 0 ? 1.0 : c.shadowPhases <= 1 ? 0.25 : 0.05;
+    s.sun = lerp(s.sun, through, rate);
+    // The ground under these clouds, over the same under a clear sky.
+    float ground = 1.0;
+    if (uint64_t(c.skySH) != 0) {
+        float3 up = float3(0.0, 1.0, 0.0);
+        float direct = c.lightCount > 0 ? luminance(c.lightColor[0].rgb) / max(c.albedo.a, 1e-3) * saturate(c.toLight[0].y) * INV_PI : 0.0;
+        float clear = luminance(shIrradiance(c.skySH, up)) * g.environment.x;
+        float now = s.valid > 0.0 ? luminance(environmentIrradiance(g, up)) : clear * s.sun;
+        ground = clamp((direct * s.sun + now) / max(direct + clear, 1e-9), 0.05, 1.5);
+    }
+    s.ground = lerp(s.ground, ground, s.valid > 0.0 ? 0.1 : 1.0);
+    s.valid = 1.0;
+    c.state[0] = s;
+    if (uint64_t(gPush.readback) != 0) *(GpuCloudState*)gPush.readback = s;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csMap(uint3 id: SV_DispatchThreadID) {
+    uint n = gPush.size;
+    if (any(id.xy >= n)) return;
+    float4 m = sampleTexture2DLevel(gPush.color, SAMPLER_LINEAR_CLAMP, (float2(id.xy) + 0.5) / float(n), 0.0);
+    uint4 b = uint4(saturate(m) * 255.0 + 0.5);
+    gPush.readback[id.y * n + id.x] = b.x | (b.y << 8) | (b.z << 16);
+}
+
+/// Direction through a texel of a cube map's face (as in passes/environment.slang).
+float3 cubeDirection(uint face, float2 st) {
+    switch (face) {
+    case 0: return float3(1.0, -st.y, -st.x);
+    case 1: return float3(-1.0, -st.y, st.x);
+    case 2: return float3(st.x, 1.0, st.y);
+    case 3: return float3(st.x, -1.0, -st.y);
+    case 4: return float3(st.x, -st.y, 1.0);
+    default: return float3(-st.x, -st.y, -1.0);
+    }
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csCube(uint3 id: SV_DispatchThreadID) {
+    SceneGlobals* g = gPush.globals;
+    GpuClouds* c = gPush.clouds;
+    uint face = min(c.cubeFace + id.z, 5u);
+    ViewRay ray;
+    ray.origin = float3(0.0);
+    ray.dir = normalize(cubeDirection(face, (float2(id.xy) + 0.5) / float(c.cubeSize) * 2.0 - 1.0));
+    ray.cosine = 1.0;
+    // The same offsets every time: nothing here is averaged over frames.
+    March m = traceClouds(g, c, cloudTextures(c), ray, c.maxDistance, 2.0 / float(c.cubeSize), interleavedGradientNoise(float2(id.xy), 0));
+    float middle = m.weights > 0.0 ? m.weighted / m.weights : 0.0;
+    float opacity = 1.0 - m.transmittance;
+    float haze = 1.0 - exp(-middle * c.invHaze);
+    float3 light = lerp(m.light, skyBackground(g, float3(ray.dir.x, max(ray.dir.y, 0.0), ray.dir.z)) * opacity, haze);
+    // Relative to the sky's intensity, as the environment maps are.
+    storeImage2DArray(c.cubeOut, uint3(id.xy, face), float4(min(light / max(g.skyZenith.w, 1e-20), 60000.0), m.transmittance));
 }
 
 // -- Putting frames together ------------------------------------------------------------

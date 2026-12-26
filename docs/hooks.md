@@ -1240,6 +1240,7 @@ Per-frame input to `addPasses`:
 | `zenithColor`, `horizonColor`, `groundColor` | blue, pale blue, brown | Procedural sky colors (linear). |
 | `skyIntensity` | 12000 | Sky luminance in cd/m²: scales the procedural colors or the texture. With image-based lighting it also sets the ambient light, so it changes how dark shadows are. |
 | `skyTexture` | none | Panorama for `SkyMode::Texture`. Create it with `createTexture(image, srgb = false)` for `.hdr` files. Sampled at mip 0: +Y is up, the image's center column looks down -Z. |
+| `moonLight`, `moonDiskAngle`, `moonEarthshine`, `moonTexture` | none, 0.0093, 0.01, built-in | See [The moon](#the-moon). |
 | `sunLight` | none | A directional light: it gets the cascaded shadows and is drawn as a disk in the sky. Without one, no directional light casts shadows. |
 | `sunDiskAngle` | 0.0093 | Angular radius of the sun disk, radians. 0 hides it. The disk's radiance is the sun's illuminance over its solid angle (thousands of times scene white; clamped to 30 000 pre-exposed, below the FP16 limit), so bloom and lens flare see a real highlight; a larger disk is dimmer per pixel. |
 | `ambient` | `AmbientMode::Environment` | Where ambient light comes from. `Environment`: image-based lighting from the sky without its sun (see [Image-based lighting](#image-based-lighting)); falls back to `Hemisphere` when `sky` is `None`. `Hemisphere`: the colors below. |
@@ -2200,8 +2201,58 @@ directional light), so a moon that takes its place at night lights them, too. Th
 From up there one sees far: the ocean's grid ends 6 km from the camera by default (`OceanDesc::meshExtent`; 60 000 fits
 cameras at some kilometers), and so do terrains and the like.
 
-Limits, for now: they cast no shadows on the ground, and image-based lighting, reflection probes and the ocean's
-reflections still see the sky without them. Point and spot lights do not light them.
+**Light on the rest of the scene.** Clouds dim the sun and the moon on everything these shine on: the ground, water, fog (shafts
+of light between clouds), spray, and what ray-traced global illumination brings indoors. They are part of the ambient light and of
+reflections, so it gets dark in a storm and the sea mirrors them.
+
+| Field of `CloudSettings` | Default | Meaning |
+|---|---|---|
+| `shadows`, `shadowStrength` | true, 1 | The shadows of the clouds. |
+| `shadowDistance` | 8000 | Half the side (m) of the area around the camera with shadows at full resolution. Eight times as far they are coarse; beyond, the ground gets the average. |
+| `shadowResolution` | 512 | Texels along that side (128 to 2048): one is 31 m by default, about as soft as the shadow of a real cloud. |
+| `lightEnvironment` | true | The clouds are in the ambient light and in reflections (`AmbientMode::Environment`). |
+
+It costs little: shadows change slowly, so a texel is computed every 16 frames (sooner if the clouds or the sun move fast), and of
+the clouds all around, one side of a small cube a frame. When a turn is complete, every sixth frame, the environment maps
+are filtered anew (`scene: environment` in the GPU timings), as they are when the sky changes its colors.
+`stats().cloudSunlight` is the share of the light that reaches the ground, on average. Reflection probes get the average, too, and are
+captured again when it has changed by 0.15 (`recaptureOnSkyChange`).
+
+In a shader, multiply directional light number `i` by `cloudShadow(g, i, worldPos)` (`import iroha.cloud_shadows;`).
+`customSunLight` already does.
+
+**Asking where the clouds are**, on the CPU: the same clouds that are drawn, as of the last frame.
+
+| `GpuScene` | |
+|---|---|
+| `cloudDensity(point)` | Extinction there (1/m), 0 = in the clear. One sees about 3 / density meters far: for the sound of the wind in a cloud, ice on a wing, a sensor. |
+| `cloudSunlight(point)` | Share of the sunlight (at night: the moonlight) that gets there, 0..1: solar panels, plants, temperature. |
+| `cloudTransmittance(from, to)` | Share of the light that gets through from one point to the other: can the tower see the airplane? |
+| `cloudsKnown()` | False in the first frames with clouds (until then, and without clouds, the others answer as for a clear sky). |
+
+They cost some microseconds each, or some tens for long ways through clouds: fine for a few objects a frame, not for thousands. Scripts
+have them as `iroha.world.cloudDensity` and so on.
+
+Limits: point and spot lights do not light clouds, and lightning is up to the application.
+
+### The moon
+
+A second directional light, given as `SceneEnvironment::moonLight`:
+
+```cpp
+scene.settings.environment.sunLight = scene.registry().get<iroha::Light>(sun).handle;
+scene.settings.environment.moonLight = scene.registry().get<iroha::Light>(moon).handle; // 0.25 lux: a full moon
+```
+
+Keep both lights where they are in the sky, all the time, and their intensity as it is at the ground; GpuScene does the rest:
+
+- It draws the moon as a disk whose lit side faces the sun (`moonDiskAngle`, `moonEarthshine`; `moonTexture` for a face of your own).
+- One of them lights the scene at a time, the brighter one that is above the horizon, and has the sun's shadow cascades
+  if it casts shadows. Around the moment they change places, when both are equally bright, that light is faded out, so shadows
+  do not jump from one direction to the other. Both should cast shadows, or neither.
+- Clouds get light from both, and from a sun that has just set below the horizon if its intensity is not 0 yet.
+
+Without a `moonLight` nothing of this happens, and a single light can still play both parts.
 
 ### Sun shafts
 
@@ -2275,6 +2326,8 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: blend` | Graphics, with `orderIndependent` off: the blend buckets alpha blended into `color`, in draw order. |
 | `scene: light sources` | Graphics, additive over `color`, testing `depth` without writing it, when point or spot lights in view have a `sourceRadius`: one camera-facing disk per light (6 vertices, instanced), at the light's radiance (pre-exposed, clamped to 30 000), with fog transmittance. |
 | `scene: cloud noise` | Compute and transfer, in the first frame with clouds: their tiling noise textures and mips. |
+| `scene: cloud shadows` | Compute, before anything is shaded: the light that gets through the clouds, its average, and copies for the CPU. |
+| `scene: clouds around` | Compute, with `lightEnvironment`: a side of the cube map of the clouds for the ambient light. |
 | `scene: clouds` | Compute, with clouds on, after the opaque scene and subsurface scattering: marches a ray per traced pixel. |
 | `scene: clouds resolve` | Compute: gathers this frame's pixels and the last ones into the clouds' image. |
 | `scene: clouds composite` | Graphics, full-screen triangle over `color` and `velocity`: the clouds in front of each pixel, with haze and fog. |
@@ -2285,7 +2338,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 
 `stats()` also reports `lights`, `visibleLights` (directional plus in-view point and spot
 lights), `shadowMaps` (cascades, spot maps and point cube maps in use), `pointShadowMaps`, `shadowViews` (one per map, six per cube), `shadowViewsDrawn` (with all their casters) and `shadowViewsSplit` (only the moving ones; the others were kept: `ShadowSettings::reuse`, `splitMoving`), `shadowDraws`, `fogVolumes`, `visibleFogVolumes`, `causticExtent`,
-`environmentLighting`, `environmentUpdates`, `cloudLayers`, `cloudSize`, `sunShafts`, `lightSources` (point and spot
+`environmentLighting`, `environmentUpdates`, `cloudLayers`, `cloudSize`, `cloudSunlight`, `sunShafts`, `lightSources` (point and spot
 lights in view drawn as emitters), `skinnedInstances` (instances of skinned or morphed
 meshes), `skinnedLastFrame` (instances the last frame's skinning pass posed) and
 `skinnedVertices` (the vertices it posed), `morphTargetsLastFrame` and `morphBytes` (morph
@@ -4206,7 +4259,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** cloud shadows on the ground, clouds in the ambient light and reflections, a moon beside the sun; then cloth.
+- **Next:** cloth: flags, curtains and sails, then clothing on characters.
 - **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and wakes of boats on the ocean;
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
