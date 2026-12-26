@@ -6,6 +6,7 @@ module lighting;
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
+import iroha.cloud_shadows;
 import iroha.pbr;
 import iroha.caustics;
 import iroha.gi;
@@ -275,7 +276,8 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
         GpuLight light = g.lights[i];
         float3 L = -light.direction;
         bool shadowed = int(i) == g.sunShadowLight;
-        float shadow = shadowed ? sunShadow(g, worldPos, geometricNormal, L, viewDepth) : 1.0;
+        float clouds = cloudShadow(g, i, worldPos);
+        float shadow = (shadowed ? sunShadow(g, worldPos, geometricNormal, L, viewDepth) : 1.0) * clouds;
         // Behind water and glass, the caustics carry this light (focused, tinted).
         float3 visibility = int(i) == g.causticLight ? causticSurfaceLight(g, worldPos, geometricNormal, shadow)
                                                      : float3(shadow);
@@ -299,7 +301,7 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
                     thickness = orthoShadowThickness(g.shadows[c], worldPos, L);
                 }
             }
-            result.transmitted += transmittedLight(s, L, light.color, far, thickness, thin);
+            result.transmitted += transmittedLight(s, L, light.color * clouds, far, thickness, thin);
         }
     }
 
@@ -340,9 +342,9 @@ public Lighting evaluateLights(SceneGlobals* g, SurfaceData s, float3 worldPos, 
 
 // -- Sky ------------------------------------------------------------------------------
 
-/// Radiance of the sky in direction `dir` without the sun (procedural gradient, or an
-/// equirectangular texture read at level `lod`).
-public float3 skyBackground(SceneGlobals* g, float3 dir, float lod = 0.0) {
+/// Radiance of the sky in direction `dir` without the sun, the moon and the clouds (procedural
+/// gradient, or an equirectangular texture read at level `lod`).
+public float3 skyClear(SceneGlobals* g, float3 dir, float lod = 0.0) {
     if (g.skyMode == SKY_TEXTURE && g.skyTexture != NO_TEXTURE) {
         float2 uv = float2(atan2(dir.x, -dir.z) * (0.5 * INV_PI) + 0.5, acos(clamp(dir.y, -1.0, 1.0)) * INV_PI);
         return sampleTexture2DLevel(textureIndex(g.skyTexture), samplerIndex(g.skyTexture), uv, lod).rgb *
@@ -353,18 +355,64 @@ public float3 skyBackground(SceneGlobals* g, float3 dir, float lod = 0.0) {
     return lerp(g.skyHorizon.rgb, g.skyGround.rgb, saturate(-h * 6.0));
 }
 
-/// Radiance of the sky in direction `dir`: the background plus the sun disk and glow.
+/// The same behind the clouds: they are not in it, but the ground below is as bright as they let it be.
+public float3 skyBackground(SceneGlobals* g, float3 dir, float lod = 0.0) {
+    float3 sky = skyClear(g, dir, lod);
+    if (dir.y < 0.0 && uint64_t(g.clouds) != 0) sky *= lerp(1.0, g.clouds.state.ground, saturate(-dir.y * 6.0));
+    return sky;
+}
+
+/// The disk of the moon at `d`, from its middle (x right, y up, 1 = the edge): its brightness over that
+/// of an even disk of the same light, with dark seas or a texture, lit by the sun from `toSun`.
+float3 moonSurface(SceneGlobals* g, float2 d, float3 right, float3 up, float3 toMoon) {
+    float r2 = dot(d, d);
+    float3 n = right * d.x + up * d.y - toMoon * sqrt(max(1.0 - r2, 0.0));
+    float lit = 1.0;
+    float share = 1.0;
+    if (g.sunDisk.w > 0.0) {
+        // Dust scatters light back where it came from: the lit side is nearly even, to its edge.
+        lit = smoothstep(0.0, 0.3, dot(n, g.sunDisk.xyz));
+        share = max(0.5 - 0.5 * dot(toMoon, g.sunDisk.xyz), 0.04);
+    }
+    float3 albedo;
+    if (g.moonTexture != NO_TEXTURE) {
+        albedo = sampleTexture2DLevel(textureIndex(g.moonTexture), samplerIndex(g.moonTexture), float2(d.x, -d.y) * 0.5 + 0.5, 0.0).rgb;
+    } else {
+        // Seas: a few blots where the eye expects them.
+        const float4 seas[6] = {float4(-0.35, 0.45, 0.33, 0.9), float4(0.17, 0.42, 0.22, 0.8), float4(0.38, 0.15, 0.25, 0.85),
+                                float4(-0.6, 0.05, 0.32, 0.7), float4(-0.2, -0.3, 0.25, 0.6), float4(0.62, 0.38, 0.12, 0.8)};
+        float dark = 0.0;
+        for (uint i = 0; i < 6; ++i) dark = max(dark, seas[i].w * (1.0 - smoothstep(0.55, 1.15, length(d - seas[i].xy) / seas[i].z)));
+        albedo = float3(1.15 - 0.5 * dark);
+    }
+    float edge = 1.0 - smoothstep(0.9, 1.0, r2);
+    return albedo * ((lit / share + g.moonDiskColor.a) * edge);
+}
+
+/// Radiance of the sky in direction `dir`: the background, the sun and the moon with their glow.
 public float3 skyRadiance(SceneGlobals* g, float3 dir) {
     float3 color = skyBackground(g, dir);
-    if (g.sunLight != NO_INDEX) {
-        GpuLight sun = g.lights[g.sunLight];
-        float cosAngle = dot(dir, -sun.direction);
+    if (g.moonDisk.w <= 1.0) {
+        float3 toMoon = g.moonDisk.xyz;
+        float cosAngle = dot(dir, toMoon);
+        if (cosAngle > g.moonDisk.w) {
+            float3 right = normalize(cross(toMoon, abs(toMoon.y) < 0.999 ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0)));
+            float3 up = cross(right, toMoon);
+            float radius = sqrt(max(1.0 - g.moonDisk.w * g.moonDisk.w, 1e-12));
+            float2 d = float2(dot(dir, right), dot(dir, up)) / radius;
+            float3 even = g.moonDiskColor.rgb / (TWO_PI * max(1.0 - g.moonDisk.w, 1e-6));
+            color += min(even * moonSurface(g, d, right, up, toMoon), 30000.0);
+        }
+        color += g.moonDiskColor.rgb * 0.08 * pow(saturate(cosAngle), 256.0);
+    }
+    if (g.sunDisk.w > 0.0) {
+        float cosAngle = dot(dir, g.sunDisk.xyz);
         float diskCos = g.skyHorizon.w; // cos(sun angular radius)
         // The disk's radiance gives the sun's illuminance over its solid angle (thousands
         // of times scene white, so bloom, lens flare and spikes see a real highlight);
         // clamped below the FP16 limit.
-        if (cosAngle > diskCos) color += min(sun.color / (TWO_PI * max(1.0 - diskCos, 1e-6)), 30000.0);
-        color += sun.color * 0.08 * pow(saturate(cosAngle), 256.0); // glow
+        if (cosAngle > diskCos) color += min(g.sunDiskColor.rgb / (TWO_PI * max(1.0 - diskCos, 1e-6)), 30000.0);
+        color += g.sunDiskColor.rgb * 0.08 * pow(saturate(cosAngle), 256.0); // glow
     }
     return color;
 }

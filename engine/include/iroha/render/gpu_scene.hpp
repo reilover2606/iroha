@@ -378,6 +378,14 @@ struct SceneEnvironment {
     /// Light drawn as the sun disk: the first directional light when invalid.
     LightHandle sunLight;
     f32 sunDiskAngle = 0.0093f;    ///< angular radius of the sun disk (radians)
+    /// The moon: a second directional light, drawn as a disk whose lit side faces the sun. With one,
+    /// GpuScene hands over between the two: only the brighter lights the scene and casts the sun's
+    /// shadows, a light below the horizon does not count, and it fades to nothing around the
+    /// moment they change places. The clouds get light from both.
+    LightHandle moonLight;
+    f32 moonDiskAngle = 0.0093f;   ///< angular radius of its disk (radians). Really half of that
+    f32 moonEarthshine = 0.01f;    ///< brightness of its dark side, over the lit one's
+    TextureHandle moonTexture;     ///< its face, filling the square; unset = built-in seas
     AmbientMode ambient = AmbientMode::Environment;
     /// Multiplier of the image-based ambient light (1 = the sky's own radiance).
     f32 environmentIntensity = 1.f;
@@ -797,6 +805,9 @@ struct GpuSceneConfig {
     VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     /// Format of the velocity target (two channels: UV-space motion since last frame).
     VkFormat velocityFormat = VK_FORMAT_R16G16_SFLOAT;
+    /// The application's surface shader from the start (see GpuScene::setSurfaceShader), "" = the engine's.
+    /// Setting it later compiles every mesh shader a second time. create() fails if it cannot be loaded.
+    std::string surfaceShader;
     u32 maxInstances = 65536;
     u32 maxMaterials = 8192;
     u64 initialVertexCapacity = 1u << 20; ///< vertices (48 bytes each); grows as needed
@@ -886,6 +897,7 @@ struct GpuSceneStats {
     u32 environmentUpdates = 0;  ///< times the environment maps were refiltered since creation
     u32 cloudLayers = 0;         ///< layers and sheets of clouds drawn last frame
     glm::uvec2 cloudSize{0};     ///< resolution of their image
+    f32 cloudSunlight = 1.f;     ///< share of the sun's or the moon's light that they let through to the ground, on average around the camera (some frames late)
     bool sunShafts = false;      ///< sun shafts were drawn last frame (on, sun in front of the camera)
     u32 lightSources = 0;        ///< point and spot lights in view drawn as emitters (sourceRadius > 0)
     u32 skinnedInstances = 0;    ///< instances of skinned or morphed meshes
@@ -1126,7 +1138,8 @@ public:
     /// (see shaders/iroha/custom.slang). Its hooks shade the materials whose
     /// Material::customShader is not 0; the others look as before. Every draw pipeline is
     /// rebuilt from the module; on failure (missing module or entry point, compile error)
-    /// the current ones stay and the error is returned. An empty name returns to the
+    /// the current ones stay and the error is returned. An application that always uses the same one
+    /// starts twice as fast with GpuSceneConfig::surfaceShader. An empty name returns to the
     /// engine's passes/mesh. Hot reload recompiles the module like any other.
     [[nodiscard]] Expected<void> setSurfaceShader(std::string_view module);
     /// @brief The module the meshes are drawn with ("passes/mesh" unless set).
@@ -1148,6 +1161,21 @@ public:
     [[nodiscard]] bool globalIlluminationSupported() const;
 
     [[nodiscard]] GpuSceneStats stats() const;
+
+    // -- Where the clouds are (SceneView::clouds), for the application: the same clouds that are drawn,
+    // as of the last frame. For a few questions a frame: each costs some microseconds to tens of them.
+
+    /// @brief Whether the three below know: a few frames after clouds are first drawn. Until then,
+    /// and without clouds, they answer as for a clear sky.
+    [[nodiscard]] bool cloudsKnown() const;
+    /// @brief How thick the cloud is at a point: extinction in 1/m, 0 = in the clear. One sees about
+    /// 3 / density meters far.
+    [[nodiscard]] f32 cloudDensity(const glm::vec3& position) const;
+    /// @brief Share of the light (0..1) that the clouds let through between two points.
+    [[nodiscard]] f32 cloudTransmittance(const glm::vec3& from, const glm::vec3& to) const;
+    /// @brief Share of the sun's (or at night the moon's) light that gets through to a point: 0 = in a thick
+    /// cloud's shadow. Geometry does not count.
+    [[nodiscard]] f32 cloudSunlight(const glm::vec3& position) const;
 
 private:
     struct Impl;

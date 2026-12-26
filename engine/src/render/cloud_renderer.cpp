@@ -24,6 +24,11 @@ constexpr VkFormat kLightFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr f64 kCellsPerTile = 16.0;
 constexpr f64 kRegionTile = 29.3; ///< cloud widths; no simple multiple of the cells' tile, so the two together hardly repeat
 
+constexpr u64 kReadbackBytes = sizeof(gpu::CloudState) + 4ull * CloudField::kMapSize * CloudField::kMapSize;
+// The copy of the noise: shapes, detail, weather, one after the other.
+constexpr u64 kShapeBytes = 128ull * 128 * 128, kDetailBytes = 2ull * 32 * 32 * 32, kWeatherBytes = 8ull * 512 * 512;
+constexpr u64 kNoiseBytes = kShapeBytes + kDetailBytes + kWeatherBytes;
+
 /// The fraction of a tile, for a pattern origin.
 f32 wrapped(f64 v) { return static_cast<f32>(v - std::floor(v)); }
 
@@ -77,11 +82,17 @@ void recordMips(VkCommandBuffer cmd, const Image& img) {
 
 CloudRenderer::~CloudRenderer() {
     PipelineManager& pm = renderer_.pipelines();
-    for (const PipelineHandle& p : {weatherPso_, shapePso_, detailPso_, tracePso_, resolvePso_, compositePso_}) {
+    for (const PipelineHandle& p : {weatherPso_, shapePso_, detailPso_, tracePso_, resolvePso_, compositePso_, shadowPso_, statePso_, mapPso_, cubePso_}) {
         if (p.valid()) pm.destroy(p);
     }
-    for (Image* img : {&weather_, &shape_, &detail_, &history_[0], &history_[1], &historyPlace_[0], &historyPlace_[1]}) device_.destroyImage(*img);
+    for (Image* img : {&weather_, &shape_, &detail_, &history_[0], &history_[1], &historyPlace_[0], &historyPlace_[1], &shadow_[0], &shadow_[1]})
+        device_.destroyImage(*img);
+    device_.destroyImageView(cubeView_);
+    device_.destroyImage(cube_);
     for (Buffer& b : params_) device_.destroyBuffer(b);
+    for (Buffer& b : readback_) device_.destroyBuffer(b);
+    device_.destroyBuffer(state_);
+    device_.destroyBuffer(noiseCopy_);
 }
 
 bool CloudRenderer::ensure() {
@@ -94,7 +105,9 @@ bool CloudRenderer::ensure() {
     };
     PipelineManager& pm = renderer_.pipelines();
     for (const auto& [pso, entry] : {std::pair{&weatherPso_, "csWeather"}, std::pair{&shapePso_, "csShape"}, std::pair{&detailPso_, "csDetail"},
-                                     std::pair{&tracePso_, "csTrace"}, std::pair{&resolvePso_, "csResolve"}}) {
+                                     std::pair{&tracePso_, "csTrace"}, std::pair{&resolvePso_, "csResolve"},
+                                     std::pair{&shadowPso_, "csShadow"}, std::pair{&statePso_, "csState"}, std::pair{&mapPso_, "csMap"},
+                                     std::pair{&cubePso_, "csCube"}}) {
         auto made = pm.createCompute({.compute = {"passes/clouds", entry}, .debugName = std::string("scene clouds ") + entry});
         if (!made) return fail(made.error());
         *pso = *made;
@@ -119,10 +132,24 @@ bool CloudRenderer::ensure() {
     compositePso_ = *composite;
 
     for (Buffer& b : params_) {
-        auto made = device_.createBuffer({sizeof(gpu::Clouds), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "clouds"});
+        auto made = device_.createBuffer({2 * sizeof(gpu::Clouds), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::CpuToGpu, "clouds"});
         if (!made) return fail(made.error());
         b = *made;
     }
+    for (Buffer& b : readback_) {
+        auto made = device_.createBuffer({kReadbackBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuToCpu, "clouds readback"});
+        if (!made) return fail(made.error());
+        b = *made;
+    }
+    auto state = device_.createBuffer(
+        {sizeof(gpu::CloudState), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuOnly, "clouds state"});
+    if (!state) return fail(state.error());
+    state_ = *state;
+    const gpu::CloudState unknown{1.f, 1.f, 0.f, 0.f};
+    if (auto up = device_.uploadBuffer(state_, &unknown, sizeof(unknown)); !up) return fail(up.error());
+    auto copy = device_.createBuffer({kNoiseBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUsage::GpuToCpu, "cloud noise copy"});
+    if (!copy) return fail(copy.error());
+    noiseCopy_ = *copy;
     const VkImageUsageFlags usage =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     struct Noise {
@@ -180,6 +207,148 @@ void CloudRenderer::drift(const FrameInput& in) {
     timeKnown_ = true;
     step_ = glm::dvec2(in.wind.vector()) * static_cast<f64>(std::max(in.wind.speed, 0.f)) * dt;
     age_ += dt * static_cast<f64>(in.settings.evolution);
+}
+
+bool CloudRenderer::ensureLight(u32 shadowSize) {
+    auto fail = [&](const Error& e) {
+        log::error("GpuScene: clouds: {}", e.message);
+        failed_ = true;
+        return false;
+    };
+    if (!cube_.valid()) {
+        auto cube = device_.createImage({.dimension = ImageDimension::Cube,
+                                         .format = kLightFormat,
+                                         .width = kCubeSize,
+                                         .height = kCubeSize,
+                                         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                         .debugName = "clouds around"});
+        if (!cube) return fail(cube.error());
+        cube_ = *cube;
+        auto v = device_.createImageView(cube_, {.baseMip = 0, .mipCount = 1, .usage = ImageViewUsage::Storage});
+        if (!v) return fail(v.error());
+        cubeView_ = *v;
+    }
+    if (shadowSize == shadowSize_ && shadow_[0].valid()) return true;
+    shadowSize_ = shadowSize;
+    shadowValid_ = false;
+    shadowReady_ = {};
+    for (Image& img : shadow_) {
+        device_.destroyImage(img);
+        auto made = device_.createImage({.format = kLightFormat,
+                                         .width = 2 * shadowSize,
+                                         .height = shadowSize,
+                                         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                         .debugName = "cloud shadows"});
+        if (!made) return fail(made.error());
+        img = *made;
+    }
+    return true;
+}
+
+/// Sunlight and moonlight in the clouds, where their shadow map lies, and what is computed this frame.
+void CloudRenderer::planLight(const FrameInput& in, gpu::Clouds& c) {
+    const CloudSettings& set = in.settings;
+    // High up, the sun is in sight for a while after it has set below.
+    f32 low = 1e9f, high = 0.f;
+    for (u32 i = 0; i < c.shellCount; ++i) {
+        low = std::min(low, c.shells[i].x);
+        high = std::max(high, c.shells[i].y);
+    }
+    c.shadowSheets = 1e9f;
+    for (u32 i = 0; i < c.sheetCount; ++i) c.shadowSheets = std::min(c.shadowSheets, c.sheets[i].shape.x);
+    if (c.shellCount == 0) low = high = c.shadowSheets;
+    const f32 dip = std::sqrt(std::max(4.f * (0.5f * (low + high) - c.groundLevel) * c.invDiameter, 0.f));
+    f32 brightest = 0.f;
+    for (u32 i = 0; i < in.lightCount; ++i) {
+        const FrameInput::Light& l = in.lights[i];
+        const glm::vec3 color = l.color * glm::smoothstep(-dip - 0.015f, -dip + 0.015f, l.toward.y);
+        const f32 light = glm::dot(color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+        // One that is much fainter would cost as much as the bright one: it fades out before.
+        const f32 weight = brightest > 0.f ? glm::smoothstep(0.02f, 0.06f, light / brightest) : 1.f;
+        brightest = std::max(brightest, light);
+        if (light * weight <= 0.f) continue;
+        c.toLight[c.lightCount] = glm::vec4(l.toward, 0.f);
+        c.lightColor[c.lightCount++] = glm::vec4(color * (weight * std::max(set.sunScale, 0.f)), 0.f);
+    }
+
+    const f32 thickness = std::max(high - low, 1.f);
+    const u32 size = std::clamp(std::max(set.shadowResolution, 128u) & ~7u, 128u, 2048u);
+    shadowOn_ = set.shadows && set.shadowStrength > 0.f && in.light != gpu::kNoIndex && in.lightCount > 0 &&
+                in.lights[0].toward.y > -0.05f && ensureLight(size);
+    c.shadowLight = gpu::kNoIndex;
+    c.shadowSize = size;
+    c.state = state_.address;
+    c.skySH = in.skySH;
+    if (shadowOn_) {
+        const glm::vec3 to = in.lights[0].toward;
+        const glm::vec2 slope = glm::vec2(to.x, to.z) / std::max(to.y, 0.04f);
+        const f32 side = 2.f * std::max(set.shadowDistance, 100.f);
+        c.shadowPlane = {slope, low, std::clamp(set.shadowStrength, 0.f, 1.f)};
+        const glm::dvec2 camera(static_cast<f64>(in.camera.x), static_cast<f64>(in.camera.z));
+        const glm::dvec2 middle = camera - glm::dvec2(slope) * static_cast<f64>(in.camera.y - low);
+        const bool known = shadowValid_ && !in.cut && shadowLight_ == in.light && shadowSide_ == side;
+        for (int k = 0; k < 2; ++k) {
+            const f64 span = static_cast<f64>(side) * (k == 0 ? 1.0 : 8.0), texel = span / size;
+            const glm::i64vec2 corner(glm::floor((middle - 0.5 * span) / texel));
+            c.shadowWindow[k] = {glm::vec2(glm::dvec2(corner) * texel - camera), static_cast<f32>(1.0 / span), static_cast<f32>(texel)};
+            const glm::i64vec2 moved = glm::clamp(corner - shadowCorner_[k], glm::i64vec2(-65536), glm::i64vec2(65536));
+            (k == 0 ? c.shadowShift.x : c.shadowShift.z) = static_cast<i32>(moved.x);
+            (k == 0 ? c.shadowShift.y : c.shadowShift.w) = static_cast<i32>(moved.y);
+            (k == 0 ? c.shadowAnchor.x : c.shadowAnchor.z) = static_cast<u32>(corner.x & 3);
+            (k == 0 ? c.shadowAnchor.y : c.shadowAnchor.w) = static_cast<u32>(corner.y & 3);
+            shadowCorner_[k] = corner;
+        }
+        // Clouds creep over the map: a texel is good for many frames, as long as nothing in it moves by
+        // more than half of its size.
+        f32 step = 0.f;
+        for (u32 i = 0; i < c.layerCount; ++i) step = std::max(step, glm::length(glm::vec3(c.layers[i].motion)));
+        step = (step + glm::length(slope - shadowSlope_) * thickness) / c.shadowWindow[0].w;
+        c.shadowPhases = !known || !set.interleaved || step > 0.125f ? 1u : step > 0.03f ? 4u : 16u;
+        c.shadowPhase = in.frame;
+        c.shadowValid = known ? 1u : 0u;
+        c.shadowLight = in.light;
+        shadowWrite_ ^= 1u;
+        c.shadowMap = shadow_[shadowWrite_].sampledIndex;
+        c.shadowOut = shadow_[shadowWrite_].storageIndex;
+        c.shadowBefore = shadow_[shadowWrite_ ^ 1u].sampledIndex;
+        shadowSlope_ = slope;
+        shadowSide_ = side;
+        shadowLight_ = in.light;
+    }
+    shadowValid_ = shadowOn_;
+
+    cubeOn_ = in.environment && ensureLight(size);
+    cubeDue_ = false;
+    if (cubeOn_) {
+        // A face a frame, all of them where the last ones are of no use.
+        const bool all = !cubeValid_ || in.cut || !set.interleaved;
+        cubeFace_ = all ? 0u : (cubeFace_ + 1u) % 6u;
+        cubeFaces_ = all ? 6u : 1u;
+        cubeDue_ = all || cubeFace_ == 5u;
+        c.cubeOut = cubeView_.index;
+        c.cubeSize = kCubeSize;
+        c.cubeFace = cubeFace_;
+        if (all) cubeFace_ = 5u;
+    }
+    cubeValid_ = cubeOn_;
+}
+
+/// What the graphics card said some frames ago.
+void CloudRenderer::readBack(u32 slot) {
+    slot_ = slot;
+    Buffer& b = readback_[slot];
+    vmaInvalidateAllocation(device_.allocator(), b.allocation, 0, VK_WHOLE_SIZE);
+    if (readbackHasState_[slot]) {
+        gpu::CloudState s{};
+        std::memcpy(&s, b.mapped, sizeof(s));
+        sunlight_ = std::clamp(s.sun, 0.f, 1.f);
+    }
+    if (noiseCopy_.buffer && noiseMade_ && ++noiseAge_ > Renderer::kFramesInFlight) {
+        vmaInvalidateAllocation(device_.allocator(), noiseCopy_.allocation, 0, VK_WHOLE_SIZE);
+        const auto* p = static_cast<const u8*>(noiseCopy_.mapped);
+        field_.setNoise(p, kShapeSize, p + kShapeBytes, kDetailSize, reinterpret_cast<const u16*>(p + kShapeBytes + kDetailBytes), kWeatherSize);
+        device_.destroyBuffer(noiseCopy_);
+    }
 }
 
 u64 CloudRenderer::prepare(const FrameInput& in) {
@@ -248,7 +417,7 @@ u64 CloudRenderer::prepare(const FrameInput& in) {
         o.motion = {static_cast<f32>(step.x), 0.f, static_cast<f32>(step.y), 0.f};
     }
     if (c.layerCount + c.sheetCount == 0) {
-        historyValid_ = false;
+        skipped();
         return 0;
     }
 
@@ -295,8 +464,21 @@ u64 CloudRenderer::prepare(const FrameInput& in) {
     c.prevPlace = historyPlace_[write_ ^ 1u].sampledIndex;
     lastPreExposure_ = in.preExposure;
     historyValid_ = true;
+    readBack(in.slot);
+    planLight(in, c);
+    if (failed_) return 0;
+    if (map_ != in.map) readbackHasMap_ = {};
+    map_ = in.map;
+    field_.setFrame(c, in.camera,
+                    readbackHasMap_[in.slot] ? reinterpret_cast<const u32*>(static_cast<const u8*>(readback_[in.slot].mapped) + sizeof(gpu::CloudState)) : nullptr);
     Buffer& b = params_[in.slot];
     std::memcpy(b.mapped, &c, sizeof(c));
+    // Of the clouds all around, only the broad light counts.
+    gpu::Clouds around = c;
+    around.steps = 32;
+    around.stepGrowth = 0.06f;
+    around.lightSteps = 3;
+    std::memcpy(static_cast<u8*>(b.mapped) + sizeof(c), &around, sizeof(around));
     vmaFlushAllocation(device_.allocator(), b.allocation, 0, VK_WHOLE_SIZE);
     return b.address;
 }
@@ -314,7 +496,7 @@ void CloudRenderer::addNoise(RenderGraph& graph, u64 globals) {
             "scene: cloud noise", [&](PassBuilder& b) { b.storageWrite(img, ShaderStages::Compute); },
             [=, pso = w.pso](PassContext& ctx) {
                 ctx.bindPipeline(pso);
-                ctx.pushConstants(gpu::CloudPush{globals, 0, 0, 0, ctx.storageIndex(img), size, 0});
+                ctx.pushConstants(gpu::CloudPush{globals, 0, 0, 0, ctx.storageIndex(img), size, 0, 0, 0});
                 if (volume) {
                     ctx.dispatchFor(size, size, size, 4, 4, 4);
                 } else {
@@ -324,12 +506,152 @@ void CloudRenderer::addNoise(RenderGraph& graph, u64 globals) {
         graph.addTransferPass(
             "scene: cloud noise", [&](PassBuilder& b) { b.transferDst(img); },
             [=](PassContext& ctx) { recordMips(ctx.cmd(), ctx.image(img)); });
+        // And a copy for the CPU (CloudField).
+        const u64 offset = w.image == &shape_ ? 0 : w.image == &detail_ ? kShapeBytes : kShapeBytes + kDetailBytes;
+        graph.addTransferPass(
+            "scene: cloud noise", [&](PassBuilder& b) { b.transferSrc(img); },
+            [=, target = noiseCopy_.buffer](PassContext& ctx) {
+                VkBufferImageCopy region{};
+                region.bufferOffset = offset;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageExtent = {size, size, volume ? size : 1u};
+                vkCmdCopyImageToBuffer(ctx.cmd(), ctx.image(img).image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, 1, &region);
+                VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+                bb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                bb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                bb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+                bb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+                bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bb.buffer = target;
+                bb.offset = offset;
+                bb.size = VK_WHOLE_SIZE;
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.bufferMemoryBarrierCount = 1;
+                di.pBufferMemoryBarriers = &bb;
+                vkCmdPipelineBarrier2(ctx.cmd(), &di);
+            });
     }
 }
 
-void CloudRenderer::addPasses(RenderGraph& graph, u64 globals, GraphImage color, GraphImage velocity, GraphImage depth, GraphImage fog) {
+void CloudRenderer::addLightPasses(RenderGraph& graph, u64 globals) {
     if (!noiseMade_) addNoise(graph, globals);
     noiseMade_ = true;
+    const std::array<GraphImage, 3> noise{graph.importImage("cloud noise", weather_), graph.importImage("cloud noise", shape_),
+                                          graph.importImage("cloud noise", detail_)};
+    struct Work {
+        PipelineHandle shadow, state, map, cube;
+        VkImage target, before, cubeImage;
+        bool shadowOn, beforeReady, targetReady, cubeOn, cubeReady, mapOn;
+        u32 shadowSize, faces, mapTexture;
+        u64 around, readback;
+    };
+    const Buffer& back = readback_[slot_];
+    const Work w{.shadow = shadowPso_,
+                 .state = statePso_,
+                 .map = mapPso_,
+                 .cube = cubePso_,
+                 .target = shadow_[shadowWrite_].image,
+                 .before = shadow_[shadowWrite_ ^ 1u].image,
+                 .cubeImage = cube_.image,
+                 .shadowOn = shadowOn_,
+                 .beforeReady = shadowReady_[shadowWrite_ ^ 1u],
+                 .targetReady = shadowReady_[shadowWrite_],
+                 .cubeOn = cubeOn_,
+                 .cubeReady = cubeReady_,
+                 .mapOn = map_ != gpu::kNoIndex,
+                 .shadowSize = shadowSize_,
+                 .faces = cubeFaces_,
+                 .mapTexture = map_,
+                 .around = params_[slot_].address + sizeof(gpu::Clouds),
+                 .readback = back.address};
+    if (shadowOn_) shadowReady_ = {true, true};
+    if (cubeOn_) cubeReady_ = true;
+    readbackHasState_[slot_] = true;
+    readbackHasMap_[slot_] = w.mapOn;
+
+    constexpr VkPipelineStageFlags2 kCompute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    constexpr VkPipelineStageFlags2 kReaders = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | kCompute;
+    constexpr VkAccessFlags2 kWrite = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, kSampled = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    struct Barrier {
+        VkImage image;
+        u32 layers;
+        VkImageLayout from, to;
+        VkPipelineStageFlags2 before;
+        VkAccessFlags2 beforeAccess;
+        VkPipelineStageFlags2 after;
+        VkAccessFlags2 afterAccess;
+    };
+    auto barrier = [](VkCommandBuffer cmd, const Barrier& x) {
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = x.before;
+        b.srcAccessMask = x.beforeAccess;
+        b.dstStageMask = x.after;
+        b.dstAccessMask = x.afterAccess;
+        b.oldLayout = x.from;
+        b.newLayout = x.to;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = x.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, x.layers};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    };
+    auto memory = [](VkCommandBuffer cmd, VkPipelineStageFlags2 before, VkAccessFlags2 beforeAccess, VkPipelineStageFlags2 after, VkAccessFlags2 afterAccess) {
+        VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr, before, beforeAccess, after, afterAccess};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    };
+    constexpr VkImageLayout kNone = VK_IMAGE_LAYOUT_UNDEFINED, kGeneral = VK_IMAGE_LAYOUT_GENERAL, kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    graph.addComputePass(
+        "scene: cloud shadows",
+        [&](PassBuilder& b) {
+            for (GraphImage n : noise) b.sampled(n, ShaderStages::Compute);
+        },
+        [=](PassContext& ctx) {
+            VkCommandBuffer cmd = ctx.cmd();
+            gpu::CloudPush push{globals, 0, 0, 0, 0, 0, 0, 0, w.readback};
+            // Frames before may still read them.
+            memory(cmd, kReaders, 0, kCompute, kWrite | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            if (w.shadowOn) {
+                if (!w.beforeReady) barrier(cmd, {w.before, 1, kNone, kRead, kReaders, 0, kReaders, kSampled});
+                barrier(cmd, {w.target, 1, kNone, kGeneral, kReaders, 0, kCompute, kWrite});
+                ctx.bindPipeline(w.shadow);
+                ctx.pushConstants(push);
+                ctx.dispatchFor(2 * w.shadowSize, w.shadowSize);
+                barrier(cmd, {w.target, 1, kGeneral, kRead, kCompute, kWrite, kReaders, kSampled});
+            }
+            ctx.bindPipeline(w.state);
+            ctx.pushConstants(push);
+            ctx.dispatch(1);
+            if (w.mapOn) {
+                push.color = w.mapTexture;
+                push.size = CloudField::kMapSize;
+                push.readback = w.readback + sizeof(gpu::CloudState);
+                ctx.bindPipeline(w.map);
+                ctx.pushConstants(push);
+                ctx.dispatchFor(CloudField::kMapSize, CloudField::kMapSize);
+            }
+            memory(cmd, kCompute, kWrite, kReaders | VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
+        });
+    if (!cubeOn_) return;
+    graph.addComputePass(
+        "scene: clouds around",
+        [&](PassBuilder& b) {
+            for (GraphImage n : noise) b.sampled(n, ShaderStages::Compute);
+        },
+        [=](PassContext& ctx) {
+            barrier(ctx.cmd(), {w.cubeImage, 6, w.cubeReady ? kRead : kNone, kGeneral, kReaders, 0, kCompute, kWrite});
+            ctx.bindPipeline(w.cube);
+            ctx.pushConstants(gpu::CloudPush{globals, 0, 0, 0, 0, 0, 0, w.around, 0});
+            ctx.dispatchFor(kCubeSize, kCubeSize, w.faces, 8, 8, 1);
+            barrier(ctx.cmd(), {w.cubeImage, 6, kGeneral, kRead, kCompute, kWrite, kReaders, kSampled});
+        });
+}
+
+void CloudRenderer::addPasses(RenderGraph& graph, u64 globals, GraphImage color, GraphImage velocity, GraphImage depth, GraphImage fog) {
     const std::array<GraphImage, 3> noise{graph.importImage("cloud noise", weather_), graph.importImage("cloud noise", shape_),
                                           graph.importImage("cloud noise", detail_)};
     const GraphImage traced = graph.createImage("clouds traced", {.format = kLightFormat, .width = traceSize_.x, .height = traceSize_.y});
@@ -349,7 +671,7 @@ void CloudRenderer::addPasses(RenderGraph& graph, u64 globals, GraphImage color,
         },
         [=, pso = tracePso_, size = traceSize_](PassContext& ctx) {
             ctx.bindPipeline(pso);
-            ctx.pushConstants(gpu::CloudPush{globals, ctx.sampledIndex(depth), ctx.storageIndex(traced), ctx.storageIndex(tracedPlace), 0, 0, 0});
+            ctx.pushConstants(gpu::CloudPush{globals, ctx.sampledIndex(depth), ctx.storageIndex(traced), ctx.storageIndex(tracedPlace), 0, 0, 0, 0, 0});
             ctx.dispatchFor(size.x, size.y);
         });
     graph.addComputePass(
@@ -365,7 +687,7 @@ void CloudRenderer::addPasses(RenderGraph& graph, u64 globals, GraphImage color,
         },
         [=, pso = resolvePso_, size = size_](PassContext& ctx) {
             ctx.bindPipeline(pso);
-            ctx.pushConstants(gpu::CloudPush{globals, ctx.sampledIndex(depth), ctx.sampledIndex(traced), ctx.sampledIndex(tracedPlace), 0, 0, 0});
+            ctx.pushConstants(gpu::CloudPush{globals, ctx.sampledIndex(depth), ctx.sampledIndex(traced), ctx.sampledIndex(tracedPlace), 0, 0, 0, 0, 0});
             ctx.dispatchFor(size.x, size.y);
         });
     graph.addGraphicsPass(
@@ -380,7 +702,7 @@ void CloudRenderer::addPasses(RenderGraph& graph, u64 globals, GraphImage color,
         },
         [=, pso = compositePso_](PassContext& ctx) {
             ctx.bindPipeline(pso);
-            ctx.pushConstants(gpu::CloudPush{globals, ctx.sampledIndex(depth), 0, 0, 0, 0, 0});
+            ctx.pushConstants(gpu::CloudPush{globals, ctx.sampledIndex(depth), 0, 0, 0, 0, 0, 0, 0});
             ctx.drawFullscreen();
         });
 }

@@ -27,6 +27,7 @@
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
+import iroha.cloud_shadows;
 import iroha.lighting;
 import iroha.gi;
 
@@ -258,6 +259,7 @@ float3 directLight(SceneGlobals* g, float3 P, float3 N, float3 geometric, float 
         float NoL = dot(N, -light.direction);
         if (NoL <= 0.0) continue;
         float visible = (entry >> 31) != 0 ? shadowRay(g, from, -light.direction, 1e5) : 1.0;
+        visible *= cloudShadow(g, entry & 0x7FFFFFFFu, P);
         sum += light.color * (NoL * visible * INV_PI);
     }
     // One local light stands in for all of them, picked by how much light it would bring.

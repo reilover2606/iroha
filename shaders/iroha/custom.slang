@@ -26,6 +26,7 @@ module custom;
 __exported import iroha.common;
 __exported import iroha.bindless;
 __exported import iroha.scene;
+import iroha.cloud_shadows;
 __exported import iroha.pbr;
 
 /// Everything the hooks know about the fragment besides the surface.
@@ -53,7 +54,7 @@ public float4 customTexture(CustomSurface c, uint slot, float2 uv, float4 fallba
 }
 
 /// The first directional light (usually the sun): its direction toward the light (world,
-/// unit) and its pre-exposed color x intensity. False if the scene has none.
+/// unit) and its pre-exposed color x intensity, as clouds let it through. False if the scene has none.
 public bool customSunLight(CustomSurface c, out float3 toLight, out float3 radiance) {
     SceneGlobals* g = c.globals;
     toLight = float3(0.0, 1.0, 0.0);
@@ -61,6 +62,6 @@ public bool customSunLight(CustomSurface c, out float3 toLight, out float3 radia
     if (g.directionalCount == 0) return false;
     GpuLight l = g.lights[0];
     toLight = -normalize(l.direction);
-    radiance = l.color;
+    radiance = l.color * cloudShadow(g, 0, c.worldPos);
     return true;
 }

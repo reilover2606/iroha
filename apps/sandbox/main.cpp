@@ -123,8 +123,10 @@
 //                   --floaters --shore). Needs --frames 110
 //   --clouds NAME   a sky with clouds: clear, fair, scattered, broken, overcast, rain, storm, mackerel or
 //                   veiled
+//   --moon AZ,EL,LUX   a moon beside the sun
+//   --day S,T       a day takes S seconds, starting at T (0 = sunrise, 0.25 = noon, 0.5 = sunset)
 //   --cloud-quality N   0 = low, 1 = medium (default), 2 = high, 3 = cinematic
-//   --cloud-test    check that the clouds cover, light, hide and hold still as they should. Needs --frames 260
+//   --cloud-test    check that the clouds cover, light, hide and hold still as they should. Needs --frames 500
 //   --cloud-gallery DIR   a picture of each kind of sky into DIR. Needs --frames 200
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
@@ -430,6 +432,9 @@ struct SandboxOptions {
     bool oceanTest = false;
     std::optional<CloudSky> clouds;
     CloudQuality cloudQuality = CloudQuality::Medium;
+    std::optional<glm::vec3> moon; ///< azimuth, elevation (degrees), lux
+    f32 day = 0.f; ///< seconds of a day, 0 = time stands still
+    f32 dayStart = 0.f;
     bool cloudTest = false;
     std::filesystem::path cloudGallery;
     bool ragdollTest = false;
@@ -558,6 +563,7 @@ protected:
             sceneConfig.initialVertexCapacity = 1024;
             sceneConfig.initialIndexCapacity = 2048;
         }
+        if (options_.customShaders) sceneConfig.surfaceShader = "sandbox/surface";
         auto gpuScene = GpuScene::create(r, sceneConfig);
         if (!gpuScene) {
             log::error("GpuScene: {}", gpuScene.error().message);
@@ -686,6 +692,8 @@ protected:
             sunElevation_ = options_.sun.y;
         }
         aimSun();
+        if (options_.moon) setMoon(options_.moon->x, options_.moon->y, options_.moon->z);
+        dayTime_ = options_.dayStart;
         if (options_.fogDensity) scene_->settings.fog.density = std::max(*options_.fogDensity, 0.f);
 
         // Load the requested models synchronously so the first frame shows them.
@@ -851,7 +859,8 @@ protected:
                                                                                             sunAzimuth_ = azimuth;
                                                                                             sunElevation_ = elevation;
                                                                                             aimSun();
-                                                                                        }},
+                                                                                        },
+                                                                                        [this](f32 azimuth, f32 elevation, f32 lux) { setMoon(azimuth, elevation, lux); }},
                                                               options_.cloudGallery, options_.cloudQuality);
         }
         if (options_.oceanTest && ocean_ && afloat_) oceanTest_ = std::make_unique<sandbox::OceanTest>(*renderer(), *scene_, kShorePosition);
@@ -946,6 +955,7 @@ protected:
             if (const auto look = oceanTest_->step(*ocean_, *waterPhysics_, *afloat_)) aimAt(*look);
         }
         if (cloudTest_) cloudTest_->step();
+        if (options_.day > 0.f) turnDay(static_cast<f32>(dt));
         if (cloudChange_ < 1.f) {
             cloudChange_ = cloudChangeTime_ > 0.f ? std::min(cloudChange_ + static_cast<f32>(time().unscaledDelta) / cloudChangeTime_, 1.f) : 1.f;
             scene_->settings.clouds = CloudSettings::mix(cloudsFrom_, cloudsTo_, cloudChange_);
@@ -1033,6 +1043,8 @@ protected:
         scene_->update();
         const Light* sun = scene_->valid(sun_) ? scene_->registry().try_get<Light>(sun_) : nullptr;
         scene_->settings.environment.sunLight = sun && sun->type == LightType::Directional ? sun->handle : LightHandle{};
+        const Light* moon = scene_->valid(moon_) ? scene_->registry().try_get<Light>(moon_) : nullptr;
+        scene_->settings.environment.moonLight = moon ? moon->handle : LightHandle{};
 
         SceneView view = scene_->view(static_cast<f32>(w) / static_cast<f32>(h));
         view.debugView = debugView_;
@@ -1188,7 +1200,7 @@ protected:
         reportSteadiness();
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (cloudTest_) {
-            check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 260 and 200)");
+            check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 500 and 200)");
             cloudTest_.reset();
         }
         if (oceanTest_) {
@@ -1203,7 +1215,8 @@ protected:
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(falseColorPso_);
         r.pipelines().destroy(hdrPreviewPso_);
-        setCustomShaders(false);
+        for (u32 id : hookIds_) r.passHooks().remove(id);
+        hookIds_.clear();
         for (PipelineHandle p : {outlinePso_, fringePso_, vignettePso_}) r.pipelines().destroy(p);
         r.device().destroyImage(testDirt_);
         r.device().destroyImage(testGuiImage_);
@@ -2370,6 +2383,42 @@ private:
         const f32 el = glm::radians(sunElevation_);
         const glm::vec3 toSun(std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az));
         scene_->lookAt(sun_, scene_->worldPosition(sun_) - toSun);
+    }
+
+    /// The moon, made when it is first needed. 0 lux: none.
+    void setMoon(f32 azimuth, f32 elevation, f32 lux) {
+        moonAzimuth_ = azimuth;
+        moonElevation_ = elevation;
+        if (!(lux > 0.f)) {
+            if (scene_->valid(moon_)) scene_->destroyEntity(moon_);
+            moon_ = kNullEntity;
+            return;
+        }
+        const Light light{.type = LightType::Directional, .color = {0.75f, 0.85f, 1.f}, .intensity = lux, .castShadows = true};
+        if (scene_->valid(moon_)) scene_->setLight(moon_, light);
+        else moon_ = scene_->createLight("moon", light);
+        const f32 az = glm::radians(azimuth), el = glm::radians(elevation);
+        scene_->lookAt(moon_, scene_->worldPosition(moon_) - glm::vec3(std::cos(el) * std::sin(az), std::sin(el), std::cos(el) * std::cos(az)));
+    }
+
+    /// --day: the sun goes round, the moon opposite of it, and the sky takes its colors from them.
+    void turnDay(f32 seconds) {
+        dayTime_ = glm::fract(dayTime_ + seconds / std::max(options_.day, 1.f));
+        const f32 turn = dayTime_ * 2.f * glm::pi<f32>(); // 0 = sunrise in the east (+x), 0.25 = noon
+        const f32 height = std::sin(turn) * 0.9f;
+        sunElevation_ = glm::degrees(std::asin(height));
+        sunAzimuth_ = glm::degrees(std::atan2(std::cos(turn), 0.45f * std::sin(turn) + 0.05f));
+        aimSun();
+        const f32 day = glm::smoothstep(-0.12f, 0.25f, height), low = 1.f - glm::smoothstep(0.f, 0.35f, std::abs(height));
+        Light sun = scene_->registry().get<Light>(sun_);
+        sun.intensity = 110000.f * glm::smoothstep(-0.08f, 0.35f, height);
+        sun.color = glm::mix(glm::vec3(1.f, 0.96f, 0.9f), glm::vec3(1.f, 0.45f, 0.18f), low);
+        scene_->setLight(sun_, sun);
+        setMoon(sunAzimuth_ - 180.f + 25.f, -sunElevation_ + 6.f, 0.3f);
+        SceneEnvironment& env = scene_->settings.environment;
+        env.skyIntensity = glm::mix(0.03f, 12000.f, day * day * day);
+        env.zenithColor = glm::mix(glm::vec3(0.25f, 0.45f, 0.85f), glm::vec3(0.2f, 0.28f, 0.6f), low);
+        env.horizonColor = glm::mix(glm::vec3(0.7f, 0.8f, 0.92f), glm::vec3(1.f, 0.55f, 0.3f), low * day);
     }
 
     Entity addLightAtView(LightType type) {
@@ -5319,6 +5368,19 @@ private:
             Light sun = scene_->registry().get<Light>(sun_);
             if (editLight(sun)) scene_->setLight(sun_, sun);
             ImGui::PopID();
+            ImGui::PushID("moon");
+            bool shown = scene_->valid(moon_);
+            f32 lux = shown ? scene_->registry().get<Light>(moon_).intensity : 0.25f;
+            bool changed = ImGui::Checkbox("moon", &shown);
+            if (shown) {
+                changed |= ImGui::SliderFloat("azimuth", &moonAzimuth_, -180.f, 180.f, "%.0f deg");
+                changed |= ImGui::SliderFloat("elevation", &moonElevation_, -10.f, 90.f, "%.0f deg");
+                changed |= ImGui::SliderFloat("light", &lux, 0.01f, 10000.f, "%.2f lux", ImGuiSliderFlags_Logarithmic);
+                ImGui::SliderFloat("size", &scene_->settings.environment.moonDiskAngle, 0.003f, 0.05f, "%.4f rad");
+            }
+            if (changed) setMoon(moonAzimuth_, moonElevation_, shown ? lux : 0.f);
+            ImGui::PopID();
+            ImGui::SliderFloat("a day takes (0 = stop)", &options_.day, 0.f, 600.f, "%.0f s", ImGuiSliderFlags_Logarithmic);
         } else {
             ImGui::TextDisabled("No sun: select a directional light and press 'use as sun'.");
         }
@@ -5530,6 +5592,11 @@ private:
             if (ImGui::SmallButton(qualities[q])) c.setQuality(static_cast<CloudQuality>(q));
         }
         ImGui::SliderFloat("time-lapse", &c.timeScale, 0.f, 200.f, "%.0f x", ImGuiSliderFlags_Logarithmic);
+        ImGui::Checkbox("shadows", &c.shadows);
+        ImGui::SameLine();
+        ImGui::Checkbox("in the ambient light", &c.lightEnvironment);
+        ImGui::SliderFloat("shadow strength", &c.shadowStrength, 0.f, 1.f);
+        ImGui::Text("%.0f %% of the sunlight gets through", static_cast<f64>(100.f * gpu_->stats().cloudSunlight));
         ImGui::SliderFloat("haze distance", &c.hazeDistance, 5000.f, 200000.f, "%.0f m", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderFloat("sunlight in clouds", &c.sunScale, 0.f, 2.f);
         ImGui::SliderFloat("sky light in clouds", &c.ambientScale, 0.f, 2.f);
@@ -6459,7 +6526,9 @@ private:
     glm::mat4 lastCameraWorld_{1.f};
     u32 cameraCounter_ = 0;
 
-    Entity sun_ = kNullEntity;
+    Entity sun_ = kNullEntity, moon_ = kNullEntity;
+    f32 moonAzimuth_ = 0.f, moonElevation_ = 35.f;
+    f32 dayTime_ = 0.f; ///< 0..1 from sunrise
     f32 sunAzimuth_ = 50.f;
     f32 sunElevation_ = 50.f;
     Entity randomLights_ = kNullEntity;
@@ -7045,6 +7114,20 @@ int main(int argc, char** argv) {
             options.cloudTest = true;
         } else if (arg == "--cloud-gallery" && i + 1 < argc) {
             options.cloudGallery = argv[++i];
+        } else if (arg == "--moon" && i + 1 < argc) {
+            glm::vec3 m(0.f, 35.f, 0.25f);
+            char* end = argv[++i];
+            for (int k = 0; k < 3 && *end; ++k) {
+                m[k] = std::strtof(end, &end);
+                if (*end == ',') ++end;
+                else break;
+            }
+            options.moon = m;
+        } else if (arg == "--day" && i + 1 < argc) {
+            char* end = nullptr;
+            options.day = std::strtof(argv[++i], &end);
+            if (*end == ',') options.dayStart = std::strtof(end + 1, nullptr);
+            options.autoExposure = true;
         } else if (arg == "--cloud-quality" && i + 1 < argc) {
             options.cloudQuality = static_cast<CloudQuality>(std::min(std::strtoul(argv[++i], nullptr, 10), 3ul));
         } else if (arg == "--cluster-test") {

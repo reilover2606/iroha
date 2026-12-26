@@ -26,6 +26,7 @@ public static const uint MATERIAL_SUBSURFACE = 1u << 4;   // subsurface > 0, opa
 public static const uint MATERIAL_HAIR = 1u << 5;         // Material::hair: shaded by the hair BSDF
 
 public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
+public static const uint SCENE_CAPTURE = 1u << 1;      // a reflection probe's picture
 
 public static const uint VIEW_SHADOW = 1u << 0;  // shadow view: skips blended draws and non-casters
 public static const uint VIEW_NO_CULL = 1u << 1; // frustum culling off
@@ -499,6 +500,14 @@ public struct SceneGlobals {
     public uint windMap;           // sampled (passes/wind.slang): WindParts, NO_INDEX = none (compute it)
     public uint prevWindMap;
     public GpuClouds* clouds;      // of this view; null = none
+    public float4 sunDisk;         // what the sky shows: xyz toward the sun, w: 1 = there is one (its size: skyHorizon.w)
+    public float4 sunDiskColor;    // its light (pre-exposed lux)
+    public float4 moonDisk;        // xyz toward the moon, w: cosine of its angular radius (> 1 = none)
+    public float4 moonDiskColor;   // rgb its light, a: earthshine
+    public uint moonTexture;       // packed, NO_TEXTURE = the built-in one
+    public uint pad1;
+    public uint pad2;
+    public uint pad3;
 };
 
 /// A layer of volumetric clouds (iroha/clouds.slang). Patterns are read from tiling textures at
@@ -568,7 +577,36 @@ public struct GpuClouds {
     public uint placeOut;
     public uint prevColor;         // sampled: last frame's
     public uint prevPlace;
-    public uint pad;
+    public uint lightCount;        // the sun and the moon, 0 to 2
+    public float4 toLight[2];      // xyz: unit, the brighter first
+    public float4 lightColor[2];   // rgb: pre-exposed lux in the clouds
+    // Shadows (iroha/cloud_shadows.slang).
+    public float4 shadowPlane;     // xy: how far light moves in x and z per meter up, z: the plane's height, w: strength
+    public float4 shadowWindow[2]; // near and far. xy: first corner in the plane, from the camera, z: 1 / side, w: texel (m)
+    public int4 shadowShift;       // texels each has moved since the last frame
+    public uint4 shadowAnchor;     // world texel of each window's first, modulo 4
+    public uint shadowMap;         // sampled: r = light through the layers, gb = km of their top and bottom, a = through the sheets
+    public uint shadowBefore;
+    public uint shadowOut;         // storage
+    public uint shadowSize;        // side of a window
+    public uint shadowPhases;      // a texel is computed every so many frames: 1, 4 or 16
+    public uint shadowPhase;
+    public uint shadowValid;       // shadowBefore holds the last frame's
+    public uint shadowLight;       // directional light it is for, NO_INDEX = none
+    public float shadowSheets;     // height of the lowest sheet
+    public uint cubeOut;           // storage, 2D array: the clouds all around, for ambient light
+    public uint cubeSize;
+    public uint cubeFace;          // the first face of this frame's
+    public float4* skySH;          // like SceneGlobals.environmentSH, of the sky without clouds; null = none
+    public GpuCloudState* state;
+};
+
+/// The weather on average around the camera, over some frames (csState in passes/clouds.slang).
+public struct GpuCloudState {
+    public float sun;              // share of the sun's or the moon's light that reaches the ground
+    public float ground;           // light on the ground, over that under a clear sky
+    public float valid;
+    public float pad;
 };
 
 /// The probe grids' light on the surfaces of the depth prepass at half resolution, from every

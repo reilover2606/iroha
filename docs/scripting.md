@@ -226,6 +226,7 @@ Keys are named after their place on a US keyboard, in any case: `"A"` to `"Z"`, 
 |---|---|
 | `wind()`, `setWind{speed, direction, gusts, gustSize, turbulence}` | m/s; `direction` in degrees, as `Wind::direction`: 0 blows toward +X, 90 toward +Z. |
 | `sky()`, `setSky{zenith, horizon, ground, intensity, ambient}` | Colors and brightness of the procedural sky. |
+| `cloudDensity(point)`, `cloudSunlight(point)`, `cloudTransmittance(from, to)` | How thick the cloud is there (1/m), and shares of light that get through: see [hooks.md](hooks.md#clouds). |
 | `waterDepth(point)` | Meters under water, 0 = not. Only if the application gave it. |
 
 ## Events and time

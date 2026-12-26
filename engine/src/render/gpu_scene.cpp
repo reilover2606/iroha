@@ -601,6 +601,8 @@ struct GpuScene::Impl {
     struct EnvironmentMaps {
         Image source, specular, brdfLut;
         Buffer sh;                                   ///< vec4 x 9
+        Buffer skySh;                                ///< the same of the sky without clouds, while they are in the maps
+        bool withClouds = false, skyShValid = false;
         std::vector<ImageView> sourceMips, specularMips; ///< storage, one per mip
         bool lutReady = false;
         bool valid = false;                          ///< the maps hold `key`'s sky
@@ -638,6 +640,7 @@ struct GpuScene::Impl {
     std::unique_ptr<GlobalIllumination> gi;
     std::unique_ptr<CloudRenderer> clouds; ///< from the first frame with clouds on
     bool cloudsLastFrame = false;
+    f32 probeSunlight = 1.f; ///< CloudRenderer::sunlight() when the probes were last sent for
     u64 rayDrawsVersion = 0, rayMaterialsVersion = 0; ///< tables the instances were gathered from
     bool rayVegetation = false;
     bool rayFailed = false;
@@ -1307,7 +1310,8 @@ struct GpuScene::Impl {
         // (or with broken) independent blending work too: color channels add up, the
         // alpha channel multiplies by (1 - source alpha). Target 0 holds the weighted
         // premultiplied colors (rgb) and the revealage (a), target 1 the weights.
-        if (auto mesh = createMeshPipelines("passes/mesh", meshPsos); !mesh) return Unexpected(mesh.error());
+        if (!config.surfaceShader.empty()) surfaceModule = config.surfaceShader;
+        if (auto mesh = createMeshPipelines(surfaceModule, meshPsos); !mesh) return Unexpected(mesh.error());
 
         GraphicsPipelineDesc composite;
         composite.vertex = {"passes/fullscreen", "vsMain"};
@@ -1436,6 +1440,7 @@ struct GpuScene::Impl {
         device.destroyImage(env.specular);
         device.destroyImage(env.brdfLut);
         device.destroyBuffer(env.sh);
+        device.destroyBuffer(env.skySh);
         env = EnvironmentMaps{};
     }
 
@@ -1484,6 +1489,10 @@ struct GpuScene::Impl {
                                        "environment sh"});
         if (!sh) return fail(sh.error());
         env.sh = *sh;
+        auto skySh = device.createBuffer({9 * sizeof(glm::vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, MemoryUsage::GpuOnly,
+                                          "environment sky sh"});
+        if (!skySh) return fail(skySh.error());
+        env.skySh = *skySh;
         for (auto [image, views] : {std::pair{&env.source, &env.sourceMips}, std::pair{&env.specular, &env.specularMips}}) {
             for (u32 m = 0; m < image->mipLevels; ++m) {
                 auto v = device.createImageView(*image, {.baseMip = m, .mipCount = 1, .usage = ImageViewUsage::Storage});
@@ -3587,6 +3596,33 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         lightHandles.push_back(h);
     });
     const u32 directionalCount = static_cast<u32>(lights.size());
+    // -- The sun and the moon. With a moon, one of them lights the scene at a time: there is one set of
+    // sun shadows. Around the moment they change places, when both are as bright, the light is gone,
+    // which at dusk nobody misses, and so nothing jumps. `skyLights`: as they are in the sky.
+    CloudRenderer::FrameInput::Light skyLights[2];
+    i32 sunIndex = -1, moonIndex = -1;
+    for (u32 i = 0; i < directionalCount; ++i) {
+        if (lightHandles[i] == env.sunLight) sunIndex = static_cast<i32>(i);
+        else if (lightHandles[i] == env.moonLight) moonIndex = static_cast<i32>(i);
+    }
+    for (u32 i = 0; i < directionalCount && sunIndex < 0; ++i) {
+        if (static_cast<i32>(i) != moonIndex) sunIndex = static_cast<i32>(i);
+    }
+    if (sunIndex >= 0) skyLights[0] = {-lights[static_cast<usize>(sunIndex)].direction, lights[static_cast<usize>(sunIndex)].color * pre};
+    if (moonIndex >= 0) skyLights[1] = {-lights[static_cast<usize>(moonIndex)].direction, lights[static_cast<usize>(moonIndex)].color * pre};
+    i32 mainLight = sunIndex;
+    if (moonIndex >= 0) {
+        std::array<f32, 2> up{}, bright{};
+        for (usize i = 0; i < 2; ++i) {
+            up[i] = glm::smoothstep(-0.01f, 0.05f, skyLights[i].toward.y);
+            bright[i] = up[i] * glm::dot(skyLights[i].color, glm::vec3(0.2126f, 0.7152f, 0.0722f));
+        }
+        const usize main = sunIndex >= 0 && bright[0] >= bright[1] ? 0 : 1;
+        mainLight = main == 0 ? sunIndex : moonIndex;
+        const f32 lead = bright[main] / std::max(bright[1 - main], 1e-20f);
+        lights[static_cast<usize>(mainLight)].color *= up[main] * glm::smoothstep(1.f, 3.f, lead);
+        if (sunIndex >= 0) lights[static_cast<usize>(main == 0 ? moonIndex : sunIndex)].color = glm::vec3(0.f);
+    }
     s.lightPool.forEach([&](LightHandle h, const LightDesc& l) {
         if (l.type == LightType::Directional || lights.size() >= lightCap) return;
         const gpu::Light gl = toGpuLight(l, pre);
@@ -3699,6 +3735,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 break;
             }
         }
+        if (moonIndex >= 0 && mainLight >= 0 && s.lightPool.get(lightHandles[static_cast<usize>(mainLight)])->castShadows) sunShadowLight = mainLight;
     }
     if (sunShadowLight >= 0) {
         // Cascaded shadow maps fitted to slices of the camera frustum. Each cascade is a
@@ -3903,6 +3940,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         for (u32 i = 0; i < directionalCount; ++i) {
             if (lightHandles[i] == env.sunLight) causticLight = static_cast<i32>(i);
         }
+        if (moonIndex >= 0) causticLight = mainLight;
         for (u32 i = 0; i < directionalCount && causticLight < 0; ++i) {
             if (s.lightPool.get(lightHandles[i])->castShadows) causticLight = static_cast<i32>(i);
         }
@@ -4283,10 +4321,17 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.skyTexture = skyTex ? packTexture(skyTex->image.sampledIndex, static_cast<BindlessIndex>(DefaultSampler::LinearRepeat))
                           : gpu::kNoTexture;
     g.shadowSampler = s.shadowSampler.index;
-    g.sunLight = directionalCount > 0 ? 0u : gpu::kNoIndex;
-    for (u32 i = 0; i < directionalCount; ++i) {
-        if (lightHandles[i] == env.sunLight) g.sunLight = i;
+    g.sunLight = mainLight >= 0 ? static_cast<u32>(mainLight) : gpu::kNoIndex;
+    // What the sky shows. (With a moon, neither is seen through the ground.)
+    if (sunIndex >= 0 && (moonIndex < 0 || skyLights[0].toward.y > -0.03f)) {
+        g.sunDiskColor = glm::vec4(skyLights[0].color, 0.f);
     }
+    g.sunDisk = glm::vec4(glm::normalize(skyLights[0].toward), sunIndex >= 0 ? 1.f : 0.f);
+    g.moonDisk = glm::vec4(glm::normalize(skyLights[1].toward),
+                           moonIndex >= 0 && skyLights[1].toward.y > -0.03f ? std::cos(std::clamp(env.moonDiskAngle, 1e-4f, 1.f)) : 2.f);
+    g.moonDiskColor = glm::vec4(skyLights[1].color, std::max(env.moonEarthshine, 0.f));
+    const TextureRecord* moonTex = s.textures.get(env.moonTexture);
+    g.moonTexture = moonTex ? packTexture(moonTex->image.sampledIndex, static_cast<BindlessIndex>(DefaultSampler::LinearClamp)) : gpu::kNoTexture;
     std::copy(s.bucketOffset.begin(), s.bucketOffset.end(), g.bucketOffset);
 
     // -- Image-based lighting. The maps hold the sky relative to its intensity, so they
@@ -4323,6 +4368,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         if (refilterEnvironment && s.env.valid && view.probes.recaptureOnSkyChange) {
             s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { s.queueProbe(h); });
         }
+        s.env.skyShValid = s.env.skyShValid && !refilterEnvironment;
         s.env.key = key;
         s.env.valid = true;
     }
@@ -4575,6 +4621,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (view.clouds.enabled && view.debugView == SceneDebugView::Lit) {
         if (!s.clouds) s.clouds = std::make_unique<CloudRenderer>(s.renderer, s.config.colorFormat, s.config.velocityFormat);
         const TextureRecord* map = s.textures.get(view.clouds.map.texture);
+        std::array<CloudRenderer::FrameInput::Light, 2> cloudLights;
+        u32 cloudLightCount = 0;
+        if (mainLight >= 0) cloudLights[cloudLightCount++] = skyLights[mainLight == sunIndex ? 0 : 1];
+        if (sunIndex >= 0 && moonIndex >= 0) cloudLights[cloudLightCount++] = skyLights[mainLight == sunIndex ? 1 : 0];
         g.clouds = s.clouds->prepare({.settings = view.clouds,
                                       .wind = view.wind,
                                       .invViewProjNoJitter = glm::mat4(glm::inverse(glm::dmat4(viewProj))),
@@ -4585,12 +4635,33 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                                       .frame = static_cast<u32>(frame.frameIndex),
                                       .slot = frame.frameSlot,
                                       .map = map ? map->image.sampledIndex : gpu::kNoIndex,
-                                      .cut = view.resetHistory});
+                                      .cut = view.resetHistory,
+                                      .lights = cloudLights,
+                                      .lightCount = cloudLightCount,
+                                      .light = g.sunLight,
+                                      .skySH = !environmentOn ? 0 : view.clouds.lightEnvironment ? s.env.skySh.address : s.env.sh.address,
+                                      .environment = environmentOn && view.clouds.lightEnvironment});
         cloudsOn = g.clouds != 0;
     } else if (s.clouds) {
         s.clouds->skipped();
     }
     s.cloudsLastFrame = cloudsOn;
+    // The ambient light with the clouds in it: computed anew each time a turn around the camera is
+    // complete. The sky alone is kept beside it, for the light inside the clouds.
+    const bool cloudsInEnvironment = cloudsOn && environmentOn && view.clouds.lightEnvironment;
+    bool filterSky = false;
+    if (environmentOn) {
+        refilterEnvironment |= cloudsInEnvironment != s.env.withClouds || (cloudsInEnvironment && s.clouds->cubeDue());
+        s.env.withClouds = cloudsInEnvironment;
+        filterSky = cloudsInEnvironment && !s.env.skyShValid;
+        refilterEnvironment |= filterSky;
+        s.env.skyShValid |= filterSky;
+        // Probes captured under another sky.
+        if (cloudsInEnvironment && view.probes.recaptureOnSkyChange && std::abs(s.clouds->sunlight() - s.probeSunlight) > 0.15f) {
+            s.probeSunlight = s.clouds->sunlight();
+            s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { s.queueProbe(h); });
+        }
+    }
 
     // -- Reflection probe captures: the camera's globals seen from the capture point, with
     // one light cluster that every pixel reads (the local lights nearest the capture
@@ -4613,10 +4684,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             cg.clusterParams = glm::vec4(1.f, 2.f, 0.f, 0.f);
             cg.projParams = glm::vec4(c.proj[0][0], c.proj[1][1], 0.f, 0.f);
             cg.cascadeSplits = glm::vec4(1e30f);
-            cg.flags = 0;
+            cg.flags = gpu::kSceneCapture;
             cg.debugView = 0;
             cg.lightCount = static_cast<u32>(lights.size());
-            cg.clouds = 0;
             cg.fog = fb.probeGlobals.address + Impl::kMaxProbeCaptures * probeStride;
             cg.causticLight = -1;
             cg.probes = 0;
@@ -4745,10 +4815,13 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             });
     };
 
-    if (refilterEnvironment) {
+    for (const bool skyOnly : {true, false}) {
+        // First the sky alone, for the light inside the clouds; then they are computed; then all of it.
+        if (!skyOnly && cloudsOn) s.clouds->addLightPasses(graph, fb.globals.address);
+        if (skyOnly ? !filterSky : !refilterEnvironment) continue;
         // The maps live outside the graph: this pass orders its own work and leaves them
         // readable by every later fragment and compute shader.
-        ++s.environmentUpdates;
+        if (!skyOnly) ++s.environmentUpdates;
         struct EnvWork {
             VkImage source, specular, lut;
             u32 sourceMips, specularMips, res, samples, shLevel;
@@ -4756,6 +4829,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             std::vector<BindlessIndex> sourceStorage, specularStorage;
             bool makeLut;
             f32 panoramaLod;
+            bool sky;
+            BindlessIndex cloudCube;
             PipelineHandle capture, downsample, prefilter, sh, brdf;
             u64 globals, shAddress;
         };
@@ -4782,7 +4857,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         w->sh = s.envShPso;
         w->brdf = s.envLutPso;
         w->globals = fb.globals.address;
-        w->shAddress = s.env.sh.address;
+        w->shAddress = skyOnly ? s.env.skySh.address : s.env.sh.address;
+        w->sky = skyOnly;
+        w->cloudCube = !skyOnly && cloudsInEnvironment ? s.clouds->cube() : gpu::kNoIndex;
         graph.addComputePass("scene: environment", [](PassBuilder&) {}, [w](PassContext& ctx) {
             const EnvWork& e = *w;
             VkCommandBuffer cmd = ctx.cmd();
@@ -4832,6 +4909,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             push.target = e.sourceStorage[0];
             push.size = e.res;
             push.lod = e.panoramaLod;
+            push.source = e.cloudCube;
             ctx.pushConstants(push);
             ctx.dispatchFor(e.res, e.res, 6, 8, 8, 1);
             ctx.bindPipeline(e.downsample);
@@ -4848,26 +4926,30 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                     kCompute, kWrite, kCompute, kSampled);
 
             // Reflections, one roughness step per mip, and the SH irradiance.
-            barrier(e.specular, 0, e.specularMips, 6, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kReaders, 0,
-                    kCompute, kWrite);
-            ctx.bindPipeline(e.prefilter);
             push.source = e.sourceSampled;
-            push.sourceSize = e.res;
-            push.sampleCount = e.samples;
-            for (u32 m = 0; m < e.specularMips; ++m) {
-                push.target = e.specularStorage[m];
-                push.size = std::max(e.res >> m, 1u);
-                push.roughness = e.specularMips > 1 ? static_cast<f32>(m) / static_cast<f32>(e.specularMips - 1) : 0.f;
-                ctx.pushConstants(push);
-                ctx.dispatchFor(push.size, push.size, 6, 8, 8, 1);
+            if (!e.sky) {
+                barrier(e.specular, 0, e.specularMips, 6, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kReaders, 0,
+                        kCompute, kWrite);
+                ctx.bindPipeline(e.prefilter);
+                push.sourceSize = e.res;
+                push.sampleCount = e.samples;
+                for (u32 m = 0; m < e.specularMips; ++m) {
+                    push.target = e.specularStorage[m];
+                    push.size = std::max(e.res >> m, 1u);
+                    push.roughness = e.specularMips > 1 ? static_cast<f32>(m) / static_cast<f32>(e.specularMips - 1) : 0.f;
+                    ctx.pushConstants(push);
+                    ctx.dispatchFor(push.size, push.size, 6, 8, 8, 1);
+                }
             }
             ctx.bindPipeline(e.sh);
             push.size = std::max(e.res >> e.shLevel, 1u);
             push.lod = static_cast<f32>(e.shLevel);
             ctx.pushConstants(push);
             ctx.dispatch(1);
-            barrier(e.specular, 0, e.specularMips, 6, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    kCompute, kWrite, kReaders, kSampled);
+            if (!e.sky) {
+                barrier(e.specular, 0, e.specularMips, 6, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        kCompute, kWrite, kReaders, kSampled);
+            }
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = kCompute;
             mb.srcAccessMask = kWrite;
@@ -6229,6 +6311,13 @@ const OceanWaves& GpuScene::oceanWaves() const { return impl_->oceanWaves; }
 
 bool GpuScene::globalIlluminationSupported() const { return impl_->device.info().rayQuery; }
 
+bool GpuScene::cloudsKnown() const { return impl_->clouds && impl_->clouds->field().active(); }
+f32 GpuScene::cloudDensity(const glm::vec3& position) const { return impl_->clouds ? impl_->clouds->field().density(position) : 0.f; }
+f32 GpuScene::cloudTransmittance(const glm::vec3& from, const glm::vec3& to) const {
+    return impl_->clouds ? impl_->clouds->field().transmittance(from, to) : 1.f;
+}
+f32 GpuScene::cloudSunlight(const glm::vec3& position) const { return impl_->clouds ? impl_->clouds->field().sunlight(position) : 1.f; }
+
 GpuSceneStats GpuScene::stats() const {
     const Impl& s = *impl_;
     GpuSceneStats st;
@@ -6312,6 +6401,7 @@ GpuSceneStats GpuScene::stats() const {
     if (s.cloudsLastFrame) {
         st.cloudLayers = s.clouds->layers();
         st.cloudSize = s.clouds->size();
+        st.cloudSunlight = s.clouds->sunlight();
     }
     st.lightSources = s.lastLightSources;
     return st;

@@ -59,6 +59,7 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/fog.slang
     iroha/clouds.slang
     iroha/cloud_density.slang
+    iroha/cloud_shadows.slang
     iroha/gi.slang
     iroha/caustics.slang
     iroha/tonemap.slang

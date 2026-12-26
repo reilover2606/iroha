@@ -19,6 +19,7 @@ public:
     struct Stage {
         std::function<void(const glm::vec3& eye, const glm::vec3& target)> look;
         std::function<void(iroha::f32 azimuth, iroha::f32 elevation)> sun; ///< degrees
+        std::function<void(iroha::f32 azimuth, iroha::f32 elevation, iroha::f32 lux)> moon; ///< 0 lux = none
     };
 
     /// `gallery`: where the pictures go; empty = test.
@@ -43,6 +44,11 @@ private:
         iroha::f32 middle = 0.f;    ///< mean km
         iroha::f32 rough = 0.f;     ///< mean difference of neighbors' opacity
         std::vector<glm::vec4> points;
+        std::vector<glm::vec4> light; ///< share of the sunlight at the ground, at 1500 m and at 6000 m
+        iroha::f32 lux = 0.f;         ///< of all directional lights
+        iroha::f32 shining = 0.f;     ///< how many of them have any
+        iroha::f32 ambient = 0.f;     ///< cd/m² of a white surface facing up in the light of the sky
+        iroha::f32 moon = 0.f, besideMoon = 0.f; ///< cd/m² in the sky
     };
     struct Round {
         std::string name;
@@ -57,6 +63,9 @@ private:
     [[nodiscard]] Seen read() const;
     /// Mean difference of the opacity.
     [[nodiscard]] static iroha::f32 difference(const Seen& a, const Seen& b);
+    /// Mean difference of the light on the ground.
+    [[nodiscard]] static iroha::f32 lightDifference(const Seen& a, const Seen& b);
+    [[nodiscard]] static glm::vec3 lightPoint(iroha::usize i, iroha::f32 height);
 
     iroha::Renderer& renderer_;
     iroha::Scene& scene_;
@@ -70,6 +79,8 @@ private:
     iroha::usize round_ = 0;
     iroha::u32 frame_ = 0, failures_ = 0;
     Seen kept_;
+    iroha::f32 clearAmbient_ = 0.f, lastLux_ = 0.f, darkest_ = 0.f, largestStep_ = 0.f;
+    bool both_ = false, moonLed_ = false;
     iroha::TextureHandle map_;
 };
 

@@ -45,6 +45,7 @@
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
+import iroha.cloud_shadows;
 import iroha.pbr;
 import iroha.lighting;
 import iroha.fog;
@@ -298,6 +299,7 @@ float3 oceanBody(SceneGlobals* g, GpuMaterial m, SurfaceData s, float3 worldPos,
         float cosL = L.y;
         if (cosL > 0.0) {
             float shadow = int(sunIndex) == g.sunShadowLight ? oceanSunShadow(g, worldPos, viewDepth) : 1.0;
+            shadow *= cloudShadow(g, sunIndex, worldPos);
             float sinT2 = (1.0 - cosL * cosL) / (ior * ior);
             float muL = sqrt(max(1.0 - sinT2, 0.0));
             float entering = 1.0 - F_Schlick(float3(s.f0), cosL).x;

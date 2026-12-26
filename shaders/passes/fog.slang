@@ -19,6 +19,7 @@
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
+import iroha.cloud_shadows;
 import iroha.lighting;
 import iroha.fog;
 import iroha.caustics;
@@ -154,6 +155,7 @@ void csScatter(uint3 id: SV_DispatchThreadID, uint3 group: SV_GroupID) {
         for (uint i = 0; i < g.directionalCount; ++i) {
             GpuLight l = g.lights[i];
             float shadow = shadows && int(i) == g.sunShadowLight ? sunShadowVolume(g, p, depth) : 1.0;
+            shadow *= cloudShadow(g, i, p);
             // Under water (behind transmissive surfaces) the caustic volume carries the
             // light: shafts with the caustic pattern.
             float3 visibility = int(i) == g.causticLight ? causticVolumeLight(g, p, shadow) : float3(shadow);

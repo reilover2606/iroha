@@ -818,6 +818,19 @@ Each layer may depend only on the layers below it.
   dropped where the ray used to end at another surface. The sun may move quickly: a pixel is renewed every four frames.
 - **Composite** at full resolution, with haze and the fog in front of the clouds, which stay out of the history. It also writes
   the clouds' motion into the velocity buffer, by their opacity, for TAA and motion blur.
+- **Light on the scene (M48).** `csShadow` keeps a map of what gets through the clouds, in a level plane at their feet, seen along
+  the light: transmittance through the layers, the heights where the clouds on that ray begin and end (so that points between them get
+  a share), and transmittance of the sheets. Since a texel is a fixed ray, a sun that moves does not shift the map. Two windows, 16 and
+  128 km wide, move with the camera in whole texels; a texel is computed every 1, 4 or 16 frames, by how fast things
+  move, else copied from the last map. `iroha/cloud_shadows.slang` reads it, wherever a shader evaluates a directional light.
+- **Ambient light.** `csCube` marches the clouds into a 48² cube, a face a frame. After the sixth the environment is filtered with
+  them over the sky. The light inside clouds comes from the sky *without* clouds, which has its own spherical harmonics
+  (`EnvironmentMaps::skySh`): otherwise clouds would darken themselves from frame to frame. `csState` compares the light on the ground with
+  that of a clear day; the sky's ground color is scaled by it.
+- **The CPU** has a copy of the noise textures, read back once, and `CloudField` computes the shader's density in C++ on the constants
+  of the frame. `--cloud-test` compares both.
+- **Sun and moon.** The handover is a factor on the light's color before anything uses it, `smoothstep(1, 3, brighter / other)`. The sky's
+  disks and the clouds use the colors without it.
 - **llvmpipe**: loops in which every pixel has finished still run their loads there, through the pointers of pixels
   that returned early: null. So `csTrace` has no early return, and texture indices and counts are read before the loops.
 

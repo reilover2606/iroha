@@ -12,14 +12,10 @@ module cloud_density;
 import iroha.common;
 import iroha.bindless;
 import iroha.scene;
+import iroha.cloud_shadows;
 
 public static const uint MAX_CLOUD_LAYERS = 4;
 public static const uint MAX_CLOUD_SHEETS = 3;
-
-/// Height above y = 0, over a round planet, of a point `rel` from the camera.
-public float cloudAltitude(SceneGlobals* g, GpuClouds* c, float3 rel) {
-    return g.cameraPosition.y + rel.y + dot(rel.xz, rel.xz) * c.invDiameter;
-}
 
 /// The textures the density is made of: read their indices once per shader, not in its loops.
 public struct CloudTextures {
@@ -163,4 +159,20 @@ public CloudSample cloudsAt(SceneGlobals* g, GpuClouds* c, CloudTextures x, floa
         sum.rain /= sum.extinction;
     }
     return sum;
+}
+
+/// Optical depth of a thin sheet straight through, at `rel` on it.
+public float sheetDepth(CloudTextures x, GpuCloudSheet* s, float3 rel, float width) {
+    float2 q = float2(dot(s.pattern.xy, rel.xz), dot(s.pattern.zw, rel.xz));
+    float lod = log2(max(width * s.cells.z * 512.0, 1.0));
+    float4 cells = sampleWeather(x, s.cells.xy + q * s.cells.z, lod);
+    float regionLod = log2(max(width * s.regions.z * 512.0, 1.0));
+    float region = sampleWeather(x, s.regions.xy + q * s.regions.z, regionLod).g;
+    uint kind = uint(s.shape.w);
+    float coverage = s.shape.y;
+    float local = saturate(coverage + (region * 2.0 - 1.0) * min(coverage, 1.0 - coverage) * 1.2);
+    float v = kind == 0 ? cells.b : kind == 1 ? cells.a : 0.5 + 0.5 * cells.b;
+    float soft = kind == 1 ? 0.45 : 0.8;
+    float density = saturate((v - (1.0 - local * (1.0 + soft))) / soft);
+    return s.shape.z * density * density;
 }

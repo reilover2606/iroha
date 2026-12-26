@@ -255,7 +255,9 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--ocean-test` | Implies `--floaters --shore`. Compare `Ocean::surfaceAt` with the sea as drawn, at sea, in a storm, in the shallows, in the surf and at cliffs, and check that things float on it, then exit (4 if a check fails). Needs `--frames 110`. |
 | `--clouds NAME` | A sky with clouds: `clear`, `fair`, `scattered`, `broken`, `overcast`, `rain`, `storm`, `mackerel` or `veiled`. The GUI changes from one to another. |
 | `--cloud-quality N` | 0 low, 1 medium (default), 2 high, 3 cinematic (`CloudSettings::setQuality`). |
-| `--cloud-test` | Check the clouds' coverage, brightness, heights, map, and that nothing trails after moving, then exit (4 if a check fails). Needs `--frames 260`. |
+| `--moon AZ,EL,LUX` | Add a moon (`SceneEnvironment::moonLight`) at this azimuth and elevation in degrees, e.g. `180,35,0.25`. |
+| `--day S,T` | Let a day pass in S seconds, from T on (0 = sunrise, 0.25 = noon, 0.5 = sunset), with sun, moon, sky colors and automatic exposure. |
+| `--cloud-test` | Check the clouds' coverage, brightness, heights, map, that nothing trails after moving, shadows and ambient light, sun and moon at dusk, and the CPU's answers, then exit (4 if a check fails). Needs `--frames 500`. |
 | `--cloud-gallery DIR` | Save a picture of each kind of sky, from below, above and among the clouds. Needs `--frames 200`. |
 | `--physics-test` | Drop, stack, walk, float and measure without a window or a GPU, then exit (4 if a check fails). Takes seconds. |
 | `--wading` | Add a pool with a robot wading through it, and balls and crates that float in it (`WaterBody`, `WaterPhysics`, `WaterSpray`). The camera starts there. |
