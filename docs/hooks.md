@@ -4159,17 +4159,18 @@ physics_->stepCloth(cloth, 1.f / 120.f, 4);      // per frame while the user wat
 if (!physics_->state(cloth).active) save();      // at rest: clothVertices is the result
 ```
 
-Dynamic bodies count as fixed then and are not pushed. `Physics::pinForce` still says how hard it pulls.
+It stops by itself once the cloth lies still. Dynamic bodies count as fixed then and are not pushed. `Physics::pinForce` still says how hard it pulls.
 
 **Rays** pass through cloth unless `QueryFilter::cloth` is set; then `RayHit::cloth` and `RayHit::vertex` say what was hit, e.g. to grab it with
 `pin` and `movePin`. Overlaps and sweeps do not find it.
 
 **Limits.** Only its vertices touch things, so a sharp edge can show between two of them: make the body a little larger than what is drawn, or the
-mesh finer. Two cloths pass through each other. Something heavier than about ten times the cloth needs more `iterations`, or a joint
+mesh finer. Two cloths pass through each other. In a tight pile a few threads (about 1 in 100) may get through a fold
+even with `selfCollision`; it lies still after some 10 seconds. Something heavier than about ten times the cloth needs more `iterations`, or a joint
 (`JointType::Distance`) that carries the load. Characters are not held up by cloth.
 
-**What it costs.** Twenty flags of 651 vertices take about 6 to 9 ms per step in a debug build on a small server processor (`--cloth-test` prints it for
-yours); at rest it costs nothing. Cloth that hangs on what does not move is stepped on all threads. Self-collision (two to six times
+**What it costs.** Twenty flags of 651 vertices take about 6 to 9 ms per step on a small server processor (`--cloth-test` prints it for
+yours; Debug builds with Visual Studio do not optimize the solver and take two to eight times as long); at rest it costs nothing. Cloth that hangs on what does not move is stepped on all threads. Self-collision (two to six times
 as much), pins that can tear, and pins on Dynamic bodies need smaller steps of their own, one cloth after the other.
 `stats()` counts `cloths` and `clothVertices` (awake).
 

@@ -405,6 +405,38 @@ void afterClothStep(ClothData& c, JPH::Body& soft) {
     for (usize p = 0; p < v.size(); ++p) c.now[p] = fromJolt(center + v[p].mPosition);
 }
 
+bool clothRests(ClothData& c, JPH::Body& soft, f32 dt, bool may) {
+    auto& m = *static_cast<JPH::SoftBodyMotionProperties*>(soft.GetMotionProperties());
+    JPH::Array<JPH::SoftBodyVertex>& v = m.GetVertices();
+    f32 fastest = 0.f;
+    for (const JPH::SoftBodyVertex& p : v) fastest = std::max(fastest, p.mVelocity.LengthSq());
+    may = may && m.GetAllowSleeping();
+    c.calmFor = may && fastest < 0.03f ? c.calmFor + dt : 0.f;
+    // Folds that press on each other never quite agree, and a few particles between them tremble faster than that. It is at
+    // rest when the others get no farther than 1 cm in a second; 3 cm when it has been creeping for long.
+    const JPH::Vec3 at = soft.GetCenterOfMassPosition();
+    bool stays = may && c.stayedAt.size() == v.size();
+    if (stays) {
+        const f32 creep = c.selfCollision ? 0.01f + 0.02f * std::min(c.slowFor / 6.f, 1.f) : 0.01f;
+        usize gone = 0;
+        for (usize i = 0; i < v.size(); ++i) gone += (at + v[i].mPosition - c.stayedAt[i]).LengthSq() > creep * creep ? 1 : 0;
+        stays = gone <= (c.selfCollision ? v.size() / 20 : 0);
+    }
+    c.slowFor = stays || c.stayedFor > 0.25f ? c.slowFor + dt : 0.f;
+    c.stayedFor = stays ? c.stayedFor + dt : 0.f;
+    if (!stays) {
+        c.stayedAt.resize(v.size());
+        for (usize i = 0; i < v.size(); ++i) c.stayedAt[i] = at + v[i].mPosition;
+    }
+    if (!(c.calmFor > 0.5f) && !(c.stayedFor > 1.f)) return false;
+    c.calmFor = 0.f;
+    c.stayedFor = 0.f;
+    c.slowFor = 0.f;
+    c.stayedAt.clear();
+    for (JPH::SoftBodyVertex& p : v) p.mVelocity = JPH::Vec3::sZero();
+    return true;
+}
+
 void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f32 dt) {
     JPH::SoftBodyMotionProperties& m = motionOf(soft);
     auto& v = m.GetVertices();
@@ -554,14 +586,7 @@ void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f3
         return true;
     });
 
-    f32 fastest = 0.f;
-    for (const JPH::SoftBodyVertex& p : v) fastest = std::max(fastest, p.mVelocity.LengthSq());
-    const bool calm = m.GetAllowSleeping() && fastest < 0.03f && std::ranges::none_of(holders, [](const Holder& on) { return on.body->IsActive(); });
-    c.calmFor = calm ? c.calmFor + dt : 0.f;
-    if (c.calmFor > 0.5f) {
-        c.awake = false;
-        for (JPH::SoftBodyVertex& p : v) p.mVelocity = JPH::Vec3::sZero();
-    }
+    if (clothRests(c, soft, dt, std::ranges::none_of(holders, [](const Holder& on) { return on.body->IsActive(); }))) c.awake = false;
 }
 
 // -- Fabrics --------------------------------------------------------------------------------------

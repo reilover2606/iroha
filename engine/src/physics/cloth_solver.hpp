@@ -56,6 +56,9 @@ struct ClothData {
     bool stepping = false, still = false; ///< in such steps; and those of an editor, in which nothing else moves
     bool awake = true;                    ///< if fine; otherwise Jolt knows
     f32 calmFor = 0.f;
+    std::vector<JPH::Vec3> stayedAt; ///< fine: where its particles have stayed for `stayedFor` seconds
+    f32 stayedFor = 0.f;
+    f32 slowFor = 0.f; ///< fine: s for which it has crept at most
     f32 apart = 0.f;             ///< distance kept between its own folds
     f32 edge = 0.f;              ///< how long its edges are, on average
 
@@ -95,5 +98,7 @@ void afterClothStep(ClothData& c, JPH::Body& soft);
 /// Between the two, for cloth that is `fine`: the step itself. Pulls on the bodies that hold it, unless the world stands still.
 /// Pins that gave way are gone.
 void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f32 dt);
+/// Whether it has come to rest after a step of its own, and may; then it is still.
+bool clothRests(ClothData& c, JPH::Body& soft, f32 dt, bool may);
 
 } // namespace iroha

@@ -548,7 +548,8 @@ public:
     void setWind(std::function<glm::vec3(const glm::vec3& point)> wind);
     /// @brief Step this cloth alone, `steps` times `dt` seconds, while the world stands still: to let it settle before it
     /// is first seen, or for an editor, as finely and as slowly as you like (dt 1/240 and 40 iterations look
-    /// like the real thing). It uses this thread. Other cloths may not be stepped at the same time.
+    /// like the real thing). Until
+    /// it is at rest: ClothState::active. It uses this thread. Other cloths may not be stepped at the same time.
     void stepCloth(ClothHandle cloth, f32 dt, u32 steps = 1);
 
     // -- Step -----------------------------------------------------------------------------

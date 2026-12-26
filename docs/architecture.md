@@ -1874,6 +1874,7 @@ On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own.
   little, as a damper beside the spring would.
 - **Folds.** Particles against triangles, found with a hash grid and kept while nothing has moved far. Each pair remembers the side on which the particle
   was, so one that got through goes back. Edges against edges are left out. With particles against particles, folds slipped through the gaps.
+  A pile never comes quite to rest, so it sleeps when 19 of 20 particles get nowhere for a second.
 - **Waking.** Jolt wakes soft bodies that something touches. For the fine ones that is the signal; the step it took with them touches nothing and is
   undone.
 - **Drawing.** A dynamic mesh is an instance with vertices of its own in the scene's vertex buffer, like a skinned one, but copied from the CPU

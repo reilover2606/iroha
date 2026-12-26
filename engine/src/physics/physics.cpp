@@ -2286,6 +2286,9 @@ void Physics::Impl::readyCloth(ClothData& c) {
 void Physics::Impl::wake(ClothData& c) {
     c.awake = true;
     c.calmFor = 0.f;
+    c.stayedFor = 0.f;
+    c.slowFor = 0.f;
+    c.stayedAt.clear();
     if (!c.fine) bodies->ActivateBody(c.id);
 }
 
@@ -2493,15 +2496,16 @@ void Physics::stepCloth(ClothHandle cloth, f32 dt, u32 steps) {
     Impl& d = *impl_;
     ClothData* c = d.cloth(cloth);
     if (!c || !(dt > 0.f) || !finite(dt)) return;
-    d.wake(*c);
+    if (!d.awake(*c)) d.wake(*c);
     c->still = true;
-    for (u32 k = 0; k < steps; ++k) {
+    for (u32 k = 0; k < steps && d.awake(*c); ++k) {
         d.readyCloth(*c);
         JPH::Body& soft = d.softOf(*c);
         beforeClothStep(*c, soft, d.system.GetBodyLockInterfaceNoLock(), dt);
         if (c->fine) fineClothStep(*c, soft, d.system, dt);
         else static_cast<JPH::SoftBodyMotionProperties*>(soft.GetMotionProperties())->CustomUpdate(dt, soft, d.system);
         afterClothStep(*c, soft);
+        if (!c->fine && clothRests(*c, soft, dt, true)) d.bodies->DeactivateBody(c->id);
     }
     c->still = false;
     c->before = c->now;
