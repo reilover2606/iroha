@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file physics.hpp
-/// @brief Rigid bodies, collisions, joints, characters on foot, vehicles and ray casts.
+/// @brief Rigid bodies, collisions, joints, characters on foot, vehicles, cloth and ray casts.
 ///
 /// @code
 /// physics_ = std::move(*iroha::Physics::create());
@@ -26,6 +26,8 @@
 #include "iroha/core/math.hpp"
 #include "iroha/core/surface.hpp"
 #include "iroha/core/types.hpp"
+#include "iroha/physics/body_handle.hpp"
+#include "iroha/physics/cloth.hpp"
 
 #include <glm/gtc/quaternion.hpp>
 #include <glm/vec2.hpp>
@@ -44,13 +46,6 @@ namespace iroha {
 
 struct MeshData;
 struct ModelData;
-
-struct BodyHandle {
-    u32 index = ~0u;
-    u32 generation = 0;
-    [[nodiscard]] bool valid() const { return index != ~0u; }
-    friend bool operator==(const BodyHandle&, const BodyHandle&) = default;
-};
 
 struct JointHandle {
     u32 index = ~0u;
@@ -170,6 +165,7 @@ struct Contact {
 struct QueryFilter {
     u32 layers = 0xFFFFu;   ///< one bit per layer
     bool sensors = false;
+    bool cloth = false;     ///< rays only: RayHit::cloth
     BodyHandle ignore;      ///< e.g. CharacterState::body: a ray from within a body hits it at once
     std::vector<BodyHandle> ignoreAlso; ///< more of them, e.g. Scene::ragdollBodies
 };
@@ -179,6 +175,8 @@ struct RayHit {
     glm::vec3 position{0.f};
     glm::vec3 normal{0.f}; ///< of the surface, toward where the ray came from
     f32 distance = 0.f;    ///< how far along the ray (or the sweep)
+    ClothHandle cloth;     ///< with QueryFilter::cloth: then `body` is not valid
+    u32 vertex = 0;        ///< of the cloth: the nearest to `position`
     StepSurface surface = StepSurface::Stone;
 };
 
@@ -373,6 +371,8 @@ struct PhysicsStats {
     u32 characters = 0;
     u32 vehicles = 0;
     u32 touching = 0;   ///< pairs
+    u32 cloths = 0;
+    u32 clothVertices = 0; ///< of those that are awake
     f32 stepMs = 0.f;   ///< the last step
 };
 
@@ -510,6 +510,47 @@ public:
     [[nodiscard]] u32 wheelCount(VehicleHandle vehicle) const;
     /// @brief After the last step; with alpha < 1 the pose between the last two.
     [[nodiscard]] WheelState wheel(VehicleHandle vehicle, u32 index, f32 alpha = 1.f) const;
+
+    // -- Cloth (see cloth.hpp) ----------------------------------------------------------------
+    /// @brief Hang up or drop a piece of cloth. It collides with bodies (not with other cloth), characters part
+    /// curtains, and what holds it feels its pull. Give it vertices about as close as the smallest
+    /// thing it should lie on: only they collide, not the threads between.
+    [[nodiscard]] Expected<ClothHandle> createCloth(const ClothDesc& desc);
+    void destroyCloth(ClothHandle cloth);
+    [[nodiscard]] bool valid(ClothHandle cloth) const;
+    [[nodiscard]] ClothState state(ClothHandle cloth) const;
+    /// @brief Vertices of its desc.
+    [[nodiscard]] u32 vertexCount(ClothHandle cloth) const;
+    /// @brief Where the desc's vertices are, in the world, after the last step; with alpha < 1 between the last two. As
+    /// many as fit. `normals` may be empty: smooth ones, toward the side whose triangles run counter-clockwise.
+    void clothVertices(ClothHandle cloth, std::span<glm::vec3> positions, std::span<glm::vec3> normals = {}, f32 alpha = 1.f) const;
+    /// @brief Hold a vertex from now on, where it is. Again: hold it otherwise.
+    void pin(ClothHandle cloth, const ClothPin& pin);
+    void unpin(ClothHandle cloth, u32 vertex);
+    [[nodiscard]] bool pinned(ClothHandle cloth, u32 vertex) const;
+    /// @brief Take a pin of the world somewhere else: it is there after the next step.
+    void movePin(ClothHandle cloth, u32 vertex, const glm::vec3& position);
+    /// @brief N with which the cloth pulled at this pin in the last step. Only pins of Dynamic bodies and those that can
+    /// tear off know (0 for others).
+    [[nodiscard]] glm::vec3 pinForce(ClothHandle cloth, u32 vertex) const;
+    /// @brief Move all of it at once, pins of the world too, e.g. with someone who is put elsewhere.
+    void moveCloth(ClothHandle cloth, const glm::vec3& by, const glm::quat& turn = {1.f, 0.f, 0.f, 0.f}, const glm::vec3& around = {});
+    /// @brief Push the vertices within `radius` of a point (N·s in all, less toward the edge): blasts, a hand.
+    void addClothImpulse(ClothHandle cloth, const glm::vec3& impulse, const glm::vec3& point, f32 radius);
+    /// @brief Whether it collides with this body (default: yes, unless the body holds it).
+    void setCollide(ClothHandle cloth, BodyHandle body, bool collide);
+    void setClothWind(ClothHandle cloth, f32 part);       ///< ClothDesc::wind
+    void setClothPressure(ClothHandle cloth, f32 pascal); ///< ClothDesc::pressure
+    void setClothIterations(ClothHandle cloth, u32 iterations);
+    void setUserData(ClothHandle cloth, u64 data);
+    [[nodiscard]] u64 userData(ClothHandle cloth) const;
+    /// @brief The wind at a point in the world (m/s), for all cloth. Empty: still air.
+    void setWind(std::function<glm::vec3(const glm::vec3& point)> wind);
+    /// @brief Step this cloth alone, `steps` times `dt` seconds, while the world stands still: to let it settle before it
+    /// is first seen, or for an editor, as finely and as slowly as you like (dt 1/240 and 40 iterations look
+    /// like the real thing). Until
+    /// it is at rest: ClothState::active. It uses this thread. Other cloths may not be stepped at the same time.
+    void stepCloth(ClothHandle cloth, f32 dt, u32 steps = 1);
 
     // -- Step -----------------------------------------------------------------------------
     /// @brief Go on by `dt` seconds. Always the same (1/60): call it from onFixedUpdate.

@@ -53,7 +53,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M46** | Things that float on the ocean's waves: the sea computed on the CPU as the GPU draws it, for physics and for any question about where the water is | done |
 | **M47** | Clouds: volumetric layers of nine types to fly through and thin high sheets, lit by the sun, blown by the wind, over a round planet; whole skies, weather that turns, an application's own weather map | done |
 | **M48** | Clouds in the light: shadows on the ground and in the fog, ambient light and reflections with clouds, the moon beside the sun; asking where clouds are from the CPU | done |
-| **M49** | Cloth: flags, curtains and sails in the wind, on Jolt's soft bodies; also slower and finer, for editors | planned |
+| **M49** | Cloth: flags, curtains and sails in the wind, on Jolt's soft bodies: fabrics in real units, pins that pull on bodies and tear off, folds that lie on each other; also slower and finer, for editors. Dynamic meshes | done |
 | **M50** | Clothing on characters: tied to the skin, colliding with the body | planned |
 
 ## Later

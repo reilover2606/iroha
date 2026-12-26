@@ -51,6 +51,13 @@ void Scene::setPhysics(Physics* physics) {
         v.vehicle = {}; // gone with its body
         v.failed = false;
     }
+    for (auto [e, c] : registry_.view<Cloth>().each()) {
+        if (physics_) physics_->destroyCloth(c.cloth);
+        c.cloth = {};
+        c.failed = false;
+    }
+    if (physics_ && clothWind_) physics_->setWind({});
+    clothWind_ = false;
     registry_.clear<BodySettling>();
     physics_ = physics;
 }
@@ -345,6 +352,8 @@ void Scene::stepPhysics(f32 dt) {
         physics_->setInput(c.character, c.input);
         c.input.jump = 0.f;
     }
+
+    syncCloths(dt);
 
     physics_->step(dt);
     physicsTime_ += dt;

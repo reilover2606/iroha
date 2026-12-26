@@ -986,6 +986,10 @@ public:
                                                   std::span<const SkinVertex> skin = {},
                                                   std::span<const MorphTarget> morphTargets = {},
                                                   const MeshClusters* clusters = nullptr);
+    /// @brief A mesh whose vertices the application moves: cloth, or what it computes itself. Each instance has vertices of its
+    /// own, which start as these and are set by setVertices; the triangles and UVs stay. Motion blur, TAA, shadows and ray-traced
+    /// light follow, as with skinning. Always drawn as a whole.
+    [[nodiscard]] Expected<MeshHandle> createDynamicMesh(std::span<const Vertex> vertices, std::span<const u32> indices, std::string_view name = {});
     /// @brief A flat grid in the XZ plane facing +Y: vertices.x by vertices.y vertices
     /// (at least 2 each) spanning `size` meters, centered on the origin, with UVs from
     /// uvMin to uvMax (u along +X, v along +Z) and tangents along +X. For displacement-
@@ -1074,6 +1078,11 @@ public:
     /// on the GPU the next frame, before skinning; an unchanged set costs nothing. Returns
     /// false for an instance of a mesh without morph targets.
     bool setMorphWeights(InstanceHandle instance, std::span<const f32> weights);
+    /// @brief Move the vertices of an instance of a dynamic mesh: one position for each, in object space, and as many normals
+    /// and tangents (w = bitangent sign) or none, which leaves them as they are. Uploaded with the next frame; an
+    /// instance that is not set again costs nothing. Returns false for another number of positions or another kind of mesh.
+    bool setVertices(InstanceHandle instance, std::span<const glm::vec3> positions, std::span<const glm::vec3> normals = {},
+                     std::span<const glm::vec4> tangents = {});
     /// @brief The instance's morph weights (empty if its mesh has no morph targets).
     [[nodiscard]] std::span<const f32> morphWeights(InstanceHandle instance) const;
     /// @brief Object-space bounding sphere the instance is culled with (skinned: its current pose).

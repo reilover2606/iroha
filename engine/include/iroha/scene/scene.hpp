@@ -34,6 +34,7 @@
 
 #include <entt/entity/registry.hpp>
 
+#include <functional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -55,6 +56,9 @@ struct SceneSettings {
     CloudSettings clouds;
     Wind wind;
     ReverbSettings reverb; ///< the echo outside every ReverbZone
+    /// The wind on Cloths, m/s at a point in the world, in place of `wind` with its gusts: for lee sides, fans, and rooms (return 0),
+    /// or to keep gusts in step with SceneView::time: windAt(wind, {p.x, p.z}, time).
+    std::function<glm::vec3(const glm::vec3& point)> windField;
 };
 
 class Scene {
@@ -191,6 +195,20 @@ public:
     /// rest as in WheelDesc. `wheel` is an entity below `vehicle`, e.g. a node of its model.
     [[nodiscard]] WheelDesc measureWheel(Entity vehicle, Entity wheel) const;
 
+    // -- Cloth ----------------------------------------------------------------------
+    /// @brief New entity with a Cloth of this mesh, drawn with `material` (a double-sided one). `desc.vertices` and `desc.indices`
+    /// come from the mesh: clothSheet(), or any other.
+    Entity createCloth(std::string_view name, const MeshData& mesh, ClothDesc desc, MaterialHandle material = {}, const Transform& transform = {},
+                       Entity parent = kNullEntity, std::vector<ClothTie> ties = {});
+    /// @brief Add or replace the entity's Cloth. It hangs from the next stepPhysics on. To be seen, the entity needs a mesh from
+    /// GpuScene::createDynamicMesh with the same vertices.
+    void setCloth(Entity entity, const ClothDesc& desc, std::vector<ClothTie> ties = {});
+    void removeCloth(Entity entity);
+    /// @brief Its cloth, once made by stepPhysics: for Physics::pin, state and so on.
+    [[nodiscard]] ClothHandle cloth(Entity entity) const;
+    /// @brief The entity with this cloth, or kNullEntity: for RayHit::cloth.
+    [[nodiscard]] Entity entityOf(ClothHandle cloth) const;
+
     // -- Ragdolls (see ragdoll.hpp) ---------------------------------------------------------
     /// @brief Let this model (the root `instantiate` returned) go limp when told to. Without `desc.parts` they are
     /// measured now, from its skeleton at rest and its skin. False (with a log) if it has no bones.
@@ -295,6 +313,11 @@ private:
     void onCharacterDestroyed(entt::registry& r, Entity e);
     void onVehicleDestroyed(entt::registry& r, Entity e);
     void onRagdollDestroyed(entt::registry& r, Entity e);
+    void onClothDestroyed(entt::registry& r, Entity e);
+    [[nodiscard]] BodyHandle bodyAbove(Entity e) const;
+    void makeCloth(Entity e, Cloth& c);
+    void syncCloths(f32 dt);
+    void drawCloths();
     void dropRagdollBodies(Ragdoll& r);
     bool makeRagdollBodies(Entity e, Ragdoll& r);
     void makeRagdollJoint(Ragdoll& r, Ragdoll::Bone& bone);
@@ -324,6 +347,7 @@ private:
     Entity activeCamera_ = kNullEntity;
     Audio* audio_ = nullptr;
     Physics* physics_ = nullptr;
+    bool clothWind_ = false; ///< the Physics asks this scene for the wind
     f64 physicsTime_ = 0.0;   ///< s stepped so far
     f32 physicsStep_ = 0.f, physicsAlpha_ = 1.f; ///< of the last stepPhysics and applyPhysics
     Entity listener_ = kNullEntity;

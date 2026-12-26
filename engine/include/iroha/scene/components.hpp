@@ -20,6 +20,7 @@
 #include <glm/mat4x4.hpp>
 #include <glm/vec3.hpp>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -205,6 +206,40 @@ struct Vehicle {
     VehicleHandle vehicle;
     std::vector<BodyPose> rest;  ///< of each wheel entity, in the vehicle's space
     std::vector<BodyPose> drawn; ///< the wheels' poses as last applied
+    bool failed = false;
+};
+
+/// @brief A vertex of a Cloth that another entity holds.
+struct ClothTie {
+    u32 vertex = 0;
+    Entity entity = kNullEntity;
+    f32 breakForce = std::numeric_limits<f32>::infinity(); ///< N
+};
+
+/// @brief The entity is cloth, for a scene with a Physics. Its mesh, a dynamic one with the same vertices, follows;
+/// Scene::createCloth makes both. The entity itself stays where it is: what the cloth hangs on goes with it. Its scale counts
+/// when the cloth is made. To change `desc`, call Scene::setCloth again, or the Physics with `cloth`.
+struct Cloth {
+    /// Its position, rotation, scale and userData come from the entity. Pins without a body are held by the RigidBody
+    /// of the entity or of one above it (a sail pulls its ship), and else go with the entity.
+    ClothDesc desc;
+    std::vector<ClothTie> ties;  ///< held by others: by their bodies in the same way, else they go with them (the bone of a hand)
+    std::vector<glm::vec2> uvs;  ///< of each vertex, for the tangents that normal maps need. Empty: none
+    bool pulls = true;           ///< false: it goes with bodies without pulling on them
+
+    // Managed by Scene.
+    ClothHandle cloth;
+    struct Follow {
+        u32 vertex = 0;
+        Entity entity = kNullEntity;
+        glm::vec3 at{0.f}; ///< in its space
+    };
+    std::vector<Follow> follows;
+    BodyPose synced;
+    MeshHandle ownMesh;
+    InstanceHandle instance;   ///< drawn last, and where the entity was
+    glm::mat4 drawnFrom{0.f};
+    bool resting = false;      ///< asleep, and drawn so
     bool failed = false;
 };
 

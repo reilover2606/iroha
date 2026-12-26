@@ -1109,6 +1109,7 @@ returns false.
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
 | `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset, vertices}` per morph target (empty if none). |
+| `createDynamicMesh(vertices, indices, name)` | A mesh whose vertices you move each frame: cloth, or anything you compute. Each instance has vertices of its own, which start as these; triangles and UVs stay. Drawn as a whole, without clusters. |
 | `createStrandMesh(StrandMeshDesc)` | Hair, fur or grass strands as camera-facing ribbons; see [Anisotropy and hair](#anisotropy-and-hair). Fails on a strand of fewer than 2 points, point counts that do not add up to the points given, or a root width that is not positive. |
 | `meshStrandWidth(mesh)` | A strand mesh's (root, tip) widths; nullopt for other meshes. |
 | `createTexture(image, srgb, generateMips = true)` | Upload an `ImageData` (blocking). `srgb` for color data (base color, emissive), false for data maps. `PixelFormat::Gpu` images (KTX2) keep their format and mip levels, with the color space from `srgb` where the format has an sRGB twin. Mips are generated with blits only for single-level images in a format that allows it (never block-compressed ones). Fails with `ErrorCode::Unsupported` if the GPU cannot sample the format. |
@@ -1122,6 +1123,7 @@ returns false.
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
 | `setSkinPose(instance, joints)`, `skinPose(instance)` | Pose an instance of a skinned mesh with joint matrices (mesh space to the instance's object space). See [Skinning and morph targets](#26-skinning-and-morph-targets). |
+| `setVertices(instance, positions, normals = {}, tangents = {})` | For an instance of a dynamic mesh: one position per vertex, in object space, and as many normals and tangents, or none. Uploaded with the next frame (two times 48 bytes per vertex); one that is not set again costs nothing. Culling, shadows, motion blur, TAA and ray-traced light follow. False for the wrong number or another kind of mesh. |
 | `setMorphWeights(instance, weights)`, `morphWeights(instance)` | Set the morph target weights of an instance of a mesh with targets. |
 | `instanceBounds(instance)` | The object-space bounding sphere the instance is culled with: the mesh's, or for a skinned or morphed instance its current pose's and weights'. |
 | `addLight(LightDesc)` / `updateLight(handle, LightDesc)` / `light(handle)` / `removeLight(handle)` / `lights()` | Point, spot and directional lights, edited by value. See [Lights](#lights). |
@@ -1365,7 +1367,7 @@ auto wall = gpuScene->createMesh(vertices, indices, "wall", {}, {}, &clusters);
 `createMesh` checks that the clusters belong to these vertices and indices, and makes new ones if you changed the mesh in between.
 Empty clusters (`iroha::MeshClusters whole;`) say that a mesh shall always be drawn as a whole.
 
-- **Without clusters:** meshes with a skin or morph targets, strands, grids (`createGridMesh`), the ocean, and
+- **Without clusters:** meshes with a skin or morph targets, dynamic meshes, strands, grids (`createGridMesh`), the ocean, and
   instances with a blended or transmissive material. These are drawn as before.
 - **Double-sided materials** keep their back faces, so `doubleSided = false` where nobody sees them saves up to half.
   Materials that move vertices (wind, displacement) keep them, too.
@@ -2443,6 +2445,7 @@ the first four components below to every entity.
 | `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
 | `Ragdoll` | `desc` (a `RagdollDesc`), `muscles` | The model can go limp. The rest is managed. See [Ragdolls](#ragdolls). |
+| `Cloth` | `desc` (a `ClothDesc`), `ties`, `uvs`, `pulls` | The entity is cloth; its dynamic mesh follows. `cloth` is managed. See [Cloth](#cloth). |
 | `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
@@ -2478,10 +2481,10 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
-| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
+| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `createCloth`, `setCloth`, `removeCloth`, `cloth`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
-| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, clouds, wind}`, copied into every view. |
+| `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, clouds, wind, windField, reverb}`, copied into every view. |
 
 Destroy the `Scene` before its `GpuScene`, and destroy a model's entities before
 `GpuScene::destroyModel`. Main thread only.
@@ -3985,7 +3988,7 @@ name gets a body if it is larger than an eighth of the model, with a ball joint:
 enclose the skin that moves mostly with the bone, or, for a model of rigid pieces, its meshes. **A limb bends the wrong way?** Check
 `forward`. **Something odd?** The "outlines of what collides" in the sandbox show the shapes; change `parts`.
 
-Limits: limbs do not stretch, so a part that is torn at hard is drawn a little beside its body; no cloth, no tearing
+Limits: limbs do not stretch, so a part that is torn at hard is drawn a little beside its body; no tearing
 off; a scale changed while limp is not followed. A person costs up to 0.1 ms a step while falling and nothing while lying still.
 
 ### Vehicles
@@ -4091,6 +4094,86 @@ Limits: no tracks (tanks), no damage, no skid marks or smoke drawn (the wheels t
 much); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
 squeezed. `contacts()` tells of the chassis only.
 
+### Cloth
+
+Flags, curtains, sails, tablecloths, hammocks, scarves, balloons. In a scene:
+
+```cpp
+// A flag of 3 x 2 m in 30 x 20 cells, held along its left edge.
+iroha::ClothDesc flag{.fabric = iroha::ClothFabric::nylon()};
+for (u32 row = 0; row <= 20; ++row) flag.pins.push_back({.vertex = row * 31});
+flag_ = scene_->createCloth("flag", iroha::clothSheet({3.f, 2.f}, {30, 20}), flag, red_, {.position = {0.f, 8.f, 0.f}}, pole_);
+```
+
+It hangs from the next `stepPhysics` on, waves in `settings.wind` with its gusts, falls over what is solid, makes way for
+characters, and is drawn by `update()` with shadows, motion blur and ray-traced light. The material should be
+`doubleSided`; `sheenColor` suits many fabrics. `clothSheet` is an upright sheet facing +Z whose top edge is at y = 0, vertex = row ×
+(columns + 1) + column; any other mesh will do as well, in the shape in which it was cut (folds it is modelled with stay in it, like pleats).
+
+**What holds it.** `ClothPin{vertex, body, breakForce}`. A pin without a body is held by the `RigidBody` of the entity or of the closest one above
+it: a sail that is a child of a boat pulls the boat. Without any, it goes with the entity. `ClothTie{vertex, entity,
+breakForce}` in `createCloth(..., ties)` does the same with another entity: a corner tied to a crate, or to the bone of a hand. What pulls
+harder than `breakForce` (N) tears it off there; the fabric itself does not tear.
+
+| `ClothDesc` | |
+|---|---|
+| `fabric` | `ClothFabric{weight, stretch, shear, bend, damping, friction, air}` in real units, so a finer mesh behaves like a coarser one. Ready: `silk()`, `nylon()`, `cotton()` (default), `jersey()`, `wool()`, `denim()`, `leather()`, `canvas()`, `rubber()`. |
+| `pins` | See above. |
+| `thickness` (0.01 m) | Half of it stays between cloth and what it touches. |
+| `selfCollision` (false) | Folds lie on each other instead of passing through: for piles, tablecloths, close-ups. |
+| `iterations` (10) | More = less stretchy and slower. 20 for a curtain of 3000 vertices, 30 and more for close-ups and editors, 80 for 20 kg on a strip of canvas. |
+| `wind` (1), `gravityFactor` (1) | How much of each it gets: 0 wind for a room. |
+| `pressure` (0 Pa) | Air in a closed mesh: balloons, cushions. |
+| `layer`, `canSleep`, `userData` | As for bodies. |
+| `vertices`, `indices`, `position`, `rotation`, `scale` | Without a `Scene`, or for `setCloth`: `ClothDesc::sheet(size, cells)` or `ClothDesc::of(mesh)`. |
+
+| `Physics`, with a `ClothHandle` | |
+|---|---|
+| `createCloth(desc)`, `destroyCloth(c)` | A scene does it for you; `Scene::cloth(entity)` is the handle, and `Scene::entityOf(cloth)` the way back. |
+| `state(c)` | `ClothState{active, vertices, pins, touching, stretch, speed, center}`. |
+| `vertexCount(c)`, `clothVertices(c, positions, normals, alpha)` | Where each vertex of the desc is, in the world. |
+| `pin(c, ClothPin)`, `unpin(c, vertex)`, `pinned`, `movePin(c, vertex, position)` | Take hold of a vertex where it is, let go, take it along by hand. |
+| `pinForce(c, vertex)` | N it pulls with there. Only pins that can tear, or that a Dynamic body holds, know. |
+| `moveCloth(c, by, turn, around)` | At once, as it hangs. A scene does this when an entity jumps. |
+| `addClothImpulse(c, impulse, point, radius)` | A blow, a gust from an explosion. |
+| `setCollide(c, body, bool)` | Cloth passes through the bodies that hold it, and touches all others: change either here. |
+| `setClothWind`, `setClothPressure`, `setClothIterations`, `setUserData` | While it hangs. |
+| `setWind(function)` | m/s at a point, asked at the corners of each cloth's bounds in every step. A scene sets it. |
+| `stepCloth(c, dt, steps)` | Step this cloth alone while the world stands still: see below. |
+
+**The wind in a scene** is `windAt(settings.wind, ...)`, at the time the physics has stepped. `settings.windField`, a function of the point, takes
+its place: lee behind a house, a fan, no wind indoors, or gusts in step with your `SceneView::time`:
+
+```cpp
+scene_->settings.windField = [this](const glm::vec3& p) {
+    if (house_.contains(p)) return glm::vec3(0.f);
+    const auto w = iroha::windAt(scene_->settings.wind, {p.x, p.z}, view_.time);
+    return glm::vec3(w.direction.x, 0.f, w.direction.y) * (w.gust * scene_->settings.wind.speed);
+};
+```
+
+**In an editor**, quality counts and not time. Fine mesh, `selfCollision`, `iterations = 40`, and small steps while nothing else moves:
+
+```cpp
+physics_->stepCloth(cloth, 1.f / 120.f, 4);      // per frame while the user watches it settle
+if (!physics_->state(cloth).active) save();      // at rest: clothVertices is the result
+```
+
+It stops by itself once the cloth lies still. Dynamic bodies count as fixed then and are not pushed. `Physics::pinForce` still says how hard it pulls.
+
+**Rays** pass through cloth unless `QueryFilter::cloth` is set; then `RayHit::cloth` and `RayHit::vertex` say what was hit, e.g. to grab it with
+`pin` and `movePin`. Overlaps and sweeps do not find it.
+
+**Limits.** Only its vertices touch things, so a sharp edge can show between two of them: make the body a little larger than what is drawn, or the
+mesh finer. Two cloths pass through each other. In a tight pile a few threads (about 1 in 100) may get through a fold
+even with `selfCollision`; it lies still after some 10 seconds. Something heavier than about ten times the cloth needs more `iterations`, or a joint
+(`JointType::Distance`) that carries the load. Characters are not held up by cloth.
+
+**What it costs.** Twenty flags of 651 vertices take about 6 to 9 ms per step on a small server processor (`--cloth-test` prints it for
+yours; Debug builds with Visual Studio do not optimize the solver and take two to eight times as long); at rest it costs nothing. Cloth that hangs on what does not move is stepped on all threads. Self-collision (two to six times
+as much), pins that can tear, and pins on Dynamic bodies need smaller steps of their own, one cloth after the other.
+`stats()` counts `cloths` and `clothVertices` (awake).
+
 ### Queries
 
 | Method | Notes |
@@ -4105,7 +4188,7 @@ squeezed. `contacts()` tells of the chassis only.
 
 `debugLines(out, center, radius)` gives the outlines of what collides, to draw over the picture (the
 sandbox does in its "Physics" panel). `stats()`: `bodies`, `active`, `joints`, `characters`,
-`vehicles`, `touching`, `stepMs`. `soundOcclusion(physics, filter)` is a ready query for
+`vehicles`, `cloths`, `clothVertices`, `touching`, `stepMs`. `soundOcclusion(physics, filter)` is a ready query for
 `Audio::setOcclusionQuery`: walls muffle what is behind them.
 
 ### Floating: WaterPhysics
@@ -4261,8 +4344,8 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** cloth: flags, curtains and sails, then clothing on characters.
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies, and wakes of boats on the ocean;
+- **Next:** clothing on characters.
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies with a volume, cloth that tears within the fabric or lies on other cloth, and wakes of boats on the ocean;
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,

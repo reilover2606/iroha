@@ -175,6 +175,26 @@ While all of it is limp, the entity follows the hips, `walk` waits, and `velocit
 
 A `surface` is one of `"grass" "dirt" "sand" "gravel" "stone" "wood" "metal" "snow" "water"`.
 
+### Cloth
+
+| | |
+|---|---|
+| `iroha.scene.cloth(name, {width, height, ...})` | A new entity: a sheet that hangs down from its position, facing +Z. |
+| `cloth()` | nil, or `{active, vertices, pins, touching, stretch, speed, center}`. |
+| `hold(point, by, breakForce)` | Take hold of it at the vertex closest to a point (world); `by`: an entity with a body, else the world. |
+| `letGo(point, radius)` | Free what is held there (default 0.1 m); `letGo()`: everywhere. Returns how many vertices came off. |
+| `pushCloth(impulse, point, radius)` | A blow, in N·s. |
+
+```lua
+flag = iroha.scene.cloth("flag", {width = 3, height = 2, cell = 0.1, fabric = "nylon", pins = "left", material = "red",
+                                  position = pole.worldPosition + {1.5, 7, 0}})
+```
+
+`fabric`: `"cotton"` (default), `"silk"`, `"nylon"`, `"jersey"`, `"wool"`, `"denim"`, `"leather"`, `"canvas"`, `"rubber"`; `weight`, `stretch`, `shear`, `bend`,
+`damping`, `friction` and `air` change it. `pins`: `"top"` (default), `"bottom"`, `"left"`, `"right"`, `"corners"`, `"none"`, or places on it, `{{0, 0}, {1, 0}}`
+(across and down, 0 to 1). `by`: the entity that holds them. Also `cell` (size of its mesh, 0.07 m), `breakForce` (N), `selfCollision`, `iterations`,
+`thickness`, `wind`, `gravity`, `layer`, `canSleep`, `parent`, `rotation`, `angles`, `scale`. What they mean: [hooks.md](hooks.md#cloth).
+
 ### Sound
 
 | | |
@@ -192,7 +212,7 @@ A `surface` is one of `"grass" "dirt" "sand" "gravel" "stone" "wood" "metal" "sn
 | `gravity()`, `setGravity(v)` | |
 | `joint{type, a, b, anchor, axis, min, max, ...}` | Joins `a` to `b`, or to the world without `b`. `type`: `"point"` (default), `"fixed"`, `"hinge"`, `"slider"`, `"distance"`, `"cone"`. `anchor` is in the world (default: at `a`). Also `anchorB`, `coneAngle`, `springFrequency`, `springDamping`, `friction`, `breakForce`, `collide`: as in `JointDesc`. |
 
-A `filter` is `{ignore = entity, layers = {0, 2}, sensors = true}`.
+A `filter` is `{ignore = entity, layers = {0, 2}, sensors = true, cloth = true}`; without `cloth`, rays pass through it.
 
 A joint has `valid()`, `value()` (angle, position or distance; nil once it is gone), `motor(speed, strength)`,
 `moveTo(value, strength)`, `release()` (motor off), `onBreak(function)` and `remove()`.
