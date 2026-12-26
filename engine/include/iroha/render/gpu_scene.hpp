@@ -805,6 +805,9 @@ struct GpuSceneConfig {
     VkFormat colorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
     /// Format of the velocity target (two channels: UV-space motion since last frame).
     VkFormat velocityFormat = VK_FORMAT_R16G16_SFLOAT;
+    /// The application's surface shader from the start (see GpuScene::setSurfaceShader), "" = the engine's.
+    /// Setting it later compiles every mesh shader a second time. create() fails if it cannot be loaded.
+    std::string surfaceShader;
     u32 maxInstances = 65536;
     u32 maxMaterials = 8192;
     u64 initialVertexCapacity = 1u << 20; ///< vertices (48 bytes each); grows as needed
@@ -1135,7 +1138,8 @@ public:
     /// (see shaders/iroha/custom.slang). Its hooks shade the materials whose
     /// Material::customShader is not 0; the others look as before. Every draw pipeline is
     /// rebuilt from the module; on failure (missing module or entry point, compile error)
-    /// the current ones stay and the error is returned. An empty name returns to the
+    /// the current ones stay and the error is returned. An application that always uses the same one
+    /// starts twice as fast with GpuSceneConfig::surfaceShader. An empty name returns to the
     /// engine's passes/mesh. Hot reload recompiles the module like any other.
     [[nodiscard]] Expected<void> setSurfaceShader(std::string_view module);
     /// @brief The module the meshes are drawn with ("passes/mesh" unless set).

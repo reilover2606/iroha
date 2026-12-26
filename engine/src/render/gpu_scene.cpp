@@ -1310,7 +1310,8 @@ struct GpuScene::Impl {
         // (or with broken) independent blending work too: color channels add up, the
         // alpha channel multiplies by (1 - source alpha). Target 0 holds the weighted
         // premultiplied colors (rgb) and the revealage (a), target 1 the weights.
-        if (auto mesh = createMeshPipelines("passes/mesh", meshPsos); !mesh) return Unexpected(mesh.error());
+        if (!config.surfaceShader.empty()) surfaceModule = config.surfaceShader;
+        if (auto mesh = createMeshPipelines(surfaceModule, meshPsos); !mesh) return Unexpected(mesh.error());
 
         GraphicsPipelineDesc composite;
         composite.vertex = {"passes/fullscreen", "vsMain"};

@@ -29,17 +29,21 @@ public float cloudLightThrough(SceneGlobals* g, GpuClouds* c, float3 worldPos) {
     float3 rel = worldPos - g.cameraPosition.xyz;
     float altitude = cloudAltitude(g, c, rel);
     float2 q = rel.xz - c.shadowPlane.xy * (altitude - c.shadowPlane.z);
-    float2 nearUv = (q - c.shadowWindow[0].xy) * c.shadowWindow[0].z;
-    float2 farUv = (q - c.shadowWindow[1].xy) * c.shadowWindow[1].z;
-    float2 a = abs(nearUv * 2.0 - 1.0), b = abs(farUv * 2.0 - 1.0);
-    float nearWeight = 1.0 - smoothstep(0.8, 0.96, max(a.x, a.y));
-    float farWeight = 1.0 - smoothstep(0.8, 0.96, max(b.x, b.y));
     float edge = 0.5 / float(c.shadowSize);
-    nearUv = clamp(nearUv, edge, 1.0 - edge);
-    farUv = clamp(farUv, edge, 1.0 - edge);
-    float far = lerp(c.state.sun, lightAt(c, sampleTexture2DLevel(c.shadowMap, SAMPLER_LINEAR_CLAMP, float2((farUv.x + 1.0) * 0.5, farUv.y), 0.0), altitude), farWeight);
-    float near = lightAt(c, sampleTexture2DLevel(c.shadowMap, SAMPLER_LINEAR_CLAMP, float2(nearUv.x * 0.5, nearUv.y), 0.0), altitude);
-    return lerp(1.0, lerp(far, near, nearWeight), c.shadowPlane.w);
+    uint map = c.shadowMap;
+    float light = c.state.sun;
+    // The far window over the average, then the near one over that. A loop, since this is part of
+    // every shader that is lit: the lookup is there only once.
+    for (uint k = 0; k < 2; ++k) {
+        uint w = 1 - k;
+        float2 uv = (q - c.shadowWindow[w].xy) * c.shadowWindow[w].z;
+        float2 a = abs(uv * 2.0 - 1.0);
+        float weight = 1.0 - smoothstep(0.8, 0.96, max(a.x, a.y));
+        uv = clamp(uv, edge, 1.0 - edge);
+        float4 v = sampleTexture2DLevel(map, SAMPLER_LINEAR_CLAMP, float2((uv.x + float(w)) * 0.5, uv.y), 0.0);
+        light = lerp(light, lightAt(c, v, altitude), weight);
+    }
+    return lerp(1.0, light, c.shadowPlane.w);
 }
 
 /// What the clouds let through to `worldPos` of directional light `light` (its index): 1 without

@@ -1061,6 +1061,7 @@ class Game : public iroha::Application {
 
 | `GpuSceneConfig` | Default | Meaning |
 |---|---|---|
+| `surfaceShader` | `""` | Start with an application's surface shader ([Custom shaders](#27-custom-shaders-surface-shaders-and-pass-hooks)) instead of setting it later with `setSurfaceShader`, which compiles every mesh shader twice. `create` fails if it cannot be loaded. |
 | `colorFormat` | `R16G16B16A16_SFLOAT` | Format of the color target given to `addPasses`. |
 | `velocityFormat` | `R16G16_SFLOAT` | Format of the velocity target given to `addPasses`. |
 | `maxInstances` | 65536 | Visible instances (draw records). Sizes the draw table and the command buffers. |
@@ -3434,7 +3435,8 @@ Behaviour:
   the subsurface and reflection target variants, OIT) from the module; the vertex
   shader and entry points are the engine's. On failure (no such module, a compile error)
   it returns the error and the current pipelines stay. `""` returns to `passes/mesh`.
-  `surfaceShader()` names the module in use.
+  `surfaceShader()` names the module in use. If it is always the same one, give it to `create` as
+  `GpuSceneConfig::surfaceShader`: the mesh shaders are then compiled once, not twice, at startup.
 - The hooks run in every color pass of the meshes (opaque, masked, blended,
   transmissive, OIT, and reflection probe captures, whose `vsProbe` / `psProbe` /
   `psProbeMasked` entries come from `passes/mesh.slang` too), and in the debug views that show the surface (base color, normals,

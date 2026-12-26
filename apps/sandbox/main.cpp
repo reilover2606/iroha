@@ -563,6 +563,7 @@ protected:
             sceneConfig.initialVertexCapacity = 1024;
             sceneConfig.initialIndexCapacity = 2048;
         }
+        if (options_.customShaders) sceneConfig.surfaceShader = "sandbox/surface";
         auto gpuScene = GpuScene::create(r, sceneConfig);
         if (!gpuScene) {
             log::error("GpuScene: {}", gpuScene.error().message);
@@ -1214,7 +1215,8 @@ protected:
         r.pipelines().removeReloadListener(reloadListener_);
         r.pipelines().destroy(falseColorPso_);
         r.pipelines().destroy(hdrPreviewPso_);
-        setCustomShaders(false);
+        for (u32 id : hookIds_) r.passHooks().remove(id);
+        hookIds_.clear();
         for (PipelineHandle p : {outlinePso_, fringePso_, vignettePso_}) r.pipelines().destroy(p);
         r.device().destroyImage(testDirt_);
         r.device().destroyImage(testGuiImage_);
