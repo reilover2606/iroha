@@ -56,6 +56,21 @@ void Scene::setPhysics(Physics* physics) {
         c.cloth = {};
         c.failed = false;
     }
+    for (auto [e, g] : registry_.view<Garment>().each()) {
+        if (physics_) physics_->destroyCloth(g.cloth);
+        if (physics_) physics_->destroyClothBody(g.body);
+        g.body = {};
+        if (g.instance.valid()) gpu_.releaseVertices(g.instance);
+        g.cloth = {};
+        g.instance = {};
+        g.stepped.clear();
+        g.failed = false;
+    }
+    for (auto [e, s] : registry_.view<ClothSurface>().each()) {
+        if (physics_) physics_->destroyClothBody(s.body);
+        s.body = {};
+        s.failed = false;
+    }
     if (physics_ && clothWind_) physics_->setWind({});
     clothWind_ = false;
     registry_.clear<BodySettling>();

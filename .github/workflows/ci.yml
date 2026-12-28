@@ -75,6 +75,8 @@ jobs:
           build\bin\Debug\iroha_sandbox.exe --vehicle-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           build\bin\Debug\iroha_sandbox.exe --cloth-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build\bin\Debug\iroha_sandbox.exe --clothes-test
 
       - name: Script test
         if: runner.os == 'Windows'
@@ -162,6 +164,10 @@ jobs:
           ${{ matrix.sandbox }} --cloth-test
           ${{ matrix.sandbox }} --cloth-scene-test --strict --no-gui
           ${{ matrix.sandbox }} --frames 40 --strict --no-gui --cloth --max-frame-delta 0.1 --size 640x360
+          # Clothes: the same three
+          ${{ matrix.sandbox }} --clothes-test
+          ${{ matrix.sandbox }} --clothes-scene-test --strict --no-gui
+          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --clothes --max-frame-delta 0.04 --size 640x360
           # The engine's functions for Lua, measured; then a script that uses them
           ${{ matrix.sandbox }} --script-test
           ${{ matrix.sandbox }} --frames 60 --strict --no-gui --script apps/sandbox/assets/scripts/guard.lua --max-frame-delta 0.1 --size 640x360

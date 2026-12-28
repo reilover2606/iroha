@@ -1883,6 +1883,29 @@ On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own.
 `--cloth-test` measures without a GPU: length and weight of what hangs, draping, wind, loads, tearing, a curtain with someone walking through,
 folds that cross, a balloon, and the same result for any number of threads.
 
+### Clothes (M50)
+
+A garment is a skinned mesh whose vertices are simulated instead of posed (`Garment`, `scene_garment.cpp`; the solver is the cloth's).
+
+- **When.** Clothes are stepped by `Scene::update` on the pose that is drawn, not by `stepPhysics` on the one before the animation: otherwise the skin would
+  come out by a frame's motion. They are soft bodies that are never added to the world (`ClothDesc::alone`), in small steps of 1/60 s divided by
+  `iterations`, however long the frame is. The world's bodies are asked for contacts, but get no push.
+- **The skin** (`ClothBodyData`) is the posed triangle surface in a tree of boxes that is refitted, not rebuilt. When it moves fast, up to six
+  poses on the way are kept, so that a leg does not jump over a hem. Each particle looks for the closest place, first where it was before,
+  and contacts are kept while the particle has slid less than 8 mm: half of the time went into looking.
+- **Which side.** Deep inside, the closest way out may be the wrong one: through the back of an arm. The particle's place on the skinned garment says which side
+  is right. Where the skin itself leaves no room, no contact is made.
+- **What always holds.** At the end of a step comes, in this order: out of the skin, no thread longer than 1.6 times its length, and not farther from its place on the
+  skin than `loose`. So the last wins where a body presses a shirt from two sides, and nothing is ever left behind.
+- **Taken along.** From one step to the next the targets are fitted with one rigid motion. What `inertia` leaves of it, and what is more than cloth can follow
+  in one frame, moves the garment along without its feeling it.
+- **Layers.** Garments that lie on others are stepped after them, on their surface.
+- **Drawing.** Simulated are the vertices that `coarserCloth` leaves (shortest edges collapse; at the least, vertices at one place become one and slivers go, whose
+  short edges would set the pace for all). Each drawn vertex is carried by a triangle: place, height, normal and tangent. They go to the
+  GPU in place of the skinning pass (`GpuScene::overrideVertices`), so shadows, motion vectors and ray tracing need nothing new.
+
+`--clothes-test` dresses a mannequin made of code and measures how much of each garment is inside the body, how far it strays and stretches.
+
 `--physics-test` runs without a GPU and measures against known results: fall times, bounce heights,
 friction angles, floating depths, a jump's height, the walk on stairs and slopes, and that one thread and
 four give the same heap to the last bit.

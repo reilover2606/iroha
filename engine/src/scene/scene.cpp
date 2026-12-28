@@ -131,6 +131,8 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_destroy<Vehicle>().connect<&Scene::onVehicleDestroyed>(*this);
     registry_.on_destroy<Ragdoll>().connect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_destroy<Cloth>().connect<&Scene::onClothDestroyed>(*this);
+    registry_.on_destroy<Garment>().connect<&Scene::onGarmentDestroyed>(*this);
+    registry_.on_destroy<ClothSurface>().connect<&Scene::onClothSurfaceDestroyed>(*this);
     registry_.on_construct<Camera>().connect<&Scene::onCameraCreated>(*this);
     registry_.on_destroy<Camera>().connect<&Scene::onCameraDestroyed>(*this);
 }
@@ -155,6 +157,8 @@ Scene::~Scene() {
         if (c.ownMesh.valid()) gpu_.destroyMesh(c.ownMesh);
     }
     registry_.on_destroy<Cloth>().disconnect<&Scene::onClothDestroyed>(*this);
+    registry_.on_destroy<Garment>().disconnect<&Scene::onGarmentDestroyed>(*this);
+    registry_.on_destroy<ClothSurface>().disconnect<&Scene::onClothSurfaceDestroyed>(*this);
     registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().disconnect<&Scene::onVehicleDestroyed>(*this);
@@ -859,6 +863,9 @@ void Scene::update() {
     poseSkins();
     applyMorphWeights();
     drawCloths();
+    const f64 time = drawnTime();
+    wearGarments(static_cast<f32>(std::max(time - wornTime_, 0.0)));
+    wornTime_ = time;
 
     // 4. Sound: the listener and the sources.
     updateSounds();

@@ -2997,6 +2997,33 @@ bool GpuScene::setVertices(InstanceHandle instance, std::span<const glm::vec3> p
     return true;
 }
 
+bool GpuScene::overrideVertices(InstanceHandle instance, std::span<const Vertex> vertices) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    const MeshRecord* mesh = inst ? s.meshes.get(inst->mesh) : nullptr;
+    if (!mesh || !inst->deformed() || !mesh->supplied.empty() || vertices.size() != mesh->vertexCount) return false;
+    if (inst->own.empty()) { // no motion from the pose to these
+        inst->own.assign(vertices.begin(), vertices.end());
+        inst->ownBefore.resize(inst->own.size());
+        Impl::keepOwn(*inst);
+    }
+    s.beginDeform(*inst);
+    inst->own.assign(vertices.begin(), vertices.end());
+    s.endDeform(*inst);
+    return true;
+}
+
+void GpuScene::releaseVertices(InstanceHandle instance) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    const MeshRecord* mesh = inst ? s.meshes.get(inst->mesh) : nullptr;
+    if (!mesh || inst->own.empty() || !mesh->supplied.empty()) return;
+    s.beginDeform(*inst);
+    inst->own.clear();
+    inst->ownBefore.clear();
+    s.endDeform(*inst);
+}
+
 std::span<const f32> GpuScene::morphWeights(InstanceHandle instance) const {
     const InstanceRecord* inst = impl_->instances.get(instance);
     return inst ? std::span<const f32>(inst->weights) : std::span<const f32>();

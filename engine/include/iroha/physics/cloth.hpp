@@ -36,6 +36,15 @@ struct ClothHandle {
     friend bool operator==(const ClothHandle&, const ClothHandle&) = default;
 };
 
+/// @brief A body that cloth lies on and that moves by its vertices: the posed skin of a character, for clothes. See
+/// Physics::createClothBody.
+struct ClothBodyHandle {
+    u32 index = ~0u;
+    u32 generation = 0;
+    [[nodiscard]] bool valid() const { return index != ~0u; }
+    friend bool operator==(const ClothBodyHandle&, const ClothBodyHandle&) = default;
+};
+
 /// @brief What cloth is made of, in the units of textile laboratories: a finer or coarser mesh of the
 /// same fabric behaves alike.
 struct ClothFabric {
@@ -91,6 +100,22 @@ struct ClothDesc {
     u8 layer = 0;             ///< as BodyDesc::layer
     bool canSleep = true;
     u64 userData = 0;         ///< yours. With a Scene, the entity
+
+    // For clothes. Scene::setGarment does all of it.
+    /// Where each vertex starts, in the world, if not as cut (then position and rotation do not count): on a posed character.
+    std::vector<glm::vec3> start;
+    /// m that each vertex may get away from where it belongs (Physics::setClothTargets): 0 = sewn on there, infinity = free. Empty: all free.
+    std::vector<f32> loose;
+    /// Pulls each vertex back there: about 1 / shape seconds. 0 = not at all, 5 = a stiff coat, 20 = moves a little.
+    f32 shape = 0.f;
+    /// How much of its wearer's own way it feels: how the targets move as a whole. 1 = all, it trails behind; 0 = as if they stood still.
+    /// Less for characters that dart about. When they are put somewhere else, or a frame takes long, it is taken along anyway.
+    f32 inertia = 1.f;
+    /// What it lies on, beside bodies.
+    std::vector<ClothBodyHandle> bodies;
+    /// Only Physics::stepCloth and stepCloths step it, when the pose it is drawn with is known, in as many small steps as the time
+    /// takes (`iterations` for 1/60 s). It pushes no bodies, is not stopped by characters, and rays do not find it.
+    bool alone = false;
 
     /// @brief A rectangle of size.x by size.y meters in cells.x by cells.y cells, upright, facing +Z: from the
     /// top left corner at (-size.x / 2, 0, 0) down to -size.y. Vertex = row * (cells.x + 1) + column.

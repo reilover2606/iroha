@@ -195,6 +195,26 @@ flag = iroha.scene.cloth("flag", {width = 3, height = 2, cell = 0.1, fabric = "n
 (across and down, 0 to 1). `by`: the entity that holds them. Also `cell` (size of its mesh, 0.07 m), `breakForce` (N), `selfCollision`, `iterations`,
 `thickness`, `wind`, `gravity`, `layer`, `canSleep`, `parent`, `rotation`, `angles`, `scale`. What they mean: [hooks.md](hooks.md#cloth).
 
+### Clothes
+
+| | |
+|---|---|
+| `dress(model, garment, {over, sewnAbove, loose, ...})` | The part `garment` of a character that was spawned from `model` moves like cloth. |
+| `clothes(garment)` | nil, or what `cloth()` returns. |
+| `setClothes(garment, {active, range})` | `active = false`: skinned like the rest of it. |
+| `undress(garment)` | For good. False if it is not worn. |
+
+```lua
+hero = iroha.scene.spawn("hero")
+hero:dress("hero", "skirt", {over = "body", fabric = "wool", sewnAbove = 1.0, loose = 0.5})
+hero:dress("hero", "cape", {over = {"body", "skirt"}, sewnAbove = 1.4, loose = 0.9, vertices = 400, range = 30})
+```
+
+Parts go by the names of the model's nodes. `over`: what is worn or bare beneath. `loose` (0.3): how far it may get from the skin, m; with `sewnAbove`, a height in the
+model, it holds there and gets looser over the next `within` (0.3) m below. Also `shape`, `inertia`, `vertices`, `range`, `fabric` and its
+values, `thickness`, `iterations`, `selfCollision`, `wind`, `gravity`, `layer`. The application must set `LuaApiDesc::modelData`. What they mean:
+[hooks.md](hooks.md#clothes).
+
 ### Sound
 
 | | |

@@ -145,6 +145,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--frames N` | Quit after N frames. |
 | `--strict` | Exit with code 3 if the Vulkan validation layer reported any error. |
 | `--capture F` | Screenshot frame 30 (or the last frame) to `F`, a `.png` or `.ppm` file (`Renderer::requestScreenshot`: after post-processing, without the debug UI). |
+| `--capture-frame N` | With `--capture`: that frame instead of frame 30. |
 | `--capture-region X,Y,W,H` | With `--capture`: only that rectangle, in pixels from the top-left corner (clipped to the screen). |
 | `--no-gui` | Disable the Dear ImGui debug UI. |
 | `--no-shadow-reuse` | Draw every shadow map every frame (`ShadowSettings::reuse`). Also in the GUI, to compare frame times. |
@@ -249,6 +250,9 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--cloth` | Add a stage with a flag, washing on a line, a curtain a robot walks through with a scarf in the hand, a laid table, silk over a ball, a ball in a hammock and a cart under sail. V throws a ball. |
 | `--cloth-test` | Hang, drape, blow, load and tear cloth without a window or a GPU, then exit (4 if a check fails). Takes half a minute. |
 | `--cloth-scene-test` | Check cloth in a scene and what is drawn of it, then exit (4 if a check fails). Needs a GPU; part of `--self-test`. |
+| `--clothes` | Add a stage where people in shirt, skirt and cape stand, walk, run, spin, bend, wave and sit. The "Physics" panel gives them a belly, lets all do the same, and changes between cloth and plain skinning. The camera starts there. |
+| `--clothes-test` | Dress a mannequin that does all of this, at 8 to 144 frames per second and as an editor would, without a window or a GPU, then exit (4 if a check fails). Takes half a minute. |
+| `--clothes-scene-test` | Check clothes in a scene and what is drawn of them, then exit (4 if a check fails). Needs a GPU; part of `--self-test`. |
 | `--ragdolls` | Add a stage where robots go their rounds, are knocked down by balls, fall down stairs, and get up again; one hangs from a bar, one has a limp arm. V throws a ball, K knocks everybody down. In `--vehicles`, a crash (or T) throws the rider off the motorcycle; R puts them back. |
 | `--ragdoll-test` | Check ragdolls and exit (4 if a check fails). Needs a GPU, as models do; part of `--self-test`. |
 | `--vehicle-test` | Accelerate, brake, turn, climb, jump and lean without a window or a GPU, then exit (4 if a check fails). Takes a second. |

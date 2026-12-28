@@ -5,6 +5,8 @@
 
 #include "iroha/physics/physics.hpp"
 
+#include "physics/cloth_body.hpp"
+
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/Body/Body.h>
@@ -62,6 +64,30 @@ struct ClothData {
     f32 apart = 0.f;             ///< distance kept between its own folds
     f32 edge = 0.f;              ///< how long its edges are, on average
 
+    // Clothes.
+    bool alone = false;
+    bool aimed = false;                ///< it was told where its particles belong; until then, where they started
+    f32 shape = 0.f, inertia = 1.f;
+    std::vector<f32> loose;            ///< of each particle; empty: free
+    std::vector<glm::vec3> from, to;   ///< where they belong: before the next step, and after it
+    struct Lies {
+        ClothBodyHandle handle;
+        std::vector<u32> hints;        ///< of each particle: the triangle it was close to
+        u64 seen = 0;                  ///< its version that the last step went to
+        const ClothBodyData* body = nullptr; ///< during a step
+    };
+    std::vector<Lies> lies;
+    bool carried = false;              ///< taken along in the next step
+    glm::vec3 carryBy{0.f}, carryAround{0.f};
+    glm::quat carryTurn{1.f, 0.f, 0.f, 0.f};
+    struct Contact {
+        u32 particle = 0;
+        JPH::Vec3 point, normal, speed; ///< on the surface at the end of the step, in the world
+        JPH::Vec3 from;                 ///< the particle from there, when it was found
+    };
+    std::vector<Contact> contacts, contactsBefore; ///< body by body, by particle
+    std::vector<usize> contactEnds;    ///< of each body
+
     std::vector<glm::vec3> before, now; ///< particles in the world
     u32 touching = 0;            ///< written by the listener
     std::array<glm::vec3, 8> air{}; ///< wind at the corners of its bounds
@@ -77,6 +103,7 @@ struct ClothData {
 
     /// Unless it was told otherwise, it passes through what holds it.
     [[nodiscard]] bool collidesWith(const JPH::BodyID& body) const;
+    [[nodiscard]] bool toldOf(const JPH::BodyID& body) const;
     [[nodiscard]] Pin* pinOf(u32 particle);
     [[nodiscard]] const Pin* pinOf(u32 particle) const { return const_cast<ClothData*>(this)->pinOf(particle); }
 };

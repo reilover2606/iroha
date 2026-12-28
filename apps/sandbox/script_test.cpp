@@ -1,5 +1,7 @@
 #include "script_test.hpp"
 
+#include "mannequin.hpp"
+
 #include <iroha/script/lua_api.hpp>
 
 #include <lua.hpp>
@@ -336,12 +338,15 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
     const SceneSettings before = scene.settings;
     const Entity camera = scene.activeCamera();
     const usize entities = scene.entityCount();
+    const Mannequin person = Mannequin::make(0.045f);
+    const auto mannequin = scene.gpu().uploadModel(person.model);
     {
         State s(check);
         std::vector<std::string> errors;
         const auto api = install(s, {.scene = &scene,
-                                     .model = [&](std::string_view n) { return n == "robot" ? model : ModelHandle{}; },
+                                     .model = [&](std::string_view n) { return n == "robot" ? model : n == "mannequin" && mannequin ? *mannequin : ModelHandle{}; },
                                      .mesh = [&](std::string_view n) { return n == "box" ? box : MeshHandle{}; },
+                                     .modelData = [&](std::string_view n) { return n == "mannequin" ? &person.model : nullptr; },
                                      .waterDepth = [](const glm::vec3& p) { return p.y < 0.f ? -p.y : 0.f; },
                                      .onError = [&](std::string_view m) { errors.emplace_back(m); }});
         if (!api) return check.failed + 1;
@@ -608,6 +613,16 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
                 fails("a robot of cloth", "is no cloth", robot.letGo, robot)
                 iroha.world.setWind{speed = 6, direction = 0}
 
+                -- Clothes.
+                dressed = iroha.scene.spawn("mannequin", {position = origin + {-9, 4, 0}})
+                check(dressed:dress("mannequin", "skirt", {over = "body", fabric = "wool", sewnAbove = 0.95, loose = 0.5, iterations = 8}), "a skirt")
+                check(dressed:dress("mannequin", "cape", {over = {"body", "skirt"}, sewnAbove = 1.35, loose = 0.8, inertia = 0.5, vertices = 300}), "a cape")
+                check(dressed:clothes("skirt").vertices == 0 and dressed:clothes("shirt") == nil, "clothes from the next frame on")
+                fails("no hat", "has no part 'hat'", dressed.dress, dressed, "mannequin", "hat")
+                fails("an unknown model", "there is no model 'x'", dressed.dress, dressed, "x", "cape")
+                fails("inertia of 2", "0 to 1", dressed.dress, dressed, "mannequin", "cape", {inertia = 2})
+                fails("a shirt that is only skin", "wears no 'shirt'", dressed.setClothes, dressed, "shirt", {active = true})
+
                 -- Limp, and up again.
                 check(robot:ragdoll() == nil, "no ragdoll yet")
                 fails("limp without a ragdoll", "has no ragdoll", robot.goLimp, robot)
@@ -639,6 +654,11 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
                 check(banner:cloth().pins == 2, "a banner on the door")
                 local hit = iroha.physics.raycast(f.center + {0, 0, 2}, {0, 0, -1}, 4, {cloth = true})
                 check(hit and hit.entity == flag, "a ray finds it")
+                local cape = dressed:clothes("cape")
+                check(cape.vertices > 150 and cape.vertices < 310 and near(cape.center.x, origin.x - 9, 1), "a cape: " .. cape.vertices .. tostring(cape.center))
+                check(dressed:undress("skirt") and dressed:clothes("skirt") == nil and not dressed:undress("skirt"), "a skirt comes off")
+                dressed:setClothes("cape", {active = false})
+                dressed:destroy()
                 flag:pushCloth({0, 0, -0.2}, f.center)
                 check(flag:letGo(origin + {4.5, 4, 0}) >= 1 and flag:letGo() >= 10 and flag:cloth().pins == 0, "let go")
                 check(flag:hold(f.center) and flag:cloth().pins == 1, "held by its middle")
@@ -685,6 +705,7 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
     scene.settings = before;
     if (scene.valid(camera)) scene.setActiveCamera(camera);
     log::info("script test: {} of {} checks passed in a scene", check.done - check.failed, check.done);
+    if (mannequin) scene.gpu().destroyModel(*mannequin);
     return check.failed;
 }
 

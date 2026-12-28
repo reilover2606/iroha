@@ -45,6 +45,8 @@ namespace iroha {
 class Input;
 class Scene;
 
+struct ModelData;
+
 /// @brief What scripts get. A part left null or false is missing from the table.
 struct LuaApiDesc {
     Scene* scene = nullptr; ///< iroha.scene and entities; its Physics (Scene::setPhysics), if any, is iroha.physics
@@ -60,6 +62,8 @@ struct LuaApiDesc {
     // not know: the script gets an error. Unset: scripts cannot use these at all.
     std::function<ModelHandle(std::string_view name)> model;
     std::function<MeshHandle(std::string_view name)> mesh;
+    /// The same model as it was loaded, for clothes: entity:dress. Null = unknown. It is only looked at during the call.
+    std::function<const ModelData*(std::string_view name)> modelData;
     std::function<MaterialHandle(std::string_view name)> material;
     std::function<SoundHandle(std::string_view name)> sound;
     std::function<CollisionGeometryHandle(std::string_view name)> geometry;

@@ -1109,6 +1109,7 @@ returns false.
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
 | `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset, vertices}` per morph target (empty if none). |
+| `overrideVertices(instance, vertices)`, `releaseVertices(instance)` | Draw an instance of a skinned or morphed mesh with these vertices (a `Vertex` for each of the mesh, in object space) instead of its pose, until released: for skins you compute. `Garment`s use it. |
 | `createDynamicMesh(vertices, indices, name)` | A mesh whose vertices you move each frame: cloth, or anything you compute. Each instance has vertices of its own, which start as these; triangles and UVs stay. Drawn as a whole, without clusters. |
 | `createStrandMesh(StrandMeshDesc)` | Hair, fur or grass strands as camera-facing ribbons; see [Anisotropy and hair](#anisotropy-and-hair). Fails on a strand of fewer than 2 points, point counts that do not add up to the points given, or a root width that is not positive. |
 | `meshStrandWidth(mesh)` | A strand mesh's (root, tip) widths; nullopt for other meshes. |
@@ -2446,6 +2447,8 @@ the first four components below to every entity.
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
 | `Ragdoll` | `desc` (a `RagdollDesc`), `muscles` | The model can go limp. The rest is managed. See [Ragdolls](#ragdolls). |
 | `Cloth` | `desc` (a `ClothDesc`), `ties`, `uvs`, `pulls` | The entity is cloth; its dynamic mesh follows. `cloth` is managed. See [Cloth](#cloth). |
+| `Garment` | `mesh`, `desc` (a `GarmentDesc`), `active` | The skinned mesh is worn as cloth. The rest is managed. See [Clothes](#clothes). |
+| `ClothSurface` | `mesh` | Garments lie on it. See [Clothes](#clothes). |
 | `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
@@ -2481,7 +2484,7 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
-| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `createCloth`, `setCloth`, `removeCloth`, `cloth`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
+| `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `createCloth`, `setCloth`, `removeCloth`, `cloth`, `dress`, `setGarment`, `removeGarment`, `setClothSurface`, `garmentCloth`, `stepGarments`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
 | `settings` | `SceneSettings{environment, shadows, fog, transparency, subsurface, reflections, probes, caustics, sunShafts, clouds, wind, windField, reverb}`, copied into every view. |
@@ -4165,7 +4168,7 @@ It stops by itself once the cloth lies still. Dynamic bodies count as fixed then
 `pin` and `movePin`. Overlaps and sweeps do not find it.
 
 **Limits.** Only its vertices touch things, so a sharp edge can show between two of them: make the body a little larger than what is drawn, or the
-mesh finer. Two cloths pass through each other. In a tight pile a few threads (about 1 in 100) may get through a fold
+mesh finer. Two cloths pass through each other, except for [clothes](#clothes). In a tight pile a few threads (about 1 in 100) may get through a fold
 even with `selfCollision`; it lies still after some 10 seconds. Something heavier than about ten times the cloth needs more `iterations`, or a joint
 (`JointType::Distance`) that carries the load. Characters are not held up by cloth.
 
@@ -4173,6 +4176,79 @@ even with `selfCollision`; it lies still after some 10 seconds. Something heavie
 yours; Debug builds with Visual Studio do not optimize the solver and take two to eight times as long); at rest it costs nothing. Cloth that hangs on what does not move is stepped on all threads. Self-collision (two to six times
 as much), pins that can tear, and pins on Dynamic bodies need smaller steps of their own, one cloth after the other.
 `stats()` counts `cloths` and `clothVertices` (awake).
+
+### Clothes
+
+Skinned meshes of a character that move like cloth, on the skin of the one who wears them: shirts, skirts, capes, coats, hair pieces, bags.
+A model with a node for the body and one for each garment, all on the same skeleton, needs one call per garment:
+
+```cpp
+const auto data = *iroha::assets::loadGltf("hero.glb");               // keep it while you dress characters
+hero_ = scene_->instantiate(*gpu_->uploadModel(data));
+scene_->dress(hero_, data, "skirt", {"body"}, {
+    .cloth = {.fabric = iroha::ClothFabric::wool(), .iterations = 15},
+    .looseAt = [](const iroha::Vertex& v) { return glm::clamp((1.f - v.position.y) * 1.5f, 0.f, 0.5f); }}); // sewn on at y = 1 m
+scene_->dress(hero_, data, "cape", {"body", "skirt"}, {...});          // over both
+```
+
+The scene has a `Physics` (`setPhysics`). Then nothing more is to do: `update()` steps the clothes on the very pose it draws, by the time that
+`stepPhysics` went on. They follow animations, ragdolls, joints moved by hand, morph targets (a belly slider) and the entity's scale; they
+feel the scene's wind and touch the bodies of the world, but not those of their wearer. Paused, they go with the character as they hang.
+
+| `GarmentDesc` | |
+|---|---|
+| `loose`, `looseAt(vertex)` | Meters that each vertex may get away from where the skin alone would put it. 0 = sewn on, infinity = free. Neither set: 0.3 m. This is what makes clothes last: whatever happens, none goes farther. Tight clothes 0.02 to 0.1, sleeves 0.1, a hem 0.5, the end of a cape 1. |
+| `on` | What it lies on: entities with a `ClothSurface`, or other `Garment`s. `dress` fills it in from the names. |
+| `vertices` | Simulate at most about that many, and let them carry the mesh that is drawn: for dense meshes, thick ones, buttons and trim. 0 = every vertex. |
+| `range` | Meters from the active camera, beyond which it is skinned as usual, for next to nothing. 0 = always cloth. It changes over within 0.25 s. |
+| `cloth` | A `ClothDesc` of which these count: `fabric`, `thickness` (0.008 suits clothes), `iterations` (for 1/60 s, whatever the frame rate; 15), `selfCollision`, `wind`, `gravityFactor`, `layer`, and the next two. |
+| `cloth.shape` (0) | Pulls it back to its cut: 5 = a stiff coat, 20 = moves a little. |
+| `cloth.inertia` (1) | How much of its wearer's own way it feels. 1 = it trails behind; 0 = as if they stood still. 0.3 to 0.5 for characters that dart about. Whoever is put somewhere else takes their clothes along, whatever this is. |
+
+| `Scene` | |
+|---|---|
+| `dress(root, model, garment, {bodies}, desc)` | As above. Returns how many meshes it is (0 with a log: no such node). Dress from the inside out. |
+| `setGarment(entity, mesh, desc)`, `removeGarment(entity)` | The same for any entity that draws `mesh` (a `shared_ptr<const MeshData>`), with a skin or morph targets. |
+| `setClothSurface(entity, mesh)` | Garments can lie on this entity's mesh as it is posed. A simpler mesh with the same skin will do, and is faster. |
+| `garmentCloth(entity)` | The `ClothHandle` while it is cloth, for `Physics::state`, `addClothImpulse`, `setCollide`. It changes when the character's shape does. |
+| `stepGarments(dt, steps)` | Go on by hand, for editors: see below. |
+| `Garment::active` | False: skinned as usual, from the next moment on. Hidden garments cost nothing either. |
+
+**In an editor.** Nothing has to run in real time, so take more of everything, and go on until it lies still:
+
+```cpp
+desc.cloth.iterations = 40;
+desc.cloth.selfCollision = true;                       // folds lie on each other
+scene_->dress(hero_, data, "shirt", {"body"}, desc);   // again, to change the desc
+// Each frame, while the world stands still (no stepPhysics):
+scene_->stepGarments(1.f / 60.f, 2);
+scene_->update();
+```
+
+When the character's shape or size changes, the garment is cut anew for it and keeps hanging as it did. What was made without a
+skeleton gets one with `copySkin(garment, body)` before the model is uploaded: every vertex takes the joints and weights of the closest place of the body.
+`coarserCloth(mesh, count, loose)` is what `vertices` does, to look at or to bake. `Garment::drawn` holds the vertices as they are drawn, in the
+entity's space: export them, or bake them into a pose.
+
+**Without a scene**: `ClothDesc::start`, `loose`, `shape`, `inertia`, `bodies`, and `alone = true`, which keeps `Physics::step` away from it.
+
+| `Physics` | |
+|---|---|
+| `createClothBody(vertices, indices)`, `destroyClothBody`, `valid` | A surface that cloth lies on and that is not rigid: a skin, another cloth. Best closed; cloth goes in where it is open. |
+| `moveClothBody(body, vertices)` | Where it is at the end of the cloths' next step. |
+| `setClothBodies(c, bodies)`, `setClothTargets(c, positions)` | What the cloth lies on, and where each of its vertices belongs at the end of its next step. |
+| `stepCloths(cloths, dt)` | Many at once, on all threads, in as many small steps as `dt` takes. |
+| `carryCloth(c, by, turn, around)` | In its next step it is taken along by this without feeling it. |
+| `parallel(count, work)` | Run `work(k)` on its threads. |
+
+**Limits.** The inner garment moves the outer one, not the other way round. Where the body goes through itself, as in an armpit of an arm held close,
+nothing can be outside; `loose` decides there. A vertex may be a few millimeters inside for a moment when limbs are fast: `thickness` hides it, and
+so does cutting the skin under tight clothes out of the body that is drawn (a `ClothSurface` can be another mesh than the drawn one).
+Below 15 frames per second a runner's clothes start to clip.
+
+**What it costs.** A cape or a skirt of about 1200 vertices takes 4 to 8 ms per frame on one thread of a small server processor, a tight shirt of 2700 vertices 9
+to 11; garments are spread over the threads of the `Physics`. `vertices = 400` brings each to about 2 ms, which is the thing to do in a game;
+`range` leaves the crowd in the distance out. `--clothes-test` prints it for yours.
 
 ### Queries
 
@@ -4285,6 +4361,7 @@ If your scripts run in environments of their own (`sol::environment`, `_ENV`), p
 | `scene`, `audio`, `input` | What scripts reach. Null: that part is missing. They must outlive the `LuaApi`. |
 | `physics`, `world` | false: no bodies, characters and rays; no wind and sky. |
 | `global` | The table's name, `"iroha"`. Empty: no global; use `push`. |
+| `modelData` | A name to the `ModelData` it was loaded as, null = unknown: for `entity:dress`. |
 | `model`, `mesh`, `material`, `sound`, `geometry` | A name in a script to a handle. An invalid handle = unknown, an error for the script. Unset: scripts cannot use these. |
 | `waterDepth` | How deep a point is under water, for `iroha.world.waterDepth`. At sea: `const auto w = ocean.surfaceAt({p.x, p.z}); return w.wet ? std::max(w.height - p.y, 0.f) : 0.f;` |
 | `pushVector` | Give scripts your own vector type instead of `iroha.vec3`. Taking vectors needs no hook: anything with `x`, `y`, `z` works. |
@@ -4344,8 +4421,7 @@ target_compile_definitions(my_game PRIVATE MY_SHADER_SOURCE_DIR="${CMAKE_CURRENT
 
 Planned (see [roadmap.md](roadmap.md)):
 
-- **Next:** clothing on characters.
-- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies with a volume, cloth that tears within the fabric or lies on other cloth, and wakes of boats on the ocean;
+- **Later:** for scripts, materials, fog volumes and probes, loading of assets, and waiting inside coroutines; for physics, vehicles on tracks, soft bodies with a volume, cloth that tears within the fabric or lies on other cloth (beyond clothes), and wakes of boats on the ocean;
   for sound, rain and thunder, and rustling at each tree;
   for animation, additive clips, root motion, masks per joint and inverse
   kinematics; for reflections, stochastic rays (importance-sampled lobes with a denoiser,

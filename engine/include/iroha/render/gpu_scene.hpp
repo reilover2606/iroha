@@ -1083,6 +1083,10 @@ public:
     /// instance that is not set again costs nothing. Returns false for another number of positions or another kind of mesh.
     bool setVertices(InstanceHandle instance, std::span<const glm::vec3> positions, std::span<const glm::vec3> normals = {},
                      std::span<const glm::vec4> tangents = {});
+    /// @brief Draw an instance of a skinned or morphed mesh with these vertices (one for each of the mesh's, in object space) instead of its pose, from
+    /// the next frame on, until they are released: for skins that the application computes. As setVertices for the rest.
+    bool overrideVertices(InstanceHandle instance, std::span<const Vertex> vertices);
+    void releaseVertices(InstanceHandle instance);
     /// @brief The instance's morph weights (empty if its mesh has no morph targets).
     [[nodiscard]] std::span<const f32> morphWeights(InstanceHandle instance) const;
     /// @brief Object-space bounding sphere the instance is culled with (skinned: its current pose).

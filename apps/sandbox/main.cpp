@@ -58,6 +58,7 @@
 //   --capture F     screenshot frame 30 (or the last frame of a shorter --frames run) to
 //                   F, a .png or .ppm (Renderer::requestScreenshot: after post-processing,
 //                   without the debug UI)
+//   --capture-frame N  that frame instead
 //   --capture-region X,Y,W,H  capture only that rectangle (pixels from the top left)
 //   --gui-max-textures N   textures the debug UI can show at once (default 1024)
 //   --world-offset X,Y,Z   move the scene and camera far from the origin (precision checks)
@@ -136,7 +137,10 @@
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
 //   --script-test   check those functions as far as they need no scene, and exit (no window)
 //   --physics-test  drop, stack, walk, float and measure, and exit (no window)
+//   --clothes       people in shirt, skirt and cape who walk, run, spin, bend, wave and sit
+//   --clothes-test  dress a mannequin, move it, and check that its clothes stay on and outside (no window)
 //   --cloth-test    hang, drape, blow, pull and tear cloth, and exit (no window)
+//   --clothes-scene-test  check Scene::dress and what is drawn of it, and exit; part of --self-test
 //   --cloth-scene-test  check cloth that is an entity, and what is drawn of it, and exit; part of --self-test
 //   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
@@ -219,6 +223,8 @@
 
 #include "cloth_demo.hpp"
 #include "cloth_test.hpp"
+#include "garment_demo.hpp"
+#include "garment_test.hpp"
 #include "cloud_test.hpp"
 #include "float_demo.hpp"
 #include "fly_camera.hpp"
@@ -342,6 +348,8 @@ const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
 /// Center of the --ragdolls stage.
 const glm::vec3 kStagePosition(-90.f, 0.f, 45.f);
+/// Center of the --clothes stage.
+const glm::vec3 kWardrobePosition(-90.f, 0.f, 104.f);
 /// Center of the --cloth stage.
 const glm::vec3 kLinenPosition(-90.f, 0.f, 80.f);
 /// Center of the --vehicles course.
@@ -436,6 +444,8 @@ struct SandboxOptions {
     bool vehicles = false;
     bool ragdolls = false;
     bool cloth = false;
+    bool clothes = false;
+    u64 captureFrame = 0; ///< 0 = 30
     bool floaters = false;
     bool oceanTest = false;
     std::optional<CloudSky> clouds;
@@ -447,6 +457,7 @@ struct SandboxOptions {
     std::filesystem::path cloudGallery;
     bool ragdollTest = false;
     bool clothSceneTest = false;
+    bool clothesSceneTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -583,6 +594,11 @@ protected:
         if (options_.ragdollTest) {
             const bool good = testSceneRagdolls();
             requestQuit(good ? 0 : 4);
+            return true;
+        }
+
+        if (options_.clothesSceneTest) {
+            requestQuit(sandbox::testSceneClothes(*scene_) == 0 ? 0 : 4);
             return true;
         }
 
@@ -889,6 +905,11 @@ protected:
             if (!options_.view) lookFrom(kLinenPosition + glm::vec3(0.5f, 4.f, 13.f), kLinenPosition + glm::vec3(0.f, 1.2f, -1.f));
         }
 
+        if (options_.clothes) {
+            createWardrobe();
+            if (!options_.view) lookFrom(kWardrobePosition + glm::vec3(0.f, 2.f, 7.5f), kWardrobePosition + glm::vec3(0.f, 0.8f, 0.f));
+        }
+
         if (options_.vehicles) {
             createCourse();
             if (course_ && options_.view) course_->free();
@@ -998,6 +1019,7 @@ protected:
             if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (linen_) linen_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
+            if (wardrobe_) wardrobe_->update(static_cast<f32>(time().delta));
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
                 if (const auto v = course_->chase(static_cast<f32>(time().delta))) lookFrom(v->eye, v->target);
@@ -1275,6 +1297,7 @@ protected:
         if (yard_) yard_->report();
         if (stage_) stage_->report();
         if (linen_) linen_->report();
+        if (wardrobe_) wardrobe_->report();
         if (afloat_ && ocean_) afloat_->report(*ocean_, *waterPhysics_);
         if (course_) course_->report();
         if (pool_ && physics_) {
@@ -2064,6 +2087,11 @@ private:
         linen_ = std::make_unique<sandbox::ClothDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kLinenPosition);
     }
 
+    void createWardrobe() {
+        if (wardrobe_ || !startPhysics()) return;
+        wardrobe_ = std::make_unique<sandbox::GarmentDemo>(*scene_, boxMesh(), kWardrobePosition);
+    }
+
     /// On the sea's level: off the platform, or off the beach.
     [[nodiscard]] glm::vec3 floatersAt() const {
         const glm::vec2 xz = ocean_ && ocean_->hasSeabed() ? kShorePosition + glm::vec2(-52.f, -26.f) : glm::vec2(-32.f, 32.f);
@@ -2137,6 +2165,12 @@ private:
             lookFrom(kLinenPosition + glm::vec3(0.5f, 4.f, 13.f), kLinenPosition + glm::vec3(0.f, 1.2f, -1.f));
         }
         if (linen_) linen_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Clothes");
+        if (!wardrobe_ && ImGui::Button("dress people")) {
+            createWardrobe();
+            lookFrom(kWardrobePosition + glm::vec3(0.f, 2.f, 7.5f), kWardrobePosition + glm::vec3(0.f, 0.8f, 0.f));
+        }
+        if (wardrobe_) wardrobe_->gui();
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
@@ -2150,6 +2184,7 @@ private:
         yard_.reset();
         stage_.reset();
         linen_.reset();
+        wardrobe_.reset();
         afloat_.reset();
         course_.reset();
         waterPhysics_.reset();
@@ -4913,6 +4948,7 @@ private:
             testScenePhysics();
             testSceneRagdolls();
             check(sandbox::testSceneCloth(*scene_) == 0, "cloth in a scene");
+            check(sandbox::testSceneClothes(*scene_) == 0, "clothes in a scene");
 #if SANDBOX_HAS_LUA
             testSceneLua();
 #endif
@@ -6343,6 +6379,7 @@ private:
 
     [[nodiscard]] u64 captureFrame() const {
         const u64 last = config().maxFrames ? config().maxFrames - 1 : 30;
+        if (options_.captureFrame > 0) return std::min(options_.captureFrame, last);
         return options_.shadowTest ? last : std::min<u64>(30, last);
     }
 
@@ -6719,6 +6756,7 @@ private:
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
     std::unique_ptr<sandbox::RagdollDemo> stage_;
     std::unique_ptr<sandbox::ClothDemo> linen_;
+    std::unique_ptr<sandbox::GarmentDemo> wardrobe_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
@@ -6805,6 +6843,8 @@ int main(int argc, char** argv) {
         bool known = true; // MSVC nests an else-if chain at most 128 deep, so there are two
         if (arg == "--frames" && i + 1 < argc) {
             parseNumber(argv[++i], config.maxFrames);
+        } else if (arg == "--capture-frame" && i + 1 < argc) {
+            parseNumber(argv[++i], options.captureFrame);
         } else if (arg == "--size" && i + 1 < argc) {
             const std::string_view v = argv[++i];
             const usize x = v.find('x');
@@ -6995,6 +7035,8 @@ int main(int argc, char** argv) {
             config.audio.enabled = false;
         } else if (arg == "--physics-test") {
             return sandbox::testPhysics() == 0 ? 0 : 4;
+        } else if (arg == "--clothes-test") {
+            return sandbox::testClothes() == 0 ? 0 : 4;
         } else if (arg == "--cloth-test") {
             return sandbox::testCloth() == 0 ? 0 : 4;
         } else if (arg == "--script-test" || (arg == "--script" && i + 1 < argc)) {
@@ -7013,8 +7055,12 @@ int main(int argc, char** argv) {
             return sandbox::testVehicles() == 0 ? 0 : 4;
         } else if (arg == "--cloth") {
             options.cloth = true;
+        } else if (arg == "--clothes") {
+            options.clothes = true;
         } else if (arg == "--ragdolls") {
             options.ragdolls = true;
+        } else if (arg == "--clothes-scene-test") {
+            options.clothesSceneTest = true;
         } else if (arg == "--cloth-scene-test") {
             options.clothSceneTest = true;
         } else if (arg == "--ragdoll-test") {

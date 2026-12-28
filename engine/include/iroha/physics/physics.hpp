@@ -551,6 +551,26 @@ public:
     /// like the real thing). Until
     /// it is at rest: ClothState::active. It uses this thread. Other cloths may not be stepped at the same time.
     void stepCloth(ClothHandle cloth, f32 dt, u32 steps = 1);
+    /// @brief The same for many, `dt` seconds, on all threads.
+    void stepCloths(std::span<const ClothHandle> cloths, f32 dt);
+
+    // For clothes, see ClothDesc::loose. Scene::setGarment does all of it.
+    /// @brief Something that cloth lies on and that is not rigid: a posed skin, one that breathes. Cloth meets its surface as it is, from
+    /// outside. Closed is best; where it is open, cloth goes in. It is there only for cloth whose ClothDesc::bodies name it.
+    [[nodiscard]] Expected<ClothBodyHandle> createClothBody(std::span<const glm::vec3> vertices, std::span<const u32> indices);
+    void destroyClothBody(ClothBodyHandle body);
+    [[nodiscard]] bool valid(ClothBodyHandle body) const;
+    /// @brief Where its vertices are at the end of the cloths' next step.
+    void moveClothBody(ClothBodyHandle body, std::span<const glm::vec3> vertices);
+    /// @brief What this cloth lies on from now on (ClothDesc::bodies).
+    void setClothBodies(ClothHandle cloth, std::span<const ClothBodyHandle> bodies);
+    /// @brief Where the cloth's vertices belong at the end of its next step: how the skin would move them.
+    void setClothTargets(ClothHandle cloth, std::span<const glm::vec3> positions);
+    /// @brief In its next step the cloth is taken along by this much without feeling it, instead of what ClothDesc::inertia says. For
+    /// clothes without targets whose wearer is put somewhere else.
+    void carryCloth(ClothHandle cloth, const glm::vec3& by, const glm::quat& turn = {1.f, 0.f, 0.f, 0.f}, const glm::vec3& around = {});
+    /// @brief Do work(0) to work(count - 1) on the threads of the physics, and wait for it.
+    void parallel(u32 count, const std::function<void(u32)>& work);
 
     // -- Step -----------------------------------------------------------------------------
     /// @brief Go on by `dt` seconds. Always the same (1/60): call it from onFixedUpdate.
