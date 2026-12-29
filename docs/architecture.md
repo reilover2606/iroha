@@ -1893,6 +1893,22 @@ step) and `readVehicle` (after it):
 `--vehicle-test` measures without a GPU: standing, accelerating, braking distances, corners, slopes, jumps,
 leaning, trailers, and the same drive with one thread and four.
 
+### Ground effects (M53)
+
+- **Tracks as boxes over depth** (`ground_tracks.slang`, hook AfterOpaque). A band is a ring buffer of points; each piece between two of them is a box whose far
+  side is drawn without a depth test, and the pixel's position from the depth buffer decides. The planes through a point belong to both of its pieces, so none
+  overlaps the next. The last point moves with the wheel until it is 0.3 m on, or something changes.
+- **Relighting by a ratio.** The ground's color is in the image and its material unknown. A groove multiplies it by the light on the wall over the light on flat ground
+  (sun with its shadow, the lamps of the cluster, ambient light). Out = dst × M + cover + fog × (1 − M): one blend state, whose alpha goes below 0 where a wall is
+  brighter than the ground.
+- **Depth.** The eye's ray goes down into an analytic cross-section in ten steps; whether the rim shades a place is a formula, not a march.
+- **Not twice.** Rear wheels run in the front wheels' tracks, and cars in each other's. A new point looks for others beside it, on a grid of 1 m, and is as much weaker as they are
+  strong.
+- **Wheels.** WheelState is that of the last step, contacts even of its beginning. The track ends under the wheel as it is drawn: its interpolated hub, dropped to the contact's plane.
+- **Sinking.** The wheel is cast with a smaller radius than it is drawn with.
+- **Puffs** (`ground_puffs.slang`, hook AfterTransparency) are closed formulas of a burst and the time, like WaterSpray's drops (`iroha/airborne.slang` is shared), sorted by burst, and fade
+  by their own thickness in front of the scene's depth.
+
 ### Cloth (M49)
 
 On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own. `cloth_solver.cpp` adds what they lack.

@@ -4139,7 +4139,7 @@ Without a scene: `createVehicle(body, desc)`, `destroyVehicle`, `setInput`, `bod
 
 `state(vehicle)`: `speed` (m/s ahead), `rpm`, `gear`, `shifting`, `throttle`, `brake` (for the brake lights), `steer`,
 `wheelsOnGround`, `slide`. `wheel(vehicle, index, alpha)`: `pose` in the body, `steer`, `spin`, `onGround`,
-`ground`, `contact`, `normal`, `surface`, `load` (N), `slide` (m/s: skid marks, dust and smoke from 2 or so).
+`ground`, `contact`, `normal`, `surface`, `load` (N), `slide` (m/s: skid marks, dust and smoke from 2 or so), `sink` (m).
 
 `WheelDesc`:
 
@@ -4173,6 +4173,7 @@ Without a scene: `createVehicle(body, desc)`, `destroyVehicle`, `setInput`, `bod
 | `hold` | true | Stands still when nobody drives, also on a slope. |
 | `leans`, `maxLean` | false, 0.8 | A motorcycle: keeps its balance and leans into corners. For two wheels, one behind the other. |
 | `surfaceGrip` | | Per `StepSurface`, as a part of that on dry stone. `defaultSurfaceGrip()`: snow is slippery, gravel loose. |
+| `surfaceSink` | 0 | Per `StepSurface`: meters a wheel sinks in under its part of the weight, more under more. The vehicle stands lower and rolls harder. `VehicleDesc::softGround()`: 7 cm in snow, 4.5 in sand, 2 in dirt. |
 
 Rain, for example, is `for (auto& g : desc.surfaceGrip) g *= 0.7f`; to change a desc, set the vehicle again
 (it keeps its speed). `BodyDesc::friction` of the ground counts too: 0.5, the default, is neutral.
@@ -4192,9 +4193,72 @@ input.steer = std::clamp(std::atan(curve * wheelBase) / fullLock, -1.f, 1.f);
 input.throttle = speed < wanted ? 0.7f : 0.f;
 ```
 
-Limits: no tracks (tanks), no damage, no skid marks or smoke drawn (the wheels tell where and how
-much); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
+**Lamps.** Name the parts of the model that light up, and switch them:
+
+```cpp
+scene_->setVehicleLights(car, {{.kind = iroha::VehicleLampKind::Head, .entity = headLeft, .castShadows = true},
+                               {.kind = iroha::VehicleLampKind::Tail, .entity = tailLeft},
+                               {.kind = iroha::VehicleLampKind::Left, .entity = indicatorLeft}});
+iroha::VehicleLights& lights = *scene_->vehicleLights(car);
+lights.on = night;                                           // head and tail lamps; highBeam, too
+lights.indicator = iroha::VehicleIndicator::Hazard;
+```
+
+Tail lamps brighten with the brakes and `Reverse` lamps follow the gear by themselves. A lamp's meshes get a copy of their material that
+glows, and a spot light in front of them. `VehicleLamp`: `kind`, `entity` or `position` (gives light, nothing glows), `color`, `glow` (emissive
+strength), `intensity` (candela; 0 = glows only, which is free), `castShadows`, `broken`. What is below 0 is as usual for the kind. In a
+crowd of cars give only the near ones an `intensity`. The indicators blink by the physics' time.
+
+**Skid marks, tracks, smoke, dust**: see [Ground effects](#ground-effects).
+
+Limits: no tracks (tanks), no damage; wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
 squeezed. `contacts()` tells of the chassis only.
+
+### Ground effects
+
+What wheels leave on the ground and throw into the air. One object for all vehicles:
+
+```cpp
+effects_ = std::move(*iroha::GroundEffects::create(*renderer()));
+
+// onRender, after Scene::applyPhysics(alpha) and before GpuScene::addPasses:
+effects_->from(*physics_, alpha, deltaTime);        // every vehicle; or from(*physics_, vehicle, alpha, deltaTime)
+effects_->addPasses(f, view, deltaTime);
+```
+
+What happens depends on the `StepSurface` below each wheel, its load, its speed and how much it slides: on asphalt, sliding tires leave rubber and
+smoke; dirt, sand and snow get ruts with the tire's pattern, dust or powder, and flying clods; whoever comes off a muddy field
+leaves dirty tracks on the road for some 15 meters. Destroy it before the `Renderer`.
+
+**Tracks** are projected onto what the camera sees, so they lie on any ground, also displaced walls and terrain, with any material or custom shader, and are lit
+with it. A rut has real depth to the eye, though the mesh is untouched. With `VehicleDesc::surfaceSink` the wheels stand in it.
+
+| `GroundEffectsSettings` | Default | |
+|---|---|---|
+| `tracks`, `puffs` | true | |
+| `trackLife` | 0 | Seconds until a track has faded (snowfall, rain). 0 = until its place is needed: `GroundEffectsDesc::maxTrackPoints` (24576, some 7 km of one wheel). |
+| `trackDistance`, `grooveDistance` | 120, 30 | m from the camera up to which there are tracks, and up to which ruts have depth and not just shading. |
+| `reach` | 0.12 | m above and below the track that take it. More where the visible ground strays from the solid one; less if things on the ground get marked. |
+| `amount`, `opacity` | 1 | How many puffs, and how dense. |
+| `wetness` | 0 | 1 = rain: spray off hard ground, no smoke or dust, paler rubber. (Grip is `surfaceGrip`.) |
+| `puffDistance` | 150 | m beyond which vehicles throw up nothing. |
+| `looks` | `defaultLooks()` | A `GroundLook` per `StepSurface`: `track` and `skid` (`TrackLook{darken, color, cover, depth, tread}`), `dust` (its color), `dustRolling`, `dustSliding`, `stones`, `smoke`, `powder`, `carry`. |
+| `lookAt` | | Instead: a function of the place and the surface, e.g. with the terrain's own color. |
+
+**By hand**, for sledges, landings, explosions, grinding metal:
+
+```cpp
+effects_->track(id, {.position = p, .across = 0.15f * right, .look = {.depth = 0.05f}});   // each frame; endTrack(id) lifts it off
+effects_->puff({.kind = iroha::PuffKind::Sparks, .position = p, .velocity = 4.f * away, .color = {1.f, 0.6f, 0.2f}, .count = 30.f});
+```
+
+`PuffKind`: `Smoke`, `Dust`, `Powder`, `Spray`, `Stones`, `Sparks`. `stats()`: `trackPoints`, `tracksDrawn`, `bursts`, `puffs`.
+
+**What it costs.** Tracks by the pixels they cover, a few at most. Smoke by its area on screen times its layers: a camera inside the plume of a burnout is the
+worst case. `amount` and `opacity` trade one for the other. The passes are `ground tracks` and `ground puffs`.
+
+Limits: ruts do not steer the wheels that cross them, and a new track over an old one does not dig deeper. What stands on a track within `reach` gets marked, too.
+No tracks on ground that moves. They and the puffs are not in ray-traced reflections off screen, nor in probes; puffs cast no shadows.
 
 ### Cloth
 

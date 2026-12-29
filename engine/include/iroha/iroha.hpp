@@ -35,6 +35,7 @@
 #include "iroha/render/screenshot.hpp"
 #include "iroha/render/resources.hpp"
 #include "iroha/render/clouds.hpp"
+#include "iroha/render/ground_effects.hpp"
 #include "iroha/render/ocean.hpp"
 #include "iroha/render/shallow_water.hpp"
 #include "iroha/render/water_spray.hpp"

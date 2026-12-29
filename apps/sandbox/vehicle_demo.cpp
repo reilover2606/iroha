@@ -58,6 +58,7 @@ VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, ModelHandle robot, const 
     line_ = paint("road paint", {0.75f, 0.73f, 0.66f}, 0.7f);
     gravel_ = paint("gravel", {0.33f, 0.28f, 0.21f}, 1.f);
     snow_ = paint("snow", {0.85f, 0.88f, 0.92f}, 0.8f);
+    dirt_ = paint("dirt", {0.3f, 0.21f, 0.13f}, 1.f);
     wood_ = paint("crate wood", {0.42f, 0.26f, 0.12f}, 0.7f);
     red_ = paint("car paint", {0.55f, 0.03f, 0.02f}, 0.25f, 0.1f);
     blue_ = paint("truck paint", {0.03f, 0.13f, 0.42f}, 0.35f, 0.1f);
@@ -67,7 +68,7 @@ VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, ModelHandle robot, const 
     steel_ = paint("rims", {0.6f, 0.61f, 0.63f}, 0.3f, 1.f);
     rubber_ = paint("tires", {0.02f, 0.02f, 0.02f}, 0.85f);
     tail_ = paint("tail lights", {0.25f, 0.01f, 0.01f}, 0.4f);
-    if (auto m = scene_.gpu().createMaterial({.name = "brake lights", .baseColorFactor = {0.6f, 0.02f, 0.02f, 1.f}, .emissiveFactor = {9.f, 0.25f, 0.15f}})) lit_ = *m;
+    amber_ = paint("indicators", {0.35f, 0.14f, 0.02f}, 0.4f);
 
     // The course: two straights and two bends, in three lanes.
     fixed("course", asphalt_, StepSurface::Stone, {0.f, -0.5f, 0.f}, {2.f * (kStraight + kBikeLane + 8.f), 1.f, 2.f * (kBikeLane + 8.f)});
@@ -85,6 +86,7 @@ VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, ModelHandle robot, const 
     // Loose ground across the far straight.
     fixed("gravel", gravel_, StepSurface::Gravel, {20.f, 0.f, -kCarLane}, {14.f, 0.03f, 20.f});
     fixed("snow", snow_, StepSurface::Snow, {-20.f, 0.f, -kCarLane}, {14.f, 0.03f, 20.f});
+    fixed("dirt", dirt_, StepSurface::Dirt, {21.f, 0.f, kCarLane}, {14.f, 0.03f, 20.f});
     // A jump on the near one, for the car; crates in its way on the far one, and a bump for the truck.
     const f32 slope = glm::degrees(std::atan2(0.9f, 8.f));
     fixed("ramp", wood_, StepSurface::Wood, {-6.f, 0.4f, kCarLane}, {8.05f, 0.1f, 4.5f}, turn({0.f, 0.f, 1.f}, slope));
@@ -147,9 +149,25 @@ void VehicleDemo::addWheel(Driver& d, const WheelDesc& wheel) {
 }
 
 void VehicleDemo::place(Driver& d) {
+    d.desc.surfaceSink = VehicleDesc::softGround();
     scene_.setTransform(d.entity, d.start);
     scene_.setRigidBody(d.entity, d.body);
     scene_.setVehicle(d.entity, d.desc, d.wheels);
+    if (!scene_.vehicleLights(d.entity)) scene_.setVehicleLights(d.entity, d.lamps);
+}
+
+void VehicleDemo::lamp(Driver& d, VehicleLampKind kind, const glm::vec3& at, const glm::vec3& size) {
+    const MaterialHandle glass = kind == VehicleLampKind::Tail ? tail_ : kind == VehicleLampKind::Left || kind == VehicleLampKind::Right ? amber_ : line_;
+    d.lamps.push_back({.kind = kind, .entity = part(d.entity, glass, at, size), .castShadows = kind == VehicleLampKind::Head && d.name == "car"});
+}
+
+void VehicleDemo::lights(bool on) {
+    for (const Driver* d : {&drivers_[0], &drivers_[1], &drivers_[2], &trailer_}) {
+        VehicleLights* l = scene_.vehicleLights(d->entity);
+        if (!l) continue;
+        l->on = on;
+        l->indicator = on ? VehicleIndicator::Left : VehicleIndicator::Off; // round and round it goes
+    }
 }
 
 void VehicleDemo::makeCar() {
@@ -164,8 +182,10 @@ void VehicleDemo::makeCar() {
     part(d.entity, glass_, {0.f, 0.93f, -0.72f}, {1.4f, 0.06f, 0.75f}, turn({1.f, 0.f, 0.f}, 38.f));
     part(d.entity, red_, {0.f, 1.25f, 0.35f}, {1.44f, 0.05f, 1.7f});
     for (const f32 x : {-0.62f, 0.62f}) {
-        part(d.entity, line_, {x, 0.66f, -2.1f}, {0.32f, 0.14f, 0.04f});
-        brakeLights_.push_back(part(d.entity, tail_, {x, 0.7f, 2.1f}, {0.36f, 0.12f, 0.04f}));
+        lamp(d, VehicleLampKind::Head, {x, 0.66f, -2.1f}, {0.32f, 0.14f, 0.04f});
+        lamp(d, VehicleLampKind::Tail, {x, 0.7f, 2.1f}, {0.36f, 0.12f, 0.04f});
+        lamp(d, VehicleLampKind::Reverse, {0.6f * x, 0.7f, 2.1f}, {0.1f, 0.1f, 0.04f});
+        for (const f32 z : {-2.1f, 2.1f}) lamp(d, x < 0.f ? VehicleLampKind::Left : VehicleLampKind::Right, {1.29f * x, 0.68f, z}, {0.09f, 0.13f, 0.06f});
     }
     d.body = {.type = BodyType::Dynamic,
               .shapes = {PhysicsShape::box({0.85f, 0.26f, 2.1f}, {0.f, 0.6f, 0.f}), PhysicsShape::box({0.7f, 0.2f, 0.95f}, {0.f, 1.05f, 0.3f})},
@@ -191,7 +211,8 @@ void VehicleDemo::makeBike() {
     part(d.entity, steel_, {0.f, 0.68f, -0.58f}, {0.12f, 0.75f, 0.06f}, turn({1.f, 0.f, 0.f}, 24.f));
     part(d.entity, dark_, {0.f, 1.03f, -0.42f}, {0.68f, 0.04f, 0.04f});
     seatRider();
-    brakeLights_.push_back(part(d.entity, tail_, {0.f, 0.84f, 0.78f}, {0.16f, 0.07f, 0.03f}));
+    lamp(d, VehicleLampKind::Head, {0.f, 0.9f, -0.62f}, {0.15f, 0.15f, 0.05f});
+    lamp(d, VehicleLampKind::Tail, {0.f, 0.84f, 0.78f}, {0.16f, 0.07f, 0.03f});
     d.body = {.type = BodyType::Dynamic,
               .shapes = {PhysicsShape::box({0.16f, 0.26f, 0.6f}, {0.f, 0.68f, 0.05f}), PhysicsShape::ball(0.24f, {0.f, 1.3f, 0.1f})},
               .mass = 260.f, .massOffset = {0.f, -0.2f, 0.f}, .friction = 0.3f, .surface = StepSurface::Metal};
@@ -253,8 +274,8 @@ void VehicleDemo::makeTruck() {
     part(d.entity, dark_, {0.f, 0.8f, 0.f}, {1.f, 0.26f, 5.9f});
     part(d.entity, white_, {0.f, 1.75f, 1.05f}, {2.3f, 1.6f, 4.1f});
     for (const f32 x : {-0.9f, 0.9f}) {
-        part(d.entity, line_, {x, 0.95f, -2.97f}, {0.3f, 0.2f, 0.04f});
-        brakeLights_.push_back(part(d.entity, tail_, {x, 0.85f, 3.08f}, {0.3f, 0.14f, 0.04f}));
+        lamp(d, VehicleLampKind::Head, {x, 0.95f, -2.97f}, {0.3f, 0.2f, 0.04f});
+        lamp(d, VehicleLampKind::Tail, {x, 0.85f, 3.12f}, {0.3f, 0.14f, 0.04f});
     }
     d.body = {.type = BodyType::Dynamic,
               .shapes = {PhysicsShape::box({1.15f, 0.95f, 0.85f}, {0.f, 1.75f, -2.1f}), PhysicsShape::box({1.15f, 0.95f, 2.05f}, {0.f, 1.6f, 1.05f})},
@@ -286,7 +307,7 @@ void VehicleDemo::makeTruck() {
     part(t.entity, white_, {0.f, 1.65f, 0.f}, {2.3f, 1.8f, 5.f});
     part(t.entity, dark_, {0.f, 0.68f, 0.f}, {1.f, 0.16f, 5.f});
     part(t.entity, dark_, {0.f, 0.65f, -3.f}, {0.14f, 0.12f, 1.6f});
-    for (const f32 x : {-0.9f, 0.9f}) brakeLights_.push_back(part(t.entity, tail_, {x, 0.9f, 2.52f}, {0.3f, 0.14f, 0.04f}));
+    for (const f32 x : {-0.9f, 0.9f}) lamp(t, VehicleLampKind::Tail, {x, 0.9f, 2.52f}, {0.3f, 0.14f, 0.04f});
     t.body = {.type = BodyType::Dynamic, .shapes = {PhysicsShape::box({1.15f, 0.95f, 2.5f}, {0.f, 1.6f, 0.f})}, .mass = 3000.f, .massOffset = {0.f, -0.7f, 0.f},
               .friction = 0.3f, .surface = StepSurface::Metal};
     t.desc.brake = 6.f;
@@ -365,7 +386,7 @@ void VehicleDemo::beforeStep(f32 dt) {
     for (usize k = 0; k < drivers_.size(); ++k) {
         const Driver& d = drivers_[k];
         if (!scene_.vehicle(d.entity).valid()) continue;
-        if (VehicleInput* in = scene_.vehicleInput(d.entity)) *in = manual_[k] ? (watched_ == k ? input_ : VehicleInput{}) : follow(d);
+        if (VehicleInput* in = scene_.vehicleInput(d.entity)) *in = manual_[k] ? (watched_ == k ? input_ : VehicleInput{}) : drifting_ && k == 0 ? VehicleInput{.throttle = 1.f, .steer = 1.f} : follow(d);
     }
     // The trailer brakes with the truck.
     if (VehicleInput* in = scene_.vehicleInput(trailer_.entity); in && scene_.vehicle(drivers_[2].entity).valid())
@@ -379,7 +400,6 @@ void VehicleDemo::afterStep(f32 dt) {
         const glm::vec3 change = (p.velocity(b) - bikeVelocity_) * glm::vec3(1.f, 0.f, 1.f);
         if (glm::length(change) > 3.5f || (p.pose(b).rotation * glm::vec3(0.f, 1.f, 0.f)).y < 0.35f) throwRider();
     }
-    usize light = 0;
     for (usize k = 0; k < drivers_.size() + 1; ++k) {
         Driver& d = k < drivers_.size() ? drivers_[k] : trailer_;
         const VehicleHandle v = scene_.vehicle(d.entity);
@@ -388,10 +408,6 @@ void VehicleDemo::afterStep(f32 dt) {
         d.fastest = std::max(d.fastest, std::abs(s.speed));
         d.covered += std::abs(s.speed) * dt;
         d.air += s.wheelsOnGround == 0 ? dt : 0.f;
-        for (usize n = k == 1 ? 1 : 2; n > 0; --n, ++light) {
-            const MaterialHandle now = s.brake > 0.05f ? lit_ : tail_;
-            if (scene_.registry().get<MeshRenderer>(brakeLights_[light]).material != now) scene_.setMesh(brakeLights_[light], box_, now);
-        }
     }
 }
 
@@ -452,6 +468,40 @@ void VehicleDemo::reset() {
     view_.reset();
 }
 
+void VehicleDemo::samples(GroundEffects& effects) {
+    static constexpr std::pair<StepSurface, glm::vec3> kSheets[] = {
+        {StepSurface::Grass, {0.12f, 0.2f, 0.06f}}, {StepSurface::Dirt, {0.3f, 0.21f, 0.13f}},   {StepSurface::Sand, {0.62f, 0.5f, 0.34f}},
+        {StepSurface::Gravel, {0.4f, 0.36f, 0.3f}}, {StepSurface::Stone, {0.16f, 0.16f, 0.17f}}, {StepSurface::Snow, {0.85f, 0.88f, 0.92f}}};
+    u64 id = 1000;
+    f32 x = -7.5f;
+    for (const auto& [surface, color] : kSheets) {
+        const glm::vec3 at{x, 0.02f, 0.f};
+        fixed("sample", paint("sample", color, 0.95f), surface, at, {2.9f, 0.04f, 7.f});
+        const GroundLook& look = effects.settings.looks[static_cast<usize>(surface)];
+        for (int band = 0; band < 3; ++band, ++id) {
+            TrackLook what = band == 1 ? look.skid : look.track;
+            if (band == 1) what.depth += look.track.depth;
+            if (band == 2) what = {.color = {0.3f, 0.21f, 0.13f}, .cover = 0.7f, .tread = 1.f}; // mud from elsewhere
+            for (int k = 0; k <= 60; ++k) {
+                const f32 s = static_cast<f32>(k) / 60.f, bend = 0.25f * std::sin(5.f * s);
+                const glm::vec3 p = origin_ + at + glm::vec3(-0.9f + 0.85f * static_cast<f32>(band) + bend, 0.02f, 3.2f - 6.4f * s);
+                effects.track(id, {.position = p, .across = 0.11f * glm::normalize(glm::vec3(1.f, 0.f, 0.2f * std::cos(5.f * s))),
+                                   .strength = band == 2 ? 1.f - s : 1.f, .look = what});
+            }
+            effects.endTrack(id);
+        }
+        x += 3.f;
+    }
+}
+
+void VehicleDemo::drift() {
+    drifting_ = true;
+    VehicleDesc& e = drivers_[0].desc;
+    e.antiSpin = e.antiSkid = e.steerAssist = false;
+    e.torque = 800.f;
+    scene_.setVehicle(drivers_[0].entity, e, drivers_[0].wheels);
+}
+
 void VehicleDemo::sound(WorldSounds& sounds, f32 alpha) const {
     const Physics& p = *scene_.physics();
     for (usize k = 0; k < drivers_.size(); ++k) sounds.drive(static_cast<u32>(k), p, scene_.vehicle(drivers_[k].entity), alpha);
@@ -466,6 +516,8 @@ void VehicleDemo::report() const {
 }
 
 void VehicleDemo::gui() {
+    bool on = scene_.vehicleLights(drivers_[0].entity)->on;
+    if (ImGui::Checkbox("lights", &on)) lights(on);
     ImGui::TextWrapped("Arrows: drive, Space: hand brake, R: back on the wheels, C: the next one, T: throw the rider off the motorcycle");
     static constexpr const char* kNames[] = {"car", "motorcycle", "truck", "free camera"};
     int shown = static_cast<int>(watched_);

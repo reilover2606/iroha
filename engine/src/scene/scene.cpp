@@ -129,6 +129,7 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_destroy<RigidBody>().connect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().connect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().connect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<VehicleLights>().connect<&Scene::onVehicleLightsDestroyed>(*this);
     registry_.on_destroy<Ragdoll>().connect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_destroy<Cloth>().connect<&Scene::onClothDestroyed>(*this);
     registry_.on_destroy<Garment>().connect<&Scene::onGarmentDestroyed>(*this);
@@ -162,6 +163,7 @@ Scene::~Scene() {
     registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().disconnect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<VehicleLights>().disconnect<&Scene::onVehicleLightsDestroyed>(*this);
     registry_.on_destroy<Ragdoll>().disconnect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_destroy<SoundSource>().disconnect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
@@ -844,6 +846,7 @@ void Scene::updateTransforms() {
 void Scene::update() {
     // 1. Transforms. Ragdolls once more, over what an Animator wrote since applyPhysics.
     poseRagdolls();
+    lightVehicles();
     updateTransforms();
     trackRagdolls();
 

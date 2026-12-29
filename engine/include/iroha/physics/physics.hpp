@@ -300,6 +300,10 @@ struct VehicleDesc {
     /// Grip on each StepSurface, as a part of that on dry stone.
     std::array<f32, kStepSurfaceCount> surfaceGrip = defaultSurfaceGrip();
     [[nodiscard]] static std::array<f32, kStepSurfaceCount> defaultSurfaceGrip();
+    /// Meters a wheel sinks into each StepSurface under its part of the weight, more under more. The deeper,
+    /// the harder it is to drive. All 0: the ground is hard; softGround() has values for snow, sand and mud.
+    std::array<f32, kStepSurfaceCount> surfaceSink{};
+    [[nodiscard]] static std::array<f32, kStepSurfaceCount> softGround();
 };
 
 /// @brief What the driver does. Holds until changed.
@@ -339,6 +343,7 @@ struct WheelState {
     StepSurface surface = StepSurface::Stone;
     f32 load = 0.f;        ///< N, on the tire
     f32 slide = 0.f;       ///< m/s of the tire over the ground: skid marks, smoke and squeal from 2 or so
+    f32 sink = 0.f;        ///< meters it has sunk in (VehicleDesc::surfaceSink)
 };
 
 /// @brief Water (or any fluid) around a body, for Physics::applyBuoyancy.
@@ -457,6 +462,8 @@ public:
     [[nodiscard]] CharacterHandle characterOf(BodyHandle body) const;
     /// @brief The vehicle whose body it is, if any.
     [[nodiscard]] VehicleHandle vehicleOf(BodyHandle body) const;
+    /// @brief Every vehicle there is.
+    [[nodiscard]] std::vector<VehicleHandle> vehicles() const;
 
     // -- Joints ---------------------------------------------------------------------------
     [[nodiscard]] Expected<JointHandle> createJoint(const JointDesc& desc);

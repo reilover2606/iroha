@@ -57,7 +57,8 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M50** | Clothing on characters: skinned meshes that move like cloth on the posed skin, in layers, from any animation; coarser for games, finer and slower for editors | done |
 | **M51** | Geometry memory: the shared vertex and index buffers grow and shrink in blocks, without copies, and hold a clustered mesh's triangles once | done |
 | **M52** | Ray-traced reflections: true mirrors, polished floors and metals show what is off screen and behind the camera; instances that only mirrors show | done |
+| **M53** | Tracks and effects of vehicles: skid marks, ruts in soft ground, smoke, dust, spray, stones, dirty tires; lamps that follow brakes and gears | done |
 
 ## Later
 
-Not in order: soft, prefiltered detail for distant foliage (thinning with area kept, dithered edges). More ideas are listed under [planned hooks](hooks.md#32-planned-hooks).
+Not in order: trains on rails (with boats, aircraft and tracked vehicles as other kinds of vehicle); soft, prefiltered detail for distant foliage (thinning with area kept, dithered edges). More ideas are listed under [planned hooks](hooks.md#32-planned-hooks).

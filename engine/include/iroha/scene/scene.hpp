@@ -197,6 +197,11 @@ public:
     /// @brief Position, radius and width of a wheel, from the meshes of `wheel` and all below it; the
     /// rest as in WheelDesc. `wheel` is an entity below `vehicle`, e.g. a node of its model.
     [[nodiscard]] WheelDesc measureWheel(Entity vehicle, Entity wheel) const;
+    /// @brief Add or replace the vehicle's lamps. Switch them with vehicleLights(entity)->on, highBeam and
+    /// indicator; brake and reverse lights follow the Vehicle. update() shows it.
+    void setVehicleLights(Entity vehicle, std::vector<VehicleLamp> lamps);
+    void removeVehicleLights(Entity vehicle);
+    [[nodiscard]] VehicleLights* vehicleLights(Entity vehicle);
 
     // -- Cloth ----------------------------------------------------------------------
     /// @brief New entity with a Cloth of this mesh, drawn with `material` (a double-sided one). `desc.vertices` and `desc.indices`
@@ -361,6 +366,9 @@ private:
     [[nodiscard]] f64 drawnTime() const { return physicsTime_ - (1.0 - physicsAlpha_) * physicsStep_; }
     void syncVehicles();
     void poseWheels(f32 alpha);
+    void onVehicleLightsDestroyed(entt::registry& r, Entity e);
+    void makeVehicleLights(Entity e, VehicleLights& l);
+    void lightVehicles();
     [[nodiscard]] glm::mat4 matrixBelow(Entity ancestor, Entity e) const;
     void updateTransforms();
     [[nodiscard]] BodyPose bodyPose(Entity e, glm::vec3& scale) const;

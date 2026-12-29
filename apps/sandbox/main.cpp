@@ -453,6 +453,11 @@ struct SandboxOptions {
     bool wading = false;
     bool physics = false;
     bool vehicles = false;
+    bool drift = false;            ///< --drift: the car of --vehicles turns on the spot
+    bool groundEffects = true;
+    bool trackSamples = false;
+    bool vehicleLights = false;
+    f32 wetness = 0.f;
     bool ragdolls = false;
     bool cloth = false;
     bool clothes = false;
@@ -1196,6 +1201,10 @@ protected:
                 if (jet) spray_->from(*jet, waterDt);
             }
             spray_->addPasses(f, waterDt, view.wind);
+        }
+        if (groundEffects_ && physics_) {
+            groundEffects_->from(*physics_, static_cast<f32>(time().interpolationAlpha), waterDt);
+            groundEffects_->addPasses(f, view, waterDt);
         }
         if (worldSounds_) playWorldSounds(view, waterDt);
         if (testJet_) {
@@ -2166,6 +2175,14 @@ private:
     void createCourse() {
         if (course_ || !startPhysics()) return;
         course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
+        if (options_.drift) course_->drift();
+        if (options_.vehicleLights) course_->lights(true);
+        if (options_.groundEffects && !groundEffects_) {
+            if (auto e = GroundEffects::create(*renderer())) groundEffects_ = std::move(*e);
+            else log::error("GroundEffects: {}", e.error().message);
+            if (groundEffects_) groundEffects_->settings.wetness = options_.wetness;
+            if (groundEffects_ && options_.trackSamples) course_->samples(*groundEffects_);
+        }
     }
 
 #if SANDBOX_HAS_LUA
@@ -2215,6 +2232,18 @@ private:
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
+        if (groundEffects_) {
+            GroundEffectsSettings& gs = groundEffects_->settings;
+            const GroundEffectsStats& st = groundEffects_->stats();
+            ImGui::Text("tracks: %u points, %u pieces drawn; %u puffs", st.trackPoints, st.tracksDrawn, st.puffs);
+            ImGui::Checkbox("tracks", &gs.tracks);
+            ImGui::SameLine();
+            ImGui::Checkbox("smoke and dust", &gs.puffs);
+            ImGui::SliderFloat("wet ground", &gs.wetness, 0.f, 1.f);
+            ImGui::SliderFloat("amount##effects", &gs.amount, 0.f, 3.f);
+            ImGui::SliderFloat("density##effects", &gs.opacity, 0.f, 2.f);
+            if (ImGui::Button("sweep the ground")) groundEffects_->clear();
+        }
     }
 
     /// Before the scene and the waters it knows.
@@ -2228,6 +2257,7 @@ private:
         wardrobe_.reset();
         afloat_.reset();
         course_.reset();
+        groundEffects_.reset();
         waterPhysics_.reset();
         physics_.reset();
     }
@@ -4728,6 +4758,7 @@ private:
                 check(!WaterSpray::create(*renderer(), {.maxDrops = 0}).has_value(), "a spray without drops refused");
                 if (auto spray = WaterSpray::create(*renderer(), {.maxDrops = 2000})) testSpray_ = std::move(*spray);
             }
+            check(sandbox::testVehicleEffects(*renderer(), *gpu_, boxMesh()) == 0, "vehicles' lamps, tracks and dust");
             startFloatTest();
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
@@ -6875,6 +6906,7 @@ private:
     std::unique_ptr<sandbox::ClothDemo> linen_;
     std::unique_ptr<sandbox::GarmentDemo> wardrobe_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
+    std::unique_ptr<GroundEffects> groundEffects_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
     std::unique_ptr<sandbox::CloudTest> cloudTest_;
@@ -7182,6 +7214,16 @@ int main(int argc, char** argv) {
             options.clothSceneTest = true;
         } else if (arg == "--ragdoll-test") {
             options.ragdollTest = true;
+        } else if (arg == "--drift") {
+            options.vehicles = options.drift = true;
+        } else if (arg == "--track-samples") {
+            options.vehicles = options.trackSamples = true;
+        } else if (arg == "--vehicle-lights") {
+            options.vehicles = options.vehicleLights = true;
+        } else if (arg == "--no-ground-effects") {
+            options.groundEffects = false;
+        } else if (arg == "--wet") {
+            options.wetness = 1.f;
         } else if (arg == "--vehicles") {
             options.vehicles = true;
         } else if (arg == "--physics") {

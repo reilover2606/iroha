@@ -373,6 +373,7 @@ int setVehicle(Call& c) {
     o.get("hold", d.hold);
     o.get("leans", d.leans);
     o.get("maxLean", d.maxLean);
+    if (bool soft = false; o.get("softGround", soft) && soft) d.surfaceSink = VehicleDesc::softGround();
     o.done();
     const RigidBody* rb = s.registry().try_get<RigidBody>(e);
     if (!rb || rb->desc.type != BodyType::Dynamic) fail("'{}' needs a dynamic body first (see entity:setBody)", s.name(e));
@@ -391,6 +392,54 @@ int drive(Call& c) {
     in.steer = std::clamp(numberOr(c, 3, 0.f, "the steering"), -1.f, 1.f);
     in.brake = std::clamp(numberOr(c, 4, 0.f, "the brake"), 0.f, 1.f);
     in.handBrake = std::clamp(numberOr(c, 5, 0.f, "the hand brake"), 0.f, 1.f);
+    return 0;
+}
+constexpr std::string_view kLampKinds[] = {"head", "tail", "reverse", "left", "right"};
+constexpr std::string_view kIndicators[] = {"off", "left", "right", "hazard"};
+int setLamps(Call& c) {
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    if (missing(c, 2)) {
+        s.removeVehicleLights(e);
+        return 0;
+    }
+    if (!lua_istable(c.L, 2)) fail("the lamps must be a list of tables");
+    std::vector<VehicleLamp> lamps;
+    for (lua_Integer k = 1; lua_rawgeti(c.L, 2, k) != LUA_TNIL; ++k) {
+        if (k > 64) fail("at most 64 lamps");
+        VehicleLamp l;
+        Options o(c, lua_gettop(c.L), false);
+        if (!o.choice("kind", kLampKinds, l.kind)) fail("a lamp needs a kind");
+        o.get("entity", l.entity);
+        o.get("position", l.position);
+        o.get("color", l.color);
+        o.get("glow", l.glow);
+        o.get("intensity", l.intensity);
+        o.get("castShadows", l.castShadows);
+        o.done();
+        lamps.push_back(l);
+        lua_pop(c.L, 1);
+    }
+    lua_pop(c.L, 1);
+    s.setVehicleLights(e, std::move(lamps));
+    return 0;
+}
+int switchLamps(Call& c) {
+    const Entity e = self(c);
+    VehicleLights* l = c.vm.scene().vehicleLights(e);
+    if (!l) fail("'{}' has no lamps (see entity:setLamps)", c.vm.scene().name(e));
+    if (missing(c, 2)) {
+        lua_newtable(c.L);
+        setField(c.L, "on", l->on);
+        setField(c.L, "highBeam", l->highBeam);
+        setField(c.L, "indicator", kIndicators[static_cast<usize>(l->indicator)]);
+        return 1;
+    }
+    Options o(c, 2, false);
+    o.get("on", l->on);
+    o.get("highBeam", l->highBeam);
+    o.choice("indicator", kIndicators, l->indicator);
+    o.done();
     return 0;
 }
 int shift(Call& c) {
@@ -884,6 +933,8 @@ void installPhysics(lua_State* L, Vm& vm) {
                                          {"drive", call<drive>},
                                          {"shift", call<shift>},
                                          {"vehicle", call<vehicle>},
+                                         {"setLamps", call<setLamps>},
+                                         {"lamps", call<switchLamps>},
                                          {"setRagdoll", call<setRagdoll>},
                                          {"goLimp", call<goLimp>},
                                          {"recover", call<recover>},

@@ -1658,6 +1658,16 @@ std::array<f32, kStepSurfaceCount> VehicleDesc::defaultSurfaceGrip() {
     return g;
 }
 
+std::array<f32, kStepSurfaceCount> VehicleDesc::softGround() {
+    std::array<f32, kStepSurfaceCount> s{};
+    s[static_cast<usize>(StepSurface::Grass)] = 0.008f;
+    s[static_cast<usize>(StepSurface::Dirt)] = 0.02f;
+    s[static_cast<usize>(StepSurface::Sand)] = 0.045f;
+    s[static_cast<usize>(StepSurface::Gravel)] = 0.012f;
+    s[static_cast<usize>(StepSurface::Snow)] = 0.07f;
+    return s;
+}
+
 namespace {
 
 constexpr f32 kSlipPeak = 0.08f;      ///< of the wheel's speed over the ground's, where a tire holds best
@@ -2032,7 +2042,8 @@ void Physics::Impl::driveVehicle(VehicleData& v, f32 dt, f32 substep) {
     glm::vec3 slows = -desc.drag * glm::length(velocity) * velocity - desc.downforce * speed * speed * upward;
     if (v.state.wheelsOnGround > 0) {
         f32 soft = 0.f;
-        for (const VehicleData::Wheel& w : v.wheels) soft += w.share * rollingResistance(w.state.surface);
+        // A wheel that has sunk in climbs out of its own rut all the time.
+        for (const VehicleData::Wheel& w : v.wheels) soft += w.share * (rollingResistance(w.state.surface) + 0.2f * std::sqrt(w.state.sink / (2.f * w.radius)));
         slows -= turn * v.forward * (body.mass * std::clamp(speed / dt, -kGravity * soft, kGravity * soft));
     }
     bodies->AddForce(body.id, toJolt(slows), JPH::EActivation::DontActivate);
@@ -2088,13 +2099,22 @@ void Physics::Impl::readVehicle(VehicleData& v, f32 dt, f32 substep) {
         out.ground = out.onGround ? handle(j.GetContactBodyID()) : BodyHandle{};
         out.load = out.onGround ? j.GetSuspensionLambda() / substep : 0.f;
         out.slide = 0.f;
+        // The wheel is cast as if it were smaller, so what is drawn at its full size stands in the ground.
+        f32 sinks = 0.f;
+        if (out.onGround) {
+            const f32 pressed = std::sqrt(std::clamp(out.load / std::max(w.share * body.mass * kGravity, 1.f), 0.f, 4.f));
+            sinks = std::min(v.desc.surfaceSink[static_cast<usize>(out.surface)] * body.scale.y * pressed, 0.4f * w.radius);
+        }
+        out.sink += (sinks - out.sink) * std::min(dt / 0.12f, 1.f);
+        if (out.sink < 1e-4f && sinks == 0.f) out.sink = 0.f;
+        w.settings->mRadius = w.radius - out.sink;
         if (!out.onGround) continue;
         ++s.wheelsOnGround;
         out.contact = fromJolt(j.GetContactPosition());
         out.normal = fromJolt(j.GetContactNormal());
         const glm::vec3 ground = fromJolt(j.GetContactPointVelocity());
         const glm::vec3 over = fromJolt(bodies->GetPointVelocity(body.id, j.GetContactPosition())) - ground;
-        out.slide = std::hypot(glm::dot(over, fromJolt(j.GetContactLongitudinal())) - out.spin * w.radius, glm::dot(over, fromJolt(j.GetContactLateral())));
+        out.slide = std::hypot(glm::dot(over, fromJolt(j.GetContactLongitudinal())) - out.spin * w.settings->mRadius, glm::dot(over, fromJolt(j.GetContactLateral())));
         s.slide = std::max(s.slide, out.slide);
         floor += ground;
     }
@@ -2128,6 +2148,9 @@ Expected<VehicleHandle> Physics::createVehicle(BodyHandle body, const VehicleDes
         return bad("torque, speeds and gears must be positive, and maxRpm above idleRpm");
     for (const f32 g : desc.gears) {
         if (!(g > 0.f) || !finite(g)) return bad("a gear must be above 0");
+    }
+    for (const f32 sink : desc.surfaceSink) {
+        if (!(sink >= 0.f) || !finite(sink)) return bad("surfaceSink must be 0 or more");
     }
     for (const f32 g : desc.surfaceGrip) {
         if (!(g >= 0.f) || !finite(g)) return bad("a surface's grip must be 0 or more");
@@ -2171,6 +2194,15 @@ bool Physics::valid(VehicleHandle vehicle) const { return impl_->vehicles.get(ve
 BodyHandle Physics::bodyOf(VehicleHandle vehicle) const {
     const VehicleSlot* v = impl_->vehicles.get(vehicle);
     return v ? v->data->body : BodyHandle{};
+}
+
+std::vector<VehicleHandle> Physics::vehicles() const {
+    std::vector<VehicleHandle> out;
+    const auto& all = impl_->vehicles;
+    for (u32 k = 0; k < all.slots.size(); ++k) {
+        if (all.slots[k].used) out.push_back(all.handle(k));
+    }
+    return out;
 }
 
 const VehicleDesc* Physics::description(VehicleHandle vehicle) const {

@@ -24,6 +24,8 @@ set(engine_passes
     passes/ocean.slang
     passes/ocean_shore.slang
     passes/shallow_water.slang
+    passes/ground_puffs.slang
+    passes/ground_tracks.slang
     passes/water_spray.slang
     passes/water_stream.slang
     passes/sun_shafts.slang
@@ -64,6 +66,7 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/gi.slang
     iroha/rays.slang
     iroha/screen_trace.slang
+    iroha/airborne.slang
     iroha/caustics.slang
     iroha/tonemap.slang
     iroha/display.slang

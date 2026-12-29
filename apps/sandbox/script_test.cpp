@@ -546,7 +546,7 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             fails("a static vehicle", "needs a dynamic body", floor.setVehicle, floor, {wheels = wheels})
             fails("no vehicle", "is no vehicle", floor.drive, floor, 1)
             check(cart:vehicle() == nil, "no vehicle yet")
-            cart:setVehicle{wheels = wheels, forward = "+x", torque = 15, gears = {3.5, 2}}
+            cart:setVehicle{wheels = wheels, forward = "+x", softGround = true, torque = 15, gears = {3.5, 2}}
             check(cart:vehicle().speed == 0, "a vehicle that waits for the next step")
             cart:drive(1)
             cartStart = cart.position
@@ -571,6 +571,13 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             check(near(cart:vehicle().speed, 0, 0.1) and cart:vehicle().gear == 1, "it stops, in first gear: " .. cart:vehicle().speed .. " " .. cart:vehicle().gear)
             fails("a gear between", "the gear must be", cart.shift, cart, 1.5)
             cart:shift()
+            fails("a lamp of no kind", "a lamp needs a kind", cart.setLamps, cart, {{glow = 3}})
+            fails("a wrong lamp", "kind", cart.setLamps, cart, {{kind = "disco"}})
+            fails("no lamps to switch", "has no lamps", cart.lamps, cart, {on = true})
+            cart:setLamps{{kind = "head", position = {0.5, 0.3, 0}}, {kind = "tail", entity = firstWheel, intensity = 0}}
+            cart:lamps{on = true, indicator = "hazard"}
+            check(cart:lamps().on and not cart:lamps().highBeam and cart:lamps().indicator == "hazard", "lamps switched on")
+            cart:setLamps(nil)
             cart:setVehicle(nil)
             check(cart:vehicle() == nil, "no vehicle any more")
             cart:destroy()

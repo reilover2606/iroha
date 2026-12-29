@@ -130,6 +130,8 @@ For a scene with physics. A new body is solid from the next physics step on; `pu
 | `setVehicle{wheels = {...}, ...}`, `setVehicle(nil)` | Needs a dynamic body first, whose shape is the chassis without the wheels. |
 | `drive(throttle, steer, brake, handBrake)` | Until told otherwise. `throttle` -1 (back) to 1, `steer` -1 (left) to 1, the brakes 0 to 1. `drive()` lets go of everything. |
 | `shift(gear)` | By hand: -1 = reverse, 0 = neutral, 1 = first. `shift()`: automatic again. |
+| `setLamps{{kind = "head", entity = e}, ...}`, `setLamps(nil)` | `kind`: `"head"`, `"tail"`, `"reverse"`, `"left"`, `"right"`. `entity` or `position`, `color`, `glow`, `intensity`, `castShadows`. |
+| `lamps{on = true, highBeam = false, indicator = "left"}` | Switches them; `indicator`: `"off"`, `"left"`, `"right"`, `"hazard"`. `lamps()` reads it. |
 | `vehicle()` | nil, or `{speed, rpm, gear, shifting, throttle, brake, steer, wheelsOnGround, slide, surface}`. |
 
 ```lua
@@ -144,7 +146,7 @@ A wheel has an `entity` (below the vehicle) that shows it, from which `position`
 three; and `drive`, `steer` (radians), `brake`, `handBrake`, `grip`, `springFrequency`, `springDamping`, `travelUp`,
 `travelDown`, `suspension`, `mass`. The vehicle: `forward` (`"-z"`, the default, `"+z"`, `"+x"`, `"-x"`), `torque`, `idleRpm`,
 `maxRpm`, `gears` (a list), `reverseGear`, `finalDrive`, `shiftUpRpm`, `shiftDownRpm`, `shiftTime`, `brake`, `handBrake`,
-`antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`. What they mean:
+`antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`, `softGround` (true: wheels sink into snow, sand and dirt). What they mean:
 [hooks.md](hooks.md#vehicles).
 
 ### Ragdolls

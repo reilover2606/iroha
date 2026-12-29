@@ -282,6 +282,25 @@ void testGround(Checks& check) {
         check(c.p->wheel(c.v, 0).surface == s, "the wheels tell what is under them");
         check(std::abs(c.state().speed) < 0.1f && c.upright() > 0.99f, "stopped", c.state().speed);
     }
+    {
+        // Soft ground: it sinks in, stands lower, and is slower; back on the road, all is as before.
+        VehicleDesc soft = carDesc();
+        soft.surfaceSink = VehicleDesc::softGround();
+        const f32 deep = soft.surfaceSink[static_cast<usize>(StepSurface::Snow)];
+        Course hard(carDesc(), carBody(), StepSurface::Snow), c(soft, carBody(), StepSurface::Snow), road(soft);
+        for (Course* w : {&hard, &c, &road}) w->run(2.f);
+        check(std::abs(c.p->wheel(c.v, 0).sink - deep) < 0.2f * deep, "a wheel sinks into snow", c.p->wheel(c.v, 0).sink);
+        check(std::abs(c.at().y + deep) < 0.02f && c.state().wheelsOnGround == 4, "and the car with it", c.at().y);
+        check(hard.p->wheel(hard.v, 0).sink == 0.f && road.p->wheel(road.v, 0).sink == 0.f && std::abs(road.at().y) < 0.01f, "not into what is hard", road.at().y);
+        for (Course* w : {&hard, &c}) w->run(6.f, {.throttle = 1.f});
+        check(c.state().speed > 2.f && c.state().speed < 0.9f * hard.state().speed, "deep snow is hard to drive in", c.state().speed);
+        check(c.p->vehicles().size() == 1 && c.p->vehicles()[0] == c.v, "the list of vehicles");
+        c.p->destroyVehicle(c.v);
+        check(c.p->vehicles().empty(), "is empty without one");
+        VehicleDesc bad = carDesc();
+        bad.surfaceSink[0] = -1.f;
+        check(!road.p->createVehicle(road.body, bad).has_value(), "no wheel sinks upward");
+    }
     check(stops[0] < 20.f && stops[1] > 1.15f * stops[0] && stops[2] > 2.f * stops[0], "it brakes longer on gravel, longest on snow", stops[2]);
     {
         // Over a jump: the wheels hang, it lands on them.
@@ -465,6 +484,111 @@ void testLife(Checks& check) {
 }
 
 } // namespace
+
+int testVehicleEffects(Renderer& renderer, GpuScene& gpu, MeshHandle box) {
+    Checks check;
+    auto made = GroundEffects::create(renderer, {.maxTrackPoints = 400, .maxPuffs = 500});
+    check(made.has_value() && !GroundEffects::create(renderer, {.maxTrackPoints = 1}).has_value(), "ground effects");
+    auto physics = Physics::create({.threads = 0});
+    if (!made || !physics) return check.failed + 1;
+    GroundEffects& fx = **made;
+    Physics& p = **physics;
+    Scene scene(gpu);
+    scene.setPhysics(&p);
+    const auto ground = [&](StepSurface surface, f32 z) {
+        const Entity e = scene.createEntity("ground", kNullEntity, Transform{.position = {0.f, -0.5f, z}});
+        scene.setRigidBody(e, {.shapes = {PhysicsShape::box({50.f, 0.5f, 20.f})}, .surface = surface});
+    };
+    ground(StepSurface::Stone, 0.f);
+    ground(StepSurface::Dirt, -40.f);
+    const Entity car = scene.createEntity("car", kNullEntity, Transform{.position = {0.f, 0.f, 10.f}});
+    const MaterialHandle glass = gpu.createMaterial({.name = "glass"}).value_or(MaterialHandle{});
+    const auto lamp = [&](f32 x, f32 z) {
+        const Entity e = scene.createEntity("lamp", car, Transform{.position = {x, 0.7f, z}, .scale = {0.3f, 0.1f, 0.05f}});
+        scene.setMesh(e, box, glass);
+        return e;
+    };
+    const Entity head = lamp(0.f, -2.1f), tail = lamp(0.f, 2.1f), left = lamp(-0.6f, 2.1f), back = lamp(0.6f, 2.1f);
+    scene.setRigidBody(car, carBody());
+    VehicleDesc desc = carDesc();
+    desc.antiLock = false;
+    scene.setVehicle(car, desc);
+    scene.setVehicleLights(car, {{.kind = VehicleLampKind::Head, .entity = head}, {.kind = VehicleLampKind::Tail, .entity = tail},
+                                 {.kind = VehicleLampKind::Left, .entity = left}, {.kind = VehicleLampKind::Reverse, .entity = back, .intensity = 0.f}});
+    const auto run = [&](f32 seconds, const VehicleInput& in) {
+        *scene.vehicleInput(car) = in;
+        for (int k = 0; k < static_cast<int>(std::lround(seconds / kStep)); ++k) {
+            scene.stepPhysics(kStep);
+            scene.applyPhysics(1.f);
+            fx.from(p, 1.f, kStep);
+        }
+        scene.update();
+    };
+    const auto look = [&](Entity e) { return scene.registry().get<MeshRenderer>(e).material; };
+    const auto strength = [&](Entity e) { return gpu.material(look(e))->emissiveStrength * gpu.material(look(e))->emissiveFactor.x; };
+    const auto beams = [&](Entity e) {
+        f32 sum = 0.f;
+        for (const Entity c : scene.children(e)) {
+            if (const Light* l = scene.registry().try_get<Light>(c)) sum += l->intensity;
+        }
+        return sum;
+    };
+    run(0.5f, {});
+    check(look(head) == glass && look(tail) == glass && beams(head) == 0.f, "dark lamps");
+    check(fx.stats().trackPoints == 0 && fx.stats().puffs == 0, "a parked car leaves nothing on stone");
+    scene.vehicleLights(car)->on = true;
+    run(1.6f, {.throttle = 1.f});
+    const f32 dim = strength(tail), low = beams(head);
+    check(low > 1000.f && look(head) != glass && dim > 0.f, "lights on", low);
+    check(beams(back) == 0.f && look(back) == glass, "not the reverse lamp");
+    scene.vehicleLights(car)->highBeam = true;
+    run(0.02f, {.brake = 1.f});
+    check(strength(tail) > 4.f * dim && beams(head) > 1.5f * low, "brake lights, and the high beam", strength(tail));
+    for (const Entity c : scene.children(head)) {
+        const glm::vec3 way = -glm::normalize(glm::vec3(scene.worldMatrix(c)[2]));
+        check(way.z < -0.99f && way.y < 0.f, "it shines ahead and a little down", way.y);
+    }
+    scene.vehicleLights(car)->indicator = VehicleIndicator::Left;
+    int changes = 0;
+    bool was = false;
+    for (int k = 0; k < 84; ++k) { // 1.4 s
+        run(kStep, {.brake = 1.f});
+        const bool lit = look(left) != glass;
+        changes += lit != was ? 1 : 0;
+        was = lit;
+    }
+    check(changes >= 3 && changes <= 5, "an indicator blinks", static_cast<f32>(changes));
+    check(fx.stats().trackPoints >= 6 && fx.stats().puffs > 0, "locked wheels leave marks and smoke", static_cast<f32>(fx.stats().trackPoints));
+    scene.vehicleLights(car)->lamps[0].broken = true;
+    run(1.f, {.throttle = -1.f});
+    check(look(head) == glass && beams(head) == 0.f && look(back) != glass, "a broken lamp stays dark, and backward the reverse lamp is lit");
+    const u32 before = fx.stats().trackPoints;
+    run(1.f, {.throttle = 1.f});
+    fx.clear();
+    check(before > 0 && fx.stats().trackPoints == 0, "swept");
+    run(7.f, {.throttle = 1.f});
+    check(p.wheel(scene.vehicle(car), 0).surface == StepSurface::Dirt, "it is on the dirt by now", scene.transform(car).position.z);
+    check(fx.stats().trackPoints > 40 && fx.stats().puffs > 0, "and leaves tracks and dust", static_cast<f32>(fx.stats().trackPoints));
+
+    // By hand, past the end of the ring.
+    fx.clear();
+    for (int k = 0; k < 1500; ++k) fx.track(7, {.position = {0.5f * static_cast<f32>(k), 0.f, 100.f}, .across = {0.f, 0.f, 0.1f}, .look = {.darken = 0.5f}});
+    fx.track(7, {.position = glm::vec3(kNan)});
+    fx.track(7, {.position = {0.f, 0.f, 0.f}, .normal = {1.f, 0.f, 0.f}, .across = {1.f, 0.f, 0.f}});
+    check(fx.stats().trackPoints == 400, "the oldest points make room", static_cast<f32>(fx.stats().trackPoints));
+    for (int k = 0; k < 40; ++k) fx.puff({.kind = static_cast<PuffKind>(k % 6), .count = 30.f});
+    fx.puff({.position = glm::vec3(kNan)});
+    check(fx.stats().puffs > 400 && fx.stats().puffs <= 500, "and the oldest puffs", static_cast<f32>(fx.stats().puffs));
+
+    const usize materials = gpu.materials().size();
+    scene.removeVehicleLights(car);
+    check(look(head) == glass && look(tail) == glass && scene.children(head).empty() && !scene.vehicleLights(car) && gpu.materials().size() == materials - 8,
+          "the lamps as they were", static_cast<f32>(materials - gpu.materials().size()));
+    scene.setPhysics(nullptr);
+    gpu.destroyMaterial(glass);
+    log::info("vehicle effects: {} of {} checks passed", check.done - check.failed, check.done);
+    return check.failed;
+}
 
 int testVehicles() {
     Checks check;
