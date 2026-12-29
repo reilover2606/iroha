@@ -1103,6 +1103,8 @@ All meshes share one vertex buffer and one index buffer. Their memory follows wh
 - **Shrinking.** `destroyMesh` frees a mesh's room once the frames in flight are done with it. New meshes take free places
   at low addresses first, so that the upper blocks run empty. A block that was empty for 120 frames gives its memory back to the
   system. A block that still holds a small part of one mesh stays.
+- **Replacing a large part at once** (a teleport). Destroy the old, call `reclaim()`, then create the new: it takes the room of the old
+  instead of blocks beside it.
 - **What stays.** `initialVertexCapacity` and `initialIndexCapacity` have memory from the start and keep it. There is no
   need to raise them for a large world.
 - **Other GPUs.** This needs sparse buffers (`GpuInfo::sparseBuffers`; NVIDIA, AMD and newer Intel GPUs have them). Without them, or with
@@ -1133,6 +1135,7 @@ returns false.
 | `createMesh(vertices, indices, name, skin = {}, morphTargets = {}, clusters = nullptr)` | Upload a triangle list into the shared buffers, without waiting for the GPU. Computes object bounds. With `skin` (one `SkinVertex` per vertex) the mesh is skinned; with `morphTargets` its instances blend them by their weights: see [Skinning and morph targets](#26-skinning-and-morph-targets). `clusters`: see [Cluster culling](#cluster-culling). |
 | `createGridMesh(vertices, size, uvMin = 0, uvMax = 1, name)` | A flat grid in the XZ plane facing +Y: `vertices.x` × `vertices.y` vertices (at least 2 each) spanning `size` meters, centered on the origin, UVs from `uvMin` to `uvMax` (u along +X, v along +Z), tangents along +X. For [displacement-mapped](#displacement-maps) surfaces put `uvMin` and `uvMax` at the centers of the map's first and last texels, so every vertex samples exactly one texel. |
 | `destroyMesh(mesh)` | Removes the instances that use it; the range is reused once in-flight frames are done. |
+| `reclaim()` | Waits for the GPU and frees at once what was destroyed: meshes' ranges, and every deferred buffer and image. It stalls. Only between frames (`onUpdate`, not `onRender`). |
 | `meshBounds(mesh)` | Object-space `Aabb` (bind pose). |
 | `meshJointCount(mesh)` | Joint matrices the mesh's instances take: 1 + its largest weighted joint index; 0 for an unskinned mesh. |
 | `meshMorphTargets(mesh)` | `MorphTargetInfo{name, defaultWeight, maxOffset, vertices}` per morph target (empty if none). |

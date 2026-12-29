@@ -79,7 +79,7 @@ set_source_files_properties(
 # miniaudio and stb_vorbis, compiled in one file.
 # Splitting meshes takes ten times as long without optimization, and the sea is computed all the time.
 if(NOT MSVC)
-    set_source_files_properties(src/assets/mesh_clusters.cpp src/render/ocean_surface.cpp src/physics/cloth_body.cpp src/physics/cloth_solver.cpp src/scene/garment.cpp src/scene/scene_garment.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+    set_source_files_properties(src/assets/mesh_clusters.cpp src/render/ocean_surface.cpp src/render/ocean_shore.cpp src/physics/cloth_body.cpp src/physics/cloth_solver.cpp src/scene/garment.cpp src/scene/scene_garment.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
 set_source_files_properties(src/audio/miniaudio_impl.cpp
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")

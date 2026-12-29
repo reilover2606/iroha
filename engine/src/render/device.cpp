@@ -506,6 +506,10 @@ Expected<Image> Device::createImage(const ImageDesc& descIn) {
 
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    // Large ones have memory of their own, which goes back to the system with them: in blocks shared
+    // with small ones, what is left of a place's textures would keep the room of all the others.
+    if (u64(ii.extent.width) * ii.extent.height * ii.extent.depth * ii.arrayLayers >= 1024u * 1024u)
+        ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     if (desc.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // large render targets
     }
@@ -947,6 +951,13 @@ void Device::waitFrameValue(u64 value) const {
 usize Device::collectGarbage() { return deletionQueue_.collect(completedFrameValue()); }
 
 void Device::waitIdle() const { vkDeviceWaitIdle(device_); }
+
+Expected<void> Device::finishAll() {
+    if (auto r = immediateSubmit(nullptr); !r) return r; // (they may copy from or to what is to go)
+    waitIdle();
+    deletionQueue_.flush();
+    return {};
+}
 
 // -- Debug -----------------------------------------------------------------------------------------
 
