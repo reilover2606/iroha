@@ -1015,6 +1015,10 @@ public:
     [[nodiscard]] std::optional<glm::vec2> meshStrandWidth(MeshHandle mesh) const;
     /// @brief Free the mesh (deferred until in-flight frames finish). Instances that use it are removed.
     void destroyMesh(MeshHandle mesh);
+    /// @brief Wait for the GPU and take back at once the memory of everything destroyed so far, so that
+    /// what is created next goes in its place instead of beside it: when a large part of a scene is
+    /// replaced (a teleport). Only between frames (not from beginFrame to endFrame); it stalls.
+    Expected<void> reclaim();
     [[nodiscard]] std::optional<Aabb> meshBounds(MeshHandle mesh) const;
     /// @brief Joint matrices a skinned mesh's instances take: 1 + its largest weighted
     /// joint index (0 = not skinned, or a stale handle).

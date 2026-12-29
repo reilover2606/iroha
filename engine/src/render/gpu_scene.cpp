@@ -142,6 +142,7 @@ struct MeshRecord {
     f32 strandRootWidth = 0.f, strandTipWidth = 0.f;
 
     std::vector<Vertex> supplied; ///< createDynamicMesh: what new instances start with
+    std::vector<InstanceHandle> users; ///< its instances, in no order (InstanceRecord::userSlot)
 
     [[nodiscard]] bool deformable() const { return jointCount > 0 || !morphTargets.empty() || !supplied.empty(); }
 };
@@ -180,6 +181,7 @@ struct InstanceRecord {
     bool visible = true;
     bool castShadows = true;
     u32 drawSlot = 0xFFFFFFFFu; ///< index into Impl::draws, when visible
+    u32 userSlot = 0;           ///< index into MeshRecord::users
     ModelHandle owner;
     // Skinned or morphed instances: posed vertices, then last frame's positions (2 x vertexCount).
     u64 skinnedVertex = kNoSkin;
@@ -2604,10 +2606,7 @@ void GpuScene::destroyMesh(MeshHandle mesh) {
     Impl& s = *impl_;
     const MeshRecord* rec = s.meshes.get(mesh);
     if (!rec) return;
-    std::vector<InstanceHandle> users;
-    s.instances.forEach([&](InstanceHandle h, const InstanceRecord& inst) {
-        if (inst.mesh == mesh) users.push_back(h);
-    });
+    const std::vector<InstanceHandle> users = rec->users; // copy: removeInstance edits it
     for (InstanceHandle h : users) removeInstance(h);
     const u64 value = s.device.currentFrameValue();
     s.pendingFrees.push_back({value, true, rec->firstVertex, rec->vertexCount});
@@ -2617,6 +2616,14 @@ void GpuScene::destroyMesh(MeshHandle mesh) {
     if (rec->clusterSlots) s.pendingFrees.push_back({value, true, rec->firstClusterSlot, rec->clusterSlots});
     if (s.rayScene) s.rayScene->remove(Impl::meshRayKey(mesh));
     s.meshes.remove(mesh);
+}
+
+Expected<void> GpuScene::reclaim() {
+    Impl& s = *impl_;
+    if (auto r = s.device.finishAll(); !r) return r;
+    for (const PendingRangeFree& p : s.pendingFrees) (p.vertices ? s.vertexBuffer : s.indexBuffer).release(p.offset, p.size);
+    s.pendingFrees.clear();
+    return {};
 }
 
 u32 GpuScene::meshJointCount(MeshHandle mesh) const {
@@ -2896,7 +2903,10 @@ Expected<InstanceHandle> GpuScene::addInstance(MeshHandle mesh, MaterialHandle m
         Impl::keepOwn(rec);
         rec.skinFrames = 2;
     }
+    std::vector<InstanceHandle>& users = s.meshes.get(mesh)->users;
+    rec.userSlot = static_cast<u32>(users.size());
     InstanceHandle h = s.instances.add(rec);
+    users.push_back(h);
     if (rec.deformed()) s.skinnedInstances.push_back(h);
     s.addDraw(h, *s.instances.get(h));
     return h;
@@ -3048,6 +3058,12 @@ void GpuScene::removeInstance(InstanceHandle instance) {
         }
         std::erase(s.skinnedInstances, instance);
         if (s.rayScene) s.rayScene->remove(Impl::instanceRayKey(instance));
+    }
+    if (MeshRecord* mesh = s.meshes.get(inst->mesh)) {
+        const InstanceHandle last = mesh->users.back();
+        mesh->users[inst->userSlot] = last;
+        s.instances.get(last)->userSlot = inst->userSlot;
+        mesh->users.pop_back();
     }
     s.instances.remove(instance);
 }

@@ -195,6 +195,9 @@ public:
     usize collectGarbage();
 
     void waitIdle() const;
+    /// @brief Submit the waiting uploads, wait for the GPU, and run every deferred deletion.
+    /// Only between frames: nothing being recorded may use what was destroyed.
+    Expected<void> finishAll();
 
     // -- Debugging -------------------------------------------------------------
     void setDebugName(VkObjectType type, u64 handle, const char* name) const;

@@ -82,6 +82,17 @@ void GeometryTest::step(GpuScene& gpu) {
         check(st.geometryBytesUsed == start_.geometryBytesUsed, "nothing is left of them");
         if (st.sparseGeometry) check(st.geometryBytes <= start_.geometryBytes, "all memory is given back");
         else check(st.geometryBytes < full_.geometryBytes / 2, "the buffers shrink");
+        add(gpu, kPerFrame);
+    }
+    if (f == 303) {
+        check(st.geometryBytesUsed > start_.geometryBytesUsed, "meshes to reclaim");
+        for (const MeshHandle m : meshes_) gpu.destroyMesh(m);
+        meshes_.clear();
+        check(gpu.reclaim().has_value(), "reclaim");
+        check(gpu.stats().geometryBytesUsed == start_.geometryBytesUsed, "reclaim frees their room at once");
+    }
+    if (f == 306) { // drawn a few frames since
+        report("reclaimed");
         done_ = true;
         if (failed_ == 0) log::info("Geometry test: passed");
     }
