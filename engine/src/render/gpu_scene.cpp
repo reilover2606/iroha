@@ -5958,8 +5958,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     GraphImage background;
     const bool refractionBackground = ts.refraction && (transmissive || (blended && s.blendedTransmission));
     // Reflections read the same mipmapped copy (rougher surfaces, blurrier levels).
-    if (refractionBackground || reflectionsOn) {
-        const GraphImageDesc& cd = graph.desc(color);
+    const auto copyBackground = [&] {
+        const GraphImageDesc cd = graph.desc(color);
         const u32 mips = fullMipCount(cd.width, cd.height);
         background = graph.createImage("scene refraction background", {.format = cd.format,
                                                                          .width = cd.width,
@@ -6021,7 +6021,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                             VK_ACCESS_2_NONE, VK_ACCESS_2_NONE);
                 }
             });
-    }
+    };
+    if (refractionBackground || reflectionsOn) copyBackground();
     const bool hasBackground = background.valid() && refractionBackground;
 
     // -- Screen-space reflections (passes/reflections.slang): a closest-depth pyramid, a
@@ -6281,6 +6282,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 ctx.pushConstants(p);
                 ctx.drawFullscreen();
             });
+        // Mirrors behind glass and water show what they reflect: copied again with it.
+        if (refractionBackground) copyBackground();
     }
     // Refracting surfaces must tell what is behind them from what stands in front, and the
     // ocean measures the water between its surface and what lies under it: a copy of the
