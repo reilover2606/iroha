@@ -73,6 +73,7 @@ The same entity is always the same value, so it compares with `==` and works as 
 | `worldRotation`, `forward`, `right`, `up` | In the world. Read-only. |
 | `parent` | An entity or nil. Setting it keeps the entity where it is. |
 | `visible`, `castShadows` | Of its meshes and those below it: a whole model at once. |
+| `visibleToCamera`, `visibleInReflections` | The same: false leaves it out of the camera's view alone (its shadow and mirror image stay), or out of ray-traced reflections alone. |
 | `velocity`, `angularVelocity`, `mass` | With a body or as a character. `mass` is read-only, and nil before the first physics step. |
 
 | Method | |
@@ -129,6 +130,11 @@ For a scene with physics. A new body is solid from the next physics step on; `pu
 | `setVehicle{wheels = {...}, ...}`, `setVehicle(nil)` | Needs a dynamic body first, whose shape is the chassis without the wheels. |
 | `drive(throttle, steer, brake, handBrake)` | Until told otherwise. `throttle` -1 (back) to 1, `steer` -1 (left) to 1, the brakes 0 to 1. `drive()` lets go of everything. |
 | `shift(gear)` | By hand: -1 = reverse, 0 = neutral, 1 = first. `shift()`: automatic again. |
+| `setLamps{{kind = "head", entity = e}, ...}`, `setLamps(nil)` | `kind`: `"head"`, `"tail"`, `"reverse"`, `"left"`, `"right"`. `entity` or `position`, `color`, `glow`, `intensity`, `castShadows`. |
+| `lamps{on = true, highBeam = false, indicator = "left"}` | Switches them; `indicator`: `"off"`, `"left"`, `"right"`, `"hazard"`. `lamps()` reads it. |
+| `setDamage{parts = {{entity = e, kind = "glass"}, ...}, ...}`, `setDamage(nil)` | Crashes break it, from now on; needs a dynamic body. A part: `entity`, `kind` (`"panel"`, `"glass"`), `toughness`, `mass`, `hinge`, `axis`, `opens`. The rest: `toughness`, `yield`, `maxDent`, `wheels`, `engine`, `engineRadius`, `lostLife`: [hooks.md](hooks.md#damage). The app says which meshes can bend. |
+| `damage()` | nil, or `{taken, engine, partsLost, wheels = {{flat, bent, lost}, ...}}`. |
+| `repair()`, `dent(point, direction, depth, radius)` | As new; a blow by hand, in meters. |
 | `vehicle()` | nil, or `{speed, rpm, gear, shifting, throttle, brake, steer, wheelsOnGround, slide, surface}`. |
 
 ```lua
@@ -143,7 +149,7 @@ A wheel has an `entity` (below the vehicle) that shows it, from which `position`
 three; and `drive`, `steer` (radians), `brake`, `handBrake`, `grip`, `springFrequency`, `springDamping`, `travelUp`,
 `travelDown`, `suspension`, `mass`. The vehicle: `forward` (`"-z"`, the default, `"+z"`, `"+x"`, `"-x"`), `torque`, `idleRpm`,
 `maxRpm`, `gears` (a list), `reverseGear`, `finalDrive`, `shiftUpRpm`, `shiftDownRpm`, `shiftTime`, `brake`, `handBrake`,
-`antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`. What they mean:
+`antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`, `softGround` (true: wheels sink into snow, sand and dirt). What they mean:
 [hooks.md](hooks.md#vehicles).
 
 ### Ragdolls
@@ -287,6 +293,7 @@ Keys are named after their place on a US keyboard, in any case: `"A"` to `"Z"`, 
 | `"touch"` | an entity | `other` (nil if it has no entity), `{position, normal, speed, mass, surface, sensor}`: `normal` points toward this entity, `speed` is how hard they met (m/s), `surface` is the other's |
 | | `iroha` | `a`, `b` and the same: every touch in the scene; `normal` points from `a` to `b`, `surface` is `b`'s |
 | `"touchEnd"` | both | the same without the details, only `{sensor}` |
+| `"damage"` | an entity, or `iroha.on` | `{kind, entity, part, position, normal, strength, surface}`; `kind`: `"blow"`, `"scrape"`, `"partLoose"`, `"partLost"`, `"glassBroke"`, `"lampBroke"`, `"wheelBent"`, `"tireBurst"`, `"wheelLost"`, `"engineDied"` |
 | `"animationEnd"` | an entity | the clip's name, when one that does not loop is over |
 | `"destroy"` | an entity | the entity, which is gone by then |
 

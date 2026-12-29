@@ -614,6 +614,9 @@ struct SubsurfaceSettings {
 /// elsewhere (off screen, behind objects, the sky) the environment stays. Rough surfaces
 /// read a blurrier copy of the scene. Anisotropic, hair, transmissive and blended
 /// surfaces keep the environment alone. Lit and Reflections debug views only.
+///
+/// With `rayTraced` (needs a GPU with ray queries, see GpuScene::rayTracingSupported), rays
+/// into the scene find what is off screen, behind the camera or hidden: true mirrors.
 struct ReflectionSettings {
     bool enabled = true;
     bool halfResolution = true; ///< trace a quarter of the pixels (a different one of each 2 x 2 per frame under TAA)
@@ -625,6 +628,21 @@ struct ReflectionSettings {
     f32 thickness = 0.15f;
     bool temporal = true;       ///< blend with earlier frames (steadier, slower to react)
     f32 feedback = 0.85f;       ///< weight of the earlier frames (0..0.98)
+
+    // Ray tracing. Smooth surfaces trace every pixel; with halfResolution, rougher ones a
+    // quarter of theirs. The settings above then apply to rough surfaces.
+    bool rayTraced = false;
+    /// Rougher surfaces march through the depth buffer alone (they blend over the last quarter).
+    f32 rayRoughness = 0.4f;
+    u32 bounces = 2;            ///< 1 = a mirror in a mirror shows the environment; up to 8 mirrors deep
+    u32 shadowRays = 4;         ///< per hit: point and spot lights without a shadow map that get one (0..15)
+    f32 rayDistance = 1000.f;   ///< rays end here and see the sky (meters)
+    /// Take the color of what the camera sees, too, from the screen: cheaper, with everything
+    /// that only shows there (custom shaders). Off: shade every hit anew.
+    bool reuseScreen = true;
+    /// Materials that sway in the wind are reflected, in their rest pose. Dense grass slows the
+    /// rays down. (GlobalIlluminationSettings::vegetation is about its own rays.)
+    bool vegetation = true;
 };
 
 enum class ReflectionProbeShape : u8 {
@@ -918,6 +936,7 @@ struct GpuSceneStats {
     bool maskedPrepassLastFrame = false; ///< the last frame ran the masked depth prepass (SceneView::maskedDepthPrepass)
     u32 hairDraws = 0;           ///< draw records with hair materials
     u32 strandDraws = 0;         ///< draw records of strand meshes (createStrandMesh)
+    bool rayTracedReflections = false; ///< the last frame's reflections were ray traced
     bool reflectionsLastFrame = false; ///< the last frame traced screen-space reflections
     glm::uvec2 reflectionSize{0};      ///< their trace resolution
     u32 reflectionLevels = 0;          ///< depth pyramid levels they marched (the depth buffer included)
@@ -1073,6 +1092,13 @@ public:
     void setVisible(InstanceHandle instance, bool visible);
     /// @brief Whether the instance is drawn into shadow maps (default true).
     void setCastShadows(InstanceHandle instance, bool castShadows);
+    /// Whether the camera sees the instance (it does by default). One that it does not still
+    /// casts shadows and shows in reflection probes and ray-traced reflections: the body of
+    /// a player who looks out of its eyes.
+    void setVisibleToCamera(InstanceHandle instance, bool visible);
+    /// Whether ray-traced reflections show the instance (they do by default): off for arms and
+    /// tools drawn for a first-person view.
+    void setVisibleInReflections(InstanceHandle instance, bool visible);
     void removeInstance(InstanceHandle instance);
     /// @brief Pose a skinned instance: joint j's matrix takes the mesh's bind-pose vertices
     /// to the instance's object space (for glTF: inverse(meshNodeWorld) * jointWorld *
@@ -1183,6 +1209,8 @@ public:
 
     /// @brief The GPU can run ray-traced global illumination (GpuInfo::rayQuery).
     [[nodiscard]] bool globalIlluminationSupported() const;
+    /// The GPU has the ray queries that ReflectionSettings::rayTraced needs.
+    [[nodiscard]] bool rayTracingSupported() const;
 
     [[nodiscard]] GpuSceneStats stats() const;
 

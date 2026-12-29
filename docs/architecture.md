@@ -1709,6 +1709,41 @@ rays against the first version, and from 87 % to under 4 % with 1 grid and 32. R
 within 2 % of one with 512 rays, and after the candles go out half the bounced light is gone in
 9 frames.
 
+## Ray-traced reflections (M52)
+
+```
+ scene: acceleration structures   shared with global illumination; the instances' masks tell whose rays meet them
+ scene: depth pyramid             as for screen-space reflections
+ scene: reflection rays           ray_reflections.slang csTrace: radiance and confidence, and the distance reflected
+ scene: reflection filter         csFilter: rough surfaces gather traced pixels over the lobe's width
+ scene: reflection temporal       csAccumulate: rough surfaces only
+ scene: reflections               psComposite: swaps the environment's share of the ambient specular term
+```
+
+- **Shared code.** `iroha/rays.slang` (ray queries, alpha test, triangles) with gi.slang, and
+  `iroha/screen_trace.slang` (the march) with reflections.slang. `GpuGi` carries the structure's address,
+  the index buffer and the lights also when global illumination is off (`cascadeCount` 0).
+- **Masks.** Global illumination leaves vegetation out unless asked, reflections keep it. One
+  structure serves both: each instance's mask says which rays, and which shadow rays, meet it.
+- **Back faces.** Single-sided triangles seen from behind are not drawn, so a ray goes on
+  through them (up to 7 times), by the same winding test as global illumination.
+- **Shading like the draw pass.** The same BRDF and ambient functions, from vertices fetched by
+  hand and textures read at the mip of a ray cone. Shadow maps come first where they cover the hit: they cost
+  less than a ray, and the shadow in the mirror is then the one beside it. All lights share one loop: with
+  separate loops there were five ray queries in the shader, which crashed llvmpipe, and a GPU runs
+  less code, too.
+- **Reusing the screen.** Accepted only if the depth agrees within a pixel and both the camera and the ray look at the
+  surface at more than about 10 degrees. A looser test let a skirt show through the cape over it.
+- **What the rays do not know.** Strands, displaced meshes and (with `vegetation` off) plants
+  write 0 to the alpha of the reflection normal target. The march through the depth buffer runs only when the scene
+  has such things, and only hits on them count.
+- **History.** What a mirror shows moves as if it stood behind the glass. csAccumulate reprojects that virtual point for
+  smooth lobes and the surface for rough ones, and the smoothest have no history at all.
+
+`--mirror-test` compares the picture in a mirror with the same room seen from behind the mirror,
+swapped left and right: 0.6 % of the pixels differ by more than 16 of 255 beyond a pixel's shift. With
+global illumination it is 4 %, since the probe grids stand elsewhere around the other camera.
+
 ## Sound (M36)
 
 `Audio` (`engine/src/audio/audio.cpp`) is built on miniaudio, compiled in one file with
@@ -1857,6 +1892,37 @@ step) and `readVehicle` (after it):
 
 `--vehicle-test` measures without a GPU: standing, accelerating, braking distances, corners, slopes, jumps,
 leaning, trailers, and the same drive with one thread and four.
+
+### Ground effects (M53)
+
+- **Tracks as boxes over depth** (`ground_tracks.slang`, hook AfterOpaque). A band is a ring buffer of points; each piece between two of them is a box whose far
+  side is drawn without a depth test, and the pixel's position from the depth buffer decides. The planes through a point belong to both of its pieces, so none
+  overlaps the next. The last point moves with the wheel until it is 0.3 m on, or something changes.
+- **Relighting by a ratio.** The ground's color is in the image and its material unknown. A groove multiplies it by the light on the wall over the light on flat ground
+  (sun with its shadow, the lamps of the cluster, ambient light). Out = dst × M + cover + fog × (1 − M): one blend state, whose alpha goes below 0 where a wall is
+  brighter than the ground.
+- **Depth.** The eye's ray goes down into an analytic cross-section in ten steps; whether the rim shades a place is a formula, not a march.
+- **Not twice.** Rear wheels run in the front wheels' tracks, and cars in each other's. A new point looks for others beside it, on a grid of 1 m, and is as much weaker as they are
+  strong.
+- **Wheels.** WheelState is that of the last step, contacts even of its beginning. The track ends under the wheel as it is drawn: its interpolated hub, dropped to the contact's plane.
+- **Sinking.** The wheel is cast with a smaller radius than it is drawn with.
+- **Puffs** (`ground_puffs.slang`, hook AfterTransparency) are closed formulas of a burst and the time, like WaterSpray's drops (`iroha/airborne.slang` is shared), sorted by burst, and fade
+  by their own thickness in front of the scene's depth.
+
+### Damage (M54)
+
+- **Blows, not contacts.** The contact listener writes down what strikes a watched body, before the solver has stopped it: speed along the normal, slide across it, and the mass
+  that is felt there (inverse masses and inertias of both). The threads find them in any order, so they are sorted. `Contact` could not serve: it tells only of the first touch.
+- **Depth of a dent** = 0.034 m for each m/s beyond `yield`, times the square root of the share of the body's own mass that is stopped. Half a meter at 55 km/h into a wall,
+  as crash tests have it, and next to nothing for a crate.
+- **Bending** (`dents.cpp`). At the first dent long edges are halved until none exceeds `detail`; whether one is halved depends on the edge alone, so both of its triangles agree
+  and no gap opens. Vertices within reach move along the blow by a bell curve, times noise that depends on the place at rest: what coincided still does. Farther in they move less,
+  as the metal in front folds up. Normals change by as much as those of their triangles did, so smooth surfaces stay smooth and hard edges hard.
+- **Parts** collect the blows that reach their boxes. A loose one is a damped pendulum about its hinge under gravity, the body's acceleration and the wind of driving, not a
+  body: it costs nothing and cannot jam. Off, it is a body that takes the speed of the place it hung at, and does not collide with what it came from.
+- **Wheels.** A bent one is added to its steering angle, a flat one is smaller and grips less, a lost one is too small to reach the ground, so the chassis comes down on
+  that corner. The vehicle itself stays as it is: nothing is rebuilt in a crash.
+- `repair` puts back meshes, parents and transforms as they were when the body was first stepped.
 
 ### Cloth (M49)
 

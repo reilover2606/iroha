@@ -38,6 +38,9 @@ add_library(iroha STATIC
     src/scene/scene_cloth.cpp
     src/scene/scene_garment.cpp
     src/scene/scene_ragdoll.cpp
+    src/scene/scene_vehicle.cpp
+    src/scene/dents.cpp
+    src/scene/scene_damage.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
     src/render/pipeline.cpp
@@ -46,6 +49,7 @@ add_library(iroha STATIC
     src/render/ocean_shore.cpp
     src/render/ocean_surface.cpp
     src/render/shallow_water.cpp
+    src/render/ground_effects.cpp
     src/render/water_spray.cpp
     src/render/water_stream.cpp
     src/render/render_graph.cpp

@@ -129,6 +129,9 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_destroy<RigidBody>().connect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().connect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().connect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<VehicleLights>().connect<&Scene::onVehicleLightsDestroyed>(*this);
+    registry_.on_destroy<Damage>().connect<&Scene::onDamageDestroyed>(*this);
+    registry_.on_destroy<Dentable>().connect<&Scene::onDentableDestroyed>(*this);
     registry_.on_destroy<Ragdoll>().connect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_destroy<Cloth>().connect<&Scene::onClothDestroyed>(*this);
     registry_.on_destroy<Garment>().connect<&Scene::onGarmentDestroyed>(*this);
@@ -156,12 +159,24 @@ Scene::~Scene() {
     for (auto [e, c] : registry_.view<Cloth>().each()) {
         if (c.ownMesh.valid()) gpu_.destroyMesh(c.ownMesh);
     }
+    for (auto [e, d] : registry_.view<Dentable>().each()) {
+        if (d.own.valid()) gpu_.destroyMesh(d.own);
+    }
+    for (auto [e, l] : registry_.view<VehicleLights>().each()) {
+        for (const VehicleLights::Glowing& g : l.glowing) {
+            gpu_.destroyMaterial(g.dim);
+            gpu_.destroyMaterial(g.lit);
+        }
+    }
     registry_.on_destroy<Cloth>().disconnect<&Scene::onClothDestroyed>(*this);
     registry_.on_destroy<Garment>().disconnect<&Scene::onGarmentDestroyed>(*this);
     registry_.on_destroy<ClothSurface>().disconnect<&Scene::onClothSurfaceDestroyed>(*this);
     registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().disconnect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<VehicleLights>().disconnect<&Scene::onVehicleLightsDestroyed>(*this);
+    registry_.on_destroy<Damage>().disconnect<&Scene::onDamageDestroyed>(*this);
+    registry_.on_destroy<Dentable>().disconnect<&Scene::onDentableDestroyed>(*this);
     registry_.on_destroy<Ragdoll>().disconnect<&Scene::onRagdollDestroyed>(*this);
     registry_.on_destroy<SoundSource>().disconnect<&Scene::onSoundDestroyed>(*this);
     registry_.on_destroy<FogVolume>().disconnect<&Scene::onFogDestroyed>(*this);
@@ -229,6 +244,16 @@ void Scene::destroyEntity(Entity entity) {
     if (!valid(entity)) return;
     const std::vector<Entity> kids = registry_.get<Hierarchy>(entity).children; // copy: recursion edits it
     for (Entity child : kids) destroyEntity(child);
+    if (const Damage* d = registry_.try_get<Damage>(entity)) { // what fell off lies somewhere
+        std::vector<Entity> lost;
+        for (usize k = 0; k < d->parts.size(); ++k) {
+            if (d->parts[k].lost) lost.push_back(d->desc.parts[k].entity);
+        }
+        for (usize k = 0; k < d->wheels.size(); ++k) {
+            if (d->wheels[k].lost) lost.push_back(d->wheelEntities[k]);
+        }
+        for (const Entity e : lost) destroyEntity(e);
+    }
     const Entity p = registry_.get<Hierarchy>(entity).parent;
     if (valid(p)) std::erase(registry_.get<Hierarchy>(p).children, entity);
     registry_.destroy(entity);
@@ -748,6 +773,8 @@ void Scene::syncMesh(Entity e) {
     }
     gpu_.setVisible(mr.instance, mr.visible);
     gpu_.setCastShadows(mr.instance, mr.castShadows);
+    gpu_.setVisibleToCamera(mr.instance, mr.visibleToCamera);
+    gpu_.setVisibleInReflections(mr.instance, mr.visibleInReflections);
 }
 
 void Scene::syncLight(Entity e) {
@@ -842,6 +869,7 @@ void Scene::updateTransforms() {
 void Scene::update() {
     // 1. Transforms. Ragdolls once more, over what an Animator wrote since applyPhysics.
     poseRagdolls();
+    lightVehicles();
     updateTransforms();
     trackRagdolls();
 
@@ -862,6 +890,7 @@ void Scene::update() {
     // 3. Skinned meshes follow their joints; morphed meshes take their weights; cloth hangs as it does.
     poseSkins();
     applyMorphWeights();
+    drawDents();
     drawCloths();
     const f64 time = drawnTime();
     wearGarments(static_cast<f32>(std::max(time - wornTime_, 0.0)));
@@ -869,6 +898,8 @@ void Scene::update() {
 
     // 4. Sound: the listener and the sources.
     updateSounds();
+    forgetDamage(); // what the last update left for the app to read
+    damageSeen_ = damageEvents_.size();
 }
 
 SceneView Scene::view(f32 aspect) const { return view(activeCamera_, aspect); }

@@ -192,7 +192,7 @@ Expected<std::function<void(VkCommandBuffer)>> RayScene::update(u32 frameSlot, c
         std::memcpy(&out.transform, &in.transform, sizeof(out.transform));
         out.instanceShaderBindingTableRecordOffset = 0;
         out.instanceCustomIndex = in.id & 0x00FFFFFFu;
-        out.mask = (kMaskVisible | (in.castsShadows ? kMaskShadow : 0u)) & 0xFFu;
+        out.mask = in.mask & 0xFFu;
         out.flags = (VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
                      (in.opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR)) &
                     0xFFu;

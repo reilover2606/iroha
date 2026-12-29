@@ -161,6 +161,20 @@ struct Contact {
     StepSurface surfaceB = StepSurface::Stone;
 };
 
+/// @brief A blow to a body that Physics::watchBlows watches, or something that scrapes along it. Unlike a Contact there is one
+/// for each place and each step in which they meet with some speed, also between bodies that touch already.
+struct Blow {
+    BodyHandle body, other;
+    glm::vec3 position{0.f}; ///< in the world
+    glm::vec3 normal{0.f};   ///< into `body`
+    f32 speed = 0.f;         ///< m/s at which they met there
+    f32 mass = 0.f;          ///< kg that `speed` stops there, of both, with how they can turn away
+    glm::vec3 slide{0.f};    ///< m/s of `body` along the other
+    f32 radius = 0.f;        ///< half the size of where they touch: a wall more than a pole
+    StepSurface surface = StepSurface::Stone; ///< of the other
+    [[nodiscard]] f32 impulse() const { return speed * mass; } ///< N·s
+};
+
 /// @brief What a query may hit.
 struct QueryFilter {
     u32 layers = 0xFFFFu;   ///< one bit per layer
@@ -300,6 +314,23 @@ struct VehicleDesc {
     /// Grip on each StepSurface, as a part of that on dry stone.
     std::array<f32, kStepSurfaceCount> surfaceGrip = defaultSurfaceGrip();
     [[nodiscard]] static std::array<f32, kStepSurfaceCount> defaultSurfaceGrip();
+    /// Meters a wheel sinks into each StepSurface under its part of the weight, more under more. The deeper,
+    /// the harder it is to drive. All 0: the ground is hard; softGround() has values for snow, sand and mud.
+    std::array<f32, kStepSurfaceCount> surfaceSink{};
+    [[nodiscard]] static std::array<f32, kStepSurfaceCount> softGround();
+};
+
+/// @brief What is broken about one wheel.
+struct WheelCondition {
+    f32 air = 1.f;     ///< 0 = flat: it stands lower, holds worse and rolls hard
+    f32 bent = 0.f;    ///< radians it points to the right of where it should: the vehicle pulls that way
+    bool lost = false; ///< gone: that corner drags over the ground
+};
+
+/// @brief What is broken about a vehicle. See Physics::setCondition.
+struct VehicleCondition {
+    f32 engine = 1.f;  ///< its power, 0 = dead (or out of fuel)
+    std::vector<WheelCondition> wheels; ///< missing ones are fine
 };
 
 /// @brief What the driver does. Holds until changed.
@@ -339,6 +370,7 @@ struct WheelState {
     StepSurface surface = StepSurface::Stone;
     f32 load = 0.f;        ///< N, on the tire
     f32 slide = 0.f;       ///< m/s of the tire over the ground: skid marks, smoke and squeal from 2 or so
+    f32 sink = 0.f;        ///< meters it has sunk in (VehicleDesc::surfaceSink)
 };
 
 /// @brief Water (or any fluid) around a body, for Physics::applyBuoyancy.
@@ -457,6 +489,12 @@ public:
     [[nodiscard]] CharacterHandle characterOf(BodyHandle body) const;
     /// @brief The vehicle whose body it is, if any.
     [[nodiscard]] VehicleHandle vehicleOf(BodyHandle body) const;
+    /// @brief Break it, or mend it. Holds until changed; createVehicle begins with a whole one.
+    void setCondition(VehicleHandle vehicle, const VehicleCondition& condition);
+    /// @brief One WheelCondition for each wheel.
+    [[nodiscard]] VehicleCondition condition(VehicleHandle vehicle) const;
+    /// @brief Every vehicle there is.
+    [[nodiscard]] std::vector<VehicleHandle> vehicles() const;
 
     // -- Joints ---------------------------------------------------------------------------
     [[nodiscard]] Expected<JointHandle> createJoint(const JointDesc& desc);
@@ -575,6 +613,10 @@ public:
     // -- Step -----------------------------------------------------------------------------
     /// @brief Go on by `dt` seconds. Always the same (1/60): call it from onFixedUpdate.
     void step(f32 dt);
+    /// @brief List what strikes and scrapes this body in blows().
+    void watchBlows(BodyHandle body, bool watch);
+    /// @brief The blows to watched bodies in the last step, from 0.5 m/s, and what slid along them faster than 1.5 m/s.
+    [[nodiscard]] std::span<const Blow> blows() const;
     /// @brief Who began and ceased to touch in the last step: read it after each.
     [[nodiscard]] std::span<const Contact> contacts() const;
     /// @brief Bodies that moved in the last step, or were put elsewhere since the one before.

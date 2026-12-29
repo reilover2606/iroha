@@ -69,6 +69,8 @@ struct MeshRenderer {
     MaterialHandle material; ///< invalid = the GpuScene's default material
     bool visible = true;
     bool castShadows = true;
+    bool visibleToCamera = true;      ///< false: only its shadow, and in mirrors (GpuScene::setVisibleToCamera)
+    bool visibleInReflections = true; ///< in ray-traced reflections
 
     // Managed by Scene.
     InstanceHandle instance;
@@ -207,6 +209,41 @@ struct Vehicle {
     std::vector<BodyPose> rest;  ///< of each wheel entity, in the vehicle's space
     std::vector<BodyPose> drawn; ///< the wheels' poses as last applied
     bool failed = false;
+};
+
+enum class VehicleLampKind : u8 { Head, Tail, Reverse, Left, Right };
+
+/// @brief One lamp of a vehicle: something of its model that lights up, and the light it gives.
+struct VehicleLamp {
+    VehicleLampKind kind = VehicleLampKind::Head;
+    Entity entity = kNullEntity; ///< below the vehicle; it and the meshes below it glow. kNullEntity: see `position`
+    glm::vec3 position{0.f};     ///< in the vehicle's space, for a lamp that is no entity of its own: gives light, does not glow
+    glm::vec3 color{-1.f};       ///< below 0 = as usual for the kind: white, red, amber
+    f32 glow = -1.f;             ///< emissive strength of the lit lamp; below 0 = by kind
+    f32 intensity = -1.f;        ///< candela it throws; 0 = only glows, below 0 = by kind (a low beam 4000)
+    bool castShadows = false;    ///< of its beam: for the headlights of the player's car
+    bool broken = false;         ///< stays dark
+};
+
+enum class VehicleIndicator : u8 { Off, Left, Right, Hazard };
+
+/// @brief The lamps of a vehicle. Tail lamps brighten with its brakes and reverse lamps follow the gear by themselves.
+struct VehicleLights {
+    std::vector<VehicleLamp> lamps;
+    bool on = false;       ///< head and tail lamps
+    bool highBeam = false;
+    VehicleIndicator indicator = VehicleIndicator::Off;
+
+    // Managed by Scene.
+    struct Glowing {
+        Entity entity = kNullEntity;
+        MaterialHandle off, dim, lit;
+        u32 lamp = 0;
+    };
+    std::vector<Glowing> glowing;
+    std::vector<Entity> beams; ///< one per lamp, or kNullEntity
+    std::vector<f32> levels;   ///< of each lamp, as last shown
+    bool made = false;
 };
 
 /// @brief A vertex of a Cloth that another entity holds.

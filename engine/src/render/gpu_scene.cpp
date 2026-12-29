@@ -180,6 +180,8 @@ struct InstanceRecord {
     bool moving = false;          ///< transform changed since the last rendered frame
     bool visible = true;
     bool castShadows = true;
+    bool visibleToCamera = true;
+    bool visibleInReflections = true;
     u32 drawSlot = 0xFFFFFFFFu; ///< index into Impl::draws, when visible
     u32 userSlot = 0;           ///< index into MeshRecord::users
     ModelHandle owner;
@@ -529,6 +531,9 @@ struct GpuScene::Impl {
     PipelineHandle subsurfaceSkyPso, subsurfacePso;
     PipelineHandle reflectionSkyPso, subsurfaceReflectionSkyPso;
     PipelineHandle depthPyramidPso, reflectionTracePso, reflectionTemporalPso, reflectionCompositePso;
+    PipelineHandle rayReflectionPso[3];       ///< trace, filter, accumulate; created on first use
+    PipelineHandle rayReflectionComposite[2]; ///< and for the debug view
+    bool rayReflectionsFailed = false;
     PipelineHandle reflectionDebugPso; ///< the composite without blending (SceneDebugView::Reflections)
     Image sheenLut; ///< Charlie sheen directional albedo (sheen_lut.inc), R16F
     PipelineHandle shadowPso, shadowMaskedPso;
@@ -600,28 +605,43 @@ struct GpuScene::Impl {
     bool cloudsLastFrame = false;
     f32 probeSunlight = 1.f; ///< CloudRenderer::sunlight() when the probes were last sent for
     u64 rayDrawsVersion = 0, rayMaterialsVersion = 0; ///< tables the instances were gathered from
-    bool rayVegetation = false;
+    bool rayFor[2] = {};         ///< global illumination, reflections: whom the instances were gathered for
+    bool rayVegetation[2] = {};  ///< whether their rays meet vegetation
+    bool rayUnknown = false;     ///< there are surfaces on screen that the rays do not know
     bool rayFailed = false;
     bool rayPosesMissed = false; ///< poses may have changed while the structures did not follow
     bool lastGi = false;
     u32 lastGiLights = 0;
+    bool lastRayReflections = false;
 
     static u64 meshRayKey(MeshHandle h) { return (u64(h.generation) << 32) | u64(h.index) << 1; }
     static u64 instanceRayKey(InstanceHandle h) { return (u64(h.generation) << 32) | u64(h.index) << 1 | 1u; }
 
-    /// Every drawn instance that blocks and bounces light: opaque and masked surfaces, but
+    /// Every drawn instance that blocks, bounces and reflects light: opaque and masked surfaces, but
     /// not the ocean, strands (ribbons turned to the camera) or, unless asked, vegetation.
+    /// For the rays of global illumination and of reflections (`rayFor`, `rayVegetation`).
     /// `posed`: this frame's skinning posed some; `all`: refit every posed instance.
-    [[nodiscard]] std::vector<RayScene::Instance> gatherRayInstances(bool vegetation, bool posed, bool all) const {
+    [[nodiscard]] std::vector<RayScene::Instance> gatherRayInstances(bool posed, bool all) {
+        rayUnknown = false;
         std::vector<RayScene::Instance> out;
         out.reserve(draws.size());
         for (usize i = 0; i < draws.size(); ++i) {
             const gpu::Draw& d = draws[i];
             const gpu::Material& m = gpuMaterials[d.material & gpu::kDrawMaterialMask];
-            if (m.alphaMode == static_cast<u32>(AlphaMode::Blend) || d.strandRootWidth > 0.f) continue;
+            if (m.alphaMode == static_cast<u32>(AlphaMode::Blend)) continue;
             if (m.flags & (gpu::kMaterialTransmissive | gpu::kMaterialOcean)) continue;
-            if (!vegetation && (m.windBend > 0.f || m.windFlutter > 0.f)) continue;
+            const bool sways = m.windBend > 0.f || m.windFlutter > 0.f;
+            if (d.strandRootWidth > 0.f || m.displacementTexture != gpu::kNoTexture || (sways && !rayVegetation[1])) rayUnknown = true;
+            if (d.strandRootWidth > 0.f) continue;
             const InstanceRecord* inst = instances.get(drawOwners[i]);
+            const bool casts = (d.material & gpu::kDrawNoShadow) == 0;
+            u32 mask = 0;
+            if (rayFor[0] && (!sways || rayVegetation[0])) mask |= RayScene::kMaskVisible | (casts ? RayScene::kMaskShadow : 0u);
+            if (rayFor[1] && (!sways || rayVegetation[1])) {
+                if (inst && inst->visibleInReflections) mask |= RayScene::kMaskReflected;
+                if (casts) mask |= RayScene::kMaskReflectedShadow;
+            }
+            if (mask == 0) continue;
             const MeshRecord* mesh = inst ? meshes.get(inst->mesh) : nullptr;
             if (!mesh) continue;
             RayScene::Instance r;
@@ -636,7 +656,7 @@ struct GpuScene::Impl {
             for (int k = 0; k < 3; ++k) r.transform[k] = d.model[k];
             r.id = static_cast<u32>(i);
             r.opaque = m.alphaMode != static_cast<u32>(AlphaMode::Mask);
-            r.castsShadows = (d.material & gpu::kDrawNoShadow) == 0;
+            r.mask = mask;
             out.push_back(r);
         }
         return out;
@@ -835,8 +855,37 @@ struct GpuScene::Impl {
         pm.destroy(subsurfaceSkyPso);
         pm.destroy(subsurfacePso);
         for (PipelineHandle* p : {&reflectionSkyPso, &subsurfaceReflectionSkyPso, &depthPyramidPso, &reflectionTracePso,
-                                  &reflectionTemporalPso, &reflectionCompositePso, &reflectionDebugPso})
+                                  &reflectionTemporalPso, &reflectionCompositePso, &reflectionDebugPso, &rayReflectionPso[0],
+                                  &rayReflectionPso[1], &rayReflectionPso[2], &rayReflectionComposite[0], &rayReflectionComposite[1]})
             pm.destroy(*p);
+    }
+
+    /// The pipelines of ray-traced reflections. False if they could not be made (logged once).
+    bool ensureRayReflections() {
+        if (rayReflectionComposite[1].valid()) return true;
+        if (rayReflectionsFailed) return false;
+        PipelineManager& pm = renderer.pipelines();
+        auto keep = [&](PipelineHandle& to, Expected<PipelineHandle> made) {
+            if (made) to = *made;
+            else {
+                log::error("GpuScene: ray-traced reflections: {}", made.error().message);
+                rayReflectionsFailed = true;
+            }
+        };
+        static constexpr const char* kEntries[] = {"csTrace", "csFilter", "csAccumulate"};
+        static constexpr const char* kNames[] = {"scene reflection rays", "scene reflection filter", "scene reflection accumulate"};
+        for (int k = 0; k < 3 && !rayReflectionsFailed; ++k)
+            keep(rayReflectionPso[k], pm.createCompute({.compute = {"passes/ray_reflections", kEntries[k]}, .debugName = kNames[k]}));
+        for (int k = 0; k < 2 && !rayReflectionsFailed; ++k) {
+            GraphicsPipelineDesc desc;
+            desc.vertex = {"passes/fullscreen", "vsMain"};
+            desc.fragment = {"passes/ray_reflections", "psComposite"};
+            desc.colorFormats = {config.colorFormat};
+            desc.blend = {k == 1 ? BlendState::opaque() : BlendState::additive()};
+            desc.debugName = k == 1 ? "scene ray-traced reflections (debug view)" : "scene ray-traced reflections";
+            keep(rayReflectionComposite[k], pm.createGraphics(desc));
+        }
+        return !rayReflectionsFailed;
     }
 
     /// The reflection history at the trace resolution.
@@ -2021,6 +2070,7 @@ struct GpuScene::Impl {
         const Material* mat = materials.get(inst.material);
         const u32 material = mat ? inst.material.index : defaultMaterialIndex;
         d.material = material | (inst.castShadows ? 0u : gpu::kDrawNoShadow) |
+                     (inst.visibleToCamera ? 0u : gpu::kDrawNoCamera) |
                      (inst.mover || materialMoves(material) ? gpu::kDrawMoving : 0u);
     }
 
@@ -3043,6 +3093,22 @@ void GpuScene::setCastShadows(InstanceHandle instance, bool castShadows) {
     InstanceRecord* inst = s.instances.get(instance);
     if (!inst || inst->castShadows == castShadows) return;
     inst->castShadows = castShadows;
+    s.refreshDraw(*inst);
+}
+
+void GpuScene::setVisibleToCamera(InstanceHandle instance, bool visible) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    if (!inst || inst->visibleToCamera == visible) return;
+    inst->visibleToCamera = visible;
+    s.refreshDraw(*inst);
+}
+
+void GpuScene::setVisibleInReflections(InstanceHandle instance, bool visible) {
+    Impl& s = *impl_;
+    InstanceRecord* inst = s.instances.get(instance);
+    if (!inst || inst->visibleInReflections == visible) return;
+    inst->visibleInReflections = visible;
     s.refreshDraw(*inst);
 }
 
@@ -4197,42 +4263,51 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const GlobalIlluminationSettings& gis = view.globalIllumination;
     bool giOn = gis.enabled && s.device.info().rayQuery && !s.rayFailed && env.ambient == AmbientMode::Environment &&
                 (env.sky == SkyMode::Procedural || (env.sky == SkyMode::Texture && s.textures.get(env.skyTexture)));
+    // Reflections trace the same acceleration structures (and the same lights).
+    bool rayReflections = view.reflections.enabled && view.reflections.rayTraced && s.reflectionsAvailable && !s.draws.empty() &&
+                          s.device.info().rayQuery && !s.rayFailed && s.ensureRayReflections() &&
+                          (view.debugView == SceneDebugView::Lit || view.debugView == SceneDebugView::Reflections);
     std::function<void(VkCommandBuffer)> buildRayScene;
     std::vector<u32> giLights; // gpu::Gi::lights
     u32 giLocalLights = 0;
     if (giOn) {
-        if (!s.rayScene) s.rayScene = std::make_unique<RayScene>(s.device);
         if (!s.gi) s.gi = std::make_unique<GlobalIllumination>(s.renderer, s.config.giProbes, s.config.colorFormat);
         giOn = s.gi->ensure();
     }
-    if (giOn) {
+    if (giOn || rayReflections) {
+        if (!s.rayScene) s.rayScene = std::make_unique<RayScene>(s.device);
+        const bool for2[2] = {giOn, rayReflections};
+        const bool vegetation[2] = {gis.vegetation, view.reflections.vegetation};
+        const bool same = for2[0] == s.rayFor[0] && for2[1] == s.rayFor[1] && vegetation[0] == s.rayVegetation[0] &&
+                          vegetation[1] == s.rayVegetation[1];
         const bool posed = !skinJobs.empty() || !supplied.empty();
         if (s.rayScene->address() == 0 || s.rayScene->pending() || posed || s.rayPosesMissed ||
-            s.rayDrawsVersion != s.drawsVersion || s.rayMaterialsVersion != s.materialsVersion || s.rayVegetation != gis.vegetation) {
-            auto work = s.rayScene->update(frame.frameSlot, s.gatherRayInstances(gis.vegetation, posed, s.rayPosesMissed),
+            s.rayDrawsVersion != s.drawsVersion || s.rayMaterialsVersion != s.materialsVersion || !same) {
+            std::copy(for2, for2 + 2, s.rayFor);
+            std::copy(vegetation, vegetation + 2, s.rayVegetation);
+            auto work = s.rayScene->update(frame.frameSlot, s.gatherRayInstances(posed, s.rayPosesMissed),
                                            s.config.rayTrianglesPerFrame);
             if (work) {
                 buildRayScene = std::move(*work);
                 s.rayDrawsVersion = s.drawsVersion;
                 s.rayMaterialsVersion = s.materialsVersion;
-                s.rayVegetation = gis.vegetation;
                 s.rayPosesMissed = false;
             } else {
-                log::error("GpuScene: global illumination turned off: {}", work.error().message);
+                log::error("GpuScene: ray tracing turned off: {}", work.error().message);
                 s.rayFailed = true;
-                giOn = false;
+                giOn = rayReflections = false;
             }
         }
     }
-    if (giOn) {
+    if (giOn || rayReflections) {
         auto casts = [&](LightHandle h) {
             return sh.enabled && s.lightPool.get(h)->castShadows ? gpu::kGiLightCasts : 0u;
         };
         for (u32 i = 0; i < directionalCount; ++i) giLights.push_back(i | casts(lightHandles[i]));
-        // As far as the coarsest grid reaches.
-        const f32 reach = 0.5f * std::max(gis.spacing, 0.05f) *
+        // As far as the coarsest grid reaches; for reflections alone, as far as rays see lamps well.
+        const f32 reach = !giOn ? 100.f : 0.5f * std::max(gis.spacing, 0.05f) *
                           static_cast<f32>(1u << (std::clamp(gis.cascades, 1u, gpu::kGiMaxCascades) - 1)) *
-                          static_cast<f32>(std::max(s.gi->counts().x, s.gi->counts().z));
+                          static_cast<f32>(std::max(s.config.giProbes.x, s.config.giProbes.z));
         std::vector<u32> slot(s.lightPool.slotCount(), gpu::kNoIndex);
         for (u32 i = 0; i < lights.size(); ++i) slot[lightHandles[i].index] = i;
         struct Candidate {
@@ -4263,14 +4338,16 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             giLights.push_back(index | casts(candidates[i].handle));
             ++giLocalLights;
         }
-    } else if (!gis.enabled) {
-        s.gi.reset();
+    }
+    if (!gis.enabled) s.gi.reset();
+    if (!gis.enabled && !(view.reflections.enabled && view.reflections.rayTraced)) {
         s.rayScene.reset();
         s.rayFailed = false;
     }
-    if (!giOn) s.rayPosesMissed = s.rayScene != nullptr;
+    if (!giOn && !rayReflections) s.rayPosesMissed = s.rayScene != nullptr;
     s.lastGi = giOn;
-    s.lastGiLights = giLocalLights;
+    s.lastGiLights = giOn ? giLocalLights : 0;
+    s.lastRayReflections = rayReflections;
 
     const u32 drawCount = static_cast<u32>(s.draws.size());
     // The depth prepass, below, tells where the light of the probe grids is needed, how far
@@ -4502,9 +4579,11 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const bool giScreenOn = giOn && gis.halfResolution && prepass && s.gi->ensureScreen({target.width, target.height});
     {
         gpu::Gi blocks[3]{};
-        if (giOn) {
-            const u64 list = fb.gi.address + sizeof(blocks) + sizeof(gpu::GiScreen);
+        const u64 list = fb.gi.address + sizeof(blocks) + sizeof(gpu::GiScreen);
+        if (giOn || rayReflections) {
             std::memcpy(static_cast<u8*>(fb.gi.mapped) + sizeof(blocks) + sizeof(gpu::GiScreen), giLights.data(), giLights.size() * sizeof(u32));
+        }
+        if (giOn) {
             s.gi->prepare({.settings = gis,
                            .camera = glm::dvec3(cameraPos),
                            .preExposure = pre,
@@ -4519,6 +4598,14 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             if (s.gi->takeSettled()) {
                 s.probePool.forEach([&](ReflectionProbeHandle h, const Impl::ProbeRecord&) { s.queueProbe(h); });
             }
+        }
+        if (rayReflections) {
+            // Without global illumination, too: cascadeCount stays 0.
+            blocks[0].indices = s.indexBuffer.address();
+            blocks[0].lights = list;
+            blocks[0].localLightCount = giLocalLights;
+            blocks[0].tlas = s.rayScene->address();
+            blocks[0].vegetation = view.reflections.vegetation ? 1u : 0u;
         }
         std::memcpy(fb.gi.mapped, blocks, sizeof(blocks));
         if (giScreenOn) {
@@ -5946,7 +6033,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const ReflectionSettings& rs = view.reflections;
         const GraphImageDesc& cd = graph.desc(color);
         const glm::uvec2 full{cd.width, cd.height};
-        const glm::uvec2 traceSize = rs.halfResolution ? glm::max((full + 1u) / 2u, glm::uvec2(1u)) : full;
+        const glm::uvec2 traceSize = rs.halfResolution && !rayReflections ? glm::max((full + 1u) / 2u, glm::uvec2(1u)) : full;
         std::array<GraphImage, kMaxPyramidLevels> pyramid{};
         glm::uvec2 levelSize = full;
         pyramid[0] = depth;
@@ -5992,6 +6079,89 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
 
         const GraphImage trace = graph.createImage("scene reflection trace",
                                                    {.format = kReflectionFormat, .width = traceSize.x, .height = traceSize.y});
+        // Once per frame (a second view in the same frame uses its trace as it is).
+        bool temporal = rs.temporal && frame.frameIndex != s.reflectionFrame;
+        // Ray traced: passes/ray_reflections.slang, with the distance of what is reflected. Its
+        // noise changes every frame where something averages it.
+        GraphImage distance, accumulated = trace;
+        gpu::RayReflectionFilterPush filter{};
+        if (rayReflections) {
+            const u32 noise = temporal || view.jitter != glm::vec2(0.f) ? static_cast<u32>(frame.frameIndex) : 0u;
+            gpu::RayReflectionPush rp{};
+            rp.globals = base.globals;
+            rp.levels = levels;
+            rp.colorLevels = base.colorLevels;
+            rp.size = traceSize;
+            rp.frame = noise;
+            rp.steps = base.steps;
+            rp.thickness = base.thickness;
+            rp.maxRoughness = base.maxRoughness;
+            rp.rayRoughness = std::max(rs.rayRoughness, 1e-3f);
+            rp.flags = std::clamp(rs.bounces, 1u, 8u) | std::min(rs.shadowRays, 15u) << 4 |
+                       (rs.halfResolution ? gpu::kRayReflectionHalf : 0u) | (rs.reuseScreen ? gpu::kRayReflectionReuse : 0u) |
+                       (s.rayUnknown ? gpu::kRayReflectionUnknown : 0u);
+            rp.rayDistance = std::max(rs.rayDistance, 0.1f);
+            filter.globals = rp.globals;
+            filter.maxRoughness = rp.maxRoughness;
+            filter.rayRoughness = rp.rayRoughness;
+            filter.frame = noise;
+            filter.flags = rp.flags;
+            filter.size = traceSize;
+            const GraphImageDesc distanceDesc{.format = VK_FORMAT_R16_SFLOAT, .width = traceSize.x, .height = traceSize.y};
+            const GraphImage traceDistance = graph.createImage("scene reflection trace distance", distanceDesc);
+            graph.addComputePass(
+                "scene: reflection rays",
+                [&](PassBuilder& b) {
+                    for (u32 l = 0; l < levels; ++l) b.sampled(pyramid[l], ShaderStages::Compute);
+                    b.sampled(background, ShaderStages::Compute);
+                    b.sampled(reflectionNormal, ShaderStages::Compute);
+                    b.sampled(reflectionWeight, ShaderStages::Compute);
+                    for (GraphImage img : shadowTargets) b.sampled(img, ShaderStages::Compute);
+                    if (fogIntegrated.valid()) b.sampled(fogIntegrated, ShaderStages::Compute);
+                    b.storageWrite(trace, ShaderStages::Compute);
+                    b.storageWrite(traceDistance, ShaderStages::Compute);
+                },
+                [=, pso = s.rayReflectionPso[0]](PassContext& ctx) {
+                    gpu::RayReflectionPush p = rp;
+                    for (u32 l = 0; l < levels; ++l) p.pyramid[l] = ctx.sampledIndex(pyramid[l]);
+                    p.color = ctx.sampledIndex(background);
+                    p.depth = ctx.sampledIndex(depth);
+                    p.normal = ctx.sampledIndex(reflectionNormal);
+                    p.weight = ctx.sampledIndex(reflectionWeight);
+                    p.target = ctx.storageIndex(trace);
+                    p.distanceOut = ctx.storageIndex(traceDistance);
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(p);
+                    ctx.dispatchFor(traceSize.x, traceSize.y);
+                });
+            distance = graph.createImage("scene reflection distance", distanceDesc);
+            accumulated = graph.createImage("scene reflection filtered",
+                                            {.format = kReflectionFormat, .width = traceSize.x, .height = traceSize.y});
+            graph.addComputePass(
+                "scene: reflection filter",
+                [&](PassBuilder& b) {
+                    b.sampled(trace, ShaderStages::Compute);
+                    b.sampled(traceDistance, ShaderStages::Compute);
+                    b.sampled(depth, ShaderStages::Compute);
+                    b.sampled(reflectionNormal, ShaderStages::Compute);
+                    b.sampled(reflectionWeight, ShaderStages::Compute);
+                    b.storageWrite(accumulated, ShaderStages::Compute);
+                    b.storageWrite(distance, ShaderStages::Compute);
+                },
+                [=, pso = s.rayReflectionPso[1]](PassContext& ctx) {
+                    gpu::RayReflectionFilterPush p = filter;
+                    p.depth = ctx.sampledIndex(depth);
+                    p.normal = ctx.sampledIndex(reflectionNormal);
+                    p.weight = ctx.sampledIndex(reflectionWeight);
+                    p.source = ctx.sampledIndex(trace);
+                    p.distanceIn = ctx.sampledIndex(traceDistance);
+                    p.target = ctx.storageIndex(accumulated);
+                    p.distanceOut = ctx.storageIndex(distance);
+                    ctx.bindPipeline(pso);
+                    ctx.pushConstants(p);
+                    ctx.dispatchFor(traceSize.x, traceSize.y);
+                });
+        } else {
         graph.addComputePass(
             "scene: reflection trace",
             [&](PassBuilder& b) {
@@ -6014,10 +6184,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 ctx.dispatchFor(traceSize.x, traceSize.y);
             });
 
-        // Temporal accumulation, once per frame (a second view in the same frame uses its
-        // trace as it is).
-        GraphImage accumulated = trace;
-        bool temporal = rs.temporal && frame.frameIndex != s.reflectionFrame;
+        }
+        // Temporal accumulation.
         if (temporal) {
             if (auto r = s.ensureReflectionHistory(traceSize); !r) {
                 log::error("GpuScene: {}", r.error().message);
@@ -6036,14 +6204,35 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             graph.addComputePass(
                 "scene: reflection temporal",
                 [&](PassBuilder& b) {
-                    b.sampled(trace, ShaderStages::Compute);
+                    if (rayReflections) {
+                        b.sampled(distance, ShaderStages::Compute);
+                        b.sampled(depth, ShaderStages::Compute);
+                        b.sampled(reflectionWeight, ShaderStages::Compute);
+                    }
+                    b.sampled(accumulated, ShaderStages::Compute);
                     b.sampled(velocity, ShaderStages::Compute);
                     b.sampled(historyIn, ShaderStages::Compute);
                     b.storageWrite(historyOut, ShaderStages::Compute);
                 },
-                [=, pso = s.reflectionTemporalPso](PassContext& ctx) {
+                [=, source = accumulated, pso = rayReflections ? s.rayReflectionPso[2] : s.reflectionTemporalPso](PassContext& ctx) {
+                    if (rayReflections) {
+                        gpu::RayReflectionFilterPush f = filter;
+                        f.feedback = tp.feedback;
+                        f.historyScale = tp.historyScale;
+                        f.depth = ctx.sampledIndex(depth);
+                        f.weight = ctx.sampledIndex(reflectionWeight);
+                        f.source = ctx.sampledIndex(source);
+                        f.distanceIn = ctx.sampledIndex(distance);
+                        f.velocity = ctx.sampledIndex(velocity);
+                        f.history = ctx.sampledIndex(historyIn);
+                        f.target = ctx.storageIndex(historyOut);
+                        ctx.bindPipeline(pso);
+                        ctx.pushConstants(f);
+                        ctx.dispatchFor(traceSize.x, traceSize.y);
+                        return;
+                    }
                     gpu::ReflectionPush p = tp;
-                    p.source = ctx.sampledIndex(trace);
+                    p.source = ctx.sampledIndex(source);
                     p.velocity = ctx.sampledIndex(velocity);
                     p.history = ctx.sampledIndex(historyIn);
                     p.target = ctx.storageIndex(historyOut);
@@ -6068,8 +6257,21 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 b.sampled(reflectionNormal, ShaderStages::Fragment);
                 b.sampled(reflectionWeight, ShaderStages::Fragment);
             },
-            [=, pso = view.debugView == SceneDebugView::Reflections ? s.reflectionDebugPso : s.reflectionCompositePso](
+            [=, debug = view.debugView == SceneDebugView::Reflections, composite = s.reflectionCompositePso,
+             debugComposite = s.reflectionDebugPso, rays = s.rayReflectionComposite[0], debugRays = s.rayReflectionComposite[1]](
                 PassContext& ctx) {
+                if (rayReflections) {
+                    gpu::RayReflectionFilterPush f = filter;
+                    f.source = ctx.sampledIndex(accumulated);
+                    f.depth = ctx.sampledIndex(depth);
+                    f.normal = ctx.sampledIndex(reflectionNormal);
+                    f.weight = ctx.sampledIndex(reflectionWeight);
+                    ctx.bindPipeline(debug ? debugRays : rays);
+                    ctx.pushConstants(f);
+                    ctx.drawFullscreen();
+                    return;
+                }
+                const PipelineHandle pso = debug ? debugComposite : composite;
                 gpu::ReflectionPush p = base;
                 p.source = ctx.sampledIndex(accumulated);
                 p.depth = ctx.sampledIndex(depth);
@@ -6383,6 +6585,7 @@ void GpuScene::setOceanWaves(const OceanWaves& waves) { impl_->oceanWaves = wave
 const OceanWaves& GpuScene::oceanWaves() const { return impl_->oceanWaves; }
 
 bool GpuScene::globalIlluminationSupported() const { return impl_->device.info().rayQuery; }
+bool GpuScene::rayTracingSupported() const { return impl_->device.info().rayQuery; }
 
 bool GpuScene::cloudsKnown() const { return impl_->clouds && impl_->clouds->field().active(); }
 f32 GpuScene::cloudDensity(const glm::vec3& position) const { return impl_->clouds ? impl_->clouds->field().density(position) : 0.f; }
@@ -6412,6 +6615,7 @@ GpuSceneStats GpuScene::stats() const {
     st.opaquePrepassLastFrame = s.opaquePrepassLastFrame;
     st.maskedPrepassLastFrame = s.maskedPrepassLastFrame;
     st.reflectionsLastFrame = s.reflectionsLastFrame;
+    st.rayTracedReflections = s.reflectionsLastFrame && s.lastRayReflections;
     st.reflectionSize = s.reflectionSize;
     st.reflectionLevels = s.reflectionLevels;
     st.reflectionProbes = s.probePool.size();

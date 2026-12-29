@@ -30,6 +30,7 @@
 #include "iroha/render/gpu_scene.hpp"
 #include "iroha/scene/animation.hpp"
 #include "iroha/scene/components.hpp"
+#include "iroha/scene/damage.hpp"
 #include "iroha/scene/garment.hpp"
 #include "iroha/scene/ragdoll.hpp"
 
@@ -64,6 +65,8 @@ struct SceneSettings {
     std::function<glm::vec3(const glm::vec3& point)> windField;
 };
 
+class GroundEffects;
+
 class Scene {
 public:
     explicit Scene(GpuScene& gpu);
@@ -80,7 +83,7 @@ public:
     // -- Entities -------------------------------------------------------------------
     /// @brief New entity with Name, Transform, Hierarchy and WorldTransform.
     Entity createEntity(std::string_view name = {}, Entity parent = kNullEntity, const Transform& transform = {});
-    /// @brief Destroy the entity and all of its descendants.
+    /// @brief Destroy the entity and all of its descendants, and what fell off of it (setDamage).
     void destroyEntity(Entity entity);
     [[nodiscard]] bool valid(Entity entity) const;
     /// @brief An entity with this name (the first one created, if several), or kNullEntity.
@@ -197,6 +200,30 @@ public:
     /// @brief Position, radius and width of a wheel, from the meshes of `wheel` and all below it; the
     /// rest as in WheelDesc. `wheel` is an entity below `vehicle`, e.g. a node of its model.
     [[nodiscard]] WheelDesc measureWheel(Entity vehicle, Entity wheel) const;
+    /// @brief Add or replace the vehicle's lamps. Switch them with vehicleLights(entity)->on, highBeam and
+    /// indicator; brake and reverse lights follow the Vehicle. update() shows it.
+    void setVehicleLights(Entity vehicle, std::vector<VehicleLamp> lamps);
+    void removeVehicleLights(Entity vehicle);
+    [[nodiscard]] VehicleLights* vehicleLights(Entity vehicle);
+    /// @brief Crashes damage this entity, whose RigidBody is Dynamic, from the next stepPhysics on. See Damage; of a
+    /// Vehicle, its wheels, engine and VehicleLights break, too. What bends is Dentable.
+    void setDamage(Entity entity, DamageDesc desc = {});
+    void removeDamage(Entity entity);
+    [[nodiscard]] const Damage* damage(Entity entity) const;
+    /// @brief The mesh that this entity draws can be dented. The data is kept: share it among cars of a kind.
+    void setDentable(Entity entity, std::shared_ptr<const MeshData> mesh);
+    /// @brief All meshes of an instance of `model` that are neither skinned nor morphed. Returns how many.
+    u32 setDentable(Entity root, const ModelData& model);
+    /// @brief As new: dents out, parts back on.
+    void repair(Entity entity);
+    /// @brief A blow by hand, e.g. of an explosion: `depth` meters of dent at a point in the world, pushed along `into`.
+    void hitDamage(Entity entity, const glm::vec3& point, const glm::vec3& into, f32 depth, f32 radius = 0.3f);
+    /// @brief What broke in the steps before the last update(), or since it.
+    [[nodiscard]] std::span<const DamageEvent> damageEvents() const { return damageEvents_; }
+    /// @brief Of these, the ones of the last stepPhysics (and of hitDamage before it): to read after each step.
+    [[nodiscard]] std::span<const DamageEvent> stepDamageEvents() const { return std::span(damageEvents_).subspan(damageStep_, damageStepEnd_ - damageStep_); }
+    /// @brief Sparks, bits of glass and paint, and the smoke of weak engines: once per frame, after update().
+    void showDamage(GroundEffects& effects, f32 deltaTime) const;
 
     // -- Cloth ----------------------------------------------------------------------
     /// @brief New entity with a Cloth of this mesh, drawn with `material` (a double-sided one). `desc.vertices` and `desc.indices`
@@ -361,6 +388,20 @@ private:
     [[nodiscard]] f64 drawnTime() const { return physicsTime_ - (1.0 - physicsAlpha_) * physicsStep_; }
     void syncVehicles();
     void poseWheels(f32 alpha);
+    void onVehicleLightsDestroyed(entt::registry& r, Entity e);
+    void makeVehicleLights(Entity e, VehicleLights& l);
+    void lightVehicles();
+    void onDamageDestroyed(entt::registry& r, Entity e);
+    void onDentableDestroyed(entt::registry& r, Entity e);
+    void forgetDamage();
+    void readyDamage();
+    void takeDamage(f32 dt);
+    void strikeDamage(Entity e, const glm::vec3& at, const glm::vec3& into, f32 depth, f32 radius, StepSurface surface);
+    void loseDamagePart(Entity e, Entity part, Damage::Part& state, const BodyDesc& desc);
+    void undent(Entity e);
+    [[nodiscard]] glm::vec3 enginePlace(Entity e) const;
+    void drawDents();
+    [[nodiscard]] bool boxBelow(Entity e, const glm::mat4& to, glm::vec3& low, glm::vec3& high) const;
     [[nodiscard]] glm::mat4 matrixBelow(Entity ancestor, Entity e) const;
     void updateTransforms();
     [[nodiscard]] BodyPose bodyPose(Entity e, glm::vec3& scale) const;
@@ -381,6 +422,9 @@ private:
     f32 physicsStep_ = 0.f, physicsAlpha_ = 1.f; ///< of the last stepPhysics and applyPhysics
     Entity listener_ = kNullEntity;
     std::vector<Entity> cameraOrder_;
+    std::vector<DamageEvent> damageEvents_;
+    usize damageSeen_ = 0;                 ///< how many there were at the last update(): the next step forgets them
+    usize damageStep_ = 0, damageStepEnd_ = 0; ///< those of the last step
 };
 
 } // namespace iroha

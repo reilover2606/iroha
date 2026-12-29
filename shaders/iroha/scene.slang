@@ -45,6 +45,7 @@ public static const float CAUSTIC_FIXED_SCALE = 1024.0; // accumulation buffers:
 
 public static const uint DRAW_MATERIAL_MASK = 0x00FFFFFF;
 public static const uint DRAW_NO_SHADOW = 1u << 31;
+public static const uint DRAW_NO_CAMERA = 1u << 29; // the camera does not see it (shadows, probes and reflections do)
 public static const uint DRAW_MOVING = 1u << 30;    // drawn over the resting casters in split shadow maps
 
 public static const uint LIGHT_DIRECTIONAL = 0;
@@ -162,7 +163,7 @@ public struct GpuDraw {
     public uint baseVertex;       // first vertex in SceneGlobals.vertices
     public uint firstIndex;
     public uint indexCount;
-    public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_NO_SHADOW | DRAW_MOVING
+    public uint material;         // material index (DRAW_MATERIAL_MASK) | DRAW_*
     public float4 prevModel[3];   // rows of the previous frame's object-to-world matrix
     public uint prevBaseVertex;   // the previous frame's vertices (skinned draws), else baseVertex
     public float strandRootWidth; // strand meshes: ribbon width at the root (mesh units), 0 = not strands
@@ -424,7 +425,7 @@ public struct GpuGi {
     public float viewBias;
     public float maxRadiance;                // pre-exposed clamp of a ray's light (fireflies)
     public uint specularOcclusion;           // the sky's reflections are dimmed by its visibility
-    public uint pad;
+    public uint vegetation;                  // 1 = reflection rays meet what sways in the wind (in its rest pose)
     public GiProbeLight* probeLight;         // per probe: its irradiance along the axes
     public uint64_t pad1;
 };

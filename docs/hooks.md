@@ -149,7 +149,7 @@ renderer and the window are destroyed.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `device.rayTracing` | `true` | Use the GPU's ray queries if it has them ([global illumination](#global-illumination)). |
+| `device.rayTracing` | `true` | Use the GPU's ray queries if it has them ([global illumination](#global-illumination), [reflections](#ray-traced-reflections)). |
 | `device.validation` | on in debug builds | Enable `VK_LAYER_KHRONOS_validation` if installed (a warning is logged if not). |
 | `device.preferDiscreteGpu` | `true` | Rank discrete GPUs above integrated ones. |
 | `device.applicationName` | window title | Reported to the driver. |
@@ -1152,6 +1152,8 @@ returns false.
 | `defaultMaterial()` | White dielectric, roughness 0.5. Never destroyed. |
 | `materials()` | Every live material, for editors. |
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
+| `setVisibleToCamera(instance, bool)`, `setVisibleInReflections(instance, bool)` | Leave an instance out of the camera's view alone (it still casts shadows and shows in probes and [ray-traced reflections](#ray-traced-reflections)), or out of those reflections alone. Both true by default. |
+| `rayTracingSupported()` | The GPU has the ray queries that `ReflectionSettings::rayTraced` needs. |
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
 | `setSkinPose(instance, joints)`, `skinPose(instance)` | Pose an instance of a skinned mesh with joint matrices (mesh space to the instance's object space). See [Skinning and morph targets](#26-skinning-and-morph-targets). |
 | `setVertices(instance, positions, normals = {}, tangents = {})` | For an instance of a dynamic mesh: one position per vertex, in object space, and as many normals and tangents, or none. Uploaded with the next frame (two times 48 bytes per vertex); one that is not set again costs nothing. Culling, shadows, motion blur, TAA and ray-traced light follow. False for the wrong number or another kind of mesh. |
@@ -1252,7 +1254,7 @@ Per-frame input to `addPasses`:
 | `clouds` | `CloudSettings`: see [Clouds](#clouds). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
-| `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
+| `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections), and [Ray-traced reflections](#ray-traced-reflections) (off by default). On by default. |
 | `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
 | `globalIllumination` | `GlobalIlluminationSettings`: see [Global illumination](#global-illumination). Off by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
@@ -1680,6 +1682,73 @@ more than the base, else the base's. The reflected color carries the fog
 between the camera and what is hit, not between the surface and what is hit. Needs a GPU
 with 6 color attachments (desktop GPUs have 8); with fewer, reflections stay off (logged
 once).
+
+### Ray-traced reflections
+
+Mirrors that show what is off screen, behind the camera and behind the things in front: on
+the same surfaces as screen-space reflections, whose settings struct and debug view they
+share. Off by default.
+
+```cpp
+if (gpu->rayTracingSupported()) {
+    auto& r = scene.settings.reflections;
+    r.rayTraced = true;
+    r.bounces = 2;                 // a mirror seen in a mirror
+}
+```
+
+A mirror is any opaque material with `metallicFactor` 1 and `roughnessFactor` 0. Polished
+floors (dielectric, low roughness), chrome, satin metals and clear coats reflect the same way.
+Global illumination need not be on; with it, what a mirror shows is lit by its probes, too.
+
+**What a ray does.** Smooth surfaces (roughness up to 0.12) trace one ray per pixel at full
+resolution: no noise and nothing averaged over frames, so what moves in a mirror stays sharp.
+Rougher ones trace a random direction of their lobe, a quarter of the pixels per frame with
+`halfResolution`, then a filter as wide as the lobe is there (narrow near a contact, wide for
+what is far off) and the earlier frames even them out. Above `rayRoughness` the march through
+the depth buffer takes over, blending over the last quarter below it. Where a ray ends:
+
+- *On something the camera sees face-on as well*, with `reuseScreen`: its color comes from the
+  screen, without the camera's fog.
+- *On anything else*: the hit is shaded with its textures (at the mip that suits the ray's
+  width), normal map, metallic, sheen, clear coat and diffuse transmission, all directional
+  lights and the `GlobalIlluminationSettings::maxLights` brightest lamps, ambient light and
+  probe grids. Shadows come from the shadow maps where they reach and from rays elsewhere.
+- *On another mirror* (roughness below 0.3), with `bounces` left: it goes on from there.
+  The last one shows the environment.
+- *Nowhere*: the sky, sharp in smooth surfaces unless there are clouds, which come from the
+  environment map.
+
+Height fog lies on the way of the ray, too.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `rayTraced` | false | On. Without ray queries on the GPU it has no effect, and the screen is traced as before. |
+| `rayRoughness` | 0.4 | Rougher surfaces use the screen alone. Lower is cheaper: rough floors fill the screen and reflect little. |
+| `bounces` | 2 | Mirrors deep (1 to 8). Costs only where mirrors face each other. |
+| `shadowRays` | 4 | Lamps per hit that get a shadow ray if they have no shadow map (0 to 15): those with at least 5 % of the lamps' light there. |
+| `rayDistance` | 1000 | Rays end here and see the sky (meters). |
+| `reuseScreen` | true | Take the color of what is on screen from there. Cheaper, and shows custom surface shaders. Off: every hit is shaded anew. |
+| `vegetation` | true | Reflect what sways in the wind, in its rest pose. Off: only where it is on screen, and dense grass costs the rays nothing. |
+
+**Who is seen.** Two switches per instance (and per `MeshRenderer`, and in Lua):
+`setVisibleToCamera(instance, false)` hides it from the camera but not from mirrors, and it
+still casts shadows: the body of a first-person player.
+`setVisibleInReflections(instance, false)` leaves it out of ray-traced reflections: the arms
+and tools drawn for that player's view.
+
+**Cost.** The acceleration structures are those of global illumination, built once for both.
+On top come `scene: reflection rays`, `scene: reflection filter` and `scene: reflection temporal`.
+The rays cost by the pixels that reflect and by the lights at the hits. To spend less: lower
+`rayRoughness` first, then `vegetation`, `bounces` and `shadowRays`. While something is posed or
+moves, the structures follow every frame.
+
+Limitations: see-through, transmissive and ocean surfaces neither show nor are seen in
+these reflections; hair of strands and particles are not seen in them. Displaced surfaces are
+seen without their displacement, except where the screen shows them; custom surface shaders likewise show
+the material's own colors. Rays meet the full mesh, not its detail levels. Meshes whose
+structure is not built yet (`rayTrianglesPerFrame`) are missing. `stats().rayTracedReflections`
+tells whether the last frame traced rays.
 
 ### Reflection probes
 
@@ -2353,6 +2422,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
 | `scene: depth pyramid` | Compute, with screen-space reflections, one pass per level: the largest (closest, reverse-Z) depth of each 2 × 2 of the level above (`depth` for the first), into transient `R32F` images, down to 1 × 1 or 11 levels. |
 | `scene: reflection trace` | Compute, at the trace resolution: one ray per pixel through the pyramid; premultiplied reflected radiance and confidence into a transient `RGBA16F` image. |
+| `scene: reflection rays`, `scene: reflection filter` | Compute, in place of the trace with `rayTraced` (at full resolution): one ray per smooth pixel, and per traced pixel of rougher surfaces, and what it meets; then the gathering over the lobe's width. |
 | `scene: reflection temporal` | Compute, with `temporal`: blends the trace with last frame's result (reprojected by `velocity`, clamped to the 3 × 3 neighborhood) into a persistent `RGBA16F` image (two, alternating between frames). |
 | `scene: reflections` | Graphics, full-screen triangle over `color`, additive (opaque in the `Reflections` debug view): gathers the result around each reflecting pixel and swaps it for the environment's share of the ambient specular term. |
 | `scene: refraction depth` | Compute, when surfaces refract the background (or transmissive draws exist and ocean waves are set): copy `depth` (the opaque scene) into a transient `R32F` image. Refracting surfaces use it to leave out what stands in front of them, the ocean also for its water depth under each pixel. |
@@ -2473,7 +2543,7 @@ the first four components below to every entity.
 | `Transform` | `position`, `rotation` (quaternion), `scale` | Local, relative to the parent. `matrix()` (T·R·S), `forward()` (-Z), `right()`, `up()`; `Transform::fromMatrix(m)` decomposes a matrix; `Transform::fromEuler({pitch, yaw, roll})` and `toEuler(q)` convert Euler angles (radians, yaw then pitch then roll). |
 | `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
-| `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
+| `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows`, `visibleToCamera`, `visibleInReflections` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint), `outlines` (per joint, the outermost vertices that move with it; for ragdolls, may be empty) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
 | `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |
@@ -3893,6 +3963,10 @@ move a `Kinematic` entity work too, but move it in `onFixedUpdate` for an even s
 After each step, `contacts()` lists the pairs that began (`began`) or ceased to touch:
 `Contact{began, sensor, a, b, position, normal, speed, mass, surfaceA, surfaceB}`. `speed` is how
 fast they met, for damage and sounds. It holds one step only, so read it in `onFixedUpdate`.
+
+A `Contact` tells only of the first touch of two bodies. For every blow, also between bodies that touch already, `watchBlows(body, true)` and read
+`blows()` after each step: `Blow{body, other, position, normal, speed, mass, slide, radius, surface}`, one for each place that is struck (from 0.5 m/s)
+or scraped along (from 1.5 m/s). `mass` is what stops there, so `impulse()` is how hard it was. [Damage](#damage) is made of these.
 Falling asleep is not parting. `touching(body)` is who touches it now, `touching(a, b)` whether
 two do.
 
@@ -4072,7 +4146,7 @@ Without a scene: `createVehicle(body, desc)`, `destroyVehicle`, `setInput`, `bod
 
 `state(vehicle)`: `speed` (m/s ahead), `rpm`, `gear`, `shifting`, `throttle`, `brake` (for the brake lights), `steer`,
 `wheelsOnGround`, `slide`. `wheel(vehicle, index, alpha)`: `pose` in the body, `steer`, `spin`, `onGround`,
-`ground`, `contact`, `normal`, `surface`, `load` (N), `slide` (m/s: skid marks, dust and smoke from 2 or so).
+`ground`, `contact`, `normal`, `surface`, `load` (N), `slide` (m/s: skid marks, dust and smoke from 2 or so), `sink` (m).
 
 `WheelDesc`:
 
@@ -4106,6 +4180,7 @@ Without a scene: `createVehicle(body, desc)`, `destroyVehicle`, `setInput`, `bod
 | `hold` | true | Stands still when nobody drives, also on a slope. |
 | `leans`, `maxLean` | false, 0.8 | A motorcycle: keeps its balance and leans into corners. For two wheels, one behind the other. |
 | `surfaceGrip` | | Per `StepSurface`, as a part of that on dry stone. `defaultSurfaceGrip()`: snow is slippery, gravel loose. |
+| `surfaceSink` | 0 | Per `StepSurface`: meters a wheel sinks in under its part of the weight, more under more. The vehicle stands lower and rolls harder. `VehicleDesc::softGround()`: 7 cm in snow, 4.5 in sand, 2 in dirt. |
 
 Rain, for example, is `for (auto& g : desc.surfaceGrip) g *= 0.7f`; to change a desc, set the vehicle again
 (it keeps its speed). `BodyDesc::friction` of the ground counts too: 0.5, the default, is neutral.
@@ -4125,9 +4200,134 @@ input.steer = std::clamp(std::atan(curve * wheelBase) / fullLock, -1.f, 1.f);
 input.throttle = speed < wanted ? 0.7f : 0.f;
 ```
 
-Limits: no tracks (tanks), no damage, no skid marks or smoke drawn (the wheels tell where and how
-much); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
+**Lamps.** Name the parts of the model that light up, and switch them:
+
+```cpp
+scene_->setVehicleLights(car, {{.kind = iroha::VehicleLampKind::Head, .entity = headLeft, .castShadows = true},
+                               {.kind = iroha::VehicleLampKind::Tail, .entity = tailLeft},
+                               {.kind = iroha::VehicleLampKind::Left, .entity = indicatorLeft}});
+iroha::VehicleLights& lights = *scene_->vehicleLights(car);
+lights.on = night;                                           // head and tail lamps; highBeam, too
+lights.indicator = iroha::VehicleIndicator::Hazard;
+```
+
+Tail lamps brighten with the brakes and `Reverse` lamps follow the gear by themselves. A lamp's meshes get a copy of their material that
+glows, and a spot light in front of them. `VehicleLamp`: `kind`, `entity` or `position` (gives light, nothing glows), `color`, `glow` (emissive
+strength), `intensity` (candela; 0 = glows only, which is free), `castShadows`, `broken`. What is below 0 is as usual for the kind. In a
+crowd of cars give only the near ones an `intensity`. The indicators blink by the physics' time.
+
+**Skid marks, tracks, smoke, dust**: see [Ground effects](#ground-effects). **Dents and breakdowns**: see [Damage](#damage).
+
+**Broken by hand.** `Physics::setCondition(vehicle, {.engine = 0.5f, .wheels = {{.air = 0.f}, {.bent = 0.1f}, {.lost = true}}})`: a weak engine
+(0 = dead, or out of fuel), a flat tire, a wheel that points 0.1 rad to the right, and one that is gone. It holds until changed; `condition(vehicle)`
+reads it. An entity with `Damage` sets this itself, so do not do both.
+
+Limits: no tracks (tanks); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
 squeezed. `contacts()` tells of the chassis only.
+
+### Damage
+
+Crashes dent the model, loosen and tear off its parts, break glass and lamps, and wreck wheels and engine. For anything with a `Dynamic` body:
+
+```cpp
+scene_->setDentable(car, *modelData);      // what was uploaded, still in memory: every mesh of the model can bend
+scene_->setDamage(car, {.parts = {
+    {.entity = door, .mass = 25.f, .hinge = {0.9f, 0.8f, -0.5f}, .axis = {0.f, 1.f, 0.f}},      // meters in the car's space
+    {.entity = bumper, .toughness = 0.8f, .mass = 8.f},
+    {.entity = windscreen, .kind = iroha::DamagePartKind::Glass}}});
+
+scene_->repair(car);                       // as new
+scene_->hitDamage(car, point, direction, 0.2f, 0.5f);   // an explosion, a hammer: 0.2 m deep, 0.5 m wide
+```
+
+`stepPhysics` does the rest. Order does not matter, as long as the car has its body when it is first stepped. `setDamage` again starts afresh with
+other values. `removeDamage` repairs and stops. `destroyEntity(car)` takes along what fell off.
+
+| `DamageDesc` | Default | |
+|---|---|---|
+| `toughness` | 1 | 2 = everything takes twice as much. A car hits a wall at 50 km/h and is pushed in by 0.35 m or so. |
+| `yield` | 1.5 | m/s: softer blows do nothing. Light things count less: a crate of 13 kg does nothing to a car at 50 km/h. |
+| `maxDent` | 0.35 | m the surface moves at most. Keep it below what lies behind it. |
+| `detail` | 0.09 | m: longer edges are divided at the first dent, so that a flat door can bend. Smaller = finer and heavier. |
+| `parts` | | See below. |
+| `wheels` | true | They bend, then burst, then come off. |
+| `engine`, `engineRadius` | near the front of the shapes, 0.9 | Where it is, and how close a blow must be to weaken it. A radius of 0 = it never dies. |
+| `lostLife` | 0 | Seconds after which lost parts are hidden and stop colliding. 0 = they stay. Set it in a game with much traffic. |
+
+| `DamagePart` | Default | |
+|---|---|---|
+| `entity` | | Below the damaged one; with all that is below it. |
+| `kind` | `Panel` | A panel first hangs loose, then falls off as a body of its own. `Glass` breaks and is gone. |
+| `toughness`, `mass` | 1, 10 | |
+| `hinge`, `axis`, `opens` | none, none, 1.1 | A loose part swings about this line as the car moves, up to `opens` radians by the right-hand rule, and bangs until it tears off. No axis: it stays put until it falls. |
+
+`VehicleLights` near a blow break by themselves.
+
+**What broke.** `damageEvents()` after `update()` for effects and points; `stepDamageEvents()` in `onFixedUpdate` for rules. `DamageEvent{kind, entity, part,
+position, normal, velocity, strength, surface}`; `kind`: `Blow`, `Scrape`, `PartLoose`, `PartLost`, `GlassBroke`, `LampBroke`, `WheelBent`, `TireBurst`,
+`WheelLost`, `EngineDied`. `damage(car)` reads the state: `taken` (m of all dents), `condition`, `parts`, `wheels`.
+
+**Sparks, bits and smoke**: with [Ground effects](#ground-effects), once per frame after `update()`:
+
+```cpp
+scene_->showDamage(*effects_, deltaTime);   // steam from a weak engine, dark smoke from a dead one, glass, sparks where metal scrapes
+```
+
+**One mesh at a time.** `setDentable(entity, meshData)` takes a `shared_ptr`, so cars of a kind share the data. `Dentable::dented` holds the bent vertices.
+Skinned and morphed meshes do not bend.
+
+**What it costs.** Nothing until the first blow. Then each struck mesh becomes a [dynamic mesh](#21-gpu-scene-meshes-textures-materials-instances) of its own, with vertices every `detail`
+meters (at most 60000); a blow moves the vertices within its reach once, on the CPU. `repair` gives the memory back.
+
+Limits: the physics shape stays as it was, only what is seen bends. Glass has no cracks, it is whole or gone. Loose parts swing but do not collide until they are off.
+Wheels and other `parts` do not bend unless they are `Dentable`; the wheels of a vehicle never do. Damage is not saved: keep `Damage` and `Dentable::dented` yourself.
+There is no sound for breaking glass; play one on `GlassBroke`.
+
+### Ground effects
+
+What wheels leave on the ground and throw into the air. One object for all vehicles:
+
+```cpp
+effects_ = std::move(*iroha::GroundEffects::create(*renderer()));
+
+// onRender, after Scene::applyPhysics(alpha) and before GpuScene::addPasses:
+effects_->from(*physics_, alpha, deltaTime);        // every vehicle; or from(*physics_, vehicle, alpha, deltaTime)
+effects_->addPasses(f, view, deltaTime);
+```
+
+What happens depends on the `StepSurface` below each wheel, its load, its speed and how much it slides: on asphalt, sliding tires leave rubber and
+smoke; dirt, sand and snow get ruts with the tire's pattern, dust or powder, and flying clods; whoever comes off a muddy field
+leaves dirty tracks on the road for some 15 meters. Destroy it before the `Renderer`.
+
+**Tracks** are projected onto what the camera sees, so they lie on any ground, also displaced walls and terrain, with any material or custom shader, and are lit
+with it. A rut has real depth to the eye, though the mesh is untouched. With `VehicleDesc::surfaceSink` the wheels stand in it.
+
+| `GroundEffectsSettings` | Default | |
+|---|---|---|
+| `tracks`, `puffs` | true | |
+| `trackLife` | 0 | Seconds until a track has faded (snowfall, rain). 0 = until its place is needed: `GroundEffectsDesc::maxTrackPoints` (24576, some 7 km of one wheel). |
+| `trackDistance`, `grooveDistance` | 120, 30 | m from the camera up to which there are tracks, and up to which ruts have depth and not just shading. |
+| `reach` | 0.12 | m above and below the track that take it. More where the visible ground strays from the solid one; less if things on the ground get marked. |
+| `amount`, `opacity` | 1 | How many puffs, and how dense. |
+| `wetness` | 0 | 1 = rain: spray off hard ground, no smoke or dust, paler rubber. (Grip is `surfaceGrip`.) |
+| `puffDistance` | 150 | m beyond which vehicles throw up nothing. |
+| `looks` | `defaultLooks()` | A `GroundLook` per `StepSurface`: `track` and `skid` (`TrackLook{darken, color, cover, depth, tread}`), `dust` (its color), `dustRolling`, `dustSliding`, `stones`, `smoke`, `powder`, `carry`. |
+| `lookAt` | | Instead: a function of the place and the surface, e.g. with the terrain's own color. |
+
+**By hand**, for sledges, landings, explosions, grinding metal:
+
+```cpp
+effects_->track(id, {.position = p, .across = 0.15f * right, .look = {.depth = 0.05f}});   // each frame; endTrack(id) lifts it off
+effects_->puff({.kind = iroha::PuffKind::Sparks, .position = p, .velocity = 4.f * away, .color = {1.f, 0.6f, 0.2f}, .count = 30.f});
+```
+
+`PuffKind`: `Smoke`, `Dust`, `Powder`, `Spray`, `Stones`, `Sparks`. `stats()`: `trackPoints`, `tracksDrawn`, `bursts`, `puffs`.
+
+**What it costs.** Tracks by the pixels they cover, a few at most. Smoke by its area on screen times its layers: a camera inside the plume of a burnout is the
+worst case. `amount` and `opacity` trade one for the other. The passes are `ground tracks` and `ground puffs`.
+
+Limits: ruts do not steer the wheels that cross them, and a new track over an old one does not dig deeper. What stands on a track within `reach` gets marked, too.
+No tracks on ground that moves. They and the puffs are not in ray-traced reflections off screen, nor in probes; puffs cast no shadows.
 
 ### Cloth
 

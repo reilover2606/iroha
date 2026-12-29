@@ -132,6 +132,7 @@
 //   --cloth         a flag, washing, a curtain, a laid table, a hammock and a cart under sail, in the wind
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
+//   --crash N       --vehicles, with the car going into a concrete block at N m/s
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
 //                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
@@ -140,6 +141,7 @@
 //   --clothes       people in shirt, skirt and cape who walk, run, spin, bend, wave and sit
 //   --clothes-test  dress a mannequin, move it, and check that its clothes stay on and outside (no window)
 //   --cloth-test    hang, drape, blow, pull and tear cloth, and exit (no window)
+//   --vehicle-scene-test  check vehicles' lamps, tracks and damage in a scene, and exit; part of --self-test
 //   --clothes-scene-test  check Scene::dress and what is drawn of it, and exit; part of --self-test
 //   --cloth-scene-test  check cloth that is an entity, and what is drawn of it, and exit; part of --self-test
 //   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
@@ -165,6 +167,12 @@
 //   --no-sun-shafts start with sun shafts off
 //   --no-subsurface start with subsurface scattering off (subsurface materials shade with plain diffuse)
 //   --no-reflections  start with screen-space reflections off (the environment alone)
+//   --ray-reflections   ray-traced reflections (needs a GPU with ray queries); --reflection-bounces N mirrors
+//                   deep; --shade-reflections: every hit anew, also what is on screen
+//   --mirrors       a room with facing mirrors, metals, someone walking, and the viewer, whom only the
+//                   mirrors show (turns ray-traced reflections on; --mirrors-behind: the picture in the big
+//                   mirror seen directly, to compare)
+//   --mirror-test   check that the big mirror's picture is what is seen from behind it, then quit
 //   --probes        a mirrored room beside the scene with two local reflection probes (a box
 //                   inside, an ellipsoid at its opening), and the camera looking in
 //   --no-probes     start with reflection probes off (with --probes: the room lit by the sky's
@@ -228,6 +236,7 @@
 #include "cloth_test.hpp"
 #include "garment_demo.hpp"
 #include "garment_test.hpp"
+#include "mirror_demo.hpp"
 #include "geometry_test.hpp"
 #include "cloud_test.hpp"
 #include "float_demo.hpp"
@@ -446,6 +455,12 @@ struct SandboxOptions {
     bool wading = false;
     bool physics = false;
     bool vehicles = false;
+    bool drift = false;            ///< --drift: the car of --vehicles turns on the spot
+    bool groundEffects = true;
+    bool trackSamples = false;
+    f32 crash = 0.f; ///< --crash: m/s at which the car of --vehicles goes into a wall
+    bool vehicleLights = false;
+    f32 wetness = 0.f;
     bool ragdolls = false;
     bool cloth = false;
     bool clothes = false;
@@ -462,6 +477,7 @@ struct SandboxOptions {
     bool ragdollTest = false;
     bool clothSceneTest = false;
     bool clothesSceneTest = false;
+    bool vehicleSceneTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -488,6 +504,8 @@ struct SandboxOptions {
     bool sunShafts = true;
     bool subsurface = true;
     bool reflections = true;
+    bool rayReflections = false, shadeReflections = false, mirrors = false, mirrorsBehind = false;
+    std::optional<u32> reflectionBounces;
     bool customShaders = false;
     bool probes = false;
     bool vegetation = false;
@@ -500,7 +518,7 @@ struct SandboxOptions {
     bool occlusionTest = false;
     bool ruins = false;
     bool clusterTest = false;
-    bool geometryTest = false;
+    bool geometryTest = false, mirrorTest = false;
     bool sparseGeometry = true;
     std::optional<u64> hallDark;
     bool shadowTest = false;
@@ -604,6 +622,12 @@ protected:
             return true;
         }
 
+        if (options_.vehicleSceneTest) {
+            const int failed = sandbox::testVehicleEffects(*renderer(), *gpu_, boxMesh()) + sandbox::testVehicleDamage(*renderer(), *gpu_);
+            requestQuit(failed == 0 ? 0 : 4);
+            return true;
+        }
+
         if (options_.clothesSceneTest) {
             requestQuit(sandbox::testSceneClothes(*scene_) == 0 ? 0 : 4);
             return true;
@@ -693,6 +717,11 @@ protected:
         scene_->settings.transparency.refraction = options_.refraction;
         scene_->settings.subsurface.enabled = options_.subsurface;
         scene_->settings.reflections.enabled = options_.reflections;
+        scene_->settings.reflections.rayTraced = options_.rayReflections;
+        scene_->settings.reflections.reuseScreen = !options_.shadeReflections;
+        if (options_.reflectionBounces) scene_->settings.reflections.bounces = *options_.reflectionBounces;
+        if (options_.rayReflections && !gpu_->rayTracingSupported())
+            log::warn("--ray-reflections: this GPU has no ray queries (or --no-ray-tracing): reflections of the screen alone");
         scene_->settings.probes.enabled = options_.probesEnabled;
         scene_->settings.globalIllumination.enabled = options_.gi;
         scene_->settings.globalIllumination.showProbes = options_.giProbes;
@@ -789,6 +818,17 @@ protected:
                 const glm::vec3 eye = hallPosition_ + glm::vec3(-5.5f, 1.7f, 3.2f);
                 const glm::vec3 target = hallPosition_ + glm::vec3(1.5f, 1.4f, -1.f);
                 fly_.setFromTransform(glm::inverse(glm::lookAt(eye, target, glm::vec3(0.f, 1.f, 0.f))));
+                scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+                scene_->setActiveCamera(editorCamera_);
+            }
+        }
+        if (options_.mirrors) {
+            Aabb bounds = sceneBounds();
+            if (bounds.empty()) bounds = Aabb{glm::vec3(-2.f, 0.f, -2.f), glm::vec3(2.f, 1.f, 2.f)};
+            mirrors_ = std::make_unique<sandbox::MirrorDemo>(*scene_, boxMesh(), ballMesh(), glm::vec3(bounds.max.x + 12.f, bounds.min.y + 0.05f, bounds.center().z));
+            if (options_.mirrorTest) mirrors_->update(4.2f, mirrors_->view()); // the walker beside the mirror, not before it
+            if (!options_.view) {
+                fly_.setFromTransform(options_.mirrorsBehind ? mirrors_->behindMirror() : mirrors_->view());
                 scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
                 scene_->setActiveCamera(editorCamera_);
             }
@@ -1010,6 +1050,7 @@ protected:
             scene_->settings.clouds = CloudSettings::mix(cloudsFrom_, cloudsTo_, cloudChange_);
         }
         if (options_.clusterTest) runClusterTestStep();
+        if (options_.mirrorTest) mirrorTest();
         if (options_.geometryTest) {
             geometryTest_.step(*gpu_);
             if (geometryTest_.done()) requestQuit(geometryTest_.failed() == 0 ? 0 : 4);
@@ -1030,6 +1071,7 @@ protected:
             if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (linen_) linen_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
+            if (mirrors_) mirrors_->update(options_.mirrorTest ? 0.f : static_cast<f32>(time().delta), fly_.worldMatrix());
             if (wardrobe_) wardrobe_->update(static_cast<f32>(time().delta));
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
@@ -1170,6 +1212,11 @@ protected:
             }
             spray_->addPasses(f, waterDt, view.wind);
         }
+        if (groundEffects_ && physics_) {
+            groundEffects_->from(*physics_, static_cast<f32>(time().interpolationAlpha), waterDt);
+            scene_->showDamage(*groundEffects_, waterDt);
+            groundEffects_->addPasses(f, view, waterDt);
+        }
         if (worldSounds_) playWorldSounds(view, waterDt);
         if (testJet_) {
             testJet_->addPasses(f, 0.2f);
@@ -1254,6 +1301,7 @@ protected:
         Renderer& r = *renderer();
         reportSteadiness();
         if (options_.geometryTest) check(geometryTest_.done(), "geometry test: finished");
+        if (options_.mirrorTest) check(mirrorShots_.size() == 2, "mirror test: finished");
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (cloudTest_) {
             check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 500 and 200)");
@@ -1335,6 +1383,7 @@ protected:
                       glm::length(os.wind), os.significantHeight, os.peakWavelength, os.peakPeriod, os.time);
         }
         destroyOcean();
+        mirrors_.reset();
         scene_.reset(); // removes its instances and lights from the GpuScene
         gpu_.reset();   // GPU resources go back to the device before the renderer shuts down
         log::info("Sandbox ran {:.2f} s of simulation time", simulatedSeconds_);
@@ -2137,6 +2186,15 @@ private:
     void createCourse() {
         if (course_ || !startPhysics()) return;
         course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
+        if (options_.drift) course_->drift();
+        if (options_.vehicleLights) course_->lights(true);
+        if (options_.crash > 0.f) course_->crash(options_.crash);
+        if (options_.groundEffects && !groundEffects_) {
+            if (auto e = GroundEffects::create(*renderer())) groundEffects_ = std::move(*e);
+            else log::error("GroundEffects: {}", e.error().message);
+            if (groundEffects_) groundEffects_->settings.wetness = options_.wetness;
+            if (groundEffects_ && options_.trackSamples) course_->samples(*groundEffects_);
+        }
     }
 
 #if SANDBOX_HAS_LUA
@@ -2186,6 +2244,18 @@ private:
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
+        if (groundEffects_) {
+            GroundEffectsSettings& gs = groundEffects_->settings;
+            const GroundEffectsStats& st = groundEffects_->stats();
+            ImGui::Text("tracks: %u points, %u pieces drawn; %u puffs", st.trackPoints, st.tracksDrawn, st.puffs);
+            ImGui::Checkbox("tracks", &gs.tracks);
+            ImGui::SameLine();
+            ImGui::Checkbox("smoke and dust", &gs.puffs);
+            ImGui::SliderFloat("wet ground", &gs.wetness, 0.f, 1.f);
+            ImGui::SliderFloat("amount##effects", &gs.amount, 0.f, 3.f);
+            ImGui::SliderFloat("density##effects", &gs.opacity, 0.f, 2.f);
+            if (ImGui::Button("sweep the ground")) groundEffects_->clear();
+        }
     }
 
     /// Before the scene and the waters it knows.
@@ -2199,6 +2269,7 @@ private:
         wardrobe_.reset();
         afloat_.reset();
         course_.reset();
+        groundEffects_.reset();
         waterPhysics_.reset();
         physics_.reset();
     }
@@ -3114,6 +3185,57 @@ private:
                   "largest frame to frame step {:.2f} % median, {:.2f} % p95, {:.2f} % worst",
                   patches_.size(), deviations.size(), at(deviations, 0.5f), at(deviations, 0.95f), at(deviations, 1.f),
                   at(steps, 0.5f), at(steps, 0.95f), at(steps, 1.f));
+    }
+
+    /// --mirror-test: what the big mirror shows, against the same room seen from behind the mirror
+    /// (where the viewer's picture stands), swapped left and right.
+    void mirrorTest() {
+        const u32 kSettle = options_.gi ? 60 : 8;
+        const u32 frame = mirrorFrame_++;
+        if (frame == 0) {
+            mirrorsGood_ &= check(gpu_->rayTracingSupported(), "mirror test: this GPU has ray queries");
+            scene_->settings.reflections.bounces = 3;
+        }
+        if (frame == kSettle || frame == 2 * kSettle) {
+            const auto requested = renderer()->requestScreenshot({.onComplete = [this](const Expected<Screenshot>& shot) {
+                if (shot) mirrorShots_.push_back(*shot);
+            }});
+            check(requested.has_value(), "mirror test: a picture");
+        }
+        if (frame == kSettle + 1) {
+            mirrorsGood_ &= check(gpu_->stats().rayTracedReflections, "mirror test: reflections are ray traced");
+            fly_.setFromTransform(mirrors_->behindMirror());
+            scene_->setWorldMatrix(editorCamera_, fly_.worldMatrix());
+            scene_->settings.reflections.bounces = 2; // the big mirror was the first of three
+        }
+        if (mirrorShots_.size() < 2) return;
+        const Screenshot &seen = mirrorShots_[0], &direct = mirrorShots_[1];
+        const i32 w = static_cast<i32>(seen.extent.x), h = static_cast<i32>(seen.extent.y);
+        const glm::vec4 area = mirrors_->mirrorOnScreen(scene_->registry().get<Camera>(editorCamera_).projectionMatrix(static_cast<f32>(w) / static_cast<f32>(h)));
+        const i32 x0 = static_cast<i32>(area.x * static_cast<f32>(w)) + 2, x1 = static_cast<i32>(area.z * static_cast<f32>(w)) - 2;
+        const i32 y0 = static_cast<i32>(area.y * static_cast<f32>(h)) + 2, y1 = static_cast<i32>(area.w * static_cast<f32>(h)) - 2;
+        u32 count = 0, wrong = 0;
+        for (i32 y = y0; y < y1; ++y) {
+            for (i32 x = x0; x < x1; ++x) {
+                const u8* a = seen.pixels.data() + (usize(y) * usize(w) + usize(x)) * 4;
+                // Edges may lie a pixel off.
+                i32 best = 255;
+                for (i32 dy = -1; dy <= 1; ++dy) {
+                    for (i32 dx = -1; dx <= 1; ++dx) {
+                        const u8* b = direct.pixels.data() + (usize(y + dy) * usize(w) + usize(w - 1 - (x + dx))) * 4;
+                        i32 most = 0;
+                        for (int c = 0; c < 3; ++c) most = std::max(most, std::abs(i32{a[c]} - i32{b[c]}));
+                        best = std::min(best, most);
+                    }
+                }
+                ++count;
+                if (best > 16) ++wrong;
+            }
+        }
+        const f64 share = 100.0 * wrong / std::max(count, 1u);
+        log::info("Mirror test: {} of {} pixels in the mirror differ from the view from behind it ({:.2f} %)", wrong, count, share);
+        mirrorsGood_ &= check(count > 1000 && share < (options_.gi ? 8.0 : 2.0), "mirror test: the mirror shows the room as it is");
+        requestQuit(mirrorsGood_ ? 0 : 4);
     }
 
     /// --walk: the same path whatever the frame rate.
@@ -4206,8 +4328,12 @@ private:
                 check(st.reflectionsLastFrame && st.reflectionSize == glm::uvec2(e.width, e.height),
                       "reflections traced at full resolution");
             }
+            testReflections_.rayTraced = false;
+            scene_->settings.reflections.rayTraced = true; // for frames 12 to 14
+            scene_->settings.reflections.temporal = true;
             break;
         case 14:
+            check(gpu_->stats().rayTracedReflections == (options_.reflections && gpu_->rayTracingSupported()), "ray-traced reflections");
             debugView_ = SceneDebugView::Reflections;
             break;
         case 13: {
@@ -4644,6 +4770,8 @@ private:
                 check(!WaterSpray::create(*renderer(), {.maxDrops = 0}).has_value(), "a spray without drops refused");
                 if (auto spray = WaterSpray::create(*renderer(), {.maxDrops = 2000})) testSpray_ = std::move(*spray);
             }
+            check(sandbox::testVehicleEffects(*renderer(), *gpu_, boxMesh()) == 0, "vehicles' lamps, tracks and dust");
+            check(sandbox::testVehicleDamage(*renderer(), *gpu_) == 0, "vehicles' damage");
             startFloatTest();
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
@@ -5575,6 +5703,18 @@ private:
         ImGui::SliderFloat("max roughness", &rfs.maxRoughness, 0.05f, 1.f, "%.2f");
         ImGui::SliderFloat("thickness (m)", &rfs.thickness, 0.f, 2.f, "%.2f");
         ImGui::SliderFloat("feedback##reflections", &rfs.feedback, 0.f, 0.98f, "%.2f");
+        if (gpu_->rayTracingSupported()) {
+            ImGui::Checkbox("ray traced##reflections", &rfs.rayTraced);
+            ImGui::SameLine();
+            ImGui::Checkbox("reuse the screen", &rfs.reuseScreen);
+            ImGui::SameLine();
+            ImGui::Checkbox("vegetation##reflections", &rfs.vegetation);
+            ImGui::SliderFloat("ray roughness", &rfs.rayRoughness, 0.f, 1.f, "%.2f");
+            int bounces = static_cast<int>(rfs.bounces), shadowRays = static_cast<int>(rfs.shadowRays);
+            if (ImGui::SliderInt("bounces", &bounces, 1, 8)) rfs.bounces = static_cast<u32>(bounces);
+            if (ImGui::SliderInt("shadow rays per hit", &shadowRays, 0, 15)) rfs.shadowRays = static_cast<u32>(shadowRays);
+        }
+        if (mirrors_) mirrors_->gui();
 
         ImGui::SeparatorText("Reflection probes");
         ReflectionProbeSettings& rps = scene_->settings.probes;
@@ -6104,7 +6244,7 @@ private:
                     st.maskedPrepassLastFrame ? "ran" : "skipped");
         ImGui::Text("hair: %u draws, %u of strands", st.hairDraws, st.strandDraws);
         if (st.reflectionsLastFrame) {
-            ImGui::Text("reflections: traced at %ux%u, %u pyramid levels", st.reflectionSize.x, st.reflectionSize.y,
+            ImGui::Text("reflections: %s at %ux%u, %u pyramid levels", st.rayTracedReflections ? "ray traced" : "traced", st.reflectionSize.x, st.reflectionSize.y,
                         st.reflectionLevels);
         } else {
             ImGui::TextUnformatted("reflections: off");
@@ -6637,10 +6777,14 @@ private:
     bool clusters_ = true;
     f32 detail_ = SceneView{}.detailError;
     std::unique_ptr<sandbox::Ruins> ruins_;
+    std::unique_ptr<sandbox::MirrorDemo> mirrors_;
     u32 clusterFrame_ = 0, clusterLate_ = 0;
     bool clusterReported_ = false;
     u64 clustersTested_ = 0, clustersDrawn_ = 0;
     sandbox::GeometryTest geometryTest_; ///< --geometry-test
+    std::vector<Screenshot> mirrorShots_; ///< --mirror-test: in the mirror, and from behind it
+    u32 mirrorFrame_ = 0;
+    bool mirrorsGood_ = true;
     std::array<std::array<u64, 2>, 3> clusterSums_{}; ///< --cluster-test: with, without, with detail levels: triangles of the camera, the shadows
     std::array<std::array<f64, 2>, 2> detailWorst_{}; ///< lit, normals: how far off the image is on average, share of pixels far off
     std::vector<std::vector<u8>> clusterImages_, clusterReference_;
@@ -6775,6 +6919,7 @@ private:
     std::unique_ptr<sandbox::ClothDemo> linen_;
     std::unique_ptr<sandbox::GarmentDemo> wardrobe_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
+    std::unique_ptr<GroundEffects> groundEffects_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
     std::unique_ptr<sandbox::CloudTest> cloudTest_;
@@ -7076,12 +7221,27 @@ int main(int argc, char** argv) {
             options.clothes = true;
         } else if (arg == "--ragdolls") {
             options.ragdolls = true;
+        } else if (arg == "--vehicle-scene-test") {
+            options.vehicleSceneTest = true;
         } else if (arg == "--clothes-scene-test") {
             options.clothesSceneTest = true;
         } else if (arg == "--cloth-scene-test") {
             options.clothSceneTest = true;
         } else if (arg == "--ragdoll-test") {
             options.ragdollTest = true;
+        } else if (arg == "--drift") {
+            options.vehicles = options.drift = true;
+        } else if (arg == "--crash" && i + 1 < argc) {
+            options.vehicles = true;
+            parseNumber(argv[++i], options.crash);
+        } else if (arg == "--track-samples") {
+            options.vehicles = options.trackSamples = true;
+        } else if (arg == "--vehicle-lights") {
+            options.vehicles = options.vehicleLights = true;
+        } else if (arg == "--no-ground-effects") {
+            options.groundEffects = false;
+        } else if (arg == "--wet") {
+            options.wetness = 1.f;
         } else if (arg == "--vehicles") {
             options.vehicles = true;
         } else if (arg == "--physics") {
@@ -7155,6 +7315,16 @@ int main(int argc, char** argv) {
             options.sunShafts = false;
         } else if (arg == "--no-subsurface") {
             options.subsurface = false;
+        } else if (arg == "--ray-reflections") {
+            options.rayReflections = true;
+        } else if (arg == "--shade-reflections") {
+            options.rayReflections = options.shadeReflections = true;
+        } else if (arg == "--reflection-bounces" && i + 1 < argc) {
+            options.reflectionBounces = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--mirrors") {
+            options.mirrors = options.rayReflections = true;
+        } else if (arg == "--mirrors-behind") {
+            options.mirrors = options.mirrorsBehind = options.rayReflections = true;
         } else if (arg == "--no-reflections") {
             options.reflections = false;
         } else if (arg == "--custom-shaders") {
@@ -7249,6 +7419,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--timings") {
             options.timings = true;
             config.renderer.gpuCounters = true;
+        } else if (arg == "--mirror-test") {
+            options.mirrorTest = options.mirrors = options.rayReflections = true;
+            options.antiAliasing = AntiAliasing::None;
         } else if (arg == "--geometry-test") {
             options.geometryTest = true;
         } else if (arg == "--no-sparse-geometry") {

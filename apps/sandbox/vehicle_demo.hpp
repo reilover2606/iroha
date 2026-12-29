@@ -7,6 +7,7 @@
 #include <iroha/iroha.hpp>
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,13 @@ public:
     [[nodiscard]] std::optional<View> chase(iroha::f32 dt);
     void free() { watched_ = kFree; }
     void gui();
+    /// A sheet of every kind of ground, each with a band driven over it and one slid over it.
+    void samples(iroha::GroundEffects& effects);
+    /// The car turns on the spot, tires spinning, until driven otherwise.
+    void drift();
+    void lights(bool on);
+    /// The car goes into the corner of a concrete block at this speed (m/s).
+    void crash(iroha::f32 speed);
     void sound(iroha::WorldSounds& sounds, iroha::f32 alpha) const;
     void reset();
     /// For the log at the end.
@@ -47,6 +55,8 @@ private:
         std::vector<iroha::Entity> wheels;
         iroha::f32 lane = 0.f;     ///< radius of its bends
         iroha::f32 straight = 0.f, bend = 0.f; ///< m/s
+        std::vector<iroha::VehicleLamp> lamps;
+        iroha::DamageDesc damage;
         iroha::f32 distance = 6.f; ///< of the camera
         iroha::f32 fastest = 0.f, covered = 0.f, air = 0.f;
     };
@@ -60,6 +70,9 @@ private:
     void fixed(std::string_view name, iroha::MaterialHandle material, iroha::StepSurface surface, const glm::vec3& at, const glm::vec3& size,
                const glm::quat& rotation = {1.f, 0.f, 0.f, 0.f});
     void loose(std::string_view name, iroha::MaterialHandle material, iroha::StepSurface surface, iroha::f32 density, const glm::vec3& at, const glm::vec3& size);
+    void lamp(Driver& d, iroha::VehicleLampKind kind, const glm::vec3& at, const glm::vec3& size);
+    /// Something of a vehicle that comes off, or breaks.
+    iroha::DamagePart& weak(Driver& d, iroha::Entity entity, iroha::DamagePartKind kind = iroha::DamagePartKind::Panel);
     void addWheel(Driver& d, const iroha::WheelDesc& wheel);
     void place(Driver& d);
     void makeCar();
@@ -73,11 +86,11 @@ private:
 
     iroha::Scene& scene_;
     iroha::MeshHandle box_, drum_; ///< drum: a cylinder of radius and width 1 around X
+    std::shared_ptr<const iroha::MeshData> boxData_;
     glm::vec3 origin_;
-    iroha::MaterialHandle asphalt_, line_, gravel_, snow_, wood_, red_, blue_, white_, dark_, glass_, steel_, rubber_, tail_, lit_;
+    iroha::MaterialHandle asphalt_, line_, gravel_, snow_, dirt_, wood_, red_, blue_, white_, dark_, glass_, steel_, rubber_, tail_, amber_;
     std::array<Driver, 3> drivers_; ///< car, motorcycle, truck
     Driver trailer_;
-    std::vector<iroha::Entity> brakeLights_;
     iroha::JointHandle hitch_;
     iroha::ModelHandle robot_;
     iroha::Entity rider_ = iroha::kNullEntity;
@@ -88,6 +101,8 @@ private:
 
     iroha::usize watched_ = 0;
     std::array<bool, 3> manual_{};
+    bool drifting_ = false;
+    iroha::f32 crashIn_ = 0.f, crashSpeed_ = 16.f; ///< seconds until the car is let go at the block; m/s
     iroha::VehicleInput input_; ///< of the keys
     std::optional<View> view_;
     iroha::f32 time_ = 0.f;

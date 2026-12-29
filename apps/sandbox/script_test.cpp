@@ -394,6 +394,9 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             check(a.visible and a.castShadows, "a mesh to see")
             a.visible = false; a.castShadows = false
             check(not a.visible and not a.castShadows, "hidden")
+            check(a.visibleToCamera and a.visibleInReflections, "seen by the camera and in mirrors")
+            a.visibleToCamera = false; a.visibleInReflections = false
+            check(not a.visibleToCamera and not a.visibleInReflections, "left out of both")
             fails("an unknown mesh", "there is no mesh 'bax'", a.setMesh, a, "bax")
             fails("materials without a hook", "gives scripts no materials", a.setMaterial, a, "red")
             a:setLight{type = "spot", color = {1, 0, 0}, intensity = 5, outerAngle = 0.6}
@@ -543,7 +546,7 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             fails("a static vehicle", "needs a dynamic body", floor.setVehicle, floor, {wheels = wheels})
             fails("no vehicle", "is no vehicle", floor.drive, floor, 1)
             check(cart:vehicle() == nil, "no vehicle yet")
-            cart:setVehicle{wheels = wheels, forward = "+x", torque = 15, gears = {3.5, 2}}
+            cart:setVehicle{wheels = wheels, forward = "+x", softGround = true, torque = 15, gears = {3.5, 2}}
             check(cart:vehicle().speed == 0, "a vehicle that waits for the next step")
             cart:drive(1)
             cartStart = cart.position
@@ -568,6 +571,37 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             check(near(cart:vehicle().speed, 0, 0.1) and cart:vehicle().gear == 1, "it stops, in first gear: " .. cart:vehicle().speed .. " " .. cart:vehicle().gear)
             fails("a gear between", "the gear must be", cart.shift, cart, 1.5)
             cart:shift()
+            fails("a lamp of no kind", "a lamp needs a kind", cart.setLamps, cart, {{glow = 3}})
+            fails("a wrong lamp", "kind", cart.setLamps, cart, {{kind = "disco"}})
+            fails("no lamps to switch", "has no lamps", cart.lamps, cart, {on = true})
+            cart:setLamps{{kind = "head", position = {0.5, 0.3, 0}}, {kind = "tail", entity = firstWheel, intensity = 0}}
+            cart:lamps{on = true, indicator = "hazard"}
+            check(cart:lamps().on and not cart:lamps().highBeam and cart:lamps().indicator == "hazard", "lamps switched on")
+            cart:setLamps(nil)
+            fails("no damage yet", "takes no damage", cart.repair, cart)
+            fails("a part of something else", "is not below", cart.setDamage, cart, {parts = {{entity = floor}}})
+            fails("a part of no kind", "kind", cart.setDamage, cart, {parts = {{entity = firstWheel, kind = "paper"}}})
+            fails("a static wreck", "needs a dynamic body", floor.setDamage, floor)
+            check(cart:damage() == nil, "nothing to break")
+            cart:setDamage{toughness = 0.5, engine = {0.5, 0.2, 0}, engineRadius = 0.5}
+            check(cart:damage().taken == 0 and cart:damage().engine == 1, "a whole cart")
+            broken = {}
+            cart:on("damage", function(d) broken[d.kind] = d end)
+        )lua");
+        step(0.1f);
+        s.run(R"lua(
+            check(#cart:damage().wheels == 4, "with four wheels")
+            fails("a dent nowhere", "the depth", cart.dent, cart, cart.position, {1, 0, 0})
+            cart:dent(firstWheel.worldPosition, {1, 0, 0}, 0.3)
+        )lua");
+        step(0.1f);
+        s.run(R"lua(
+            check(broken.blow and near(broken.blow.strength, 0.3, 1e-4) and broken.blow.entity == cart, "a blow is told")
+            check(broken.tireBurst and broken.tireBurst.part == firstWheel and cart:damage().wheels[1].flat, "with a burst tire")
+            cart:repair()
+            check(cart:damage().taken == 0 and not cart:damage().wheels[1].flat, "repaired")
+            cart:setDamage(nil)
+            check(cart:damage() == nil, "for good")
             cart:setVehicle(nil)
             check(cart:vehicle() == nil, "no vehicle any more")
             cart:destroy()
