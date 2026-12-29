@@ -23,6 +23,7 @@ add_library(iroha STATIC
     src/render/bindless.cpp
     src/render/deletion_queue.cpp
     src/render/device.cpp
+    src/render/geometry_buffer.cpp
     src/render/gpu_scene.cpp
     src/render/ray_scene.cpp
     src/render/shadow_cache.cpp

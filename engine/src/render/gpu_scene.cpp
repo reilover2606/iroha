@@ -1,6 +1,7 @@
 #include "iroha/render/gpu_scene.hpp"
 
 #include "cloud_renderer.hpp"
+#include "geometry_buffer.hpp"
 #include "global_illumination.hpp"
 #include "gpu_scene_types.hpp"
 #include "ray_scene.hpp"
@@ -50,62 +51,6 @@ constexpr VkFormat kCausticTintFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kCausticDrawFormat = VK_FORMAT_R32_SFLOAT; ///< draw index + 1, exact up to 2^24
 constexpr VkFormat kCausticMapFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr u32 kBrdfLutSize = 128;
-
-/// First-fit allocator of [offset, offset + size) ranges in element units.
-class RangeAllocator {
-public:
-    void reset(u64 capacity) {
-        free_.clear();
-        capacity_ = capacity;
-        used_ = 0;
-        if (capacity) free_[0] = capacity;
-    }
-    std::optional<u64> allocate(u64 size) {
-        if (size == 0) return u64{0};
-        for (auto it = free_.begin(); it != free_.end(); ++it) {
-            if (it->second < size) continue;
-            const u64 offset = it->first;
-            const u64 rest = it->second - size;
-            free_.erase(it);
-            if (rest) free_[offset + size] = rest;
-            used_ += size;
-            return offset;
-        }
-        return std::nullopt;
-    }
-    void release(u64 offset, u64 size) {
-        if (size == 0) return;
-        used_ -= size;
-        auto [it, inserted] = free_.emplace(offset, size);
-        IROHA_ASSERT(inserted, "double free of range {}", offset);
-        // Merge with the next and previous free ranges.
-        if (auto next = std::next(it); next != free_.end() && it->first + it->second == next->first) {
-            it->second += next->second;
-            free_.erase(next);
-        }
-        if (it != free_.begin()) {
-            auto prev = std::prev(it);
-            if (prev->first + prev->second == it->first) {
-                prev->second += it->second;
-                free_.erase(it);
-            }
-        }
-    }
-    /// Extend the capacity; the new space is free.
-    void grow(u64 newCapacity) {
-        if (newCapacity <= capacity_) return;
-        release(capacity_, newCapacity - capacity_);
-        used_ += newCapacity - capacity_; // release() subtracted it
-        capacity_ = newCapacity;
-    }
-    [[nodiscard]] u64 capacity() const { return capacity_; }
-    [[nodiscard]] u64 used() const { return used_; }
-
-private:
-    std::map<u64, u64> free_;
-    u64 capacity_ = 0;
-    u64 used_ = 0;
-};
 
 /// Slot array with generations and a free list.
 template <class T, class Tag>
@@ -190,7 +135,9 @@ struct MeshRecord {
     std::vector<MorphTargetInfo> morphTargets;
     u64 firstClusterSlot = 0, clusterSlots = 0;    ///< a ClusterHeader and the MeshClusters, in the vertex buffer
     u32 clusterCount = 0;                          ///< of all levels
-    u64 firstClusterIndex = 0, clusterIndices = 0; ///< the triangles once more, cluster by cluster
+    /// The triangles of all levels, cluster by cluster. Level 0 comes first and is the mesh: `firstIndex` is then
+    /// the same place, and no other copy is kept.
+    u64 firstClusterIndex = 0, clusterIndices = 0;
     // Strand meshes (createStrandMesh): ribbon widths, root and tip; 0 = not strands.
     f32 strandRootWidth = 0.f, strandTipWidth = 0.f;
 
@@ -284,12 +231,16 @@ public:
         wake_.notify_one();
     }
 
-    std::vector<Job> takeDone() {
+    /// Up to `triangles` of them, but at least one mesh. The others wait.
+    std::vector<Job> takeDone(u64 triangles) {
         if (pending_ == 0) return {};
         std::vector<Job> out;
         {
             const std::scoped_lock lock(mutex_);
-            out.swap(done_);
+            usize n = 0;
+            for (u64 sum = 0; n < done_.size() && (n == 0 || sum + done_[n].indices.size() / 3 <= triangles); ++n) sum += done_[n].indices.size() / 3;
+            out.assign(std::make_move_iterator(done_.begin()), std::make_move_iterator(done_.begin() + static_cast<std::ptrdiff_t>(n)));
+            done_.erase(done_.begin(), done_.begin() + static_cast<std::ptrdiff_t>(n));
         }
         pending_ -= static_cast<u32>(out.size());
         return out;
@@ -489,12 +440,12 @@ struct GpuScene::Impl {
     Pool<FogVolumeDesc, FogVolumeTag> fogPool;
 
     // Geometry.
-    Buffer vertexBuffer, indexBuffer;
+    GeometryBuffer vertexBuffer{device}, indexBuffer{device};
     ClusterBuilder clusterBuilder;
     Buffer clusterWork;                     ///< passes/cull.slang: ClusterWork x 2, then ClusterTasks
     std::array<u64, 4> bucketClusters{};    ///< clusters of the draws in the first four buckets
     u64 clusteredDraws = 0;
-    RangeAllocator vertexRanges, indexRanges;
+    u32 vertexMoves = 0; ///< GeometryBuffer::moves of the vertex buffer, as last seen
     std::vector<PendingRangeFree> pendingFrees;
 
     // Samplers.
@@ -673,10 +624,11 @@ struct GpuScene::Impl {
             if (!mesh) continue;
             RayScene::Instance r;
             r.geometry.key = inst->deformed() ? instanceRayKey(drawOwners[i]) : meshRayKey(inst->mesh);
-            r.geometry.vertices = vertexBuffer.address + u64(d.baseVertex) * sizeof(Vertex);
+            r.geometry.vertices = vertexBuffer.address() + u64(d.baseVertex) * sizeof(Vertex);
             r.geometry.vertexCount = static_cast<u32>(mesh->vertexCount);
-            r.geometry.indices = indexBuffer.address + u64(d.firstIndex) * sizeof(u32);
+            r.geometry.indices = indexBuffer.address() + u64(d.firstIndex) * sizeof(u32);
             r.geometry.indexCount = d.indexCount;
+            r.geometry.order = inst->deformed() ? 0 : d.firstIndex;
             r.geometry.deforms = inst->deformed();
             r.geometry.changed = inst->deformed() && (all || (posed && inst->rayPosed));
             for (int k = 0; k < 3; ++k) r.transform[k] = d.model[k];
@@ -835,8 +787,8 @@ struct GpuScene::Impl {
         for (auto& img : spotMaps) device.destroyImage(img);
         for (auto& img : pointMaps) device.destroyImage(img);
         device.destroySampler(shadowSampler);
-        device.destroyBuffer(vertexBuffer);
-        device.destroyBuffer(indexBuffer);
+        vertexBuffer.destroy();
+        indexBuffer.destroy();
         device.destroyBuffer(clusterWork);
         textures.forEach([&](TextureHandle, TextureRecord& t) {
             if (!t.external) device.destroyImage(t.image);
@@ -1076,7 +1028,7 @@ struct GpuScene::Impl {
     }
 
     Expected<void> init() {
-        auto made = createGeometryBuffers(config.initialVertexCapacity, config.initialIndexCapacity);
+        auto made = createGeometryBuffers();
         if (!made) return made;
 
         for (u32 i = 0; i < kFrames; ++i) {
@@ -1908,76 +1860,32 @@ struct GpuScene::Impl {
                     : 0u);
     }
 
-    Expected<void> createGeometryBuffers(u64 vertexCapacity, u64 indexCapacity) {
-        auto vb = device.createBuffer({vertexCapacity * sizeof(Vertex), geometryUsage(true),
-                                       MemoryUsage::GpuOnly, "scene vertices"});
-        auto ib = device.createBuffer({indexCapacity * sizeof(u32), geometryUsage(false),
-                                       MemoryUsage::GpuOnly, "scene indices"});
-        if (!vb || !ib) return makeError(ErrorCode::OutOfMemory, "GpuScene: geometry buffers");
-        vertexBuffer = *vb;
-        indexBuffer = *ib;
-        vertexRanges.reset(vertexCapacity);
-        indexRanges.reset(indexCapacity);
-        return {};
-    }
-
-    /// Replace `buffer` with a larger one holding the same contents.
-    Expected<void> growBuffer(Buffer& buffer, u64 newSize, VkBufferUsageFlags usage, const char* name) {
-        auto bigger = device.createBuffer({newSize, usage, MemoryUsage::GpuOnly, name});
-        if (!bigger) return Unexpected(bigger.error());
-        const Buffer old = buffer;
-        // With the next submission, after the uploads into the old one: no waiting.
-        const auto cmd = device.uploadCommands();
-        if (cmd) {
-            VkBufferCopy region{0, 0, old.size};
-            vkCmdCopyBuffer(*cmd, old.buffer, bigger->buffer, 1, &region);
-            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.memoryBarrierCount = 1;
-            dep.pMemoryBarriers = &mb;
-            vkCmdPipelineBarrier2(*cmd, &dep);
-        } else {
-            device.destroyBuffer(*bigger);
-            return Unexpected(cmd.error());
-        }
-        Buffer retired = old;
-        device.destroyBuffer(retired); // frames in flight may still read it
-        buffer = *bigger;
-        return {};
+    Expected<void> createGeometryBuffers() {
+        auto made = vertexBuffer.create({sizeof(Vertex), geometryUsage(true), "scene vertices", config.initialVertexCapacity, config.sparseGeometry});
+        if (made) made = indexBuffer.create({sizeof(u32), geometryUsage(false), "scene indices", config.initialIndexCapacity, config.sparseGeometry});
+        return made;
     }
 
     Expected<u64> allocateRange(bool isVertex, u64 count) {
-        RangeAllocator& ranges = isVertex ? vertexRanges : indexRanges;
-        if (auto r = ranges.allocate(count)) return *r;
-        processPendingFrees();
-        if (auto r = ranges.allocate(count)) return *r;
-
-        // Grow rather than wait for the frames in flight to give their ranges back: an
+        GeometryBuffer& buffer = isVertex ? vertexBuffer : indexBuffer;
+        // What finished frames gave back comes first. Those in flight are not waited for: an
         // application that streams meshes would wait for the GPU every frame.
-        const u64 newCapacity = std::max(ranges.capacity() * 2, ranges.capacity() + count);
-        Buffer& buf = isVertex ? vertexBuffer : indexBuffer;
-        const VkBufferUsageFlags usage = geometryUsage(isVertex);
-        const u64 elementSize = isVertex ? sizeof(Vertex) : sizeof(u32);
-        if (auto g = growBuffer(buf, newCapacity * elementSize, usage, isVertex ? "scene vertices" : "scene indices");
-            !g) {
-            return Unexpected(g.error());
+        processPendingFrees();
+        auto range = buffer.allocate(count);
+        if (isVertex) followVertices();
+        return range;
+    }
+
+    /// The vertex buffer may have been replaced.
+    void followVertices() {
+        if (vertexMoves == vertexBuffer.moves()) return;
+        vertexMoves = vertexBuffer.moves();
+        // A skinning pass already recorded this frame writes the retired buffer:
+        // pose every skinned instance again into the new one.
+        for (InstanceHandle h : skinnedInstances) {
+            if (InstanceRecord* inst = instances.get(h)) inst->skinFrames = 2;
         }
-        log::info("GpuScene: {} buffer grown to {} elements", isVertex ? "vertex" : "index", newCapacity);
-        ranges.grow(newCapacity);
-        if (isVertex) {
-            // A skinning pass already recorded this frame writes the retired buffer:
-            // pose every skinned instance again into the new one.
-            for (InstanceHandle h : skinnedInstances) {
-                if (InstanceRecord* inst = instances.get(h)) inst->skinFrames = 2;
-            }
-            shadowCache.invalidate();
-        }
-        if (auto r = ranges.allocate(count)) return *r;
-        return makeError(ErrorCode::OutOfMemory, "GpuScene: geometry allocation failed");
+        shadowCache.invalidate();
     }
 
     /// Free geometry ranges whose last possible reader has finished.
@@ -1986,17 +1894,37 @@ struct GpuScene::Impl {
         const u64 done = device.completedFrameValue();
         std::erase_if(pendingFrees, [&](const PendingRangeFree& p) {
             if (p.frameValue > done) return false;
-            (p.vertices ? vertexRanges : indexRanges).release(p.offset, p.size);
+            (p.vertices ? vertexBuffer : indexBuffer).release(p.offset, p.size);
             return true;
         });
     }
 
     // -- Mesh clusters ------------------------------------------------------------
 
-    /// Upload the clusters of a mesh. It is drawn by them from the next frame on.
-    Expected<void> attachClusters(MeshHandle handle, const MeshClusters& clusters) {
+    /// Whether level 0 is all `indexCount` indices of the mesh in another order, in one piece at the front.
+    static bool replacesIndices(const MeshClusters& clusters, u64 indexCount) {
+        if (clusters.levels.empty() || clusters.levels[0].firstCluster != 0 || clusters.levels[0].clusterCount > clusters.clusters.size()) return false;
+        u64 next = 0;
+        for (const MeshCluster& c : std::span(clusters.clusters).first(clusters.levels[0].clusterCount)) {
+            if (c.firstIndex != next) return false;
+            next += c.indexCount;
+        }
+        return next == indexCount && next <= clusters.indices.size();
+    }
+
+    /// Give back the indices of a mesh.
+    void freeIndices(const MeshRecord& rec) {
+        const u64 value = device.currentFrameValue();
+        if (rec.clusterIndices == 0 || rec.firstClusterIndex != rec.firstIndex) pendingFrees.push_back({value, false, rec.firstIndex, rec.indexCount});
+        if (rec.clusterIndices) pendingFrees.push_back({value, false, rec.firstClusterIndex, rec.clusterIndices});
+    }
+
+    /// Upload the clusters of a mesh. It is drawn by them from the next frame on, and keeps its triangles
+    /// only in their order. `uploaded`: createMesh put clusters.indices at firstIndex.
+    Expected<void> attachClusters(MeshHandle handle, const MeshClusters& clusters, bool uploaded = false) {
         MeshRecord* rec = meshes.get(handle);
         if (!rec || clusters.empty()) return {};
+        const bool replaces = uploaded || replacesIndices(clusters, rec->indexCount);
         // Each kind begins in a slot of its own.
         static_assert(sizeof(MeshCluster) == sizeof(Vertex) && sizeof(gpu::ClusterHeader) == sizeof(Vertex));
         constexpr u64 kSlot = sizeof(Vertex);
@@ -2005,9 +1933,9 @@ struct GpuScene::Impl {
         const u64 slots = firstGroup + (std::span(clusters.groups).size_bytes() + kSlot - 1) / kSlot;
         auto slot = allocateRange(true, slots);
         if (!slot) return Unexpected(slot.error());
-        auto index = allocateRange(false, clusters.indices.size());
+        auto index = uploaded ? Expected<u64>(rec->firstIndex) : allocateRange(false, clusters.indices.size());
         if (!index) {
-            vertexRanges.release(*slot, slots);
+            vertexBuffer.release(*slot, slots);
             return Unexpected(index.error());
         }
         gpu::ClusterHeader header{};
@@ -2021,22 +1949,26 @@ struct GpuScene::Impl {
         }
         std::vector<MeshCluster> list = clusters.clusters;
         // From the mesh's first index on; may wrap around, and the sum in the shader back.
-        for (MeshCluster& c : list) c.firstIndex += static_cast<u32>(*index) - static_cast<u32>(rec->firstIndex);
+        if (!replaces) for (MeshCluster& c : list) c.firstIndex += static_cast<u32>(*index) - static_cast<u32>(rec->firstIndex);
         std::vector<u8> packed(slots * kSlot);
         std::memcpy(packed.data(), &header, sizeof(header));
         std::memcpy(packed.data() + kSlot, clusters.levels.data(), std::span(clusters.levels).size_bytes());
         std::memcpy(packed.data() + firstCluster * kSlot, list.data(), std::span(list).size_bytes());
         std::memcpy(packed.data() + firstGroup * kSlot, clusters.groups.data(), std::span(clusters.groups).size_bytes());
-        auto up = device.uploadBuffer(vertexBuffer, packed.data(), packed.size(), *slot * kSlot);
-        if (up) up = device.uploadBuffer(indexBuffer, clusters.indices.data(), clusters.indices.size() * sizeof(u32), *index * sizeof(u32));
+        auto up = device.uploadBuffer(vertexBuffer.buffer(), packed.data(), packed.size(), *slot * kSlot);
+        if (up && !uploaded) up = device.uploadBuffer(indexBuffer.buffer(), clusters.indices.data(), clusters.indices.size() * sizeof(u32), *index * sizeof(u32));
         if (!up) {
-            vertexRanges.release(*slot, slots);
-            indexRanges.release(*index, clusters.indices.size());
+            vertexBuffer.release(*slot, slots);
+            if (!uploaded) indexBuffer.release(*index, clusters.indices.size());
             return Unexpected(up.error());
         }
         rec->firstClusterSlot = *slot;
         rec->clusterSlots = slots;
         rec->clusterCount = static_cast<u32>(clusters.clusters.size());
+        if (replaces && !uploaded) {
+            freeIndices(*rec);
+            rec->firstIndex = *index;
+        }
         rec->firstClusterIndex = *index;
         rec->clusterIndices = clusters.indices.size();
         return {};
@@ -2044,7 +1976,7 @@ struct GpuScene::Impl {
 
     /// Take the meshes that the background thread has split. Before the draws are uploaded.
     void takeClusters() {
-        const std::vector<ClusterBuilder::Job> done = clusterBuilder.takeDone();
+        const std::vector<ClusterBuilder::Job> done = clusterBuilder.takeDone(rayScene ? config.rayTrianglesPerFrame : ~u64{0}); // see RayScene: built again
         std::vector<MeshHandle> split;
         for (const ClusterBuilder::Job& job : done) {
             const auto r = attachClusters(job.mesh, job.clusters);
@@ -2055,7 +1987,9 @@ struct GpuScene::Impl {
         for (usize i = 0; i < draws.size(); ++i) {
             const InstanceRecord* inst = instances.get(drawOwners[i]);
             if (!inst || std::ranges::find(split, inst->mesh) == split.end()) continue;
-            draws[i].clusters = clustersOf(*inst, *meshes.get(inst->mesh));
+            const MeshRecord& mesh = *meshes.get(inst->mesh);
+            draws[i].clusters = clustersOf(*inst, mesh);
+            draws[i].firstIndex = static_cast<u32>(mesh.firstIndex);
         }
         ++drawsVersion;
     }
@@ -2526,18 +2460,30 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
             }
         }
     }
+    u32 jointCount = 0;
+    for (const SkinVertex& sv : skin) {
+        for (int k = 0; k < 4; ++k) {
+            if (sv.weights[k] > 0.f) jointCount = std::max(jointCount, u32(sv.joints[k]) + 1);
+        }
+    }
+    const bool splits = jointCount == 0 && morphTargets.empty() && indices.size() / 3 >= kMinClusteredTriangles && s.config.maxClusterCommands > 0;
+    const bool given = splits && clusters && (clusters->empty() || clusters->matches(vertices, indices));
+    // Clusters made beforehand hold the triangles: no need for them in the order given.
+    const bool clustered = given && Impl::replacesIndices(*clusters, indices.size());
+    const std::span<const u32> stored = clustered ? std::span<const u32>(clusters->indices) : indices;
+
     auto firstVertex = s.allocateRange(true, vertices.size());
     if (!firstVertex) return Unexpected(firstVertex.error());
-    auto firstIndex = s.allocateRange(false, indices.size());
+    auto firstIndex = s.allocateRange(false, stored.size());
     if (!firstIndex) {
-        s.vertexRanges.release(*firstVertex, vertices.size());
+        s.vertexBuffer.release(*firstVertex, vertices.size());
         return Unexpected(firstIndex.error());
     }
-    auto up = s.device.uploadBuffer(s.vertexBuffer, vertices.data(), vertices.size_bytes(), *firstVertex * sizeof(Vertex));
-    if (up) up = s.device.uploadBuffer(s.indexBuffer, indices.data(), indices.size_bytes(), *firstIndex * sizeof(u32));
+    auto up = s.device.uploadBuffer(s.vertexBuffer.buffer(), vertices.data(), vertices.size_bytes(), *firstVertex * sizeof(Vertex));
+    if (up) up = s.device.uploadBuffer(s.indexBuffer.buffer(), stored.data(), stored.size_bytes(), *firstIndex * sizeof(u32));
     if (!up) {
-        s.vertexRanges.release(*firstVertex, vertices.size());
-        s.indexRanges.release(*firstIndex, indices.size());
+        s.vertexBuffer.release(*firstVertex, vertices.size());
+        s.indexBuffer.release(*firstIndex, stored.size());
         return Unexpected(up.error());
     }
 
@@ -2551,11 +2497,7 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
     rec.sphere = boundingSphere(rec.bounds);
 
     // Joint influences: per-joint bounds for culling, and the stream for the skinning pass.
-    for (const SkinVertex& sv : skin) {
-        for (int k = 0; k < 4; ++k) {
-            if (sv.weights[k] > 0.f) rec.jointCount = std::max(rec.jointCount, u32(sv.joints[k]) + 1);
-        }
-    }
+    rec.jointCount = jointCount;
     if (rec.jointCount > 0) {
         std::vector<Aabb> jointBoxes(rec.jointCount);
         Aabb unweighted;
@@ -2578,12 +2520,12 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
         auto slot = s.allocateRange(true, rec.skinSlots);
         if (slot) {
             rec.firstSkinSlot = *slot;
-            up = s.device.uploadBuffer(s.vertexBuffer, skin.data(), skin.size_bytes(), *slot * sizeof(Vertex));
-            if (!up) s.vertexRanges.release(*slot, rec.skinSlots);
+            up = s.device.uploadBuffer(s.vertexBuffer.buffer(), skin.data(), skin.size_bytes(), *slot * sizeof(Vertex));
+            if (!up) s.vertexBuffer.release(*slot, rec.skinSlots);
         }
         if (!slot || !up) {
-            s.vertexRanges.release(rec.firstVertex, rec.vertexCount);
-            s.indexRanges.release(rec.firstIndex, rec.indexCount);
+            s.vertexBuffer.release(rec.firstVertex, rec.vertexCount);
+            s.indexBuffer.release(rec.firstIndex, stored.size());
             return Unexpected(slot ? up.error() : slot.error());
         }
     }
@@ -2631,21 +2573,24 @@ Expected<MeshHandle> GpuScene::createMesh(std::span<const Vertex> vertices, std:
         if (slot) {
             rec.firstMorphSlot = *slot;
             if (!packed.empty()) {
-                up = s.device.uploadBuffer(s.vertexBuffer, packed.data(), packed.size(), *slot * sizeof(Vertex));
+                up = s.device.uploadBuffer(s.vertexBuffer.buffer(), packed.data(), packed.size(), *slot * sizeof(Vertex));
             }
-            if (!up) s.vertexRanges.release(*slot, rec.morphSlots);
+            if (!up) s.vertexBuffer.release(*slot, rec.morphSlots);
         }
         if (!slot || !up) {
-            s.vertexRanges.release(rec.firstVertex, rec.vertexCount);
-            s.indexRanges.release(rec.firstIndex, rec.indexCount);
-            if (rec.skinSlots) s.vertexRanges.release(rec.firstSkinSlot, rec.skinSlots);
+            s.vertexBuffer.release(rec.firstVertex, rec.vertexCount);
+            s.indexBuffer.release(rec.firstIndex, stored.size());
+            if (rec.skinSlots) s.vertexBuffer.release(rec.firstSkinSlot, rec.skinSlots);
             return Unexpected(slot ? up.error() : slot.error());
         }
     }
-    const bool splits = !rec.deformable() && indices.size() / 3 >= kMinClusteredTriangles && s.config.maxClusterCommands > 0;
+    if (clustered) {
+        rec.firstClusterIndex = rec.firstIndex;
+        rec.clusterIndices = stored.size();
+    }
     const MeshHandle handle = s.meshes.add(std::move(rec));
-    if (splits && clusters && (clusters->empty() || clusters->matches(vertices, indices))) {
-        if (auto r = s.attachClusters(handle, *clusters); !r) {
+    if (given) {
+        if (auto r = s.attachClusters(handle, *clusters, clustered); !r) {
             destroyMesh(handle);
             return Unexpected(r.error());
         }
@@ -2666,13 +2611,10 @@ void GpuScene::destroyMesh(MeshHandle mesh) {
     for (InstanceHandle h : users) removeInstance(h);
     const u64 value = s.device.currentFrameValue();
     s.pendingFrees.push_back({value, true, rec->firstVertex, rec->vertexCount});
-    s.pendingFrees.push_back({value, false, rec->firstIndex, rec->indexCount});
+    s.freeIndices(*rec);
     if (rec->skinSlots) s.pendingFrees.push_back({value, true, rec->firstSkinSlot, rec->skinSlots});
     if (rec->morphSlots) s.pendingFrees.push_back({value, true, rec->firstMorphSlot, rec->morphSlots});
-    if (rec->clusterSlots) {
-        s.pendingFrees.push_back({value, true, rec->firstClusterSlot, rec->clusterSlots});
-        s.pendingFrees.push_back({value, false, rec->firstClusterIndex, rec->clusterIndices});
-    }
+    if (rec->clusterSlots) s.pendingFrees.push_back({value, true, rec->firstClusterSlot, rec->clusterSlots});
     if (s.rayScene) s.rayScene->remove(Impl::meshRayKey(mesh));
     s.meshes.remove(mesh);
 }
@@ -3505,6 +3447,9 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                          GraphImage velocity) {
     Impl& s = *impl_;
     s.processPendingFrees();
+    s.vertexBuffer.trim();
+    s.indexBuffer.trim();
+    s.followVertices();
     Impl::FrameBuffers& fb = s.frames[frame.frameSlot];
     RenderGraph& graph = frame.graph;
 
@@ -3639,8 +3584,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 if (!inst || !mesh || inst->skinFrames == 0) continue;
                 inst->rayPosed = true;
                 gpu::SkinPush job{};
-                job.vertices = s.vertexBuffer.address;
-                job.skin = s.vertexBuffer.address + mesh->firstSkinSlot * sizeof(Vertex);
+                job.vertices = s.vertexBuffer.address();
+                job.skin = s.vertexBuffer.address() + mesh->firstSkinSlot * sizeof(Vertex);
                 job.palette = fb.skinPalette.address;
                 job.source = static_cast<u32>(mesh->firstVertex);
                 job.target = static_cast<u32>(inst->skinnedVertex);
@@ -3649,7 +3594,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
                 job.pose = put(inst->pose);
                 job.prevPose = put(inst->prevPose);
                 job.jointCount = static_cast<u32>(inst->pose.size());
-                job.blocks = s.vertexBuffer.address + mesh->firstMorphSlot * sizeof(Vertex);
+                job.blocks = s.vertexBuffer.address() + mesh->firstMorphSlot * sizeof(Vertex);
                 job.morph = job.blocks + u64(mesh->morphBlocks) * sizeof(MorphBlock);
                 job.targets = row;
                 for (usize t = 0; t < inst->weights.size(); ++t) {
@@ -4405,7 +4350,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     g.ambientGround = glm::vec4(env.ambientGroundColor * env.ambientIntensity * pre, 0.f);
     g.exposure = glm::vec4(pre, env.emissiveLuminance * pre, 0.f, 0.f);
     g.shadowParams = glm::vec4(sh.normalBias, sh.filterRadius, std::clamp(sh.cascadeFade, 0.f, 1.f), 0.f);
-    g.vertices = s.vertexBuffer.address;
+    g.vertices = s.vertexBuffer.address();
     g.draws = fb.draws.address;
     g.materials = fb.materials.address;
     g.commands = s.commands.address;
@@ -4547,7 +4492,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             s.gi->prepare({.settings = gis,
                            .camera = glm::dvec3(cameraPos),
                            .preExposure = pre,
-                           .indices = s.indexBuffer.address,
+                           .indices = s.indexBuffer.address(),
                            .lights = list,
                            .localLights = giLocalLights,
                            .tlas = s.rayScene->address(),
@@ -4849,7 +4794,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     const gpu::ScenePush basePush{fb.globals.address, 0, 0, gpu::kNoIndex, 0};
     const VkBuffer countsBuffer = s.counts.buffer;
     const VkBuffer commandsBuffer = s.commands.buffer;
-    const VkBuffer indexBuffer = s.indexBuffer.buffer;
+    const VkBuffer indexBuffer = s.indexBuffer.buffer().buffer;
     const std::array<u32, 10> bucketOffset = s.bucketOffset;
     // Where a bucket's commands start in each view, and how many there can be.
     struct BucketCommands {
@@ -5122,7 +5067,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (!skinJobs.empty() || !supplied.empty()) {
         // The posed ranges live outside the graph, read by every pass that pulls vertices:
         // this pass orders its own writes against earlier frames' readers and later ones.
-        graph.addComputePass("scene: skinning", [](PassBuilder&) {}, [jobs = std::move(skinJobs), copies = std::move(supplied), from = fb.supplied.buffer, to = s.vertexBuffer.buffer, pso = s.skinPso](
+        graph.addComputePass("scene: skinning", [](PassBuilder&) {}, [jobs = std::move(skinJobs), copies = std::move(supplied), from = fb.supplied.buffer, to = s.vertexBuffer.buffer().buffer, pso = s.skinPso](
                                                                          PassContext& ctx) {
             auto barrier = [&ctx](VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
                                   VkAccessFlags2 dstAccess) {
@@ -6483,10 +6428,13 @@ GpuSceneStats GpuScene::stats() const {
     st.clustersDrawn = s.clustersDrawn;
     st.trianglesDrawn = s.trianglesDrawn;
     st.shadowTriangles = s.shadowTriangles;
-    st.verticesUsed = s.vertexRanges.used();
-    st.vertexCapacity = s.vertexRanges.capacity();
-    st.indicesUsed = s.indexRanges.used();
-    st.indexCapacity = s.indexRanges.capacity();
+    st.verticesUsed = s.vertexBuffer.used();
+    st.vertexCapacity = s.vertexBuffer.capacity();
+    st.indicesUsed = s.indexBuffer.used();
+    st.indexCapacity = s.indexBuffer.capacity();
+    st.sparseGeometry = s.vertexBuffer.sparse() && s.indexBuffer.sparse();
+    st.geometryBytes = s.vertexBuffer.memory() + s.indexBuffer.memory();
+    st.geometryBytesUsed = st.verticesUsed * sizeof(Vertex) + st.indicesUsed * sizeof(u32);
     st.textureBytes = s.textureBytes;
     st.compressedTextures = s.compressedTextures;
     for (u32 b = 0; b < kBucketCount; ++b) {

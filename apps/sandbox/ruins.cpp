@@ -257,8 +257,10 @@ u32 testMeshClusters(GpuScene& gpu) {
 
     const auto settled = [&] { return gpu.stats().clustersPending; };
     const u32 pending = settled(), split = gpu.stats().clusteredMeshes;
+    const u64 indicesBefore = gpu.stats().indicesUsed;
     const auto own = gpu.createMesh(wall.vertices, wall.indices, "own clusters", {}, {}, &clusters);
     check(own && gpu.stats().clusteredMeshes == split + 1 && settled() == pending, "clusters made beforehand are used at once");
+    check(gpu.stats().indicesUsed == indicesBefore + clusters.indices.size(), "a mesh's triangles are kept once");
     const MeshClusters none;
     const auto whole = gpu.createMesh(wall.vertices, wall.indices, "whole", {}, {}, &none);
     check(whole && settled() == pending, "empty clusters: whole");

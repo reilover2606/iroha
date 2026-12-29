@@ -208,6 +208,8 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--shadow-detail N` | `ShadowSettings::detailError` alone. |
 | `--no-clusters` | Draw meshes as a whole (`SceneView::clusterCulling`). |
 | `--cluster-commands N` | `GpuSceneConfig::maxClusterCommands`. |
+| `--geometry-test` | Create, replace and destroy 24 large meshes, and check that the memory of the vertex and index buffers follows. Use with `--frames 310`. Exits with code 4 on a failed check. |
+| `--no-sparse-geometry` | `GpuSceneConfig::sparseGeometry` off: those buffers are copied to larger and smaller ones. |
 | `--shadow-test` | Implies `--hall --paused`. Change one thing every third frame (a figure, its material, a candle, the camera) and check that the shadow maps showing it, and no others, are drawn again; then let a figure pace, move a wall behind it, turn the sun slowly and walk the camera. Exits with code 4 if too much or too little is drawn. Use with `--frames 128`, with `--preset night` for the strictest checks. |
 | `--hall-dark N` | Put the candles out at frame N. |
 | `--steadiness N` | Over the last N frames, measure how much 16 × 16 pixel patches of the image change, and log it at the end (with `--hall-dark`, also the mean light of each frame). Use with `--frames` and `--paused`. |

@@ -30,6 +30,7 @@ public:
         u32 vertexCount = 0;
         u64 indices = 0;        ///< device address of its first u32 index
         u32 indexCount = 0;
+        u32 order = 0;          ///< changes with the order of the triangles: hits tell their numbers
         bool deforms = false;   ///< refitted when `changed`
         bool changed = false;   ///< its vertices moved this frame
     };
@@ -73,6 +74,7 @@ private:
         Buffer buffer;
         u64 address = 0;
         u32 refits = 0;
+        u32 order = 0; ///< Geometry::order when built
         u64 turn = 0; ///< the update that last met it
     };
     Expected<Structure> create(VkAccelerationStructureTypeKHR type, u64 size, const char* name);

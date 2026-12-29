@@ -190,6 +190,9 @@
 //   --cluster-test  move and cut a camera through the ruins (implies --ruins --paused) with cluster
 //                   culling, then again without, and compare every frame, lit and as normals;
 //                   needs --frames 110. Exits with code 4 when a pixel differs
+//   --geometry-test  create and destroy meshes, and check the memory of the vertex and index buffers;
+//                   needs --frames 310 (more while meshes are split)
+//   --no-sparse-geometry  GpuSceneConfig::sparseGeometry off: copy those buffers to larger and smaller ones
 //   --cluster-commands N  GpuSceneConfig::maxClusterCommands: few of them, and meshes are drawn as a whole
 //   --no-clusters   draw meshes as a whole (SceneView::clusterCulling)
 //   --ruins-pose N  start at one of the 24 places of --cluster-test
@@ -225,6 +228,7 @@
 #include "cloth_test.hpp"
 #include "garment_demo.hpp"
 #include "garment_test.hpp"
+#include "geometry_test.hpp"
 #include "cloud_test.hpp"
 #include "float_demo.hpp"
 #include "fly_camera.hpp"
@@ -496,6 +500,8 @@ struct SandboxOptions {
     bool occlusionTest = false;
     bool ruins = false;
     bool clusterTest = false;
+    bool geometryTest = false;
+    bool sparseGeometry = true;
     std::optional<u64> hallDark;
     bool shadowTest = false;
     u32 steadiness = 0;
@@ -577,9 +583,10 @@ protected:
                   VK_API_VERSION_PATCH(gpu.apiVersion));
 
         GpuSceneConfig sceneConfig{.colorFormat = kHdrFormat};
+        sceneConfig.sparseGeometry = options_.sparseGeometry;
         if (options_.clusterCommands) sceneConfig.maxClusterCommands = *options_.clusterCommands;
         if (options_.selfTest) {
-            // Tiny geometry buffers force the grow-and-copy path on the first upload.
+            // Tiny geometry buffers have to grow on the first upload.
             sceneConfig.initialVertexCapacity = 1024;
             sceneConfig.initialIndexCapacity = 2048;
         }
@@ -1003,6 +1010,11 @@ protected:
             scene_->settings.clouds = CloudSettings::mix(cloudsFrom_, cloudsTo_, cloudChange_);
         }
         if (options_.clusterTest) runClusterTestStep();
+        if (options_.geometryTest) {
+            const bool before = geometryTest_.done();
+            geometryTest_.step(*gpu_);
+            if (!before && geometryTest_.done()) check(geometryTest_.failed() == 0, "geometry test");
+        }
         else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
             std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
         if (options_.walk != glm::vec2(0.f)) walk();
@@ -1242,6 +1254,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
+        if (options_.geometryTest) check(geometryTest_.done(), "geometry test: finished (it needs --frames 310)");
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (cloudTest_) {
             check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 500 and 200)");
@@ -3181,6 +3194,8 @@ private:
                       st.giProbesUpdated, static_cast<f64>(st.giRays) / 1e6, st.giLights, st.rayInstances, st.rayGeometries);
         if (st.trianglesDrawn > 0) log::info("Triangles: camera {:.3f} M, shadow maps {:.3f} M; {} of {} clusters drawn", static_cast<f64>(st.trianglesDrawn) / 1e6,
                   static_cast<f64>(st.shadowTriangles) / 1e6, st.clustersDrawn, st.clustersTested);
+        log::info("Geometry: {:.1f} of {:.1f} MiB used, {:.2f} M vertices, {:.2f} M indices", static_cast<f64>(st.geometryBytesUsed) / (1024.0 * 1024.0),
+                  static_cast<f64>(st.geometryBytes) / (1024.0 * 1024.0), static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.indicesUsed) / 1e6);
         log::info("GPU time: {:.2f} ms over {} frames", total, timedFrames_);
         for (const auto& [name, ms] : passTimes_) log::info("  {:8.3f} ms  {}", ms / timedFrames_, name);
         // How often the shaders ran in the latest frame: fragments per pixel is the overdraw.
@@ -6069,6 +6084,8 @@ private:
         ImGui::Text("geometry: %.2f / %.2f M vertices, %.2f / %.2f M indices",
                     static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.vertexCapacity) / 1e6,
                     static_cast<f64>(st.indicesUsed) / 1e6, static_cast<f64>(st.indexCapacity) / 1e6);
+        ImGui::Text("geometry memory: %.1f of %.1f MiB used, %s", static_cast<f64>(st.geometryBytesUsed) / (1024.0 * 1024.0),
+                    static_cast<f64>(st.geometryBytes) / (1024.0 * 1024.0), st.sparseGeometry ? "in blocks" : "copied to grow");
         ImGui::Text("textures: %.1f MiB, %u block-compressed (KTX2 -> %s)",
                     static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
                     textureCompressionName(textureCompression()));
@@ -6624,6 +6641,7 @@ private:
     u32 clusterFrame_ = 0, clusterLate_ = 0;
     bool clusterReported_ = false;
     u64 clustersTested_ = 0, clustersDrawn_ = 0;
+    sandbox::GeometryTest geometryTest_; ///< --geometry-test
     std::array<std::array<u64, 2>, 3> clusterSums_{}; ///< --cluster-test: with, without, with detail levels: triangles of the camera, the shadows
     std::array<std::array<f64, 2>, 2> detailWorst_{}; ///< lit, normals: how far off the image is on average, share of pixels far off
     std::vector<std::vector<u8>> clusterImages_, clusterReference_;
@@ -7232,6 +7250,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--timings") {
             options.timings = true;
             config.renderer.gpuCounters = true;
+        } else if (arg == "--geometry-test") {
+            options.geometryTest = true;
+        } else if (arg == "--no-sparse-geometry") {
+            options.sparseGeometry = false;
         } else if (arg == "--no-ray-tracing") {
             options.rayTracing = false;
         } else if (arg == "--no-probes") {

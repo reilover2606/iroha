@@ -140,10 +140,16 @@ Each layer may depend only on the layers below it.
 ```
 
 - **Geometry.** One vertex buffer (48-byte `Vertex`: position, normal, tangent, uv) and
-  one 32-bit index buffer hold every mesh. Ranges are sub-allocated first-fit. When a
-  buffer is full it is replaced by one twice as large: the old contents are copied on
-  the GPU, and the old buffer goes to the deletion queue. Freed ranges are reused only
-  after the frames that might still read them have finished. Shaders pull vertices
+  one 32-bit index buffer hold every mesh. Ranges are sub-allocated first-fit, and reused only
+  after the frames that might still read them have finished. `GeometryBuffer` gives them memory: the buffer
+  is a sparse one with as many addresses as the GPU has memory, and blocks of 8 MiB are bound where ranges
+  need them (first-fit among the places that have memory, then the lowest place of all) and unbound after 120 empty frames.
+  So the buffer grows without a copy and keeps its address, which draws, skinning and acceleration structures
+  use. `Device` collects a frame's binds into one `vkQueueBindSparse`, and the next submission waits for its timeline
+  semaphore; the CPU does not. Each block is a memory allocation of its own: from the allocator's shared
+  blocks, little would ever reach the system again. Without sparse buffers it is an ordinary buffer, copied on
+  the GPU to one a quarter larger, or to a smaller one. Copies of a frame all live until its end, so growing again within
+  a frame doubles the step. Shaders pull vertices
   through the buffer's device address (no vertex input state).
 - **Tables.** Draw records (192 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
   bounding sphere, mesh range, material, last frame's model matrix, last frame's vertex
@@ -256,8 +262,9 @@ Each layer may depend only on the layers below it.
   under uneven scale.
   Each bucket of each view has room for all draws as a whole and for a fixed number of cluster commands. A draw reserves one per
   cluster before it is split, and is drawn whole if there is no room: too small a budget costs speed, never triangles.
-  The mesh's own triangles stay as they were given, for acceleration structures (which address them by number), blending
-  and whole draws. Shadow maps draw both sides of every triangle, so facing away does not help there. Leaving away-facing clusters
+  Level 0 holds the mesh's own triangles in one run, and is the only copy: acceleration structures, blended and whole draws use it, too.
+  Ray hits address triangles by number, so a structure that was built from the order given is built again in the frame in which
+  the clusters take over (`RayScene::Geometry::order`). Shadow maps draw both sides of every triangle, so facing away does not help there. Leaving away-facing clusters
   of closed meshes out saved only 8 % (rough surfaces face every way within a cluster) and changed pixels along
   shadow edges, where slope-scaled bias differs between the two sides.
   `--cluster-test` compares every pixel with and without: single- and double-sided, masked, swaying, mirrored and unevenly scaled walls.

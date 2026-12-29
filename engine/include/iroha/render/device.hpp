@@ -58,6 +58,10 @@ struct GpuInfo {
     bool rayQuery = false;
     bool pipelineStatistics = false; ///< pipelineStatisticsQuery is enabled (optional)
     u32 accelerationScratchAlignment = 256; ///< alignment of build scratch addresses (rayQuery)
+    /// sparseBinding and sparseResidencyBuffer are enabled, and the graphics queue can bind (optional).
+    bool sparseBuffers = false;
+    u64 maxBufferSize = 0;
+    u64 deviceMemory = 0; ///< the GPU's own memory (its largest device-local heap), in bytes
 };
 
 /// @brief One mip level for Device::uploadImageLevels: tightly packed rows (or blocks) of
@@ -95,6 +99,22 @@ public:
     [[nodiscard]] Expected<Buffer> createBuffer(const BufferDesc& desc);
     /// @brief Destroy once the GPU is done with it (deferred). Resets `buffer`.
     void destroyBuffer(Buffer& buffer);
+
+    /// @brief A buffer that is only addresses (GpuInfo::sparseBuffers): give parts of it memory
+    /// with bindSparseMemory. Fails if it cannot take memory in pieces of `blockSize` bytes.
+    /// Destroy it with destroyBuffer, and free its memory with freeSparseMemory.
+    [[nodiscard]] Expected<Buffer> createSparseBuffer(const BufferDesc& desc, u64 blockSize);
+    /// @brief Allocate memory for [offset, offset + size) of a sparse buffer. It is there for the uploads
+    /// and the frame being recorded: the next submission binds, and waits for that on the GPU.
+    [[nodiscard]] Expected<VmaAllocation> bindSparseMemory(const Buffer& buffer, u64 offset, u64 size);
+    /// @brief Take the memory of a range away, and free it once the GPU is done with it. No frame in
+    /// flight may use the range any more. Resets `memory`.
+    void unbindSparseMemory(const Buffer& buffer, u64 offset, u64 size, VmaAllocation& memory);
+    /// @brief Free the memory of a sparse buffer that is destroyed (deferred). Resets `memory`.
+    void freeSparseMemory(VmaAllocation& memory);
+    /// @brief Submit the binds waiting. Returns what the next submission has to wait for (semaphore null =
+    /// nothing). Renderer internal.
+    [[nodiscard]] VkSemaphoreSubmitInfo submitSparseBinds();
 
     /// @brief Create an image with a default view, and register it in the bindless heap
     /// according to its usage flags.
@@ -149,6 +169,8 @@ public:
         u64 bytes = 0;       ///< their data
         u32 waits = 0;       ///< submissions that waited for the GPU (immediateSubmit)
         f64 waitMs = 0.0;    ///< the CPU time that took
+        u32 sparseBinds = 0; ///< blocks of memory given to sparse buffers or taken away
+        f64 sparseBindMs = 0.0; ///< the CPU time of allocating and binding them
     };
     /// @brief Uploads since the last call (Renderer keeps the last frame's in its stats).
     UploadStats takeUploadStats();
@@ -222,6 +244,14 @@ private:
     std::vector<Buffer> stagingFull_;          ///< read by the waiting uploads
     u64 stagedBytes_ = 0;                      ///< by the waiting uploads
     UploadStats uploadStats_;
+
+    struct SparseBind {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkSparseMemoryBind bind{};
+    };
+    std::vector<SparseBind> sparseBinds_; ///< waiting for the next submission
+    VkSemaphore sparseTimeline_ = VK_NULL_HANDLE;
+    u64 sparseValue_ = 0;                 ///< signalled by the last submission of binds
 
     std::atomic<u64> nextResourceId_{1};
     std::atomic<u32> validationErrors_{0};

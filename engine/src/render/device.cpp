@@ -171,6 +171,11 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     statistics.pipelineStatisticsQuery = VK_TRUE;
     info_.pipelineStatistics = phys->enable_features_if_present(statistics);
 
+    VkPhysicalDeviceFeatures sparse{};
+    sparse.sparseBinding = VK_TRUE;
+    sparse.sparseResidencyBuffer = VK_TRUE;
+    info_.sparseBuffers = phys->enable_features_if_present(sparse);
+
     // Ray queries (ray-traced global illumination): optional, all or nothing.
     if (config.rayTracing) {
         VkPhysicalDeviceAccelerationStructureFeaturesKHR as{
@@ -214,6 +219,23 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     info_.swapchainColorSpace = swapchainColorSpace;
     info_.hdrMetadata = hdrMetadata && vkSetHdrMetadataEXT != nullptr;
 
+    {
+        VkPhysicalDeviceMaintenance4Properties m4{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+        VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props2.pNext = &m4;
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &props2);
+        info_.maxBufferSize = m4.maxBufferSize;
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memory);
+        for (u32 i = 0; i < memory.memoryHeapCount; ++i) {
+            if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) info_.deviceMemory = std::max<u64>(info_.deviceMemory, memory.memoryHeaps[i].size);
+        }
+        u32 families = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &families, nullptr);
+        std::vector<VkQueueFamilyProperties> family(families);
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &families, family.data());
+        if (!(family[graphicsFamily_].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) info_.sparseBuffers = false;
+    }
     if (info_.rayQuery) {
         VkPhysicalDeviceAccelerationStructurePropertiesKHR as{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -251,6 +273,8 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     semInfo.pNext = &typeInfo;
     IROHA_VK_TRY(vkCreateSemaphore(device_, &semInfo, nullptr, &timeline_));
     setDebugName(VK_OBJECT_TYPE_SEMAPHORE, reinterpret_cast<u64>(timeline_), "frame timeline");
+    IROHA_VK_TRY(vkCreateSemaphore(device_, &semInfo, nullptr, &sparseTimeline_));
+    setDebugName(VK_OBJECT_TYPE_SEMAPHORE, reinterpret_cast<u64>(sparseTimeline_), "sparse binds");
 
     // -- Upload context ------------------------------------------------------------------
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -275,6 +299,7 @@ Device::~Device() {
         if (uploadFence_) vkDestroyFence(device_, uploadFence_, nullptr);
         if (uploadPool_) vkDestroyCommandPool(device_, uploadPool_, nullptr);
         if (timeline_) vkDestroySemaphore(device_, timeline_, nullptr);
+        if (sparseTimeline_) vkDestroySemaphore(device_, sparseTimeline_, nullptr);
         bindless_.destroy();
         if (allocator_) vmaDestroyAllocator(allocator_);
         vkDestroyDevice(device_, nullptr);
@@ -328,8 +353,106 @@ Expected<Buffer> Device::createBuffer(const BufferDesc& desc) {
 
 void Device::destroyBuffer(Buffer& buffer) {
     if (!buffer.valid()) return;
+    std::erase_if(sparseBinds_, [&](const SparseBind& b) { return b.buffer == buffer.buffer; });
     defer([alloc = allocator_, b = buffer.buffer, a = buffer.allocation] { vmaDestroyBuffer(alloc, b, a); });
     buffer = Buffer{};
+}
+
+// -- Sparse buffers ----------------------------------------------------------------------
+
+Expected<Buffer> Device::createSparseBuffer(const BufferDesc& desc, u64 blockSize) {
+    if (!info_.sparseBuffers) return makeError(ErrorCode::Unsupported, "createSparseBuffer: the GPU has none");
+    if (desc.size == 0 || desc.size % blockSize != 0) return makeError(ErrorCode::InvalidArgument, "createSparseBuffer: not whole blocks");
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    bi.size = desc.size;
+    bi.usage = desc.usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    Buffer buf;
+    IROHA_VK_TRY(vkCreateBuffer(device_, &bi, nullptr, &buf.buffer));
+    VkMemoryRequirements need{};
+    vkGetBufferMemoryRequirements(device_, buf.buffer, &need);
+    if (blockSize % need.alignment != 0) {
+        vkDestroyBuffer(device_, buf.buffer, nullptr);
+        return makeError(ErrorCode::Unsupported, "createSparseBuffer: the GPU binds in steps of {} bytes", need.alignment);
+    }
+    buf.size = desc.size;
+    buf.id = nextResourceId_.fetch_add(1);
+    VkBufferDeviceAddressInfo addrInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    addrInfo.buffer = buf.buffer;
+    buf.address = vkGetBufferDeviceAddress(device_, &addrInfo);
+    if (desc.debugName) setDebugName(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<u64>(buf.buffer), desc.debugName);
+    return buf;
+}
+
+Expected<VmaAllocation> Device::bindSparseMemory(const Buffer& buffer, u64 offset, u64 size) {
+    const f64 t0 = monotonicSeconds();
+    VkMemoryRequirements need{};
+    vkGetBufferMemoryRequirements(device_, buffer.buffer, &need);
+    need.size = size;
+    VmaAllocationCreateInfo ai{};
+    // Of its own, so that freeing it gives it back to the system at once.
+    ai.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    ai.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VmaAllocation memory = nullptr;
+    VmaAllocationInfo info{};
+    IROHA_VK_TRY(vmaAllocateMemory(allocator_, &need, &ai, &memory, &info));
+    vmaSetAllocationName(allocator_, memory, "sparse block");
+    // A range unbound since the last submission: binds of one submission have no order.
+    std::erase_if(sparseBinds_, [&](const SparseBind& b) { return b.buffer == buffer.buffer && b.bind.resourceOffset == offset; });
+    sparseBinds_.push_back({buffer.buffer, {offset, size, info.deviceMemory, info.offset, 0}});
+    ++uploadStats_.sparseBinds;
+    uploadStats_.sparseBindMs += (monotonicSeconds() - t0) * 1000.0;
+    return memory;
+}
+
+void Device::unbindSparseMemory(const Buffer& buffer, u64 offset, u64 size, VmaAllocation& memory) {
+    std::erase_if(sparseBinds_, [&](const SparseBind& b) { return b.buffer == buffer.buffer && b.bind.resourceOffset == offset; });
+    sparseBinds_.push_back({buffer.buffer, {offset, size, VK_NULL_HANDLE, 0, 0}});
+    ++uploadStats_.sparseBinds;
+    freeSparseMemory(memory);
+}
+
+void Device::freeSparseMemory(VmaAllocation& memory) {
+    if (memory) defer([alloc = allocator_, m = memory] { vmaFreeMemory(alloc, m); });
+    memory = nullptr;
+}
+
+VkSemaphoreSubmitInfo Device::submitSparseBinds() {
+    VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    if (sparseBinds_.empty()) return wait;
+    const f64 t0 = monotonicSeconds();
+    std::ranges::stable_sort(sparseBinds_, std::ranges::less{}, &SparseBind::buffer);
+    std::vector<VkSparseMemoryBind> binds;
+    binds.reserve(sparseBinds_.size()); // pointed into
+    std::vector<VkSparseBufferMemoryBindInfo> buffers;
+    for (const SparseBind& b : sparseBinds_) {
+        binds.push_back(b.bind);
+        if (buffers.empty() || buffers.back().buffer != b.buffer) buffers.push_back({b.buffer, 0, &binds.back()});
+        ++buffers.back().bindCount;
+    }
+    const u64 value = sparseValue_ + 1;
+    VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    values.signalSemaphoreValueCount = 1;
+    values.pSignalSemaphoreValues = &value;
+    VkBindSparseInfo si{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+    si.pNext = &values;
+    si.bufferBindCount = static_cast<u32>(buffers.size());
+    si.pBufferBinds = buffers.data();
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &sparseTimeline_;
+    const VkResult r = vkQueueBindSparse(graphicsQueue_, 1, &si, VK_NULL_HANDLE);
+    sparseBinds_.clear();
+    uploadStats_.sparseBindMs += (monotonicSeconds() - t0) * 1000.0;
+    if (r != VK_SUCCESS) {
+        log::error("vkQueueBindSparse: {}", static_cast<i32>(r));
+        return wait;
+    }
+    sparseValue_ = value;
+    wait.semaphore = sparseTimeline_;
+    wait.value = value;
+    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    return wait;
 }
 
 // -- Images --------------------------------------------------------------------------------
@@ -612,6 +735,11 @@ Expected<void> Device::immediateSubmit(const std::function<void(VkCommandBuffer)
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
+    const VkSemaphoreSubmitInfo binds = submitSparseBinds();
+    if (binds.semaphore) {
+        si.waitSemaphoreInfoCount = 1;
+        si.pWaitSemaphoreInfos = &binds;
+    }
     vkResetFences(device_, 1, &uploadFence_);
     const f64 t0 = monotonicSeconds();
     const VkResult r = vkQueueSubmit2(graphicsQueue_, 1, &si, uploadFence_);

@@ -143,7 +143,9 @@ Expected<std::function<void(VkCommandBuffer)>> RayScene::update(u32 frameSlot, c
         const u32 triangleCount = g.indexCount / 3;
         const bool missing = it == bottom_.end();
         const bool first = missing || it->second.turn != turn_;
-        if (first && (missing || (g.deforms && g.changed)) && (budget > 0 || !missing)) {
+        // At once: hits in the old structure would be taken for other triangles.
+        const bool reordered = !missing && it->second.order != g.order;
+        if (first && (missing || reordered || (g.deforms && g.changed)) && (budget > 0 || !missing)) {
             Build b{};
             b.geometry = triangles(g);
             b.info = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
@@ -164,13 +166,14 @@ Expected<std::function<void(VkCommandBuffer)>> RayScene::update(u32 frameSlot, c
                 if (!made) return Unexpected(made.error());
                 it = bottom_.emplace(g.key, *made).first;
                 budget -= std::min<u64>(budget, triangleCount);
-            } else if (it->second.refits < kMaxRefits) {
+            } else if (!reordered && it->second.refits < kMaxRefits) {
                 b.info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
                 b.info.srcAccelerationStructure = it->second.handle;
                 ++it->second.refits;
             } else {
                 it->second.refits = 0;
             }
+            it->second.order = g.order;
             b.info.dstAccelerationStructure = it->second.handle;
             b.info.scratchData.deviceAddress = scratchSize; // relative until the buffer is known
             const u64 need = b.info.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR ? sizes.updateScratchSize

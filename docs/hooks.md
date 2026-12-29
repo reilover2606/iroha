@@ -683,6 +683,7 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 |---|---|
 | `createBuffer(BufferDesc)` | `TRANSFER_DST` and `SHADER_DEVICE_ADDRESS` usage are always added. `MemoryUsage::GpuOnly`, `CpuToGpu` (mapped), `GpuToCpu` (mapped, cached; call `vmaInvalidateAllocation` before reading). |
 | `destroyBuffer(Buffer&)` | Deferred until every recorded frame has finished; resets the handle. |
+| `createSparseBuffer(BufferDesc, blockSize)` | With `GpuInfo::sparseBuffers`: a buffer that is only addresses. Give parts of it memory, in pieces of `blockSize` bytes, with `bindSparseMemory(buffer, offset, size)` → `Expected<VmaAllocation>`, ready for uploads and the frame being recorded; take it away with `unbindSparseMemory(buffer, offset, size, memory)` when no frame in flight uses it. Reading a part without memory is harmless but gives undefined values. After `destroyBuffer`, free what is left with `freeSparseMemory(memory)`. |
 | `createImage(ImageDesc)` | Creates the image and a view of all mips and layers. With more than one mip and `TRANSFER_DST` usage, `TRANSFER_SRC` is added so `uploadImage` can blit the mip chain. `SAMPLED` usage registers a bindless sampled slot (`sampledIndex`); `STORAGE` registers a storage slot (`storageIndex`, view of mip 0). `mipLevels = 0` means a full chain. `ImageDimension::Tex2D`, `Tex3D`, `Cube` (6 layers). |
 | `destroyImage(Image&)` | Deferred, and releases the bindless slots. |
 | `createImageView(Image, ImageViewDesc)` | An extra view of mips `[baseMip, baseMip + mipCount)` of an image, all layers, with its own bindless slot (`ImageView::index`). `ImageViewUsage::Storage` (default): a 2D-array view for cubes and arrays, 2D or 3D otherwise, layout `GENERAL`; `Sampled`: the image's default view type, layout `SHADER_READ_ONLY_OPTIMAL`. The image needs the matching usage. Use it to write a mip chain from compute, one storage view per mip. |
@@ -694,7 +695,7 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 | `uploadCommands()` → `Expected<VkCommandBuffer>` | The command buffer of the uploads waiting for the next submission, to record copies of your own into without waiting. Everything before it on the queue is done when it runs. End with a barrier that makes the result visible to later commands. |
 | `immediateSubmit(fn)` | Record `fn(VkCommandBuffer)`, submit it after the uploads so far, wait. It waits for the frames in flight too: load time only. |
 | `takeUploadStats()` | Uploads since the last call. The renderer calls it every frame: read `RendererStats::uploads` instead. |
-| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`, and the optional compressed texture families `textureCompressionBC`, `textureCompressionASTC` (LDR), `textureCompressionETC2`, each enabled when the GPU has it. |
+| `info()` | `GpuInfo`: name, vendor, device type, API version, limits, `debugUtils`, `memoryBudget`, `maxBufferSize`, `deviceMemory` (the largest device-local heap, in bytes), `sparseBuffers`, and the optional compressed texture families `textureCompressionBC`, `textureCompressionASTC` (LDR), `textureCompressionETC2`, each enabled when the GPU has it. |
 | `setDebugName`, `beginLabel`, `endLabel` | Debug-utils names and command labels (no-ops without the extension). |
 | `validationErrorCount()` | Validation errors seen so far. |
 | `instance()`, `physicalDevice()`, `handle()`, `graphicsQueue()`, `allocator()` | Raw handles for code that goes below the engine. Vulkan functions come from volk (`#include <volk.h>`, already done by the engine headers). |
@@ -702,8 +703,8 @@ dev.destroyImage(*tex);                 // deferred; also frees its bindless slo
 #### Uploads while the game runs
 
 `uploadBuffer`, `uploadImage`, `uploadImageLevels` and `GpuScene::createMesh` do not wait for the
-GPU, so an application may create meshes and textures as its camera moves. When the geometry
-buffers are full they grow, also without waiting; `GpuSceneConfig` sets their first size. What is
+GPU, so an application may create meshes and textures as its camera moves. The geometry
+buffers grow and shrink, also without waiting: see [Geometry memory](#geometry-memory). What is
 left is the CPU's own work: building the vertices and copying them. Spread large amounts over
 several frames. More than 64 MiB (`Device::kUploadFlushBytes`) between two frames does wait once,
 to give the staging memory back: that is loading, not streaming.
@@ -715,6 +716,7 @@ When a frame takes longer than its GPU time (`RendererStats::gpuMs`), the CPU ho
 | `cpuWaitMs` near the frame time | The GPU limits the frame rate; look at `gpuTimings()`. |
 | `cpuWaitMs` near 0, `cpuRecordMs` large | The engine's recording. |
 | both small | Your own `onUpdate` and what it calls: time its parts. |
+| `uploads.sparseBindMs` large | Memory for [sparse buffers](#geometry-memory). |
 | `uploads.waits` > 0 | Something called `immediateSubmit` (or passed 64 MiB); `uploads.waitMs` is what it cost. |
 
 Format helpers in `resources.hpp`: `withColorSpace(format, srgb)` gives the `_SRGB` or
@@ -1066,8 +1068,9 @@ class Game : public iroha::Application {
 | `velocityFormat` | `R16G16_SFLOAT` | Format of the velocity target given to `addPasses`. |
 | `maxInstances` | 65536 | Visible instances (draw records). Sizes the draw table and the command buffers. |
 | `maxMaterials` | 8192 | Live materials. |
-| `initialVertexCapacity` | 1 Mi | Vertices in the shared vertex buffer; it doubles when full. |
-| `initialIndexCapacity` | 4 Mi | Indices in the shared index buffer; it doubles when full. |
+| `initialVertexCapacity` | 256 Ki | Vertices (48 bytes each) that have memory from the start and keep it. More comes as needed: see [Geometry memory](#geometry-memory). |
+| `initialIndexCapacity` | 2 Mi | The same for indices (4 bytes each). |
+| `sparseGeometry` | true | Give the vertex and index buffers memory in blocks, where the GPU can. Off: copy them to larger and smaller ones. |
 | `maxLights` | 4096 | Lights of every type. |
 | `sunShadowResolution` | 2048 | Size of each sun cascade shadow map. |
 | `spotShadowResolution` | 1024 | Size of each spot light shadow map. |
@@ -1090,6 +1093,30 @@ class Game : public iroha::Application {
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.
+
+### Geometry memory
+
+All meshes share one vertex buffer and one index buffer. Their memory follows what is in them:
+
+- **Growing.** Memory is added in blocks of 8 MiB, only for the places in use. Nothing is copied, the buffers never move, and
+  there is no moment at which an old and a new buffer take memory side by side.
+- **Shrinking.** `destroyMesh` frees a mesh's room once the frames in flight are done with it. New meshes take free places
+  at low addresses first, so that the upper blocks run empty. A block that was empty for 120 frames gives its memory back to the
+  system. A block that still holds a small part of one mesh stays.
+- **What stays.** `initialVertexCapacity` and `initialIndexCapacity` have memory from the start and keep it. There is no
+  need to raise them for a large world.
+- **Other GPUs.** This needs sparse buffers (`GpuInfo::sparseBuffers`; NVIDIA, AMD and newer Intel GPUs have them). Without them, or with
+  `sparseGeometry = false`, a full buffer is copied to one a quarter larger (more if it grows again in the same frame), and to a
+  smaller one when the upper half has been empty for 120 frames. Both exist until the frames in flight are done.
+
+`stats()` tells `geometryBytesUsed`, `geometryBytes` (the memory both buffers have) and `sparseGeometry` (whether they work in blocks);
+`verticesUsed`, `vertexCapacity`, `indicesUsed` and `indexCapacity` tell the same per buffer. What it costs the CPU is in
+`RendererStats::uploads`: `sparseBinds` (blocks added or removed in the last frame) and `sparseBindMs`. If a driver takes long for it
+(frames that hitch while `sparseBinds` is above 0), set `sparseGeometry` to false or the initial capacities higher.
+
+The index buffer holds the triangles of a mesh with [clusters](#cluster-culling) once, in the clusters' order. If your material blends
+without order-independent transparency, the triangles of one mesh are then blended in another order than you gave: pass
+empty clusters to `createMesh` to keep yours.
 
 ### Handles
 
@@ -1373,8 +1400,10 @@ Empty clusters (`iroha::MeshClusters whole;`) say that a mesh shall always be dr
 - **Double-sided materials** keep their back faces, so `doubleSided = false` where nobody sees them saves up to half.
   Materials that move vertices (wind, displacement) keep them, too.
 - **Bounds:** as for occlusion culling, a surface shader that moves vertices needs `Material::displacementBound`.
-- **Memory:** the triangles twice more, sorted and with their detail levels (24 bytes per triangle of the mesh), and about 1 byte per
-  triangle for the clusters. The vertices are shared.
+- **Memory:** the mesh's triangles are kept only in the clusters' order, and the detail levels take about as much again: 24 instead of 12 bytes
+  per triangle of the mesh, and about 1 byte per triangle for the clusters. The vertices are shared. While the background thread works
+  the mesh has its triangles as given; that room is free again when it is done. With global illumination on, the
+  acceleration structure of such a mesh is then built a second time (`rayTrianglesPerFrame` bounds how many in a frame).
 - **Replacing a mesh every frame?** Pass empty clusters, or the background thread never catches up.
 - `stats()`: `clusteredMeshes`, `clustersPending`, `clusters` (of all instances), `clustersTested` and `clustersDrawn` (the camera's),
   `trianglesDrawn` (the camera's) and `shadowTriangles`: compare them with `clusterCulling` on and off.
