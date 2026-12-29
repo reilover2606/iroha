@@ -303,6 +303,10 @@ struct VehicleSlot {
     std::unique_ptr<VehicleData> data;
 };
 
+struct ClothBodySlot {
+    std::unique_ptr<ClothBodyData> data;
+};
+
 struct ClothSlot {
     std::unique_ptr<ClothData> data;
 };
@@ -451,7 +455,7 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener, 
         for (auto& s : characters.slots) s.value.character = nullptr; // takes its body along
         for (auto& s : cloths.slots) {
             if (!s.used) continue;
-            bodies->RemoveBody(s.value.data->id);
+            if (!s.value.data->alone) bodies->RemoveBody(s.value.data->id);
             bodies->DestroyBody(s.value.data->id);
         }
         for (auto& s : slots.slots) {
@@ -639,6 +643,26 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener, 
 
     // -- Cloth ------------------------------------------------------------------------------
 
+    Slots<ClothBodySlot, ClothBodyHandle> clothBodies;
+    /// These alone, while the world stands still.
+    void stepAlone(std::span<ClothData* const> cloths, f32 dt);
+    void each(u32 count, const std::function<void(u32)>& work) {
+        if (count < 2) {
+            if (count == 1) work(0);
+            return;
+        }
+        JPH::JobSystem::Barrier* barrier = jobs->CreateBarrier();
+        std::atomic<u32> next{0};
+        const auto some = [&] {
+            for (u32 k = next++; k < count; k = next++) work(k);
+        };
+        const u32 threads = std::min(count, static_cast<u32>(std::max(jobs->GetMaxConcurrency(), 1)));
+        for (u32 t = 1; t < threads; ++t) barrier->AddJob(jobs->CreateJob("cloth", JPH::Color::sGreen, some));
+        some();
+        jobs->WaitForJobs(barrier);
+        jobs->DestroyBarrier(barrier);
+    }
+
     ClothData* cloth(ClothHandle h) const {
         const ClothSlot* s = cloths.get(h);
         return s ? s->data.get() : nullptr;
@@ -655,6 +679,10 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener, 
         const ClothData& c = *cloths.slots[static_cast<usize>(soft.GetUserData())].value.data;
         if (c.fine && !c.stepping) return JPH::SoftBodyValidateResult::RejectContact; // see Physics::step
         if (c.still) how.mInvMassScale2 = how.mInvInertiaScale2 = 0.f;
+        if (c.alone && !c.toldOf(other.GetID())) {
+            const BodySlot* s = slots.get(handle(other)); // its wearer is one, and others are not that wide
+            if (s && s->character.valid()) return JPH::SoftBodyValidateResult::RejectContact;
+        }
         return c.collidesWith(other.GetID()) ? JPH::SoftBodyValidateResult::AcceptContact : JPH::SoftBodyValidateResult::RejectContact;
     }
     void OnSoftBodyContactAdded(const JPH::Body& soft, const JPH::SoftBodyManifold& manifold) override {
@@ -2207,10 +2235,15 @@ void Physics::Impl::hold(ClothData& c, const ClothPin& pin, u32 particle) {
 /// The particles that are tied to something that does not give. True if they are others than before.
 bool Physics::Impl::weaveAgain(ClothData& c) const {
     std::vector<u32> anchors;
+    for (u32 p = 0; p < c.loose.size(); ++p) {
+        if (c.loose[p] <= 0.f) anchors.push_back(p);
+    }
     for (const ClothData::Pin& p : c.pins) {
         if (p.anchor(p.id.IsInvalid() ? nullptr : system.GetBodyLockInterfaceNoLock().TryGetBody(p.id))) anchors.push_back(p.particle);
     }
     std::ranges::sort(anchors);
+    const auto twice = std::ranges::unique(anchors);
+    anchors.erase(twice.begin(), twice.end());
     if (anchors == c.anchors) return false;
     c.anchors = std::move(anchors);
     return true;
@@ -2230,10 +2263,10 @@ void Physics::Impl::reweave(ClothData& c) {
         now[p].mPosition = was.GetVertex(static_cast<JPH::uint>(p)).mPosition + shift;
         now[p].mVelocity = was.GetVertex(static_cast<JPH::uint>(p)).mVelocity;
     }
-    bodies->RemoveBody(c.id);
+    if (!c.alone) bodies->RemoveBody(c.id);
     bodies->DestroyBody(c.id);
     c.id = soft->GetID();
-    bodies->AddBody(c.id, JPH::EActivation::DontActivate);
+    if (!c.alone) bodies->AddBody(c.id, JPH::EActivation::DontActivate);
     bodies->SetPosition(c.id, soft->GetPosition(), JPH::EActivation::DontActivate); // its bounds are where it is now
     wake(c);
 }
@@ -2246,7 +2279,7 @@ void Physics::Impl::readyCloth(ClothData& c) {
         wake(c);
         return true;
     });
-    bool fine = c.selfCollision, pulled = false;
+    bool fine = c.selfCollision || c.alone || !c.to.empty() || !c.lies.empty(), pulled = false;
     for (const ClothData::Pin& p : c.pins) {
         const JPH::Body* b = p.id.IsInvalid() ? nullptr : system.GetBodyLockInterfaceNoLock().TryGetBody(p.id);
         fine = fine || !p.anchor(b);
@@ -2255,12 +2288,17 @@ void Physics::Impl::readyCloth(ClothData& c) {
     if (fine != c.fine) {
         const bool was = awake(c);
         c.fine = fine;
-        if (fine) bodies->DeactivateBody(c.id);
+        if (fine && !c.alone) bodies->DeactivateBody(c.id);
         static_cast<JPH::SoftBodyMotionProperties*>(softOf(c).GetMotionProperties())->SetNumIterations(fine ? 1 : c.iterations);
         if (was) wake(c);
     }
     if (weaveAgain(c)) reweave(c);
     JPH::Body& soft = softOf(c);
+    for (ClothData::Lies& l : c.lies) {
+        const ClothBodySlot* b = clothBodies.get(l.handle);
+        l.body = b ? b->data.get() : nullptr;
+        pulled = pulled || (l.body && l.body->version() != l.seen);
+    }
     if (pulled && !awake(c)) wake(c);
     c.bounds = soft.GetWorldSpaceBounds();
     const JPH::Vec3 low = c.bounds.mMin, size = c.bounds.GetSize();
@@ -2307,10 +2345,22 @@ Expected<ClothHandle> Physics::createCloth(const ClothDesc& desc) {
     for (const ClothPin& p : desc.pins) d.hold(c, p, c.particleOf[p.vertex]);
     (void)d.weaveAgain(c);
     settings.mSettings = weave(c);
-    c.id = d.bodies->CreateAndAddSoftBody(settings, JPH::EActivation::Activate);
+    if (c.alone) {
+        const JPH::Body* made = d.bodies->CreateSoftBody(settings); // not in the world: nothing finds it
+        if (made) c.id = made->GetID();
+    } else {
+        c.id = d.bodies->CreateAndAddSoftBody(settings, JPH::EActivation::Activate);
+    }
     if (c.id.IsInvalid()) {
         d.cloths.remove(h);
         return makeError(ErrorCode::OutOfMemory, "Physics::createCloth: more than {} bodies (PhysicsConfig::maxBodies)", d.system.GetMaxBodies());
+    }
+    if (!desc.start.empty()) {
+        JPH::Body& soft = d.softOf(c);
+        const JPH::Vec3 center = soft.GetCenterOfMassPosition();
+        auto& vertices = static_cast<JPH::SoftBodyMotionProperties*>(soft.GetMotionProperties())->GetVertices();
+        for (usize p = 0; p < vertices.size(); ++p) vertices[p].mPosition = toJolt(c.now[p]) - center;
+        d.bodies->SetPosition(c.id, soft.GetPosition(), JPH::EActivation::DontActivate);
     }
     d.readyCloth(c);
     return h;
@@ -2321,7 +2371,7 @@ void Physics::destroyCloth(ClothHandle cloth) {
     const ClothData* c = d.cloth(cloth);
     if (!c) return;
     const JPH::BodyID id = c->id;
-    d.bodies->RemoveBody(id);
+    if (!c->alone) d.bodies->RemoveBody(id);
     d.bodies->DestroyBody(id);
     d.cloths.remove(cloth);
 }
@@ -2425,6 +2475,8 @@ void Physics::moveCloth(ClothHandle cloth, const glm::vec3& by, const glm::quat&
         v.mVelocity = q * v.mVelocity;
     }
     d.bodies->SetPosition(c->id, toJolt(center), JPH::EActivation::DontActivate);
+    for (glm::vec3& p : c->to) p = move(p);
+    c->from = c->to;
     d.wake(*c);
     for (glm::vec3& p : c->now) p = move(p);
     c->before = c->now;
@@ -2492,25 +2544,116 @@ u64 Physics::userData(ClothHandle cloth) const {
 
 void Physics::setWind(std::function<glm::vec3(const glm::vec3& point)> wind) { impl_->wind = std::move(wind); }
 
+void Physics::Impl::stepAlone(std::span<ClothData* const> list, f32 dt) {
+    std::vector<ClothBodyData*> lain;
+    for (ClothData* c : list) {
+        c->still = true;
+        readyCloth(*c);
+        for (const ClothData::Lies& l : c->lies) {
+            ClothBodySlot* b = clothBodies.get(l.handle);
+            if (b && std::ranges::find(lain, b->data.get()) == lain.end()) lain.push_back(b->data.get());
+        }
+    }
+    each(static_cast<u32>(lain.size()), [&](u32 k) { lain[k]->prepare(); });
+    const auto one = [&](u32 k) {
+        ClothData& c = *list[k];
+        JPH::Body& soft = softOf(c);
+        beforeClothStep(c, soft, system.GetBodyLockInterfaceNoLock(), dt);
+        if (c.fine) fineClothStep(c, soft, system, dt);
+        else static_cast<JPH::SoftBodyMotionProperties*>(soft.GetMotionProperties())->CustomUpdate(dt, soft, system);
+        afterClothStep(c, soft);
+    };
+    each(static_cast<u32>(list.size()), one);
+    for (ClothData* c : list) {
+        JPH::Body& soft = softOf(*c);
+        if (!c->fine && clothRests(*c, soft, dt, true)) bodies->DeactivateBody(c->id);
+        c->still = false;
+    }
+}
+
 void Physics::stepCloth(ClothHandle cloth, f32 dt, u32 steps) {
     Impl& d = *impl_;
     ClothData* c = d.cloth(cloth);
     if (!c || !(dt > 0.f) || !finite(dt)) return;
     if (!d.awake(*c)) d.wake(*c);
-    c->still = true;
-    for (u32 k = 0; k < steps && d.awake(*c); ++k) {
-        d.readyCloth(*c);
-        JPH::Body& soft = d.softOf(*c);
-        beforeClothStep(*c, soft, d.system.GetBodyLockInterfaceNoLock(), dt);
-        if (c->fine) fineClothStep(*c, soft, d.system, dt);
-        else static_cast<JPH::SoftBodyMotionProperties*>(soft.GetMotionProperties())->CustomUpdate(dt, soft, d.system);
-        afterClothStep(*c, soft);
-        if (!c->fine && clothRests(*c, soft, dt, true)) d.bodies->DeactivateBody(c->id);
-    }
-    c->still = false;
+    for (u32 k = 0; k < steps && d.awake(*c); ++k) d.stepAlone({&c, 1}, dt);
     c->before = c->now;
     d.bodies->SetPosition(c->id, d.softOf(*c).GetPosition(), JPH::EActivation::DontActivate); // queries find it where it is now
 }
+
+void Physics::stepCloths(std::span<const ClothHandle> cloths, f32 dt) {
+    Impl& d = *impl_;
+    if (!(dt > 0.f) || !finite(dt)) return;
+    std::vector<ClothData*> list;
+    for (const ClothHandle h : cloths) {
+        ClothData* c = d.cloth(h);
+        if (!c || std::ranges::find(list, c) != list.end()) continue;
+        d.readyCloth(*c); // what it lies on may have moved, or the wind wakes it
+        c->before = c->now;
+        if (d.awake(*c)) list.push_back(c);
+    }
+    d.stepAlone(list, dt);
+    for (ClothData* c : list) {
+        c->before = c->now;
+        if (!c->alone) d.bodies->SetPosition(c->id, d.softOf(*c).GetPosition(), JPH::EActivation::DontActivate);
+    }
+}
+
+Expected<ClothBodyHandle> Physics::createClothBody(std::span<const glm::vec3> vertices, std::span<const u32> indices) {
+    if (!std::ranges::all_of(vertices, [](const glm::vec3& v) { return finite(v); })) return makeError(ErrorCode::InvalidArgument, "Physics::createClothBody: a vertex is not finite");
+    auto data = std::make_unique<ClothBodyData>();
+    if (!data->build(vertices, indices)) return makeError(ErrorCode::InvalidArgument, "Physics::createClothBody: it needs triangles, and indices of its vertices");
+    return impl_->clothBodies.add({std::move(data)});
+}
+
+void Physics::destroyClothBody(ClothBodyHandle body) { impl_->clothBodies.remove(body); }
+
+bool Physics::valid(ClothBodyHandle body) const { return impl_->clothBodies.get(body) != nullptr; }
+
+void Physics::moveClothBody(ClothBodyHandle body, std::span<const glm::vec3> vertices) {
+    ClothBodySlot* s = impl_->clothBodies.get(body);
+    if (s && std::ranges::all_of(vertices, [](const glm::vec3& v) { return finite(v); })) s->data->move(vertices);
+}
+
+void Physics::setClothBodies(ClothHandle cloth, std::span<const ClothBodyHandle> bodies) {
+    ClothData* c = impl_->cloth(cloth);
+    if (!c || std::ranges::equal(c->lies, bodies, {}, &ClothData::Lies::handle)) return;
+    std::vector<ClothData::Lies> lies;
+    for (const ClothBodyHandle b : bodies) {
+        const auto known = std::ranges::find(c->lies, b, &ClothData::Lies::handle);
+        if (known != c->lies.end()) lies.push_back(*known);
+        else lies.push_back({.handle = b, .hints = std::vector<u32>(c->rest.size(), ~0u)});
+    }
+    c->lies = std::move(lies);
+    impl_->wake(*c);
+}
+
+void Physics::setClothTargets(ClothHandle cloth, std::span<const glm::vec3> positions) {
+    ClothData* c = impl_->cloth(cloth);
+    if (!c || c->to.empty() || positions.size() != c->particleOf.size()) return;
+    bool moves = false;
+    for (usize k = 0; k < positions.size(); ++k) {
+        if (!finite(positions[k])) continue;
+        glm::vec3& to = c->to[c->particleOf[k]];
+        moves = moves || glm::distance(to, positions[k]) > 1e-5f;
+        to = positions[k];
+    }
+    if (!c->aimed) c->from = c->to; // it may have started elsewhere, hanging
+    c->aimed = true;
+    if (moves && !impl_->awake(*c)) impl_->wake(*c);
+}
+
+void Physics::carryCloth(ClothHandle cloth, const glm::vec3& by, const glm::quat& turn, const glm::vec3& around) {
+    ClothData* c = impl_->cloth(cloth);
+    if (!c || !finite(by) || !finite(turn) || !finite(around)) return;
+    c->carried = true;
+    c->carryBy = by;
+    c->carryTurn = glm::normalize(turn);
+    c->carryAround = around;
+    if (!impl_->awake(*c)) impl_->wake(*c);
+}
+
+void Physics::parallel(u32 count, const std::function<void(u32)>& work) { impl_->each(count, work); }
 
 // -- Step -----------------------------------------------------------------------------------------
 
@@ -2664,6 +2807,7 @@ void Physics::step(f32 dt) {
     for (auto& s : d.cloths.slots) {
         if (!s.used) continue;
         ClothData& c = *s.value.data;
+        if (c.alone) continue;
         d.readyCloth(c);
         c.before = c.now;
         if (c.fine) fine.push_back(&c);
@@ -2709,6 +2853,9 @@ void Physics::step(f32 dt) {
             d.wake(c);
         }
         if (!c.awake) continue;
+        for (const ClothData::Lies& l : c.lies) {
+            if (ClothBodySlot* b = d.clothBodies.get(l.handle)) b->data->prepare();
+        }
         beforeClothStep(c, soft, d.system.GetBodyLockInterfaceNoLock(), dt);
         fineClothStep(c, soft, d.system, dt); // one after the other: they push the same bodies
         afterClothStep(c, soft);

@@ -75,6 +75,8 @@ jobs:
           build\bin\Debug\iroha_sandbox.exe --vehicle-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           build\bin\Debug\iroha_sandbox.exe --cloth-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build\bin\Debug\iroha_sandbox.exe --clothes-test
 
       - name: Script test
         if: runner.os == 'Windows'
@@ -96,6 +98,9 @@ jobs:
           # Runtime model load / remove / re-instance with growing geometry buffers, light and
           # camera add / remove and re-parenting (exit code 4 on a failed check).
           ${{ matrix.sandbox }} --frames 42 --strict --no-gui --self-test
+          # Geometry memory in blocks, given back when empty; then the self-test with copied buffers
+          ${{ matrix.sandbox }} --strict --no-gui --geometry-test --size 160x90
+          ${{ matrix.sandbox }} --frames 42 --strict --no-gui --self-test --no-sparse-geometry
           # GPU culling over a 10 x 10 grid of the test scene (2100 draws).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --grid 10
           # Clustered lighting with 1000 random point lights, at night.
@@ -162,6 +167,10 @@ jobs:
           ${{ matrix.sandbox }} --cloth-test
           ${{ matrix.sandbox }} --cloth-scene-test --strict --no-gui
           ${{ matrix.sandbox }} --frames 40 --strict --no-gui --cloth --max-frame-delta 0.1 --size 640x360
+          # Clothes: the same three
+          ${{ matrix.sandbox }} --clothes-test
+          ${{ matrix.sandbox }} --clothes-scene-test --strict --no-gui
+          ${{ matrix.sandbox }} --frames 40 --strict --no-gui --clothes --max-frame-delta 0.04 --size 640x360
           # The engine's functions for Lua, measured; then a script that uses them
           ${{ matrix.sandbox }} --script-test
           ${{ matrix.sandbox }} --frames 60 --strict --no-gui --script apps/sandbox/assets/scripts/guard.lua --max-frame-delta 0.1 --size 640x360

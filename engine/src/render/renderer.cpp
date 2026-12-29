@@ -265,9 +265,11 @@ void Renderer::endFrame() {
 
     const u64 signalValue = device_->currentFrameValue();
 
-    VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    wait.semaphore = slot.imageAcquired;
-    wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSemaphoreSubmitInfo waits[2]{};
+    waits[0] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    waits[0].semaphore = slot.imageAcquired;
+    waits[0].stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    waits[1] = device_->submitSparseBinds();
 
     VkSemaphoreSubmitInfo signals[2]{};
     signals[0] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -288,8 +290,8 @@ void Renderer::endFrame() {
     }
 
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.waitSemaphoreInfoCount = 1;
-    si.pWaitSemaphoreInfos = &wait;
+    si.waitSemaphoreInfoCount = waits[1].semaphore ? 2 : 1;
+    si.pWaitSemaphoreInfos = waits;
     si.commandBufferInfoCount = commandCount;
     si.pCommandBufferInfos = commands;
     si.signalSemaphoreInfoCount = 2;

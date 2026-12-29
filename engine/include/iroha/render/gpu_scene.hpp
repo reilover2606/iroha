@@ -810,8 +810,12 @@ struct GpuSceneConfig {
     std::string surfaceShader;
     u32 maxInstances = 65536;
     u32 maxMaterials = 8192;
-    u64 initialVertexCapacity = 1u << 20; ///< vertices (48 bytes each); grows as needed
-    u64 initialIndexCapacity = 4u << 20;  ///< indices (4 bytes each); grows as needed
+    u64 initialVertexCapacity = 1u << 18; ///< vertices (48 bytes each) that have memory from the start and keep it; more as needed
+    u64 initialIndexCapacity = 2u << 20;  ///< the same for indices (4 bytes each)
+    /// Give the vertex and index buffers memory in blocks of 8 MiB, where the GPU can (GpuInfo::sparseBuffers): they
+    /// grow without a copy, and blocks that stay empty are freed. Off, or without: the buffers are copied to larger
+    /// ones, by a quarter each time, and to smaller ones when more than half is empty.
+    bool sparseGeometry = true;
     u32 maxLights = 4096;                 ///< lights of every type
     u32 sunShadowResolution = 2048;       ///< per cascade
     u32 spotShadowResolution = 1024;
@@ -865,8 +869,11 @@ struct GpuSceneStats {
     u32 instances = 0;           ///< including hidden ones
     u32 drawRecords = 0;         ///< visible instances sent to the culling pass
     u32 models = 0;
-    u64 verticesUsed = 0, vertexCapacity = 0;
+    u64 verticesUsed = 0, vertexCapacity = 0; ///< in vertices; the capacity is what has memory
     u64 indicesUsed = 0, indexCapacity = 0;
+    u64 geometryBytesUsed = 0;   ///< of both buffers
+    u64 geometryBytes = 0;       ///< the memory they have
+    bool sparseGeometry = false; ///< they grow and shrink in blocks (GpuSceneConfig::sparseGeometry)
     u64 textureBytes = 0;
     u32 compressedTextures = 0;  ///< block-compressed (BCn / ASTC / ETC2) textures
     u32 clusteredMeshes = 0;     ///< meshes split into clusters (SceneView::clusterCulling)
@@ -1083,6 +1090,10 @@ public:
     /// instance that is not set again costs nothing. Returns false for another number of positions or another kind of mesh.
     bool setVertices(InstanceHandle instance, std::span<const glm::vec3> positions, std::span<const glm::vec3> normals = {},
                      std::span<const glm::vec4> tangents = {});
+    /// @brief Draw an instance of a skinned or morphed mesh with these vertices (one for each of the mesh's, in object space) instead of its pose, from
+    /// the next frame on, until they are released: for skins that the application computes. As setVertices for the rest.
+    bool overrideVertices(InstanceHandle instance, std::span<const Vertex> vertices);
+    void releaseVertices(InstanceHandle instance);
     /// @brief The instance's morph weights (empty if its mesh has no morph targets).
     [[nodiscard]] std::span<const f32> morphWeights(InstanceHandle instance) const;
     /// @brief Object-space bounding sphere the instance is culled with (skinned: its current pose).

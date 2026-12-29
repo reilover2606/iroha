@@ -30,11 +30,14 @@
 #include "iroha/render/gpu_scene.hpp"
 #include "iroha/scene/animation.hpp"
 #include "iroha/scene/components.hpp"
+#include "iroha/scene/garment.hpp"
 #include "iroha/scene/ragdoll.hpp"
 
 #include <entt/entity/registry.hpp>
 
 #include <functional>
+#include <initializer_list>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -209,6 +212,24 @@ public:
     /// @brief The entity with this cloth, or kNullEntity: for RayHit::cloth.
     [[nodiscard]] Entity entityOf(ClothHandle cloth) const;
 
+    // -- Clothes (see garment.hpp) ----------------------------------------------------------
+    /// @brief The mesh of the node `garment` of a model becomes cloth, worn over those of the nodes `bodies`. `root` is what instantiate
+    /// returned for the same model. Bodies may be clothes that were dressed before, too. Returns how many meshes (glTF primitives) it is; 0, with a log, if there is none of that name.
+    u32 dress(Entity root, const ModelData& model, std::string_view garment, std::span<const std::string_view> bodies, const GarmentDesc& desc = {});
+    u32 dress(Entity root, const ModelData& model, std::string_view garment, std::initializer_list<std::string_view> bodies, const GarmentDesc& desc = {}) {
+        return dress(root, model, garment, std::span<const std::string_view>(bodies.begin(), bodies.size()), desc);
+    }
+    /// @brief The same for any entity that draws `mesh`, which must have a skin or morph targets in the GpuScene. Its surfaces are in `desc.on`.
+    void setGarment(Entity entity, std::shared_ptr<const MeshData> mesh, GarmentDesc desc = {});
+    void removeGarment(Entity entity);
+    /// @brief Let Garments lie on this entity's mesh, as it is posed and morphed. Null: no longer.
+    void setClothSurface(Entity entity, std::shared_ptr<const MeshData> mesh);
+    /// @brief Its cloth, while it is stepped: for Physics::state, setCollide, addClothImpulse.
+    [[nodiscard]] ClothHandle garmentCloth(Entity entity) const;
+    /// @brief Step clothes by yourself, for editors: `steps` times `dt` seconds on the pose of now. Before update(), which draws them, and
+    /// steps them only by what stepPhysics went on.
+    void stepGarments(f32 dt, u32 steps = 1);
+
     // -- Ragdolls (see ragdoll.hpp) ---------------------------------------------------------
     /// @brief Let this model (the root `instantiate` returned) go limp when told to. Without `desc.parts` they are
     /// measured now, from its skeleton at rest and its skin. False (with a log) if it has no bones.
@@ -315,6 +336,13 @@ private:
     void onRagdollDestroyed(entt::registry& r, Entity e);
     void onClothDestroyed(entt::registry& r, Entity e);
     [[nodiscard]] BodyHandle bodyAbove(Entity e) const;
+    void onGarmentDestroyed(entt::registry& r, Entity e);
+    void onClothSurfaceDestroyed(entt::registry& r, Entity e);
+    [[nodiscard]] std::vector<glm::mat4> jointsOf(Entity e) const;
+    [[nodiscard]] std::vector<ClothBodyHandle> bodiesUnder(const Garment& g) const;
+    void makeGarment(Entity e, Garment& g, std::vector<glm::vec3> start);
+    void wearGarments(f32 dt);
+    void askWind();
     void makeCloth(Entity e, Cloth& c);
     void syncCloths(f32 dt);
     void drawCloths();
@@ -347,6 +375,7 @@ private:
     Entity activeCamera_ = kNullEntity;
     Audio* audio_ = nullptr;
     Physics* physics_ = nullptr;
+    f64 wornTime_ = 0.0;     ///< drawnTime that clothes were stepped to
     bool clothWind_ = false; ///< the Physics asks this scene for the wind
     f64 physicsTime_ = 0.0;   ///< s stepped so far
     f32 physicsStep_ = 0.f, physicsAlpha_ = 1.f; ///< of the last stepPhysics and applyPhysics

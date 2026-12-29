@@ -140,10 +140,16 @@ Each layer may depend only on the layers below it.
 ```
 
 - **Geometry.** One vertex buffer (48-byte `Vertex`: position, normal, tangent, uv) and
-  one 32-bit index buffer hold every mesh. Ranges are sub-allocated first-fit. When a
-  buffer is full it is replaced by one twice as large: the old contents are copied on
-  the GPU, and the old buffer goes to the deletion queue. Freed ranges are reused only
-  after the frames that might still read them have finished. Shaders pull vertices
+  one 32-bit index buffer hold every mesh. Ranges are sub-allocated first-fit, and reused only
+  after the frames that might still read them have finished. `GeometryBuffer` gives them memory: the buffer
+  is a sparse one with as many addresses as the GPU has memory, and blocks of 8 MiB are bound where ranges
+  need them (first-fit among the places that have memory, then the lowest place of all) and unbound after 120 empty frames.
+  So the buffer grows without a copy and keeps its address, which draws, skinning and acceleration structures
+  use. `Device` collects a frame's binds into one `vkQueueBindSparse`, and the next submission waits for its timeline
+  semaphore; the CPU does not. Each block is a memory allocation of its own: from the allocator's shared
+  blocks, little would ever reach the system again. Without sparse buffers it is an ordinary buffer, copied on
+  the GPU to one a quarter larger, or to a smaller one. Copies of a frame all live until its end, so growing again within
+  a frame doubles the step. Shaders pull vertices
   through the buffer's device address (no vertex input state).
 - **Tables.** Draw records (192 bytes: 3x4 model matrix, 3x4 normal matrix, object-space
   bounding sphere, mesh range, material, last frame's model matrix, last frame's vertex
@@ -256,8 +262,9 @@ Each layer may depend only on the layers below it.
   under uneven scale.
   Each bucket of each view has room for all draws as a whole and for a fixed number of cluster commands. A draw reserves one per
   cluster before it is split, and is drawn whole if there is no room: too small a budget costs speed, never triangles.
-  The mesh's own triangles stay as they were given, for acceleration structures (which address them by number), blending
-  and whole draws. Shadow maps draw both sides of every triangle, so facing away does not help there. Leaving away-facing clusters
+  Level 0 holds the mesh's own triangles in one run, and is the only copy: acceleration structures, blended and whole draws use it, too.
+  Ray hits address triangles by number, so a structure that was built from the order given is built again in the frame in which
+  the clusters take over (`RayScene::Geometry::order`). Shadow maps draw both sides of every triangle, so facing away does not help there. Leaving away-facing clusters
   of closed meshes out saved only 8 % (rough surfaces face every way within a cluster) and changed pixels along
   shadow edges, where slope-scaled bias differs between the two sides.
   `--cluster-test` compares every pixel with and without: single- and double-sided, masked, swaying, mirrored and unevenly scaled walls.
@@ -1882,6 +1889,29 @@ On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own.
 
 `--cloth-test` measures without a GPU: length and weight of what hangs, draping, wind, loads, tearing, a curtain with someone walking through,
 folds that cross, a balloon, and the same result for any number of threads.
+
+### Clothes (M50)
+
+A garment is a skinned mesh whose vertices are simulated instead of posed (`Garment`, `scene_garment.cpp`; the solver is the cloth's).
+
+- **When.** Clothes are stepped by `Scene::update` on the pose that is drawn, not by `stepPhysics` on the one before the animation: otherwise the skin would
+  come out by a frame's motion. They are soft bodies that are never added to the world (`ClothDesc::alone`), in small steps of 1/60 s divided by
+  `iterations`, however long the frame is. The world's bodies are asked for contacts, but get no push.
+- **The skin** (`ClothBodyData`) is the posed triangle surface in a tree of boxes that is refitted, not rebuilt. When it moves fast, up to six
+  poses on the way are kept, so that a leg does not jump over a hem. Each particle looks for the closest place, first where it was before,
+  and contacts are kept while the particle has slid less than 8 mm: half of the time went into looking.
+- **Which side.** Deep inside, the closest way out may be the wrong one: through the back of an arm. The particle's place on the skinned garment says which side
+  is right. Where the skin itself leaves no room, no contact is made.
+- **What always holds.** At the end of a step comes, in this order: out of the skin, no thread longer than 1.6 times its length, and not farther from its place on the
+  skin than `loose`. So the last wins where a body presses a shirt from two sides, and nothing is ever left behind.
+- **Taken along.** From one step to the next the targets are fitted with one rigid motion. What `inertia` leaves of it, and what is more than cloth can follow
+  in one frame, moves the garment along without its feeling it.
+- **Layers.** Garments that lie on others are stepped after them, on their surface.
+- **Drawing.** Simulated are the vertices that `coarserCloth` leaves (shortest edges collapse; at the least, vertices at one place become one and slivers go, whose
+  short edges would set the pace for all). Each drawn vertex is carried by a triangle: place, height, normal and tangent. They go to the
+  GPU in place of the skinning pass (`GpuScene::overrideVertices`), so shadows, motion vectors and ray tracing need nothing new.
+
+`--clothes-test` dresses a mannequin made of code and measures how much of each garment is inside the body, how far it strays and stretches.
 
 `--physics-test` runs without a GPU and measures against known results: fall times, bounce heights,
 friction angles, floating depths, a jump's height, the walk on stairs and slopes, and that one thread and

@@ -2,11 +2,14 @@
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/matrix.hpp>
 #include <glm/vec3.hpp>
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <ranges>
 #include <unordered_map>
@@ -228,12 +231,179 @@ void foldOn(ClothData& c, JPH::Array<JPH::SoftBodyVertex>& v, f32 dt) {
     }
 }
 
+// -- Clothes --------------------------------------------------------------------------------------
+
+/// Where the wearer takes a point in this step. The cloth is there from its start on, and what it meets goes from there.
+glm::vec3 carriedAt(const ClothData& c, const glm::vec3& p) { return c.carried ? c.carryAround + c.carryBy + c.carryTurn * (p - c.carryAround) : p; }
+glm::vec3 beforeCarried(const ClothData& c, const glm::vec3& p) {
+    return c.carried ? c.carryAround + glm::inverse(c.carryTurn) * (p - c.carryAround - c.carryBy) : p;
+}
+
+/// The motion of its targets as a whole in this step, and how much of it the cloth is taken along: what `inertia` leaves, and more
+/// when they go farther than cloth can follow.
+void follow(ClothData& c, f32 dt) {
+    if (c.carried || !c.alone || c.to.empty() || c.from == c.to) return;
+    glm::vec3 a(0.f), b(0.f);
+    const f32 share = 1.f / static_cast<f32>(c.to.size());
+    for (usize p = 0; p < c.to.size(); ++p) {
+        a += c.from[p] * share;
+        b += c.to[p] * share;
+    }
+    // The turn that fits best (Müller et al., A Robust Method to Extract the Rotational Part of Deformations, 2016).
+    glm::mat3 m(0.f);
+    for (usize p = 0; p < c.to.size(); ++p) m += glm::outerProduct(c.to[p] - b, c.from[p] - a);
+    glm::quat q(1.f, 0.f, 0.f, 0.f);
+    for (int k = 0; k < 24; ++k) {
+        const glm::mat3 r = glm::mat3_cast(q);
+        const glm::vec3 w = (glm::cross(r[0], m[0]) + glm::cross(r[1], m[1]) + glm::cross(r[2], m[2])) /
+                            (std::abs(glm::dot(r[0], m[0]) + glm::dot(r[1], m[1]) + glm::dot(r[2], m[2])) + 1e-9f);
+        const f32 angle = glm::length(w);
+        if (!(angle > 1e-6f)) break;
+        q = glm::normalize(glm::angleAxis(std::min(angle, 1.f), w / angle) * q);
+    }
+    if (q.w < 0.f) q = -q;
+    const f32 way = glm::distance(a, b), turn = 2.f * std::acos(std::clamp(q.w, 0.f, 1.f));
+    constexpr f32 kWay = 0.15f, kTurn = 0.35f;
+    f32 along = 1.f - c.inertia;
+    if (way > kWay) along = std::max(along, 1.f - kWay / way);
+    if (turn > kTurn) along = std::max(along, 1.f - kTurn / turn);
+    if (way > 0.5f + 30.f * dt) along = 1.f; // put somewhere else
+    if (along <= 0.f) return;
+    c.carried = true;
+    c.carryAround = a;
+    c.carryBy = (b - a) * along;
+    c.carryTurn = glm::slerp(glm::quat(1.f, 0.f, 0.f, 0.f), q, along);
+}
+
+/// How far out of a body cloth is pulled that got inside. Deeper, it could come out on the wrong side.
+constexpr f32 kDeep = 0.06f, kInside = 0.015f;
+/// With clothes, the skin tells which side is right, up to here.
+constexpr f32 kDeepest = 0.6f;
+
+/// Particles near the bodies it lies on, or that could get there soon. `along`: the part of the step that is done, `until`: that these are for.
+void findSkin(ClothData& c, const JPH::Array<JPH::SoftBodyVertex>& v, JPH::Vec3Arg center, f32 along, f32 until, f32 dt) {
+    constexpr f32 kSlide = 0.008f;
+    const f32 gap = 0.5f * c.thickness, soon = (until - along) * dt, left = (1.f - along) * dt;
+    std::swap(c.contacts, c.contactsBefore);
+    c.contacts.clear();
+    if (along <= 0.f) c.contactsBefore.clear();
+    std::vector<usize> ends = std::move(c.contactEnds);
+    c.contactEnds.clear();
+    usize known = 0;
+    for (usize n = 0; n < c.lies.size(); ++n) {
+        ClothData::Lies& l = c.lies[n];
+        const usize knownEnd = along > 0.f && n < ends.size() ? ends[n] : 0;
+        known = n > 0 && along > 0.f && n - 1 < ends.size() ? ends[n - 1] : 0;
+        if (!l.body) {
+            c.contactEnds.push_back(c.contacts.size());
+            continue;
+        }
+        const ClothBodyData& body = *l.body;
+        const bool moves = l.seen != body.version();
+        // Put somewhere else, it was not in between.
+        const bool jumps = c.carried && (glm::dot(c.carryBy, c.carryBy) > 1.f || std::abs(c.carryTurn.w) < 0.85f);
+        const u32 poses = body.poseCount();
+        const u32 pose = moves && !jumps ? std::min(static_cast<u32>(std::ceil(until * static_cast<f32>(poses) - 1e-3f)), poses) - 1 : poses - 1;
+        const f32 then = moves && !jumps ? static_cast<f32>(pose + 1) / static_cast<f32>(poses) : 1.f;
+        for (u32 p = 0; p < v.size(); ++p) {
+            if (v[p].mInvMass <= 0.f) continue;
+            const JPH::Vec3 at = center + v[p].mPosition;
+            while (known < knownEnd && c.contactsBefore[known].particle < p) ++known;
+            if (known < knownEnd && c.contactsBefore[known].particle == p) { // it hardly slid on, or came closer: still the same place
+                const ClothData::Contact& was = c.contactsBefore[known];
+                if ((at - (was.point - was.speed * left) + (v[p].mVelocity - was.speed) * soon - was.from).LengthSq() < kSlide * kSlide) {
+                    c.contacts.push_back(was);
+                    continue;
+                }
+            }
+            // The body as it is then has not all of its way behind it, unlike cloth that is carried along.
+            glm::vec3 x = fromJolt(at);
+            if (c.carried) x += (beforeCarried(c, x) - x) * (1.f - then);
+            ClothBodyData::Hit hit;
+            const f32 fast = std::min(v[p].mVelocity.Length() * soon, 0.1f);
+            const bool close = body.closest(pose, x, kDeep + gap + fast, l.hints[p], hit);
+            if (close) l.hints[p] = hit.triangle;
+            if (!close || hit.distance < -kInside) {
+                // Deep inside, the closest way out may be the wrong one: it goes back to the side on which the skin has it.
+                if (c.to.empty() || (!c.loose.empty() && c.loose[p] > kDeepest)) {
+                    if (!close || hit.distance < -kDeep) continue;
+                } else {
+                    const glm::vec3 from = carriedAt(c, c.from[p]), home = from + (c.to[p] - from) * until;
+                    ClothBodyData::Hit side, whole;
+                    glm::vec3 there = home;
+                    if (c.carried) there += (beforeCarried(c, home) - home) * (1.f - then);
+                    const bool sure = body.closest(pose, there, kDeep + gap, ~0u, side) && side.distance > -0.5f * kDeep;
+                    const bool behind = sure && glm::dot(x - side.point, side.normal) < 0.f;
+                    if (close) {
+                        if (behind && glm::dot(side.normal, hit.normal) < 0.5f) hit = side;
+                        else if (hit.distance < -kDeep) continue;
+                    } else {
+                        if (!behind || !body.closest(pose, x, kDeepest, ~0u, whole) || whole.distance > 0.f) continue;
+                        hit = side;
+                    }
+                }
+            }
+            const glm::vec3 last = body.now(hit), first = moves ? carriedAt(c, body.before(hit)) : last;
+            const JPH::Vec3 point = toJolt(last), speed = toJolt((last - first) / dt);
+            // Where the skin itself goes through another part of it (an armpit), there is no way out that is not too far.
+            if (!c.loose.empty() && c.loose[p] <= kDeepest && glm::dot(c.to[p] - last, hit.normal) + c.loose[p] < gap) continue;
+            c.contacts.push_back({p, point, toJolt(hit.normal), speed, at - (point - speed * left)});
+        }
+        c.contactEnds.push_back(c.contacts.size());
+    }
+}
+
+/// Keep it out of them. `left`: s until the end of the step, after this small one.
+void layOn(ClothData& c, JPH::Array<JPH::SoftBodyVertex>& v, JPH::Vec3Arg center, f32 left, f32 dt) {
+    const f32 gap = 0.5f * c.thickness, rough = std::max(c.fabric.friction, 0.f);
+    for (const ClothData::Contact& on : c.contacts) {
+        JPH::SoftBodyVertex& p = v[on.particle];
+        const JPH::Vec3 surface = on.point - on.speed * left - center;
+        const f32 off = (p.mPosition + (p.mVelocity - on.speed) * dt - (surface - on.speed * dt)).Dot(on.normal);
+        if (off >= gap) continue;
+        const JPH::Vec3 closing = p.mVelocity - on.speed;
+        const f32 along = closing.Dot(on.normal);
+        const f32 now = (p.mPosition - (surface - on.speed * dt)).Dot(on.normal);
+        if (now < gap) p.mPosition += on.normal * (gap - now); // moved, not pushed: it does not fly off
+        const f32 stop = std::max(std::min(gap - now, 0.f) / dt - along, 0.f);
+        const JPH::Vec3 slide = closing - on.normal * along;
+        const f32 sliding = slide.Length();
+        p.mVelocity += on.normal * stop;
+        if (sliding > 1e-6f) p.mVelocity -= slide * std::min(rough * (stop + 0.02f) / sliding, 1.f);
+    }
+}
+
+/// Keep each particle near where it belongs, and pull it there. `along`: the part of the step that this small one ends at.
+void belong(ClothData& c, JPH::Array<JPH::SoftBodyVertex>& v, JPH::Vec3Arg center, f32 along, f32 h, f32 dt) {
+    if (c.to.empty()) return;
+    const f32 w = c.shape;
+    for (usize p = 0; p < v.size(); ++p) {
+        const f32 loose = c.loose.empty() ? std::numeric_limits<f32>::max() : c.loose[p];
+        if (loose > 1e3f && w <= 0.f) continue;
+        const glm::vec3 from = carriedAt(c, c.from[p]);
+        const JPH::Vec3 speed = toJolt((c.to[p] - from) / dt), to = toJolt(from + (c.to[p] - from) * along) - center;
+        JPH::SoftBodyVertex& x = v[p];
+        if (loose <= 0.f) {
+            x.mVelocity = (to - x.mPosition) / h;
+            x.mInvMass = 0.f;
+            continue;
+        }
+        if (x.mInvMass <= 0.f) continue; // pinned
+        if (w > 0.f) x.mVelocity = (x.mVelocity + (to - speed * h - x.mPosition) * (h * w * w) + speed * (2.f * w * h)) / (1.f + 2.f * w * h + h * h * w * w);
+        const JPH::Vec3 off = x.mPosition + x.mVelocity * h - to;
+        const f32 far2 = off.LengthSq();
+        if (far2 > loose * loose) x.mVelocity -= off * ((1.f - loose / std::sqrt(far2)) / h);
+    }
+}
+
 } // namespace
 
 ClothData::Pin* ClothData::pinOf(u32 particle) {
     const auto it = std::ranges::find(pins, particle, &Pin::particle);
     return it != pins.end() ? &*it : nullptr;
 }
+
+bool ClothData::toldOf(const JPH::BodyID& body) const { return std::ranges::find(meets, body, [](const auto& m) { return m.first; }) != meets.end(); }
 
 bool ClothData::collidesWith(const JPH::BodyID& body) const {
     const auto told = std::ranges::find(meets, body, [](const auto& m) { return m.first; });
@@ -321,7 +491,30 @@ Expected<void> prepareCloth(const ClothDesc& desc, ClothData& c, JPH::SoftBodyCr
         c.now.push_back(desc.position + turn * r);
         center += c.now.back() / static_cast<f32>(c.rest.size());
     }
+    if (!desc.start.empty()) {
+        if (desc.start.size() != desc.vertices.size()) return bad("as many starts as vertices are needed");
+        center = glm::vec3(0.f);
+        for (usize k = 0; k < desc.start.size(); ++k) {
+            if (!finite(desc.start[k])) return bad("a start is not finite");
+            c.now[c.particleOf[k]] = desc.start[k];
+        }
+    }
     c.before = c.now;
+    c.alone = desc.alone;
+    if (!std::isfinite(desc.shape) || desc.shape < 0.f) return bad("shape must be 0 or more");
+    c.shape = desc.shape;
+    c.inertia = std::isfinite(desc.inertia) ? std::clamp(desc.inertia, 0.f, 1.f) : 1.f;
+    if (!desc.loose.empty()) {
+        if (desc.loose.size() != desc.vertices.size()) return bad("as many values of `loose` as vertices are needed");
+        c.loose.assign(c.rest.size(), std::numeric_limits<f32>::max());
+        for (usize k = 0; k < desc.loose.size(); ++k) {
+            if (std::isnan(desc.loose[k])) return bad("a value of `loose` is not a number");
+            f32& l = c.loose[c.particleOf[k]];
+            l = std::min(l, desc.loose[k]);
+        }
+    }
+    if (!c.loose.empty() || c.shape > 0.f) c.from = c.to = c.now;
+    for (const ClothBodyHandle b : desc.bodies) c.lies.push_back({.handle = b, .hints = std::vector<u32>(c.rest.size(), ~0u)});
 
     for (const ClothPin& p : desc.pins) {
         if (p.vertex >= desc.vertices.size()) return bad("a pin's vertex is out of range");
@@ -384,6 +577,14 @@ void beforeClothStep(ClothData& c, JPH::Body& soft, const JPH::BodyLockInterface
     auto& v = motionOf(soft).GetVertices();
     c.touching = 0;
     const JPH::Vec3 center = soft.GetCenterOfMassPosition();
+    follow(c, dt);
+    if (c.carried) {
+        const JPH::Quat turn(c.carryTurn.x, c.carryTurn.y, c.carryTurn.z, c.carryTurn.w);
+        for (JPH::SoftBodyVertex& p : v) {
+            p.mPosition = toJolt(carriedAt(c, fromJolt(center + p.mPosition))) - center;
+            p.mVelocity = turn * p.mVelocity;
+        }
+    }
     // Pins first: the wind and the friction see how they move.
     for (const ClothData::Pin& pin : c.pins) {
         JPH::SoftBodyVertex& p = v[pin.particle];
@@ -392,6 +593,13 @@ void beforeClothStep(ClothData& c, JPH::Body& soft, const JPH::BodyLockInterface
         if (!c.fine && b && !b->IsStatic() && b->IsActive()) target += b->GetPointVelocityCOM(b->GetRotation() * toJolt(pin.at)) * dt; // Jolt moves both at once
         p.mVelocity = (target - p.mPosition) / dt;
         p.mInvMass = 0.f;
+    }
+    if (!c.loose.empty()) {
+        for (usize p = 0; p < v.size(); ++p) {
+            if (c.loose[p] > 0.f) continue;
+            v[p].mVelocity = toJolt((c.to[p] - carriedAt(c, c.from[p])) / dt);
+            v[p].mInvMass = 0.f;
+        }
     }
     blow(c, v, center, dt);
     rub(c, v, dt);
@@ -441,7 +649,9 @@ void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f3
     JPH::SoftBodyMotionProperties& m = motionOf(soft);
     auto& v = m.GetVertices();
     const JPH::BodyLockInterface& bodies = system.GetBodyLockInterfaceNoLock();
-    const f32 h = dt / static_cast<f32>(c.iterations);
+    // What steps alone does so for the time a frame takes, however long: its small steps stay the same.
+    const u32 steps = c.alone ? static_cast<u32>(std::clamp(std::ceil(static_cast<f32>(c.iterations) * dt * 60.f - 0.01f), 1.f, 1e4f)) : c.iterations;
+    const f32 h = dt / static_cast<f32>(steps);
     const JPH::Vec3 fall = system.GetGravity() * (m.GetGravityFactor() * h);
 
     // The bodies that hold it have made their step without it. Here they go the same way again, and give way to its pull.
@@ -495,8 +705,15 @@ void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f3
     c.stepping = true;
     m.SetNumIterations(1);
     f32 strayed = FLT_MAX;
-    for (u32 step = 0; step < c.iterations; ++step) {
-        const f32 along = static_cast<f32>(step + 1) / static_cast<f32>(c.iterations);
+    // Bodies that move fast are looked at several times.
+    u32 looks = 1;
+    for (const ClothData::Lies& l : c.lies) {
+        if (l.body && l.seen != l.body->version()) looks = std::max(looks, l.body->poseCount());
+    }
+    looks = std::min(std::max(looks, static_cast<u32>(std::ceil(dt * 60.f - 0.01f))), steps);
+    u32 look = 0;
+    for (u32 step = 0; step < steps; ++step) {
+        const f32 along = static_cast<f32>(step + 1) / static_cast<f32>(steps);
         const JPH::Vec3 center = soft.GetCenterOfMassPosition();
         for (usize k = 0; k < held.size(); ++k) {
             const Held& s = held[k];
@@ -520,6 +737,14 @@ void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f3
             for (const JPH::SoftBodyVertex& p : v) fastest = std::max(fastest, (p.mVelocity - all).LengthSq());
             strayed += std::sqrt(fastest) * h;
         }
+        belong(c, v, center, along, h, dt);
+        if (!c.lies.empty()) {
+            if (step * looks >= look * steps) {
+                ++look;
+                findSkin(c, v, center, static_cast<f32>(step) / static_cast<f32>(steps), static_cast<f32>(look) / static_cast<f32>(looks), dt);
+            }
+            layOn(c, v, center, (1.f - along) * dt, h);
+        }
         for (usize k = 0; k < held.size(); ++k) {
             if (!(held[k].mass > 0.f)) continue;
             JPH::SoftBodyVertex& p = v[c.pins[k].particle];
@@ -541,6 +766,45 @@ void fineClothStep(ClothData& c, JPH::Body& soft, JPH::PhysicsSystem& system, f3
         }
     }
     c.stepping = false;
+    if (!c.contacts.empty()) { // what its threads pulled in since
+        const JPH::Vec3 center = soft.GetCenterOfMassPosition();
+        for (const ClothData::Contact& on : c.contacts) {
+            const f32 off = (center + v[on.particle].mPosition - on.point).Dot(on.normal);
+            if (off < 0.5f * c.thickness) v[on.particle].mPosition += on.normal * (0.5f * c.thickness - off);
+        }
+        c.touching = std::max(c.touching, static_cast<u32>(std::ranges::count_if(c.contacts, [&](const ClothData::Contact& on) {
+            return (center + v[on.particle].mPosition - on.point).Dot(on.normal) < 0.5f * c.thickness + 0.002f;
+        })));
+    }
+    if (!c.loose.empty()) { // caught between a body and where it belongs, it belongs
+        const JPH::Vec3 center = soft.GetCenterOfMassPosition();
+        // And no single thread is drawn out between two parts of the body that go different ways.
+        constexpr f32 kLongest = 1.6f;
+        bool drawn = true;
+        for (int k = 0; k < 8 && drawn; ++k) {
+            drawn = false;
+            for (usize e = 0; e < c.edges.size(); ++e) {
+                JPH::SoftBodyVertex &a = v[c.edges[e][0]], &b = v[c.edges[e][1]];
+                const JPH::Vec3 way = b.mPosition - a.mPosition;
+                const f32 most = kLongest * c.lengths[e], square = way.LengthSq(), weight = a.mInvMass + b.mInvMass;
+                if (square <= most * most || !(weight > 0.f)) continue;
+                const JPH::Vec3 back = way * ((1.f - most / std::sqrt(square)) / weight);
+                a.mPosition += back * a.mInvMass;
+                b.mPosition -= back * b.mInvMass;
+                drawn = true;
+            }
+        }
+        for (usize p = 0; p < v.size(); ++p) {
+            const JPH::Vec3 to = toJolt(c.to[p]) - center, off = v[p].mPosition - to;
+            const f32 loose = std::max(c.loose[p], 0.f), most = loose + 0.005f;
+            if (loose < 1e3f && off.LengthSq() > most * most) v[p].mPosition = to + off * (most / off.Length());
+        }
+    }
+    for (ClothData::Lies& l : c.lies) {
+        if (l.body) l.seen = l.body->version();
+    }
+    c.carried = false;
+    c.from = c.to;
 
     for (usize k = 0; k < held.size(); ++k) { // what the wind and its weight did to the held particles themselves
         if (held[k].mass > 0.f) felt(held[k], c.change[c.pins[k].particle] + system.GetGravity() * (m.GetGravityFactor() * c.mass[c.pins[k].particle] * dt));

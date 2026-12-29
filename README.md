@@ -53,6 +53,7 @@ See [docs/roadmap.md](docs/roadmap.md).
 - Ragdolls: from any humanoid or other skeleton, limp or with muscles, whole or a single arm, and back into the animation
 - Vehicles: springs, gearbox, tires by surface, driving aids, trailers, motorcycles that lean, with engine and tire sounds
 - Cloth: flags, curtains, sails, tablecloths and balloons in real fabrics, that wave in the wind, fall over things, pull on what holds them and tear off; finer and slower for editors
+- Clothes: skirts, capes and shirts of any skinned character that hang, swing and fold on the body as it moves, for games and character editors
 - Lua: functions for the scripts of an application, added to its own Lua state: entities, animation, physics, characters, sound, input, timers, collisions
 - 2D shallow water simulation (wetting and drying, sources and splashes, wind drift) rendered with displacement-mapped meshes, with gravity-capillary wind ripples in the shading and caustics
 - FFT ocean (Tessendorf) driven by a global wind: JONSWAP spectrum in cascades, whitecaps, a camera-following grid to the horizon

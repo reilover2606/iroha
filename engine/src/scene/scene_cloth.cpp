@@ -164,10 +164,15 @@ void Scene::syncCloths(f32 dt) {
             if (valid(f.entity)) physics_->movePin(c.cloth, f.vertex, glm::vec3(registry_.get<WorldTransform>(f.entity).matrix * glm::vec4(f.at, 1.f)));
         }
     }
-    if (!any && !clothWind_) return;
-    if (any == clothWind_) return;
-    clothWind_ = any;
-    if (!any) return physics_->setWind({});
+    if (any) return askWind();
+    if (!clothWind_ || !registry_.view<Garment>().empty()) return;
+    clothWind_ = false;
+    physics_->setWind({});
+}
+
+void Scene::askWind() {
+    if (clothWind_) return;
+    clothWind_ = true;
     physics_->setWind([this](const glm::vec3& at) {
         if (settings.windField) return settings.windField(at);
         const WindSample w = windAt(settings.wind, {at.x, at.z}, static_cast<f32>(physicsTime_));

@@ -58,6 +58,7 @@
 //   --capture F     screenshot frame 30 (or the last frame of a shorter --frames run) to
 //                   F, a .png or .ppm (Renderer::requestScreenshot: after post-processing,
 //                   without the debug UI)
+//   --capture-frame N  that frame instead
 //   --capture-region X,Y,W,H  capture only that rectangle (pixels from the top left)
 //   --gui-max-textures N   textures the debug UI can show at once (default 1024)
 //   --world-offset X,Y,Z   move the scene and camera far from the origin (precision checks)
@@ -136,7 +137,10 @@
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
 //   --script-test   check those functions as far as they need no scene, and exit (no window)
 //   --physics-test  drop, stack, walk, float and measure, and exit (no window)
+//   --clothes       people in shirt, skirt and cape who walk, run, spin, bend, wave and sit
+//   --clothes-test  dress a mannequin, move it, and check that its clothes stay on and outside (no window)
 //   --cloth-test    hang, drape, blow, pull and tear cloth, and exit (no window)
+//   --clothes-scene-test  check Scene::dress and what is drawn of it, and exit; part of --self-test
 //   --cloth-scene-test  check cloth that is an entity, and what is drawn of it, and exit; part of --self-test
 //   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
@@ -186,6 +190,9 @@
 //   --cluster-test  move and cut a camera through the ruins (implies --ruins --paused) with cluster
 //                   culling, then again without, and compare every frame, lit and as normals;
 //                   needs --frames 110. Exits with code 4 when a pixel differs
+//   --geometry-test  create and destroy meshes, and check the memory of the vertex and index buffers;
+//                   quits when it is done, about 300 frames. Exits with code 4 on a failed check
+//   --no-sparse-geometry  GpuSceneConfig::sparseGeometry off: copy those buffers to larger and smaller ones
 //   --cluster-commands N  GpuSceneConfig::maxClusterCommands: few of them, and meshes are drawn as a whole
 //   --no-clusters   draw meshes as a whole (SceneView::clusterCulling)
 //   --ruins-pose N  start at one of the 24 places of --cluster-test
@@ -219,6 +226,9 @@
 
 #include "cloth_demo.hpp"
 #include "cloth_test.hpp"
+#include "garment_demo.hpp"
+#include "garment_test.hpp"
+#include "geometry_test.hpp"
 #include "cloud_test.hpp"
 #include "float_demo.hpp"
 #include "fly_camera.hpp"
@@ -342,6 +352,8 @@ const glm::vec3 kPoolPosition(80.f, 0.f, 0.f);
 const glm::vec3 kYardPosition(-90.f, 0.f, 0.f);
 /// Center of the --ragdolls stage.
 const glm::vec3 kStagePosition(-90.f, 0.f, 45.f);
+/// Center of the --clothes stage.
+const glm::vec3 kWardrobePosition(-90.f, 0.f, 104.f);
 /// Center of the --cloth stage.
 const glm::vec3 kLinenPosition(-90.f, 0.f, 80.f);
 /// Center of the --vehicles course.
@@ -436,6 +448,8 @@ struct SandboxOptions {
     bool vehicles = false;
     bool ragdolls = false;
     bool cloth = false;
+    bool clothes = false;
+    u64 captureFrame = 0; ///< 0 = 30
     bool floaters = false;
     bool oceanTest = false;
     std::optional<CloudSky> clouds;
@@ -447,6 +461,7 @@ struct SandboxOptions {
     std::filesystem::path cloudGallery;
     bool ragdollTest = false;
     bool clothSceneTest = false;
+    bool clothesSceneTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -485,6 +500,8 @@ struct SandboxOptions {
     bool occlusionTest = false;
     bool ruins = false;
     bool clusterTest = false;
+    bool geometryTest = false;
+    bool sparseGeometry = true;
     std::optional<u64> hallDark;
     bool shadowTest = false;
     u32 steadiness = 0;
@@ -566,9 +583,10 @@ protected:
                   VK_API_VERSION_PATCH(gpu.apiVersion));
 
         GpuSceneConfig sceneConfig{.colorFormat = kHdrFormat};
+        sceneConfig.sparseGeometry = options_.sparseGeometry;
         if (options_.clusterCommands) sceneConfig.maxClusterCommands = *options_.clusterCommands;
         if (options_.selfTest) {
-            // Tiny geometry buffers force the grow-and-copy path on the first upload.
+            // Tiny geometry buffers have to grow on the first upload.
             sceneConfig.initialVertexCapacity = 1024;
             sceneConfig.initialIndexCapacity = 2048;
         }
@@ -583,6 +601,11 @@ protected:
         if (options_.ragdollTest) {
             const bool good = testSceneRagdolls();
             requestQuit(good ? 0 : 4);
+            return true;
+        }
+
+        if (options_.clothesSceneTest) {
+            requestQuit(sandbox::testSceneClothes(*scene_) == 0 ? 0 : 4);
             return true;
         }
 
@@ -889,6 +912,11 @@ protected:
             if (!options_.view) lookFrom(kLinenPosition + glm::vec3(0.5f, 4.f, 13.f), kLinenPosition + glm::vec3(0.f, 1.2f, -1.f));
         }
 
+        if (options_.clothes) {
+            createWardrobe();
+            if (!options_.view) lookFrom(kWardrobePosition + glm::vec3(0.f, 2.f, 7.5f), kWardrobePosition + glm::vec3(0.f, 0.8f, 0.f));
+        }
+
         if (options_.vehicles) {
             createCourse();
             if (course_ && options_.view) course_->free();
@@ -982,6 +1010,10 @@ protected:
             scene_->settings.clouds = CloudSettings::mix(cloudsFrom_, cloudsTo_, cloudChange_);
         }
         if (options_.clusterTest) runClusterTestStep();
+        if (options_.geometryTest) {
+            geometryTest_.step(*gpu_);
+            if (geometryTest_.done()) requestQuit(geometryTest_.failed() == 0 ? 0 : 4);
+        }
         else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
             std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
         if (options_.walk != glm::vec2(0.f)) walk();
@@ -998,6 +1030,7 @@ protected:
             if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (linen_) linen_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
+            if (wardrobe_) wardrobe_->update(static_cast<f32>(time().delta));
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
                 if (const auto v = course_->chase(static_cast<f32>(time().delta))) lookFrom(v->eye, v->target);
@@ -1220,6 +1253,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
+        if (options_.geometryTest) check(geometryTest_.done(), "geometry test: finished");
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (cloudTest_) {
             check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 500 and 200)");
@@ -1275,6 +1309,7 @@ protected:
         if (yard_) yard_->report();
         if (stage_) stage_->report();
         if (linen_) linen_->report();
+        if (wardrobe_) wardrobe_->report();
         if (afloat_ && ocean_) afloat_->report(*ocean_, *waterPhysics_);
         if (course_) course_->report();
         if (pool_ && physics_) {
@@ -2064,6 +2099,11 @@ private:
         linen_ = std::make_unique<sandbox::ClothDemo>(*scene_, boxMesh(), ballMesh(), robotModel(), kLinenPosition);
     }
 
+    void createWardrobe() {
+        if (wardrobe_ || !startPhysics()) return;
+        wardrobe_ = std::make_unique<sandbox::GarmentDemo>(*scene_, boxMesh(), kWardrobePosition);
+    }
+
     /// On the sea's level: off the platform, or off the beach.
     [[nodiscard]] glm::vec3 floatersAt() const {
         const glm::vec2 xz = ocean_ && ocean_->hasSeabed() ? kShorePosition + glm::vec2(-52.f, -26.f) : glm::vec2(-32.f, 32.f);
@@ -2137,6 +2177,12 @@ private:
             lookFrom(kLinenPosition + glm::vec3(0.5f, 4.f, 13.f), kLinenPosition + glm::vec3(0.f, 1.2f, -1.f));
         }
         if (linen_) linen_->gui(scene_->worldMatrix(scene_->activeCamera()));
+        ImGui::SeparatorText("Clothes");
+        if (!wardrobe_ && ImGui::Button("dress people")) {
+            createWardrobe();
+            lookFrom(kWardrobePosition + glm::vec3(0.f, 2.f, 7.5f), kWardrobePosition + glm::vec3(0.f, 0.8f, 0.f));
+        }
+        if (wardrobe_) wardrobe_->gui();
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
@@ -2150,6 +2196,7 @@ private:
         yard_.reset();
         stage_.reset();
         linen_.reset();
+        wardrobe_.reset();
         afloat_.reset();
         course_.reset();
         waterPhysics_.reset();
@@ -3146,6 +3193,8 @@ private:
                       st.giProbesUpdated, static_cast<f64>(st.giRays) / 1e6, st.giLights, st.rayInstances, st.rayGeometries);
         if (st.trianglesDrawn > 0) log::info("Triangles: camera {:.3f} M, shadow maps {:.3f} M; {} of {} clusters drawn", static_cast<f64>(st.trianglesDrawn) / 1e6,
                   static_cast<f64>(st.shadowTriangles) / 1e6, st.clustersDrawn, st.clustersTested);
+        log::info("Geometry: {:.1f} of {:.1f} MiB used, {:.2f} M vertices, {:.2f} M indices", static_cast<f64>(st.geometryBytesUsed) / (1024.0 * 1024.0),
+                  static_cast<f64>(st.geometryBytes) / (1024.0 * 1024.0), static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.indicesUsed) / 1e6);
         log::info("GPU time: {:.2f} ms over {} frames", total, timedFrames_);
         for (const auto& [name, ms] : passTimes_) log::info("  {:8.3f} ms  {}", ms / timedFrames_, name);
         // How often the shaders ran in the latest frame: fragments per pixel is the overdraw.
@@ -4913,6 +4962,7 @@ private:
             testScenePhysics();
             testSceneRagdolls();
             check(sandbox::testSceneCloth(*scene_) == 0, "cloth in a scene");
+            check(sandbox::testSceneClothes(*scene_) == 0, "clothes in a scene");
 #if SANDBOX_HAS_LUA
             testSceneLua();
 #endif
@@ -6033,6 +6083,8 @@ private:
         ImGui::Text("geometry: %.2f / %.2f M vertices, %.2f / %.2f M indices",
                     static_cast<f64>(st.verticesUsed) / 1e6, static_cast<f64>(st.vertexCapacity) / 1e6,
                     static_cast<f64>(st.indicesUsed) / 1e6, static_cast<f64>(st.indexCapacity) / 1e6);
+        ImGui::Text("geometry memory: %.1f of %.1f MiB used, %s", static_cast<f64>(st.geometryBytesUsed) / (1024.0 * 1024.0),
+                    static_cast<f64>(st.geometryBytes) / (1024.0 * 1024.0), st.sparseGeometry ? "in blocks" : "copied to grow");
         ImGui::Text("textures: %.1f MiB, %u block-compressed (KTX2 -> %s)",
                     static_cast<f64>(st.textureBytes) / (1024.0 * 1024.0), st.compressedTextures,
                     textureCompressionName(textureCompression()));
@@ -6343,6 +6395,7 @@ private:
 
     [[nodiscard]] u64 captureFrame() const {
         const u64 last = config().maxFrames ? config().maxFrames - 1 : 30;
+        if (options_.captureFrame > 0) return std::min(options_.captureFrame, last);
         return options_.shadowTest ? last : std::min<u64>(30, last);
     }
 
@@ -6587,6 +6640,7 @@ private:
     u32 clusterFrame_ = 0, clusterLate_ = 0;
     bool clusterReported_ = false;
     u64 clustersTested_ = 0, clustersDrawn_ = 0;
+    sandbox::GeometryTest geometryTest_; ///< --geometry-test
     std::array<std::array<u64, 2>, 3> clusterSums_{}; ///< --cluster-test: with, without, with detail levels: triangles of the camera, the shadows
     std::array<std::array<f64, 2>, 2> detailWorst_{}; ///< lit, normals: how far off the image is on average, share of pixels far off
     std::vector<std::vector<u8>> clusterImages_, clusterReference_;
@@ -6719,6 +6773,7 @@ private:
     std::unique_ptr<sandbox::PhysicsDemo> yard_;
     std::unique_ptr<sandbox::RagdollDemo> stage_;
     std::unique_ptr<sandbox::ClothDemo> linen_;
+    std::unique_ptr<sandbox::GarmentDemo> wardrobe_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
@@ -6805,6 +6860,8 @@ int main(int argc, char** argv) {
         bool known = true; // MSVC nests an else-if chain at most 128 deep, so there are two
         if (arg == "--frames" && i + 1 < argc) {
             parseNumber(argv[++i], config.maxFrames);
+        } else if (arg == "--capture-frame" && i + 1 < argc) {
+            parseNumber(argv[++i], options.captureFrame);
         } else if (arg == "--size" && i + 1 < argc) {
             const std::string_view v = argv[++i];
             const usize x = v.find('x');
@@ -6995,6 +7052,8 @@ int main(int argc, char** argv) {
             config.audio.enabled = false;
         } else if (arg == "--physics-test") {
             return sandbox::testPhysics() == 0 ? 0 : 4;
+        } else if (arg == "--clothes-test") {
+            return sandbox::testClothes() == 0 ? 0 : 4;
         } else if (arg == "--cloth-test") {
             return sandbox::testCloth() == 0 ? 0 : 4;
         } else if (arg == "--script-test" || (arg == "--script" && i + 1 < argc)) {
@@ -7013,8 +7072,12 @@ int main(int argc, char** argv) {
             return sandbox::testVehicles() == 0 ? 0 : 4;
         } else if (arg == "--cloth") {
             options.cloth = true;
+        } else if (arg == "--clothes") {
+            options.clothes = true;
         } else if (arg == "--ragdolls") {
             options.ragdolls = true;
+        } else if (arg == "--clothes-scene-test") {
+            options.clothesSceneTest = true;
         } else if (arg == "--cloth-scene-test") {
             options.clothSceneTest = true;
         } else if (arg == "--ragdoll-test") {
@@ -7186,6 +7249,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--timings") {
             options.timings = true;
             config.renderer.gpuCounters = true;
+        } else if (arg == "--geometry-test") {
+            options.geometryTest = true;
+        } else if (arg == "--no-sparse-geometry") {
+            options.sparseGeometry = false;
         } else if (arg == "--no-ray-tracing") {
             options.rayTracing = false;
         } else if (arg == "--no-probes") {

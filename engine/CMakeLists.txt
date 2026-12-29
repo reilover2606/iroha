@@ -23,6 +23,7 @@ add_library(iroha STATIC
     src/render/bindless.cpp
     src/render/deletion_queue.cpp
     src/render/device.cpp
+    src/render/geometry_buffer.cpp
     src/render/gpu_scene.cpp
     src/render/ray_scene.cpp
     src/render/shadow_cache.cpp
@@ -33,7 +34,9 @@ add_library(iroha STATIC
     src/scene/scene.cpp
     src/scene/animation.cpp
     src/scene/scene_physics.cpp
+    src/scene/garment.cpp
     src/scene/scene_cloth.cpp
+    src/scene/scene_garment.cpp
     src/scene/scene_ragdoll.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
@@ -76,14 +79,14 @@ set_source_files_properties(
 # miniaudio and stb_vorbis, compiled in one file.
 # Splitting meshes takes ten times as long without optimization, and the sea is computed all the time.
 if(NOT MSVC)
-    set_source_files_properties(src/assets/mesh_clusters.cpp src/render/ocean_surface.cpp src/physics/cloth_solver.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+    set_source_files_properties(src/assets/mesh_clusters.cpp src/render/ocean_surface.cpp src/physics/cloth_body.cpp src/physics/cloth_solver.cpp src/scene/garment.cpp src/scene/scene_garment.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
 endif()
 set_source_files_properties(src/audio/miniaudio_impl.cpp
     PROPERTIES SKIP_LINTING ON COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
 # Jolt Physics is compiled for AVX2 and without RTTI, and whoever includes it must be too: so these
 # files do, on their own.
-add_library(iroha_physics OBJECT src/physics/cloth_solver.cpp src/physics/physics.cpp)
+add_library(iroha_physics OBJECT src/physics/cloth_body.cpp src/physics/cloth_solver.cpp src/physics/physics.cpp)
 target_include_directories(iroha_physics PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(iroha_physics PRIVATE glm::glm tl::expected Jolt::Jolt)
 target_compile_definitions(iroha_physics PRIVATE

@@ -73,19 +73,9 @@ std::vector<u32> readPins(Options& o, const glm::uvec2& cells) {
     return out;
 }
 
-int makeCloth(Call& c) {
-    (void)c.vm.physics();
-    const std::string name(missing(c, 1) ? std::string_view{} : text(c, 1, "the name"));
-    Options o(c, 2, false);
-    f32 width = 1.f, height = 1.f, cell = 0.07f;
-    o.get("width", width);
-    o.get("height", height);
-    o.get("cell", cell);
-    if (!(width > 0.f && height > 0.f && cell > 0.f)) fail("width, height and cell must be above 0");
-    const glm::uvec2 cells(glm::clamp(glm::ceil(glm::vec2(width, height) / cell), glm::vec2(1.f), glm::vec2(1000.f)));
-    if (cells.x * cells.y > 40000) fail("that is {} x {} cells: too fine", cells.x, cells.y);
-    ClothDesc d;
-    std::string fabric, material;
+/// What it is made of, and how it is solved.
+void readFabric(Options& o, ClothDesc& d) {
+    std::string fabric;
     if (o.get("fabric", fabric)) d.fabric = fabricNamed(fabric);
     o.get("weight", d.fabric.weight);
     o.get("stretch", d.fabric.stretch);
@@ -104,6 +94,22 @@ int makeCloth(Call& c) {
     if (d.layer >= kPhysicsLayers) fail("layer must be 0 to {}", kPhysicsLayers - 1);
     if (!(d.fabric.weight > 0.f && d.fabric.stretch > 0.f && d.fabric.shear > 0.f)) fail("weight, stretch and shear must be above 0");
     if (d.fabric.bend < 0.f || d.thickness < 0.f) fail("bend and thickness cannot be below 0");
+}
+
+int makeCloth(Call& c) {
+    (void)c.vm.physics();
+    const std::string name(missing(c, 1) ? std::string_view{} : text(c, 1, "the name"));
+    Options o(c, 2, false);
+    f32 width = 1.f, height = 1.f, cell = 0.07f;
+    o.get("width", width);
+    o.get("height", height);
+    o.get("cell", cell);
+    if (!(width > 0.f && height > 0.f && cell > 0.f)) fail("width, height and cell must be above 0");
+    const glm::uvec2 cells(glm::clamp(glm::ceil(glm::vec2(width, height) / cell), glm::vec2(1.f), glm::vec2(1000.f)));
+    if (cells.x * cells.y > 40000) fail("that is {} x {} cells: too fine", cells.x, cells.y);
+    ClothDesc d;
+    std::string material;
+    readFabric(o, d);
     f32 breakForce = std::numeric_limits<f32>::infinity();
     if (o.get("breakForce", breakForce) && !(breakForce > 0.f)) fail("breakForce must be above 0");
     Entity by = kNullEntity, parent = kNullEntity;
@@ -129,10 +135,8 @@ ClothHandle clothOf(Call& c) {
     return c.vm.scene().cloth(e);
 }
 
-int cloth(Call& c) {
-    const Entity e = entity(c, 1, "the entity");
-    if (!c.vm.scene().registry().all_of<Cloth>(e)) return 0;
-    const ClothState s = c.vm.physics().state(c.vm.scene().cloth(e));
+int pushState(Call& c, ClothHandle cloth) {
+    const ClothState s = c.vm.physics().state(cloth);
     lua_newtable(c.L);
     setField(c.L, "active", s.active);
     setField(c.L, "vertices", static_cast<f64>(s.vertices));
@@ -142,6 +146,111 @@ int cloth(Call& c) {
     setField(c.L, "speed", static_cast<f64>(s.speed));
     setField(c.vm, c.L, "center", s.center);
     return 1;
+}
+
+int cloth(Call& c) {
+    const Entity e = entity(c, 1, "the entity");
+    return c.vm.scene().registry().all_of<Cloth>(e) ? pushState(c, c.vm.scene().cloth(e)) : 0;
+}
+
+// -- Clothes -----------------------------------------------------------------------------------
+
+/// The part of a model that was spawned, by the name of its node.
+Entity partNamed(const Scene& scene, Entity root, std::string_view name) {
+    std::vector<Entity> all{root};
+    for (usize k = 0; k < all.size(); ++k) {
+        if (k > 0 && scene.name(all[k]) == name) return all[k];
+        const auto below = scene.children(all[k]);
+        all.insert(all.end(), below.begin(), below.end());
+    }
+    return kNullEntity;
+}
+
+Garment& garmentOf(Call& c) {
+    const Entity e = entity(c, 1, "the entity");
+    const std::string name(text(c, 2, "the garment's name"));
+    const Entity part = partNamed(c.vm.scene(), e, name);
+    Garment* g = part != kNullEntity ? c.vm.scene().registry().try_get<Garment>(part) : nullptr;
+    if (!g) fail("'{}' wears no '{}' (see dress)", c.vm.scene().name(e), name);
+    return *g;
+}
+
+int dress(Call& c) {
+    (void)c.vm.physics();
+    const Entity e = entity(c, 1, "the entity");
+    const std::string name(text(c, 2, "the model's name")), garment(text(c, 3, "the garment's name"));
+    if (!c.vm.desc.modelData) fail("this application gives scripts no models to dress");
+    const ModelData* model = c.vm.desc.modelData(name);
+    if (!model) fail("there is no model '{}'", name);
+    Options o(c, 4);
+    std::vector<std::string> over;
+    if (o.field("over")) {
+        if (lua_type(c.L, -1) == LUA_TSTRING) {
+            over.emplace_back(text(c, -1, "over"));
+        } else if (lua_istable(c.L, -1)) {
+            for (lua_Integer k = 1; lua_rawgeti(c.L, -1, k) != LUA_TNIL; ++k) {
+                over.emplace_back(text(c, -1, "a name in over"));
+                lua_pop(c.L, 1);
+            }
+            lua_pop(c.L, 1);
+        } else {
+            fail("over must be a name or a list of names, not {}", describe(c, -1));
+        }
+        lua_pop(c.L, 1);
+    }
+    GarmentDesc d;
+    readFabric(o, d.cloth);
+    f32 loose = 0.3f, sewn = std::numeric_limits<f32>::infinity(), within = 0.3f;
+    o.get("loose", loose);
+    o.get("sewnAbove", sewn);
+    o.get("within", within);
+    o.get("shape", d.cloth.shape);
+    o.get("inertia", d.cloth.inertia);
+    o.get("vertices", d.vertices);
+    o.get("range", d.range);
+    o.done();
+    if (!(loose >= 0.f) || !(within > 0.f) || !(d.range >= 0.f) || !(d.cloth.shape >= 0.f)) fail("loose, range and shape cannot be below 0, and within must be above");
+    if (!(d.cloth.inertia >= 0.f && d.cloth.inertia <= 1.f)) fail("inertia must be 0 to 1");
+    if (std::isfinite(sewn)) {
+        d.looseAt = [=](const Vertex& v) { return loose * std::clamp((sewn - v.position.y) / within, 0.f, 1.f); };
+    } else {
+        d.looseAt = [=](const Vertex&) { return loose; };
+    }
+    const auto known = [&](std::string_view part) {
+        if (partNamed(c.vm.scene(), e, part) == kNullEntity) fail("'{}' has no part '{}'", c.vm.scene().name(e), part);
+    };
+    known(garment);
+    for (const std::string& b : over) known(b);
+    const std::vector<std::string_view> names(over.begin(), over.end());
+    lua_pushboolean(c.L, c.vm.scene().dress(e, *model, garment, names, d) > 0);
+    return 1;
+}
+
+int undress(Call& c) {
+    const Entity e = entity(c, 1, "the entity");
+    const Entity part = partNamed(c.vm.scene(), e, text(c, 2, "the garment's name"));
+    const bool worn = part != kNullEntity && c.vm.scene().registry().all_of<Garment>(part);
+    if (worn) c.vm.scene().removeGarment(part);
+    lua_pushboolean(c.L, worn);
+    return 1;
+}
+
+int clothes(Call& c) {
+    const Entity e = entity(c, 1, "the entity");
+    const Entity part = partNamed(c.vm.scene(), e, text(c, 2, "the garment's name"));
+    if (part == kNullEntity || !c.vm.scene().registry().all_of<Garment>(part)) return 0;
+    return pushState(c, c.vm.scene().garmentCloth(part));
+}
+
+int setClothes(Call& c) {
+    Garment& g = garmentOf(c);
+    Options o(c, 3, false);
+    f32 range = g.desc.range;
+    o.get("active", g.active);
+    if (o.get("range", range) && !(range >= 0.f)) fail("range cannot be below 0");
+    o.done();
+    g.desc.range = range;
+    return 0;
 }
 
 /// The vertex closest to a point.
@@ -200,7 +309,8 @@ int pushCloth(Call& c) {
 
 void installCloth(lua_State* L, Vm& vm) {
     static constexpr Entry kScene[] = {{"cloth", call<makeCloth>}};
-    static constexpr Entry kMethods[] = {{"cloth", call<cloth>}, {"hold", call<hold>}, {"letGo", call<letGo>}, {"pushCloth", call<pushCloth>}};
+    static constexpr Entry kMethods[] = {{"cloth", call<cloth>}, {"hold", call<hold>}, {"letGo", call<letGo>}, {"pushCloth", call<pushCloth>},
+                                         {"dress", call<dress>}, {"undress", call<undress>}, {"clothes", call<clothes>}, {"setClothes", call<setClothes>}};
     lua_getfield(L, -1, "scene");
     addFunctions(L, vm, kScene);
     lua_pop(L, 1);
