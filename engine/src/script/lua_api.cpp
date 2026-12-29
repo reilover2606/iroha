@@ -24,7 +24,8 @@ struct EventName {
 };
 constexpr EventName kEvents[] = {{"update", LuaEvent::Update, true, false},       {"fixedUpdate", LuaEvent::FixedUpdate, true, false},
                                  {"touch", LuaEvent::Touch, true, true},          {"touchEnd", LuaEvent::TouchEnd, true, true},
-                                 {"animationEnd", LuaEvent::AnimationEnd, false, true}, {"destroy", LuaEvent::Destroy, false, true}};
+                                 {"animationEnd", LuaEvent::AnimationEnd, false, true}, {"destroy", LuaEvent::Destroy, false, true},
+                                 {"damage", LuaEvent::Damage, true, true}};
 
 LuaEvent eventNamed(std::string_view name, bool entity) {
     std::string all;

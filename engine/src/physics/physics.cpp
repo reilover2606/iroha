@@ -62,6 +62,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -228,6 +229,7 @@ struct BodySlot {
     VehicleHandle vehicle;
     glm::vec3 massOffset{0.f};
     f32 linearDamping = 0.f; ///< while it is no vehicle
+    bool watched = false;    ///< by watchBlows
     u32 stamp = 0;                  ///< of the last list it is in
 };
 
@@ -277,11 +279,13 @@ struct VehicleData {
         f32 grip = 1.f;        ///< on the surface below, set during the step
         struct Pose {
             f32 length = 0.f, steer = 0.f, turn = 0.f; ///< steer: right above 0. turn: radians rolled
+            f32 steerBent = 0.f; ///< WheelCondition::bent: it leans, too
         } before, now;
         WheelState state;
     };
     VehicleDesc desc;
     VehicleInput input;
+    VehicleCondition condition; ///< with all wheels
     BodyHandle body;
     NoClothFilter ground;
     JPH::Ref<JPH::VehicleConstraint> constraint;
@@ -415,6 +419,8 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener, 
     std::atomic<bool> woke = false; ///< a body woke or went away: look at the resting pairs
 
     std::vector<Contact> contacts;
+    std::vector<Blow> blows, struck; ///< of the last step; as the threads find them
+    std::atomic<u32> watched = 0;
     std::vector<BodyHandle> moved, placed, stopping, targeted;
     std::vector<BodyHandle> wasActive;
     u32 stamp = 0;
@@ -711,12 +717,46 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener, 
         if (over(b, a)) settings.mInvMassScale2 = settings.mInvInertiaScale2 = 0.f;
     }
 
-    void OnContactPersisted(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold&, JPH::ContactSettings& settings) override {
+    void OnContactPersisted(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold& manifold, JPH::ContactSettings& settings) override {
         runOver(a, b, settings);
+        if (watched > 0 && !settings.mIsSensor) strike(a, b, manifold);
+    }
+
+    void strike(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold& manifold) {
+        const BodyHandle ha = handle(a), hb = handle(b);
+        const BodySlot *sa = slots.get(ha), *sb = slots.get(hb);
+        if (!(sa && sa->watched) && !(sb && sb->watched)) return;
+        const JPH::uint count = manifold.mRelativeContactPointsOn1.size();
+        JPH::Vec3 at = JPH::Vec3::sZero();
+        for (JPH::uint k = 0; k < count; ++k) at += manifold.GetWorldSpaceContactPointOn1(k);
+        at /= static_cast<float>(std::max(count, 1u));
+        const JPH::Vec3 n = manifold.mWorldSpaceNormal, over = a.GetPointVelocity(at) - b.GetPointVelocity(at);
+        const f32 speed = over.Dot(n);
+        const JPH::Vec3 slide = over - n * speed;
+        const bool deep = manifold.mPenetrationDepth > -0.01f; // else it only comes close
+        if (speed < 0.5f && !(deep && slide.LengthSq() > 2.25f)) return;
+        const auto give = [&](const JPH::Body& body) {
+            if (!body.IsDynamic()) return 0.f;
+            const JPH::Vec3 turn = (at - body.GetCenterOfMassPosition()).Cross(n);
+            return body.GetMotionProperties()->GetInverseMass() + turn.Dot(body.GetInverseInertia().Multiply3x3(turn));
+        };
+        const f32 inverse = give(a) + give(b);
+        Blow i{.body = ha, .other = hb, .position = fromJolt(at), .normal = -fromJolt(n), .speed = std::max(speed, 0.f), .mass = inverse > 0.f ? 1.f / inverse : 0.f,
+                 .slide = fromJolt(slide), .radius = 0.f, .surface = surfaceOf(b.GetShape()->GetMaterial(manifold.mSubShapeID2), hb)};
+        for (JPH::uint k = 0; k < count; ++k) i.radius = std::max(i.radius, (manifold.GetWorldSpaceContactPointOn1(k) - at).Length());
+        const std::lock_guard lock(contactMutex);
+        if (sa && sa->watched) struck.push_back(i);
+        if (!sb || !sb->watched) return;
+        std::swap(i.body, i.other);
+        i.normal = -i.normal;
+        i.slide = -i.slide;
+        i.surface = surfaceOf(a.GetShape()->GetMaterial(manifold.mSubShapeID1), ha);
+        struck.push_back(i);
     }
 
     void OnContactAdded(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold& manifold, JPH::ContactSettings& settings) override {
         runOver(a, b, settings);
+        if (watched > 0 && !settings.mIsSensor) strike(a, b, manifold);
         const u64 key = pairKey(a.GetID(), b.GetID());
         const std::lock_guard lock(contactMutex);
         Pair& p = pairs[key];
@@ -823,6 +863,12 @@ struct Physics::Impl final : JPH::ContactListener, JPH::BodyActivationListener, 
     /// Turn what happened in the many places into one event for each two bodies.
     void collectContacts() {
         contacts.clear();
+        blows.clear();
+        std::swap(blows, struck);
+        std::ranges::sort(blows, [](const Blow& a, const Blow& b) { // the threads found them in any order
+            const auto key = [](const Blow& i) { return std::make_tuple(i.body.index, i.other.index, i.position.x, i.position.y, i.position.z); };
+            return key(a) < key(b);
+        });
         if (woke.exchange(false)) {
             for (const u64 key : resting) {
                 if (Pair& p = pairs[key]; !p.changed) {
@@ -1046,6 +1092,7 @@ void Physics::destroyBody(BodyHandle body) {
     const std::vector<JointHandle> attached = s->joints;
     for (const JointHandle j : attached) d.removeJoint(j);
     destroyVehicle(s->vehicle);
+    watchBlows(body, false);
     d.forget(body);
     d.wakeAround(s->id);
     d.bodies->RemoveBody(s->id);
@@ -1715,7 +1762,7 @@ glm::vec3 mainAxis(const glm::vec3& v) {
 }
 
 BodyPose wheelPose(const VehicleData& v, const VehicleData::Wheel& w, const VehicleData::Wheel::Pose& p) {
-    return {w.mount + w.down * p.length, glm::angleAxis(-p.steer, -w.down) * glm::angleAxis(-p.turn, v.right)};
+    return {w.mount + w.down * p.length, glm::angleAxis(-p.steer, -w.down) * glm::angleAxis(0.7f * p.steerBent, v.forward) * glm::angleAxis(-p.turn, v.right)};
 }
 
 } // namespace
@@ -1890,7 +1937,8 @@ void Physics::Impl::rebuild(VehicleData& v) {
         const BodyHandle h = handle(ground);
         w.state.surface = surfaceOf(ground.GetShape()->GetMaterial(part), h);
         // Friction 0.5 is what bodies have by default: the surface alone decides then.
-        const f32 factor = v.desc.surfaceGrip[static_cast<usize>(w.state.surface)] * std::sqrt(ground.GetFriction() / 0.5f);
+        const f32 factor = v.desc.surfaceGrip[static_cast<usize>(w.state.surface)] * std::sqrt(ground.GetFriction() / 0.5f) *
+                           (0.55f + 0.45f * v.condition.wheels[wheel].air);
         w.grip = v.desc.wheels[wheel].grip * factor;
         along *= factor;
         across *= factor;
@@ -1968,6 +2016,8 @@ void Physics::Impl::driveVehicle(VehicleData& v, f32 dt, f32 substep) {
     }
     ratio = std::abs(box.GetCurrentRatio()) * desc.finalDrive;
 
+    forward *= v.condition.engine;
+
     // Only as much drive and brake as the tires hold, by the loads of the last step, and by what
     // the corner needs of them.
     f32 surface = 0.f, drives = 0.f, held = std::numeric_limits<f32>::max();
@@ -1977,7 +2027,7 @@ void Physics::Impl::driveVehicle(VehicleData& v, f32 dt, f32 substep) {
     }
     for (usize k = 0; k < v.wheels.size(); ++k) {
         const VehicleData::Wheel& w = v.wheels[k];
-        if (desc.wheels[k].drive > 0.f) held = std::min(held, w.grip * w.state.load * w.radius * drives / desc.wheels[k].drive);
+        if (desc.wheels[k].drive > 0.f && !v.condition.wheels[k].lost) held = std::min(held, w.grip * w.state.load * w.radius * drives / desc.wheels[k].drive);
     }
     const glm::vec3 spin = fromJolt(bodies->GetAngularVelocity(body.id)), upward = turn * v.up;
     const f32 yaw = -glm::dot(spin, upward); // to the right
@@ -2022,9 +2072,10 @@ void Physics::Impl::driveVehicle(VehicleData& v, f32 dt, f32 substep) {
             own = turns ? std::atan(std::abs(ahead) * curve / std::max(1.f - inward * curve, 0.2f)) : std::abs(angle);
             own = std::copysign(own * std::min(std::abs(steer) / v.fullLock, 1.f), steer);
         }
-        v.wheels[k].settings->mMaxSteerAngle = desc.leans ? steer : own;
+        // For what does not lean, the whole angle: the driver's part and what is bent.
+        v.wheels[k].settings->mMaxSteerAngle = desc.leans ? steer : (angle == 0.f ? 0.f : own * side) + v.condition.wheels[k].bent;
     }
-    c.SetDriverInput(forward, desc.leans ? (v.fullLock > 0.f ? angle / v.fullLock : 0.f) : (angle == 0.f ? 0.f : side), brake, in.handBrake);
+    c.SetDriverInput(forward, desc.leans ? (v.fullLock > 0.f ? angle / v.fullLock : 0.f) : 1.f, brake, in.handBrake);
 
     if (v.state.wheelsOnGround > 0 && desc.antiSkid && !desc.leans && in.handBrake == 0.f && fast > 2.f) {
         // Turning faster than the wheels ask for, or the tires allow: the rear is on its way out.
@@ -2043,7 +2094,10 @@ void Physics::Impl::driveVehicle(VehicleData& v, f32 dt, f32 substep) {
     if (v.state.wheelsOnGround > 0) {
         f32 soft = 0.f;
         // A wheel that has sunk in climbs out of its own rut all the time.
-        for (const VehicleData::Wheel& w : v.wheels) soft += w.share * (rollingResistance(w.state.surface) + 0.2f * std::sqrt(w.state.sink / (2.f * w.radius)));
+        for (usize k = 0; k < v.wheels.size(); ++k) {
+            const VehicleData::Wheel& w = v.wheels[k];
+            soft += w.share * (rollingResistance(w.state.surface) + 0.2f * std::sqrt(w.state.sink / (2.f * w.radius)) + 0.08f * (1.f - v.condition.wheels[k].air));
+        }
         slows -= turn * v.forward * (body.mass * std::clamp(speed / dt, -kGravity * soft, kGravity * soft));
     }
     bodies->AddForce(body.id, toJolt(slows), JPH::EActivation::DontActivate);
@@ -2107,7 +2161,10 @@ void Physics::Impl::readVehicle(VehicleData& v, f32 dt, f32 substep) {
         }
         out.sink += (sinks - out.sink) * std::min(dt / 0.12f, 1.f);
         if (out.sink < 1e-4f && sinks == 0.f) out.sink = 0.f;
-        w.settings->mRadius = w.radius - out.sink;
+        const WheelCondition& state = v.condition.wheels[k];
+        // A lost wheel is one that is too small to reach the ground.
+        w.settings->mRadius = state.lost ? 0.05f * w.radius : w.radius * (0.86f + 0.14f * state.air) - out.sink;
+        w.now.steerBent = state.bent;
         if (!out.onGround) continue;
         ++s.wheelsOnGround;
         out.contact = fromJolt(j.GetContactPosition());
@@ -2162,6 +2219,7 @@ Expected<VehicleHandle> Physics::createVehicle(BodyHandle body, const VehicleDes
     destroyVehicle(s->vehicle);
     auto data = std::make_unique<VehicleData>();
     data->desc = desc;
+    data->condition.wheels.resize(desc.wheels.size());
     data->body = body;
     data->state.rpm = desc.idleRpm;
     d.rebuild(*data);
@@ -2194,6 +2252,27 @@ bool Physics::valid(VehicleHandle vehicle) const { return impl_->vehicles.get(ve
 BodyHandle Physics::bodyOf(VehicleHandle vehicle) const {
     const VehicleSlot* v = impl_->vehicles.get(vehicle);
     return v ? v->data->body : BodyHandle{};
+}
+
+void Physics::setCondition(VehicleHandle vehicle, const VehicleCondition& condition) {
+    Impl& d = *impl_;
+    VehicleSlot* v = d.vehicles.get(vehicle);
+    if (!v) return;
+    VehicleData& data = *v->data;
+    VehicleCondition now = condition;
+    now.wheels.resize(data.desc.wheels.size());
+    now.engine = std::isfinite(now.engine) ? std::clamp(now.engine, 0.f, 1.f) : 1.f;
+    for (WheelCondition& w : now.wheels) {
+        w.air = std::isfinite(w.air) ? std::clamp(w.air, 0.f, 1.f) : 1.f;
+        w.bent = std::isfinite(w.bent) ? std::clamp(w.bent, -0.6f, 0.6f) : 0.f;
+    }
+    data.condition = std::move(now);
+    d.bodies->ActivateBody(d.slots.get(data.body)->id); // it may sink onto a corner
+}
+
+VehicleCondition Physics::condition(VehicleHandle vehicle) const {
+    const VehicleSlot* v = impl_->vehicles.get(vehicle);
+    return v ? v->data->condition : VehicleCondition{};
 }
 
 std::vector<VehicleHandle> Physics::vehicles() const {
@@ -2937,6 +3016,13 @@ void Physics::step(f32 dt) {
 }
 
 std::span<const Contact> Physics::contacts() const { return impl_->contacts; }
+std::span<const Blow> Physics::blows() const { return impl_->blows; }
+void Physics::watchBlows(BodyHandle body, bool watch) {
+    BodySlot* s = impl_->own(body);
+    if (!s || s->watched == watch) return;
+    s->watched = watch;
+    impl_->watched += watch ? 1u : ~0u;
+}
 std::span<const BodyHandle> Physics::moved() const { return impl_->moved; }
 
 bool Physics::touching(BodyHandle a, BodyHandle b) const {

@@ -1909,6 +1909,21 @@ leaning, trailers, and the same drive with one thread and four.
 - **Puffs** (`ground_puffs.slang`, hook AfterTransparency) are closed formulas of a burst and the time, like WaterSpray's drops (`iroha/airborne.slang` is shared), sorted by burst, and fade
   by their own thickness in front of the scene's depth.
 
+### Damage (M54)
+
+- **Blows, not contacts.** The contact listener writes down what strikes a watched body, before the solver has stopped it: speed along the normal, slide across it, and the mass
+  that is felt there (inverse masses and inertias of both). The threads find them in any order, so they are sorted. `Contact` could not serve: it tells only of the first touch.
+- **Depth of a dent** = 0.034 m for each m/s beyond `yield`, times the square root of the share of the body's own mass that is stopped. Half a meter at 55 km/h into a wall,
+  as crash tests have it, and next to nothing for a crate.
+- **Bending** (`dents.cpp`). At the first dent long edges are halved until none exceeds `detail`; whether one is halved depends on the edge alone, so both of its triangles agree
+  and no gap opens. Vertices within reach move along the blow by a bell curve, times noise that depends on the place at rest: what coincided still does. Farther in they move less,
+  as the metal in front folds up. Normals change by as much as those of their triangles did, so smooth surfaces stay smooth and hard edges hard.
+- **Parts** collect the blows that reach their boxes. A loose one is a damped pendulum about its hinge under gravity, the body's acceleration and the wind of driving, not a
+  body: it costs nothing and cannot jam. Off, it is a body that takes the speed of the place it hung at, and does not collide with what it came from.
+- **Wheels.** A bent one is added to its steering angle, a flat one is smaller and grips less, a lost one is too small to reach the ground, so the chassis comes down on
+  that corner. The vehicle itself stays as it is: nothing is rebuilt in a crash.
+- `repair` puts back meshes, parents and transforms as they were when the body was first stepped.
+
 ### Cloth (M49)
 
 On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own. `cloth_solver.cpp` adds what they lack.

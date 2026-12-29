@@ -481,6 +481,97 @@ int vehicle(Call& c) {
     return 1;
 }
 
+// -- Damage ---------------------------------------------------------------------------------------
+
+constexpr std::string_view kPartKinds[] = {"panel", "glass"};
+constexpr std::string_view kDamageKinds[] = {"blow", "scrape", "partLoose", "partLost", "glassBroke", "lampBroke", "wheelBent", "tireBurst", "wheelLost", "engineDied"};
+int setDamage(Call& c) {
+    Scene& s = c.vm.scene();
+    const Entity e = self(c);
+    if (c.count() >= 2 && lua_isnil(c.L, 2)) {
+        s.removeDamage(e);
+        return 0;
+    }
+    DamageDesc d;
+    if (c.count() < 2) lua_newtable(c.L);
+    Options o(c, 2, false);
+    if (o.field("parts")) {
+        if (!lua_istable(c.L, -1)) fail("parts must be a list of tables");
+        for (lua_Integer k = 1; lua_rawgeti(c.L, -1, k) != LUA_TNIL; ++k) {
+            if (k > 256) fail("at most 256 parts");
+            DamagePart p;
+            Options part(c, lua_gettop(c.L), false);
+            if (!part.get("entity", p.entity)) fail("a part needs an entity");
+            Entity up = p.entity;
+            while (up != e && up != kNullEntity) up = s.parent(up);
+            if (up != e || p.entity == e) fail("'{}' is not below '{}'", s.name(p.entity), s.name(e));
+            part.choice("kind", kPartKinds, p.kind);
+            part.get("toughness", p.toughness);
+            part.get("mass", p.mass);
+            part.get("hinge", p.hinge);
+            part.get("axis", p.axis);
+            part.get("opens", p.opens);
+            part.done();
+            d.parts.push_back(p);
+            lua_pop(c.L, 1);
+        }
+        lua_pop(c.L, 2);
+    }
+    o.get("toughness", d.toughness);
+    o.get("yield", d.yield);
+    o.get("maxDent", d.maxDent);
+    o.get("wheels", d.wheels);
+    o.get("engine", d.engine);
+    o.get("engineRadius", d.engineRadius);
+    o.get("lostLife", d.lostLife);
+    o.done();
+    const RigidBody* rb = s.registry().try_get<RigidBody>(e);
+    if (!rb || rb->desc.type != BodyType::Dynamic) fail("'{}' needs a dynamic body first (see entity:setBody)", s.name(e));
+    s.setDamage(e, std::move(d));
+    return 0;
+}
+const Damage& damageOf(Call& c, Entity e) {
+    const Damage* d = c.vm.scene().damage(e);
+    if (!d) fail("'{}' takes no damage (see entity:setDamage)", c.vm.scene().name(e));
+    return *d;
+}
+int damage(Call& c) {
+    const Entity e = self(c);
+    const Damage* d = c.vm.scene().damage(e);
+    if (!d) return 0;
+    lua_newtable(c.L);
+    setField(c.L, "taken", static_cast<f64>(d->taken));
+    setField(c.L, "engine", static_cast<f64>(d->condition.engine));
+    u32 lost = 0;
+    for (const Damage::Part& p : d->parts) lost += p.lost ? 1 : 0;
+    setField(c.L, "partsLost", static_cast<f64>(lost));
+    lua_newtable(c.L);
+    for (usize k = 0; k < d->condition.wheels.size(); ++k) {
+        const WheelCondition& w = d->condition.wheels[k];
+        lua_newtable(c.L);
+        setField(c.L, "flat", w.air < 0.5f);
+        setField(c.L, "bent", static_cast<f64>(w.bent));
+        setField(c.L, "lost", w.lost);
+        lua_rawseti(c.L, -2, static_cast<lua_Integer>(k) + 1);
+    }
+    lua_setfield(c.L, -2, "wheels");
+    return 1;
+}
+int repair(Call& c) {
+    const Entity e = self(c);
+    (void)damageOf(c, e);
+    c.vm.scene().repair(e);
+    return 0;
+}
+int dent(Call& c) {
+    const Entity e = self(c);
+    (void)damageOf(c, e);
+    const glm::vec3 at = vector(c, 2, "the point"), into = vector(c, 3, "the direction");
+    const f32 depth = number(c, 4, "the depth"), radius = numberOr(c, 5, 0.3f, "the radius");
+    c.vm.scene().hitDamage(e, at, into, depth, radius);
+    return 0;
+}
+
 // -- Ragdolls -------------------------------------------------------------------------------------
 
 Ragdoll& ragdollOf(Call& c) {
@@ -861,6 +952,26 @@ void updatePhysics(Vm& vm) {
         forgetListeners(vm, id);
     }
 
+    // Damage. Listeners may change anything: work on a copy.
+    if (const auto news = s.stepDamageEvents(); !news.empty() && !vm.listeners.empty()) {
+        const std::vector<DamageEvent> events(news.begin(), news.end());
+        for (const DamageEvent& d : events) {
+            const auto details = [&](lua_State* L) {
+                lua_newtable(L);
+                setField(L, "kind", kDamageKinds[static_cast<usize>(d.kind)]);
+                setField(vm, L, "entity", d.entity);
+                setField(vm, L, "part", d.part);
+                setField(vm, L, "position", d.position);
+                setField(vm, L, "normal", d.normal);
+                setField(L, "strength", static_cast<f64>(d.strength));
+                setField(L, "surface", kSurfaceNames[static_cast<usize>(d.surface)]);
+                return 1;
+            };
+            vm.emit(LuaEvent::Damage, d.entity, details);
+            vm.emit(LuaEvent::Damage, kNullEntity, details);
+        }
+    }
+
     // Collisions. Listeners may change anything: work on a copy.
     const std::span<const Contact> now = p->contacts();
     if (now.empty() || vm.listeners.empty()) return;
@@ -935,6 +1046,10 @@ void installPhysics(lua_State* L, Vm& vm) {
                                          {"vehicle", call<vehicle>},
                                          {"setLamps", call<setLamps>},
                                          {"lamps", call<switchLamps>},
+                                         {"setDamage", call<setDamage>},
+                                         {"damage", call<damage>},
+                                         {"repair", call<repair>},
+                                         {"dent", call<dent>},
                                          {"setRagdoll", call<setRagdoll>},
                                          {"goLimp", call<goLimp>},
                                          {"recover", call<recover>},

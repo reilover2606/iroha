@@ -132,6 +132,7 @@
 //   --cloth         a flag, washing, a curtain, a laid table, a hammock and a cart under sail, in the wind
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
+//   --crash N       --vehicles, with the car going into a concrete block at N m/s
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
 //                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
@@ -140,6 +141,7 @@
 //   --clothes       people in shirt, skirt and cape who walk, run, spin, bend, wave and sit
 //   --clothes-test  dress a mannequin, move it, and check that its clothes stay on and outside (no window)
 //   --cloth-test    hang, drape, blow, pull and tear cloth, and exit (no window)
+//   --vehicle-scene-test  check vehicles' lamps, tracks and damage in a scene, and exit; part of --self-test
 //   --clothes-scene-test  check Scene::dress and what is drawn of it, and exit; part of --self-test
 //   --cloth-scene-test  check cloth that is an entity, and what is drawn of it, and exit; part of --self-test
 //   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
@@ -456,6 +458,7 @@ struct SandboxOptions {
     bool drift = false;            ///< --drift: the car of --vehicles turns on the spot
     bool groundEffects = true;
     bool trackSamples = false;
+    f32 crash = 0.f; ///< --crash: m/s at which the car of --vehicles goes into a wall
     bool vehicleLights = false;
     f32 wetness = 0.f;
     bool ragdolls = false;
@@ -474,6 +477,7 @@ struct SandboxOptions {
     bool ragdollTest = false;
     bool clothSceneTest = false;
     bool clothesSceneTest = false;
+    bool vehicleSceneTest = false;
     std::string script;
     bool sounds = false;
     u32 waterCells = 128;
@@ -615,6 +619,12 @@ protected:
         if (options_.ragdollTest) {
             const bool good = testSceneRagdolls();
             requestQuit(good ? 0 : 4);
+            return true;
+        }
+
+        if (options_.vehicleSceneTest) {
+            const int failed = sandbox::testVehicleEffects(*renderer(), *gpu_, boxMesh()) + sandbox::testVehicleDamage(*renderer(), *gpu_);
+            requestQuit(failed == 0 ? 0 : 4);
             return true;
         }
 
@@ -1204,6 +1214,7 @@ protected:
         }
         if (groundEffects_ && physics_) {
             groundEffects_->from(*physics_, static_cast<f32>(time().interpolationAlpha), waterDt);
+            scene_->showDamage(*groundEffects_, waterDt);
             groundEffects_->addPasses(f, view, waterDt);
         }
         if (worldSounds_) playWorldSounds(view, waterDt);
@@ -2177,6 +2188,7 @@ private:
         course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
         if (options_.drift) course_->drift();
         if (options_.vehicleLights) course_->lights(true);
+        if (options_.crash > 0.f) course_->crash(options_.crash);
         if (options_.groundEffects && !groundEffects_) {
             if (auto e = GroundEffects::create(*renderer())) groundEffects_ = std::move(*e);
             else log::error("GroundEffects: {}", e.error().message);
@@ -4759,6 +4771,7 @@ private:
                 if (auto spray = WaterSpray::create(*renderer(), {.maxDrops = 2000})) testSpray_ = std::move(*spray);
             }
             check(sandbox::testVehicleEffects(*renderer(), *gpu_, boxMesh()) == 0, "vehicles' lamps, tracks and dust");
+            check(sandbox::testVehicleDamage(*renderer(), *gpu_) == 0, "vehicles' damage");
             startFloatTest();
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
@@ -7208,6 +7221,8 @@ int main(int argc, char** argv) {
             options.clothes = true;
         } else if (arg == "--ragdolls") {
             options.ragdolls = true;
+        } else if (arg == "--vehicle-scene-test") {
+            options.vehicleSceneTest = true;
         } else if (arg == "--clothes-scene-test") {
             options.clothesSceneTest = true;
         } else if (arg == "--cloth-scene-test") {
@@ -7216,6 +7231,9 @@ int main(int argc, char** argv) {
             options.ragdollTest = true;
         } else if (arg == "--drift") {
             options.vehicles = options.drift = true;
+        } else if (arg == "--crash" && i + 1 < argc) {
+            options.vehicles = true;
+            parseNumber(argv[++i], options.crash);
         } else if (arg == "--track-samples") {
             options.vehicles = options.trackSamples = true;
         } else if (arg == "--vehicle-lights") {

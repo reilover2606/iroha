@@ -48,12 +48,31 @@ MeshHandle makeDrum(GpuScene& gpu) {
     return gpu.createMesh(vertices, indices, "drum").value_or(MeshHandle{});
 }
 
+/// What the sandbox's box mesh is, to dent it.
+std::shared_ptr<const MeshData> makeBoxData() {
+    auto m = std::make_shared<MeshData>();
+    m->name = "box";
+    const glm::vec3 axes[3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+    for (usize a = 0; a < 3; ++a) {
+        for (const f32 sign : {1.f, -1.f}) {
+            const glm::vec3 n = axes[a] * sign, t = axes[(a + 1) % 3] * sign, b = glm::cross(n, t);
+            const u32 base = static_cast<u32>(m->vertices.size());
+            for (int k = 0; k < 4; ++k) {
+                const glm::vec2 st((k & 1) ? 1.f : -1.f, (k & 2) ? 1.f : -1.f);
+                m->vertices.push_back({.position = 0.5f * (n + st.x * t + st.y * b), .normal = n, .tangent = glm::vec4(t, 1.f), .uv = st * 0.5f + 0.5f});
+            }
+            for (const u32 i : {0u, 1u, 3u, 0u, 3u, 2u}) m->indices.push_back(base + i);
+        }
+    }
+    return m;
+}
+
 glm::quat turn(const glm::vec3& axis, f32 degrees) { return glm::angleAxis(glm::radians(degrees), axis); }
 
 } // namespace
 
 VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, ModelHandle robot, const glm::vec3& origin)
-    : scene_(scene), box_(box), drum_(makeDrum(scene.gpu())), origin_(origin), robot_(robot) {
+    : scene_(scene), box_(box), drum_(makeDrum(scene.gpu())), boxData_(makeBoxData()), origin_(origin), robot_(robot) {
     asphalt_ = paint("asphalt", {0.09f, 0.09f, 0.095f}, 0.9f);
     line_ = paint("road paint", {0.75f, 0.73f, 0.66f}, 0.7f);
     gravel_ = paint("gravel", {0.33f, 0.28f, 0.21f}, 1.f);
@@ -99,6 +118,9 @@ VehicleDemo::VehicleDemo(Scene& scene, MeshHandle box, ModelHandle robot, const 
     }
     for (const f32 x : {-4.f, 4.f}) fixed("bump", line_, StepSurface::Stone, {x, 0.f, kTruckLane}, {0.5f, 0.12f, 4.f});
 
+    // For the car to go into, off the lanes.
+    fixed("concrete block", white_, StepSurface::Stone, {8.f, 0.75f, 1.2f}, {1.f, 1.5f, 3.f});
+
     makeCar();
     makeBike();
     makeTruck();
@@ -112,8 +134,11 @@ MaterialHandle VehicleDemo::paint(std::string_view name, const glm::vec3& color,
 Entity VehicleDemo::part(Entity parent, MaterialHandle material, const glm::vec3& at, const glm::vec3& size, const glm::quat& rotation) {
     const Entity e = scene_.createEntity("part", parent, Transform{.position = at, .rotation = rotation, .scale = size});
     scene_.setMesh(e, box_, material);
+    scene_.setDentable(e, boxData_);
     return e;
 }
+
+DamagePart& VehicleDemo::weak(Driver& d, Entity entity, DamagePartKind kind) { return d.damage.parts.emplace_back(DamagePart{.entity = entity, .kind = kind}); }
 
 void VehicleDemo::fixed(std::string_view name, MaterialHandle material, StepSurface surface, const glm::vec3& at, const glm::vec3& size, const glm::quat& rotation) {
     const Entity e = scene_.createEntity(name, kNullEntity, Transform{.position = origin_ + at, .rotation = rotation, .scale = size});
@@ -150,10 +175,12 @@ void VehicleDemo::addWheel(Driver& d, const WheelDesc& wheel) {
 
 void VehicleDemo::place(Driver& d) {
     d.desc.surfaceSink = VehicleDesc::softGround();
+    scene_.repair(d.entity);
     scene_.setTransform(d.entity, d.start);
     scene_.setRigidBody(d.entity, d.body);
     scene_.setVehicle(d.entity, d.desc, d.wheels);
     if (!scene_.vehicleLights(d.entity)) scene_.setVehicleLights(d.entity, d.lamps);
+    if (!scene_.damage(d.entity)) scene_.setDamage(d.entity, d.damage);
 }
 
 void VehicleDemo::lamp(Driver& d, VehicleLampKind kind, const glm::vec3& at, const glm::vec3& size) {
@@ -176,16 +203,35 @@ void VehicleDemo::makeCar() {
     // Ahead is -Z; the lanes begin toward +X.
     d.start = {.position = lane(d.lane, 2.f).first, .rotation = turn({0.f, 1.f, 0.f}, -90.f)};
     d.entity = scene_.createEntity("car", kNullEntity, d.start);
-    part(d.entity, red_, {0.f, 0.62f, 0.f}, {1.7f, 0.42f, 4.2f});
-    part(d.entity, dark_, {0.f, 0.4f, 0.f}, {1.35f, 0.2f, 4.3f});
-    part(d.entity, glass_, {0.f, 1.02f, 0.3f}, {1.42f, 0.42f, 1.9f});
-    part(d.entity, glass_, {0.f, 0.93f, -0.72f}, {1.4f, 0.06f, 0.75f}, turn({1.f, 0.f, 0.f}, 38.f));
+    part(d.entity, red_, {0.f, 0.62f, 0.f}, {1.62f, 0.4f, 3.9f});
+    part(d.entity, dark_, {0.f, 0.4f, 0.f}, {1.35f, 0.2f, 3.9f});
+    part(d.entity, dark_, {0.f, 1.02f, 0.35f}, {1.3f, 0.4f, 1.6f}); // what is behind the windows
     part(d.entity, red_, {0.f, 1.25f, 0.35f}, {1.44f, 0.05f, 1.7f});
+    const auto hang = [&](Entity e, f32 toughness, f32 mass, const glm::vec3& hinge, const glm::vec3& axis, f32 opens) {
+        DamagePart& p = weak(d, e);
+        p.toughness = toughness;
+        p.mass = mass;
+        p.hinge = hinge;
+        p.axis = axis;
+        p.opens = opens;
+    };
+    hang(part(d.entity, red_, {0.f, 0.84f, -1.3f}, {1.56f, 0.05f, 1.25f}), 2.2f, 18.f, {0.f, 0.84f, -0.68f}, {1.f, 0.f, 0.f}, 1.2f); // hood
+    hang(part(d.entity, red_, {0.f, 0.84f, 1.6f}, {1.56f, 0.05f, 0.68f}), 1.6f, 15.f, {0.f, 0.84f, 1.26f}, {-1.f, 0.f, 0.f}, 1.2f);   // trunk lid
+    hang(part(d.entity, dark_, {0.f, 0.48f, -2.02f}, {1.7f, 0.2f, 0.16f}), 1.3f, 9.f, {0.8f, 0.48f, -2.02f}, {0.f, 0.f, 1.f}, 0.22f);
+    hang(part(d.entity, dark_, {0.f, 0.48f, 2.02f}, {1.7f, 0.2f, 0.16f}), 1.3f, 9.f, {0.8f, 0.48f, 2.02f}, {0.f, 0.f, 1.f}, 0.22f);
+    for (const f32 x : {-1.f, 1.f}) {
+        const Entity door = part(d.entity, red_, {0.83f * x, 0.63f, 0.2f}, {0.05f, 0.42f, 1.2f});
+        hang(door, 1.2f, 22.f, {0.83f * x, 0.63f, -0.4f}, {0.f, x, 0.f}, 1.1f);
+        hang(part(d.entity, dark_, {0.92f * x, 0.9f, -0.42f}, {0.18f, 0.1f, 0.06f}), 0.4f, 1.f, {}, {}, 0.f); // mirror
+        weak(d, part(d.entity, glass_, {0.69f * x, 1.03f, 0.35f}, {0.04f, 0.38f, 1.62f}), DamagePartKind::Glass);
+    }
+    weak(d, part(d.entity, glass_, {0.f, 1.04f, -0.6f}, {1.38f, 0.04f, 0.56f}, turn({1.f, 0.f, 0.f}, -45.f)), DamagePartKind::Glass);
+    weak(d, part(d.entity, glass_, {0.f, 1.04f, 1.24f}, {1.38f, 0.04f, 0.44f}, turn({1.f, 0.f, 0.f}, 65.f)), DamagePartKind::Glass);
     for (const f32 x : {-0.62f, 0.62f}) {
-        lamp(d, VehicleLampKind::Head, {x, 0.66f, -2.1f}, {0.32f, 0.14f, 0.04f});
-        lamp(d, VehicleLampKind::Tail, {x, 0.7f, 2.1f}, {0.36f, 0.12f, 0.04f});
-        lamp(d, VehicleLampKind::Reverse, {0.6f * x, 0.7f, 2.1f}, {0.1f, 0.1f, 0.04f});
-        for (const f32 z : {-2.1f, 2.1f}) lamp(d, x < 0.f ? VehicleLampKind::Left : VehicleLampKind::Right, {1.29f * x, 0.68f, z}, {0.09f, 0.13f, 0.06f});
+        lamp(d, VehicleLampKind::Head, {x, 0.69f, -1.96f}, {0.32f, 0.14f, 0.04f});
+        lamp(d, VehicleLampKind::Tail, {x, 0.7f, 1.96f}, {0.36f, 0.12f, 0.04f});
+        lamp(d, VehicleLampKind::Reverse, {0.6f * x, 0.7f, 1.96f}, {0.1f, 0.1f, 0.04f});
+        for (const f32 z : {-1.95f, 1.95f}) lamp(d, x < 0.f ? VehicleLampKind::Left : VehicleLampKind::Right, {1.25f * x, 0.68f, z}, {0.08f, 0.13f, 0.06f});
     }
     d.body = {.type = BodyType::Dynamic,
               .shapes = {PhysicsShape::box({0.85f, 0.26f, 2.1f}, {0.f, 0.6f, 0.f}), PhysicsShape::box({0.7f, 0.2f, 0.95f}, {0.f, 1.05f, 0.3f})},
@@ -270,7 +316,8 @@ void VehicleDemo::makeTruck() {
     d.start = {.position = lane(d.lane, 4.f).first, .rotation = turn({0.f, 1.f, 0.f}, -90.f)};
     d.entity = scene_.createEntity("truck", kNullEntity, d.start);
     part(d.entity, blue_, {0.f, 1.75f, -2.1f}, {2.3f, 1.9f, 1.7f});
-    part(d.entity, glass_, {0.f, 2.15f, -2.94f}, {2.05f, 0.75f, 0.06f});
+    weak(d, part(d.entity, glass_, {0.f, 2.15f, -2.96f}, {2.05f, 0.75f, 0.06f}), DamagePartKind::Glass);
+    d.damage.toughness = 1.5f;
     part(d.entity, dark_, {0.f, 0.8f, 0.f}, {1.f, 0.26f, 5.9f});
     part(d.entity, white_, {0.f, 1.75f, 1.05f}, {2.3f, 1.6f, 4.1f});
     for (const f32 x : {-0.9f, 0.9f}) {
@@ -381,6 +428,13 @@ VehicleInput VehicleDemo::follow(const Driver& d) const {
 
 void VehicleDemo::beforeStep(f32 dt) {
     time_ += dt;
+    if (const BodyHandle b = scene_.body(drivers_[0].entity); crashIn_ > 0.f && b.valid()) {
+        crashIn_ = 0.f;
+        // Ahead of it is only the left half of the car's way.
+        scene_.physics()->setPose(b, {.position = origin_ + glm::vec3(-6.f, 0.02f, 0.f), .rotation = turn({0.f, 1.f, 0.f}, -90.f)});
+        scene_.physics()->setVelocity(b, {crashSpeed_, 0.f, 0.f});
+        scene_.physics()->setAngularVelocity(b, glm::vec3(0.f));
+    }
     if (const BodyHandle b = scene_.body(drivers_[1].entity); b.valid()) bikeVelocity_ = scene_.physics()->velocity(b);
     hitch();
     for (usize k = 0; k < drivers_.size(); ++k) {
@@ -494,6 +548,16 @@ void VehicleDemo::samples(GroundEffects& effects) {
     }
 }
 
+void VehicleDemo::crash(f32 speed) {
+    crashSpeed_ = speed;
+    crashIn_ = 1.f;
+    drifting_ = false;
+    manual_[0] = true;
+    watched_ = 0;
+    input_ = {};
+    scene_.repair(drivers_[0].entity);
+}
+
 void VehicleDemo::drift() {
     drifting_ = true;
     VehicleDesc& e = drivers_[0].desc;
@@ -510,7 +574,8 @@ void VehicleDemo::sound(WorldSounds& sounds, f32 alpha) const {
 void VehicleDemo::report() const {
     for (const Driver* d : {&drivers_[0], &drivers_[1], &drivers_[2], &trailer_}) {
         const glm::vec3 up = scene_.transform(d->entity).rotation * glm::vec3(0.f, 1.f, 0.f);
-        log::info("Vehicles: the {} covered {:.0f} m, up to {:.1f} m/s, {:.2f} s in the air, {}", d->name, d->covered, d->fastest, d->air, up.y > 0.5f ? "upright" : "FALLEN OVER");
+        log::info("Vehicles: the {} covered {:.0f} m, up to {:.1f} m/s, {:.2f} s in the air, {}, {:.2f} m of dents", d->name, d->covered, d->fastest, d->air, up.y > 0.5f ? "upright" : "FALLEN OVER",
+                  scene_.damage(d->entity) ? scene_.damage(d->entity)->taken : 0.f);
     }
     log::info("Vehicles: the trailer is {}; {:.2f} ms a step", scene_.physics()->valid(hitch_) ? "hitched" : "LOOSE", scene_.physics()->stats().stepMs);
 }
@@ -526,6 +591,14 @@ void VehicleDemo::gui() {
         view_.reset();
     }
     if (ImGui::Button("start over##vehicles")) reset();
+    ImGui::SameLine();
+    if (ImGui::Button("crash the car")) crash(crashSpeed_);
+    ImGui::SameLine();
+    if (ImGui::Button("repair all")) {
+        for (const Driver& d : drivers_) scene_.repair(d.entity);
+        scene_.repair(trailer_.entity);
+    }
+    ImGui::SliderFloat("crash at (m/s)", &crashSpeed_, 3.f, 35.f, "%.0f");
     const Physics& p = *scene_.physics();
     for (usize k = 0; k < drivers_.size(); ++k) {
         Driver& d = drivers_[k];
@@ -537,6 +610,11 @@ void VehicleDemo::gui() {
         ImGui::SameLine();
         bool alone = !manual_[k];
         if (ImGui::Checkbox("drives itself", &alone)) manual_[k] = !alone;
+        if (const Damage* broken = scene_.damage(d.entity); broken && broken->taken > 0.f) {
+            const auto lost = std::ranges::count_if(broken->parts, [](const Damage::Part& q) { return q.lost; });
+            const auto flat = std::ranges::count_if(broken->condition.wheels, [](const WheelCondition& w) { return w.air < 0.5f; });
+            ImGui::Text("  engine %.0f %%, %d parts lost, %d tires flat", static_cast<f64>(100.f * broken->condition.engine), static_cast<int>(lost), static_cast<int>(flat));
+        }
         if (watched_ == k && ImGui::TreeNode("help and tuning")) {
             VehicleDesc& e = d.desc;
             bool changed = ImGui::Checkbox("steering assistant", &e.steerAssist);

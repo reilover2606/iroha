@@ -214,6 +214,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--drift` | `--vehicles`, with the car spinning its tires in circles: skid marks and smoke |
 | `--vehicle-lights` | `--vehicles` with the lamps on (try `--preset night`) |
 | `--track-samples` | Tracks on a sheet of each kind of ground, in the middle of the course |
+| `--crash N` | `--vehicles`, with the car going into a concrete block at N m/s. The "Physics" panel does it again, and repairs. |
 | `--wet`, `--no-ground-effects` | Spray instead of dust and smoke; none of it |
 | `--geometry-test` | Create, replace and destroy 24 large meshes, and check that the memory of the vertex and index buffers follows. Quits when it is done, after about 300 frames. Exits with code 4 on a failed check. |
 | `--no-sparse-geometry` | `GpuSceneConfig::sparseGeometry` off: those buffers are copied to larger and smaller ones. |
@@ -265,6 +266,7 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--ragdolls` | Add a stage where robots go their rounds, are knocked down by balls, fall down stairs, and get up again; one hangs from a bar, one has a limp arm. V throws a ball, K knocks everybody down. In `--vehicles`, a crash (or T) throws the rider off the motorcycle; R puts them back. |
 | `--ragdoll-test` | Check ragdolls and exit (4 if a check fails). Needs a GPU, as models do; part of `--self-test`. |
 | `--vehicle-test` | Accelerate, brake, turn, climb, jump and lean without a window or a GPU, then exit (4 if a check fails). Takes a second. |
+| `--vehicle-scene-test` | Check vehicles' lamps, tracks and damage in a scene, then exit (4 if a check fails). Needs a GPU; part of `--self-test`. |
 | `--script F` | Run a Lua file with the engine's functions ([scripting.md](scripting.md)). `apps/sandbox/assets/scripts/guard.lua` is a guard who walks his round, sees a visitor and runs after him. Its globals `eye` and `target` place the camera. Exits with 4 after an error in the script. |
 | `--script-test` | Check vectors, events, timers, sounds, errors and lifetimes of the Lua functions without a window or a GPU, then exit (4 if a check fails). `--self-test` checks the rest. |
 | `--floaters` | Implies `--ocean`. Add a boat, a raft, crates and buoys that ride the waves; with `--shore` off its beach. |

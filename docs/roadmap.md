@@ -58,6 +58,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M51** | Geometry memory: the shared vertex and index buffers grow and shrink in blocks, without copies, and hold a clustered mesh's triangles once | done |
 | **M52** | Ray-traced reflections: true mirrors, polished floors and metals show what is off screen and behind the camera; instances that only mirrors show | done |
 | **M53** | Tracks and effects of vehicles: skid marks, ruts in soft ground, smoke, dust, spray, stones, dirty tires; lamps that follow brakes and gears | done |
+| **M54** | Damage: dents where something was hit, parts that hang loose and fall off, breaking glass and lamps, bent, flat and lost wheels, weak engines; repair | done |
 
 ## Later
 

@@ -51,6 +51,10 @@ void Scene::setPhysics(Physics* physics) {
         v.vehicle = {}; // gone with its body
         v.failed = false;
     }
+    for (auto [e, d] : registry_.view<Damage>().each()) {
+        d.watched = {};
+        d.told = {};
+    }
     for (auto [e, c] : registry_.view<Cloth>().each()) {
         if (physics_) physics_->destroyCloth(c.cloth);
         c.cloth = {};
@@ -345,6 +349,7 @@ void Scene::stepPhysics(f32 dt) {
     }
     registry_.clear<BodyMoved>();
     syncVehicles();
+    readyDamage();
     syncRagdolls();
     for (auto [e, c] : registry_.view<CharacterController>().each()) {
         const glm::vec3 position(registry_.get<WorldTransform>(e).matrix[3]);
@@ -373,6 +378,7 @@ void Scene::stepPhysics(f32 dt) {
     physics_->step(dt);
     physicsTime_ += dt;
     physicsStep_ = dt;
+    takeDamage(dt);
     settleRagdolls(dt);
     for (const BodyHandle h : physics_->moved()) {
         const Entity e = entityOf(h);

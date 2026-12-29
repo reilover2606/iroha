@@ -578,6 +578,30 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             cart:lamps{on = true, indicator = "hazard"}
             check(cart:lamps().on and not cart:lamps().highBeam and cart:lamps().indicator == "hazard", "lamps switched on")
             cart:setLamps(nil)
+            fails("no damage yet", "takes no damage", cart.repair, cart)
+            fails("a part of something else", "is not below", cart.setDamage, cart, {parts = {{entity = floor}}})
+            fails("a part of no kind", "kind", cart.setDamage, cart, {parts = {{entity = firstWheel, kind = "paper"}}})
+            fails("a static wreck", "needs a dynamic body", floor.setDamage, floor)
+            check(cart:damage() == nil, "nothing to break")
+            cart:setDamage{toughness = 0.5, engine = {0.5, 0.2, 0}, engineRadius = 0.5}
+            check(cart:damage().taken == 0 and cart:damage().engine == 1, "a whole cart")
+            broken = {}
+            cart:on("damage", function(d) broken[d.kind] = d end)
+        )lua");
+        step(0.1f);
+        s.run(R"lua(
+            check(#cart:damage().wheels == 4, "with four wheels")
+            fails("a dent nowhere", "the depth", cart.dent, cart, cart.position, {1, 0, 0})
+            cart:dent(firstWheel.worldPosition, {1, 0, 0}, 0.3)
+        )lua");
+        step(0.1f);
+        s.run(R"lua(
+            check(broken.blow and near(broken.blow.strength, 0.3, 1e-4) and broken.blow.entity == cart, "a blow is told")
+            check(broken.tireBurst and broken.tireBurst.part == firstWheel and cart:damage().wheels[1].flat, "with a burst tire")
+            cart:repair()
+            check(cart:damage().taken == 0 and not cart:damage().wheels[1].flat, "repaired")
+            cart:setDamage(nil)
+            check(cart:damage() == nil, "for good")
             cart:setVehicle(nil)
             check(cart:vehicle() == nil, "no vehicle any more")
             cart:destroy()

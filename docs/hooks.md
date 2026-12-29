@@ -3960,6 +3960,10 @@ move a `Kinematic` entity work too, but move it in `onFixedUpdate` for an even s
 After each step, `contacts()` lists the pairs that began (`began`) or ceased to touch:
 `Contact{began, sensor, a, b, position, normal, speed, mass, surfaceA, surfaceB}`. `speed` is how
 fast they met, for damage and sounds. It holds one step only, so read it in `onFixedUpdate`.
+
+A `Contact` tells only of the first touch of two bodies. For every blow, also between bodies that touch already, `watchBlows(body, true)` and read
+`blows()` after each step: `Blow{body, other, position, normal, speed, mass, slide, radius, surface}`, one for each place that is struck (from 0.5 m/s)
+or scraped along (from 1.5 m/s). `mass` is what stops there, so `impulse()` is how hard it was. [Damage](#damage) is made of these.
 Falling asleep is not parting. `touching(body)` is who touches it now, `touching(a, b)` whether
 two do.
 
@@ -4209,10 +4213,72 @@ glows, and a spot light in front of them. `VehicleLamp`: `kind`, `entity` or `po
 strength), `intensity` (candela; 0 = glows only, which is free), `castShadows`, `broken`. What is below 0 is as usual for the kind. In a
 crowd of cars give only the near ones an `intensity`. The indicators blink by the physics' time.
 
-**Skid marks, tracks, smoke, dust**: see [Ground effects](#ground-effects).
+**Skid marks, tracks, smoke, dust**: see [Ground effects](#ground-effects). **Dents and breakdowns**: see [Damage](#damage).
 
-Limits: no tracks (tanks), no damage; wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
+**Broken by hand.** `Physics::setCondition(vehicle, {.engine = 0.5f, .wheels = {{.air = 0.f}, {.bent = 0.1f}, {.lost = true}}})`: a weak engine
+(0 = dead, or out of fuel), a flat tire, a wheel that points 0.1 rad to the right, and one that is gone. It holds until changed; `condition(vehicle)`
+reads it. An entity with `Damage` sets this itself, so do not do both.
+
+Limits: no tracks (tanks); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
 squeezed. `contacts()` tells of the chassis only.
+
+### Damage
+
+Crashes dent the model, loosen and tear off its parts, break glass and lamps, and wreck wheels and engine. For anything with a `Dynamic` body:
+
+```cpp
+scene_->setDentable(car, *modelData);      // what was uploaded, still in memory: every mesh of the model can bend
+scene_->setDamage(car, {.parts = {
+    {.entity = door, .mass = 25.f, .hinge = {0.9f, 0.8f, -0.5f}, .axis = {0.f, 1.f, 0.f}},      // meters in the car's space
+    {.entity = bumper, .toughness = 0.8f, .mass = 8.f},
+    {.entity = windscreen, .kind = iroha::DamagePartKind::Glass}}});
+
+scene_->repair(car);                       // as new
+scene_->hitDamage(car, point, direction, 0.2f, 0.5f);   // an explosion, a hammer: 0.2 m deep, 0.5 m wide
+```
+
+`stepPhysics` does the rest. Order does not matter, as long as the car has its body when it is first stepped. `setDamage` again starts afresh with
+other values. `removeDamage` repairs and stops. `destroyEntity(car)` takes along what fell off.
+
+| `DamageDesc` | Default | |
+|---|---|---|
+| `toughness` | 1 | 2 = everything takes twice as much. A car hits a wall at 50 km/h and is pushed in by 0.35 m or so. |
+| `yield` | 1.5 | m/s: softer blows do nothing. Light things count less: a crate of 13 kg does nothing to a car at 50 km/h. |
+| `maxDent` | 0.35 | m the surface moves at most. Keep it below what lies behind it. |
+| `detail` | 0.09 | m: longer edges are divided at the first dent, so that a flat door can bend. Smaller = finer and heavier. |
+| `parts` | | See below. |
+| `wheels` | true | They bend, then burst, then come off. |
+| `engine`, `engineRadius` | near the front of the shapes, 0.9 | Where it is, and how close a blow must be to weaken it. A radius of 0 = it never dies. |
+| `lostLife` | 0 | Seconds after which lost parts are hidden and stop colliding. 0 = they stay. Set it in a game with much traffic. |
+
+| `DamagePart` | Default | |
+|---|---|---|
+| `entity` | | Below the damaged one; with all that is below it. |
+| `kind` | `Panel` | A panel first hangs loose, then falls off as a body of its own. `Glass` breaks and is gone. |
+| `toughness`, `mass` | 1, 10 | |
+| `hinge`, `axis`, `opens` | none, none, 1.1 | A loose part swings about this line as the car moves, up to `opens` radians by the right-hand rule, and bangs until it tears off. No axis: it stays put until it falls. |
+
+`VehicleLights` near a blow break by themselves.
+
+**What broke.** `damageEvents()` after `update()` for effects and points; `stepDamageEvents()` in `onFixedUpdate` for rules. `DamageEvent{kind, entity, part,
+position, normal, velocity, strength, surface}`; `kind`: `Blow`, `Scrape`, `PartLoose`, `PartLost`, `GlassBroke`, `LampBroke`, `WheelBent`, `TireBurst`,
+`WheelLost`, `EngineDied`. `damage(car)` reads the state: `taken` (m of all dents), `condition`, `parts`, `wheels`.
+
+**Sparks, bits and smoke**: with [Ground effects](#ground-effects), once per frame after `update()`:
+
+```cpp
+scene_->showDamage(*effects_, deltaTime);   // steam from a weak engine, dark smoke from a dead one, glass, sparks where metal scrapes
+```
+
+**One mesh at a time.** `setDentable(entity, meshData)` takes a `shared_ptr`, so cars of a kind share the data. `Dentable::dented` holds the bent vertices.
+Skinned and morphed meshes do not bend.
+
+**What it costs.** Nothing until the first blow. Then each struck mesh becomes a [dynamic mesh](#21-gpu-scene-meshes-textures-materials-instances) of its own, with vertices every `detail`
+meters (at most 60000); a blow moves the vertices within its reach once, on the CPU. `repair` gives the memory back.
+
+Limits: the physics shape stays as it was, only what is seen bends. Glass has no cracks, it is whole or gone. Loose parts swing but do not collide until they are off.
+Wheels and other `parts` do not bend unless they are `Dentable`; the wheels of a vehicle never do. Damage is not saved: keep `Damage` and `Dentable::dented` yourself.
+There is no sound for breaking glass; play one on `GlassBroke`.
 
 ### Ground effects
 

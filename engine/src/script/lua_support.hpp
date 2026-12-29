@@ -37,7 +37,7 @@ template <class... Args>
     throw ScriptError(std::format(fmt, std::forward<Args>(args)...));
 }
 
-enum class LuaEvent : u8 { Update, FixedUpdate, Touch, TouchEnd, AnimationEnd, Destroy, Break };
+enum class LuaEvent : u8 { Update, FixedUpdate, Touch, TouchEnd, AnimationEnd, Destroy, Break, Damage };
 
 /// A Lua function that waits for something.
 struct Callback {

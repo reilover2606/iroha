@@ -39,6 +39,8 @@ add_library(iroha STATIC
     src/scene/scene_garment.cpp
     src/scene/scene_ragdoll.cpp
     src/scene/scene_vehicle.cpp
+    src/scene/dents.cpp
+    src/scene/scene_damage.cpp
     src/render/gui_layer.cpp
     src/render/pass_hooks.cpp
     src/render/pipeline.cpp

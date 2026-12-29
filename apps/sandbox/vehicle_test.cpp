@@ -5,8 +5,10 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -20,6 +22,25 @@ namespace {
 
 constexpr f32 kStep = 1.f / 60.f;
 constexpr f32 kNan = std::numeric_limits<f32>::quiet_NaN();
+
+/// Of size 1.
+MeshData boxData() {
+    MeshData m;
+    m.name = "box";
+    const glm::vec3 axes[3] = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 0.f, 1.f}};
+    for (usize a = 0; a < 3; ++a) {
+        for (const f32 sign : {1.f, -1.f}) {
+            const glm::vec3 n = axes[a] * sign, t = axes[(a + 1) % 3] * sign, b = glm::cross(n, t);
+            const u32 base = static_cast<u32>(m.vertices.size());
+            for (int k = 0; k < 4; ++k) {
+                const glm::vec2 st((k & 1) ? 1.f : -1.f, (k & 2) ? 1.f : -1.f);
+                m.vertices.push_back({.position = 0.5f * (n + st.x * t + st.y * b), .normal = n, .tangent = glm::vec4(t, 1.f), .uv = st * 0.5f + 0.5f});
+            }
+            for (const u32 i : {0u, 1u, 3u, 0u, 3u, 2u}) m.indices.push_back(base + i);
+        }
+    }
+    return m;
+}
 
 struct Checks {
     int done = 0, failed = 0;
@@ -359,6 +380,80 @@ void testGround(Checks& check) {
     }
 }
 
+void testBroken(Checks& check) {
+    Course c;
+    check(c.p->condition(c.v).wheels.size() == 4 && c.p->condition(c.v).engine == 1.f && c.p->condition({}).wheels.empty(), "a new car is whole");
+    c.run(5.f, {.throttle = 1.f});
+    const f32 whole = c.state().speed;
+    const auto drive = [&](const VehicleCondition& broken, f32 seconds, const VehicleInput& in) {
+        Course b;
+        b.p->setCondition(b.v, broken);
+        b.run(seconds, in);
+        return b;
+    };
+    {
+        const Course weak = drive({.engine = 0.4f}, 5.f, {.throttle = 1.f});
+        check(weak.state().speed < 0.75f * whole && weak.state().speed > 3.f, "a weak engine", weak.state().speed);
+        const Course dead = drive({.engine = 0.f}, 3.f, {.throttle = 1.f});
+        check(std::abs(dead.state().speed) < 0.1f, "a dead one", dead.state().speed);
+        const Course bent = drive({.wheels = {{.bent = 0.1f}}}, 4.f, {.throttle = 0.6f});
+        check(bent.at().x > 1.f && bent.heading() > 0.1f, "a bent wheel pulls to its side", bent.at().x);
+        check(bent.p->wheel(bent.v, 0).pose.rotation != bent.p->wheel(bent.v, 1).pose.rotation, "and is seen to be bent");
+        const Course other = drive({.wheels = {{}, {}, {.bent = 0.1f}}}, 4.f, {.throttle = 0.6f});
+        check(other.heading() < -0.05f, "a rear wheel turns the car the other way", other.heading());
+    }
+    {
+        Course flat;
+        flat.run(1.f);
+        flat.p->setCondition(flat.v, {.wheels = {{.air = 0.f}, {}, {.air = 0.f}}});
+        flat.run(1.5f);
+        check(flat.axis({1.f, 0.f, 0.f}).y > 0.015f && flat.state().wheelsOnGround == 4, "it leans to its flat tires", flat.axis({1.f, 0.f, 0.f}).y);
+        flat.run(5.f, {.throttle = 1.f});
+        check(flat.state().speed < 0.95f * whole && flat.state().speed > 3.f, "and is slower on them", flat.state().speed);
+        flat.p->setCondition(flat.v, {});
+        flat.run(6.f, {.brake = 1.f});
+        check(std::abs(flat.axis({1.f, 0.f, 0.f}).y) < 0.004f, "mended it stands straight", flat.axis({1.f, 0.f, 0.f}).y);
+    }
+    {
+        Course lost;
+        lost.run(1.f);
+        lost.p->setCondition(lost.v, {.engine = kNan, .wheels = {{.air = kNan, .bent = kNan, .lost = true}, {}, {}, {}, {}, {}}});
+        check(lost.p->condition(lost.v).wheels.size() == 4 && lost.p->condition(lost.v).engine == 1.f && lost.p->condition(lost.v).wheels[0].bent == 0.f, "nonsense put right");
+        lost.run(2.f);
+        const glm::vec3 corner = lost.at() + lost.axis({-0.85f, 0.35f, -2.f});
+        check(corner.y < 0.14f && corner.y > -0.03f && lost.upright() > 0.95f, "without a wheel that corner sinks", corner.y);
+        lost.run(4.f, {.throttle = 1.f});
+        check(lost.at().z < -2.f && lost.upright() > 0.9f && std::isfinite(lost.at().x), "it still drags itself along", lost.at().z);
+        lost.v = lost.p->createVehicle(lost.body, carDesc()).value_or(VehicleHandle{});
+        check(!lost.p->condition(lost.v).wheels[0].lost, "a new description, a new car");
+    }
+
+    // Blows.
+    Course hit;
+    const BodyHandle wall = hit.p->createBody({.shapes = {PhysicsShape::box({5.f, 1.f, 0.5f})}, .position = {0.f, 1.f, -20.f}}).value_or(BodyHandle{});
+    hit.p->watchBlows(hit.body, true);
+    hit.p->setVelocity(hit.body, {0.f, 0.f, -15.f});
+    f32 speed = 0.f, mass = 0.f, into = 0.f;
+    int count = 0;
+    for (int k = 0; k < 120; ++k) {
+        hit.p->step(kStep);
+        for (const Blow& b : hit.p->blows()) {
+            ++count;
+            if (b.body != hit.body || b.other != wall || b.speed <= speed) continue;
+            speed = b.speed;
+            mass = b.mass;
+            into = b.normal.z;
+        }
+    }
+    check(speed > 12.f && speed < 16.f && into > 0.95f && mass > 800.f && mass < 1250.f, "a blow by a wall", speed);
+    check(count < 80 && hit.p->blows().empty(), "not once it stands there", static_cast<f32>(count));
+    hit.p->watchBlows(hit.body, false);
+    hit.p->setVelocity(hit.body, {0.f, 0.f, 12.f});
+    hit.p->setVelocity(hit.body, {0.f, 0.f, -12.f});
+    hit.run(0.5f);
+    check(hit.p->blows().empty(), "nobody watches");
+}
+
 void testLeaning(Checks& check) {
     VehicleDesc d;
     d.leans = true;
@@ -590,12 +685,175 @@ int testVehicleEffects(Renderer& renderer, GpuScene& gpu, MeshHandle box) {
     return check.failed;
 }
 
+int testVehicleDamage(Renderer& renderer, GpuScene& gpu) {
+    Checks check;
+    auto physics = Physics::create({.threads = 0});
+    auto effects = GroundEffects::create(renderer, {.maxTrackPoints = 100, .maxPuffs = 4000});
+    const MeshData plain = boxData();
+    const auto shape = gpu.createMesh(plain.vertices, plain.indices, "box");
+    if (!physics || !effects || !shape) return 1;
+    const auto mesh = std::make_shared<const MeshData>(plain);
+    const usize meshes = gpu.stats().meshes;
+    Physics& p = **physics;
+    {
+        Scene scene(gpu);
+        scene.setPhysics(&p);
+        const auto solid = [&](const glm::vec3& at, const glm::vec3& half) {
+            const Entity e = scene.createEntity("solid", kNullEntity, Transform{.position = at});
+            scene.setRigidBody(e, {.shapes = {PhysicsShape::box(half)}});
+            return e;
+        };
+        solid({0.f, -0.5f, 0.f}, {100.f, 0.5f, 100.f});
+        const Entity wall = solid({0.f, 1.f, -10.f}, {6.f, 1.f, 0.5f});
+        const Entity car = scene.createEntity("car", kNullEntity, Transform{});
+        const auto part = [&](std::string_view name, const glm::vec3& at, const glm::vec3& size, bool bends = true) {
+            const Entity e = scene.createEntity(name, car, Transform{.position = at, .scale = size});
+            scene.setMesh(e, *shape);
+            if (bends) scene.setDentable(e, mesh);
+            return e;
+        };
+        const Entity body = part("body", {0.f, 0.65f, 0.f}, {1.7f, 0.6f, 3.9f}), bumper = part("bumper", {0.f, 0.5f, -2.f}, {1.7f, 0.2f, 0.1f}),
+                     hood = part("hood", {0.f, 0.97f, -1.4f}, {1.5f, 0.04f, 1.f}), trunk = part("trunk", {0.f, 0.97f, 1.5f}, {1.5f, 0.04f, 0.8f}),
+                     pane = part("pane", {0.f, 1.2f, -0.7f}, {1.4f, 0.4f, 0.04f}, false), back = part("back", {0.f, 1.2f, 1.1f}, {1.4f, 0.4f, 0.04f}, false),
+                     lamp = part("lamp", {-0.6f, 0.75f, -1.97f}, {0.3f, 0.1f, 0.04f}, false);
+        VehicleDesc desc = carDesc();
+        std::vector<Entity> wheels;
+        for (const WheelDesc& w : desc.wheels) wheels.push_back(part("wheel", w.position, {w.width, 2.f * w.radius, 2.f * w.radius}, false));
+        scene.setRigidBody(car, carBody());
+        scene.setVehicle(car, desc, wheels);
+        scene.setVehicleLights(car, {{.kind = VehicleLampKind::Head, .entity = lamp}});
+        DamageDesc how{.parts = {{.entity = bumper}, {.entity = hood, .toughness = 2.5f, .hinge = {0.f, 0.97f, -0.9f}, .axis = {1.f, 0.f, 0.f}},
+                                 {.entity = trunk}, {.entity = pane, .kind = DamagePartKind::Glass}, {.entity = back, .kind = DamagePartKind::Glass}}};
+        scene.setDamage(car, how);
+        std::array<int, 10> seen{};
+        const auto run = [&](f32 seconds, const VehicleInput& in = {}) {
+            *scene.vehicleInput(car) = in;
+            for (int k = 0; k < static_cast<int>(std::lround(seconds / kStep)); ++k) {
+                scene.stepPhysics(kStep);
+                scene.applyPhysics(1.f);
+                for (const DamageEvent& e : scene.stepDamageEvents()) ++seen[static_cast<usize>(e.kind)];
+                if (k % 2 == 0) {
+                    scene.update();
+                    scene.showDamage(**effects, 2.f * kStep);
+                }
+            }
+        };
+        const auto count = [&](DamageEvent::Kind k) { return seen[static_cast<usize>(k)]; };
+        const auto drawn = [&](Entity e) { return scene.registry().get<MeshRenderer>(e); };
+        using Kind = DamageEvent::Kind;
+        run(1.f);
+        check(scene.damage(car) && scene.damage(car)->taken == 0.f && scene.damageEvents().empty() && drawn(body).mesh == *shape, "a parked car stays whole");
+
+        // Into the wall at 50 km/h.
+        const auto crash = [&](f32 speed) {
+            p.setVelocity(scene.body(car), {0.f, 0.f, -speed});
+            run(1.2f);
+        };
+        crash(14.f);
+        const Damage& d = *scene.damage(car);
+        check(d.taken > 0.2f && count(Kind::Blow) >= 1, "a crash", d.taken);
+        check(drawn(body).mesh != *shape && drawn(trunk).mesh == *shape && scene.registry().get<Dentable>(body).dented, "it dents the front, not the trunk lid");
+        const DentMesh& bent = *scene.registry().get<Dentable>(body).dented;
+        f32 front = 0.f, rear = 0.f, wrong = 0.f, most = 0.f;
+        bool sound = true;
+        for (usize k = 0; k < bent.vertices.size(); ++k) {
+            const glm::vec3 moved = (bent.vertices[k].position - bent.rest[k].position) * glm::vec3(1.7f, 0.6f, 3.9f);
+            (bent.rest[k].position.z < -0.49f ? front : bent.rest[k].position.z > 0.f ? rear : wrong) = std::max(bent.rest[k].position.z < -0.49f ? front : bent.rest[k].position.z > 0.f ? rear : wrong, moved.z);
+            most = std::max(most, glm::length(moved));
+            sound = sound && std::isfinite(moved.x) && std::abs(glm::length(bent.vertices[k].normal) - 1.f) < 1e-3f;
+        }
+        check(front > 0.15f && rear == 0.f && most < 0.3501f && sound, "pushed in at the front only, and no more than allowed", front);
+        check(bent.vertices.size() > 1000 && bent.vertices.size() < 60000, "finely enough", static_cast<f32>(bent.vertices.size()));
+        std::map<std::array<i32, 3>, glm::vec3> places;
+        bool closed = true;
+        for (usize k = 0; k < bent.vertices.size(); ++k) {
+            const glm::vec3& at = bent.rest[k].position;
+            const auto [it, fresh] = places.try_emplace({static_cast<i32>(std::lround(at.x * 1e4f)), static_cast<i32>(std::lround(at.y * 1e4f)), static_cast<i32>(std::lround(at.z * 1e4f))}, bent.vertices[k].position);
+            closed = closed && (fresh || glm::distance(it->second, bent.vertices[k].position) < 1e-3f);
+        }
+        check(closed, "without tearing at the edges");
+        check(d.parts[0].lost && scene.parent(bumper) == kNullEntity && scene.body(bumper).valid() && count(Kind::PartLost) >= 1, "the bumper is off");
+        check(p.pose(scene.body(bumper)).position.y < 0.6f && p.pose(scene.body(bumper)).position.y > -0.1f, "and lies on the ground", p.pose(scene.body(bumper)).position.y);
+        check(d.parts[1].loose && !d.parts[1].lost && count(Kind::PartLoose) >= 1, "the hood is loose", d.parts[1].taken);
+        check(!d.parts[2].loose && !d.parts[4].lost && drawn(back).visible, "the rear is as it was");
+        check(scene.vehicleLights(car)->lamps[0].broken && count(Kind::LampBroke) == 1, "a lamp broke");
+        check(d.condition.engine < 0.9f && p.condition(scene.vehicle(car)).engine == d.condition.engine, "and the engine is weaker", d.condition.engine);
+        check((**effects).stats().puffs > 20, "with sparks and bits", static_cast<f32>((**effects).stats().puffs));
+        const f32 once = d.taken;
+        run(1.f);
+        check(d.taken == once && scene.damageEvents().empty(), "standing at the wall does no more");
+
+        // By hand, at the windscreen, and a front wheel until it is gone.
+        scene.hitDamage(car, glm::vec3(scene.worldMatrix(pane)[3]), scene.transform(car).rotation * glm::vec3(0.f, 0.f, 1.f), 0.1f);
+        check(d.parts[3].lost && !drawn(pane).visible && scene.damageEvents().size() >= 2, "glass breaks");
+        run(kStep);
+        check(count(Kind::GlassBroke) == 1, "and is told with the next step");
+        const auto kick = [&] { scene.hitDamage(car, scene.transform(car).position + scene.transform(car).rotation * glm::vec3(-0.9f, 0.35f, -1.3f), scene.transform(car).rotation * glm::vec3(1.f, 0.f, 0.f), 0.15f); };
+        kick();
+        check(d.condition.wheels[0].bent != 0.f && d.condition.wheels[3].bent == 0.f && !d.condition.wheels[0].lost, "a bent wheel", d.condition.wheels[0].bent);
+        for (int k = 0; k < 4; ++k) kick();
+        run(1.f);
+        check(count(Kind::WheelBent) >= 1 && count(Kind::TireBurst) >= 1 && count(Kind::WheelLost) == 1 && d.condition.wheels[0].lost && scene.body(wheels[0]).valid(), "bent, burst, lost");
+        check(p.condition(scene.vehicle(car)).wheels[0].lost && scene.registry().get<Vehicle>(car).wheels[0] == kNullEntity, "physics knows");
+        check(scene.transform(wheels[0]).position.y > 0.05f && scene.transform(wheels[0]).position.y < 0.5f, "the wheel lies there", scene.transform(wheels[0]).position.y);
+        for (int k = 0; k < 8; ++k) scene.hitDamage(car, scene.transform(car).position + scene.transform(car).rotation * glm::vec3(0.f, 0.7f, -1.6f), scene.transform(car).rotation * glm::vec3(0.f, 0.f, 1.f), 0.3f);
+        run(0.1f, {.throttle = 1.f});
+        check(d.condition.engine == 0.f && count(Kind::EngineDied) == 1, "a dead engine", d.condition.engine);
+
+        // A new body and vehicle keep the damage; repair() undoes it.
+        scene.setVehicle(car, desc, {kNullEntity, wheels[1], wheels[2], wheels[3]});
+        run(0.1f);
+        check(p.condition(scene.vehicle(car)).wheels[0].lost, "made anew it is as broken");
+        scene.repair(car);
+        scene.update();
+        check(drawn(body).mesh == *shape && drawn(pane).visible && scene.parent(bumper) == car && !scene.body(bumper).valid() && !scene.vehicleLights(car)->lamps[0].broken, "repaired");
+        check(glm::distance(scene.transform(bumper).position, glm::vec3(0.f, 0.5f, -2.f)) < 1e-4f && scene.transform(hood).position == glm::vec3(0.f, 0.97f, -1.4f), "all parts in place");
+        check(scene.parent(wheels[0]) == car && scene.registry().get<Vehicle>(car).wheels[0] == wheels[0] && scene.damage(car)->taken == 0.f && scene.damage(car)->condition.wheels.size() == 4, "and all wheels");
+        run(0.5f);
+        check(p.condition(scene.vehicle(car)).engine == 1.f && gpu.stats().meshes == meshes, "as new", static_cast<f32>(gpu.stats().meshes));
+
+        // What fell off goes after a while; and the ends of everything.
+        how.lostLife = 0.5f;
+        scene.setDamage(car, how);
+        p.setPose(scene.body(car), {.position = {0.f, 0.05f, 0.f}});
+        crash(16.f);
+        check(scene.damage(car)->parts[0].gone && !drawn(bumper).visible && !scene.body(bumper).valid(), "the bumper is cleared away");
+        scene.removeDamage(car);
+        check(!scene.damage(car) && drawn(bumper).visible && drawn(body).mesh == *shape, "no damage any more");
+        scene.setDamage(car, how);
+        p.setPose(scene.body(car), {.position = {0.f, 0.05f, 0.f}});
+        crash(14.f);
+        scene.destroyEntity(car);
+        scene.setDamage(wall);
+        scene.setDamage(kNullEntity);
+        scene.update();
+        scene.stepPhysics(kStep);
+        check(gpu.stats().meshes == meshes, "a destroyed car takes its dents along", static_cast<f32>(gpu.stats().meshes));
+
+        // A thing that is no vehicle.
+        const Entity can = scene.createEntity("can", kNullEntity, Transform{.position = {20.f, 6.f, 0.f}, .scale = glm::vec3(0.8f)});
+        scene.setMesh(can, *shape);
+        scene.setDentable(can, mesh);
+        scene.setRigidBody(can, {.type = BodyType::Dynamic, .mass = 20.f});
+        scene.setDamage(can, {.yield = 1.f});
+        for (int k = 0; k < 120; ++k) scene.stepPhysics(kStep);
+        check(scene.damage(can)->taken > 0.05f && scene.registry().get<Dentable>(can).dented, "a can that fell", scene.damage(can)->taken);
+        scene.setPhysics(nullptr);
+        scene.repair(can);
+        check(drawn(can).mesh == *shape, "repaired without a world");
+    }
+    gpu.destroyMesh(*shape);
+    log::info("vehicle damage: {} of {} checks passed", check.done - check.failed, check.done);
+    return check.failed;
+}
+
 int testVehicles() {
     Checks check;
     testStanding(check);
     testDriving(check);
     testTurning(check);
     testGround(check);
+    testBroken(check);
     testLeaning(check);
     testLife(check);
     log::info("vehicle test: {} of {} checks passed", check.done - check.failed, check.done);
