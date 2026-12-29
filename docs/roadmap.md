@@ -56,6 +56,7 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M49** | Cloth: flags, curtains and sails in the wind, on Jolt's soft bodies: fabrics in real units, pins that pull on bodies and tear off, folds that lie on each other; also slower and finer, for editors. Dynamic meshes | done |
 | **M50** | Clothing on characters: skinned meshes that move like cloth on the posed skin, in layers, from any animation; coarser for games, finer and slower for editors | done |
 | **M51** | Geometry memory: the shared vertex and index buffers grow and shrink in blocks, without copies, and hold a clustered mesh's triangles once | done |
+| **M52** | Ray-traced reflections: true mirrors, polished floors and metals show what is off screen and behind the camera; instances that only mirrors show | done |
 
 ## Later
 

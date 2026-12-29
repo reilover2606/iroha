@@ -305,6 +305,7 @@ void csCull(uint3 id: SV_DispatchThreadID) {
     if (shadowView && (draw.material & DRAW_NO_SHADOW) != 0) return;
     // Split shadow maps: the resting casters and the moving ones are drawn apart.
     if ((view.flags & ((draw.material & DRAW_MOVING) != 0 ? VIEW_RESTING : VIEW_MOVING)) != 0) return;
+    if (!shadowView && !causticView && !probeView && (draw.material & DRAW_NO_CAMERA) != 0) return;
     if ((shadowView || probeView) && (material.alphaMode == ALPHA_BLEND || transmissive)) return;
     if (causticView && (material.alphaMode == ALPHA_BLEND || (!transmissive && (draw.material & DRAW_NO_SHADOW) != 0))) {
         return;

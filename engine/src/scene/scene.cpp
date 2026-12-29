@@ -748,6 +748,8 @@ void Scene::syncMesh(Entity e) {
     }
     gpu_.setVisible(mr.instance, mr.visible);
     gpu_.setCastShadows(mr.instance, mr.castShadows);
+    gpu_.setVisibleToCamera(mr.instance, mr.visibleToCamera);
+    gpu_.setVisibleInReflections(mr.instance, mr.visibleInReflections);
 }
 
 void Scene::syncLight(Entity e) {

@@ -784,8 +784,15 @@ SubsurfaceOutput psMaskedSubsurface(MeshVaryings i, bool frontFace: SV_IsFrontFa
 // reflectance of the ambient specular term with the roughness (target 3 or 5; roughness 0
 // = no reflections here).
 
-float4 reflectionNormal(Shaded r) {
-    return float4(r.normal * 0.5 + 0.5, 1.0);
+/// Alpha 0: the acceleration structure holds this surface in another shape or not at all, so
+/// ray-traced reflections look for it on screen.
+float4 reflectionNormal(Shaded r, uint drawIndex) {
+    SceneGlobals* g = gPush.globals;
+    GpuDraw draw = g.draws[drawIndex];
+    GpuMaterial* m = g.materials + materialIndex(draw);
+    bool sways = m.windBend > 0.0 || m.windFlutter > 0.0;
+    bool unknown = m.displacementTexture != NO_TEXTURE || draw.strandRootWidth > 0.0 || (sways && g.gi.vegetation == 0);
+    return float4(r.normal * 0.5 + 0.5, unknown ? 0.0 : 1.0);
 }
 
 float4 reflectionWeight(Shaded r) {
@@ -804,7 +811,7 @@ ReflectionOutput reflectionOutput(MeshVaryings i, bool frontFace, bool masked) {
     ReflectionOutput o;
     o.color = r.color;
     o.velocity = velocityOf(i);
-    o.normal = reflectionNormal(r);
+    o.normal = reflectionNormal(r, i.drawIndex);
     o.weight = reflectionWeight(r);
     return o;
 }
@@ -837,7 +844,7 @@ SubsurfaceReflectionOutput subsurfaceReflectionOutput(MeshVaryings i, bool front
     o.velocity = velocityOf(i);
     o.scatter = float4(r.subsurface, 0.0);
     o.draw = scatters ? float(i.drawIndex + 1) : 0.0;
-    o.normal = reflectionNormal(r);
+    o.normal = reflectionNormal(r, i.drawIndex);
     o.weight = reflectionWeight(r);
     return o;
 }

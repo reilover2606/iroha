@@ -1709,6 +1709,41 @@ rays against the first version, and from 87 % to under 4 % with 1 grid and 32. R
 within 2 % of one with 512 rays, and after the candles go out half the bounced light is gone in
 9 frames.
 
+## Ray-traced reflections (M52)
+
+```
+ scene: acceleration structures   shared with global illumination; the instances' masks tell whose rays meet them
+ scene: depth pyramid             as for screen-space reflections
+ scene: reflection rays           ray_reflections.slang csTrace: radiance and confidence, and the distance reflected
+ scene: reflection filter         csFilter: rough surfaces gather traced pixels over the lobe's width
+ scene: reflection temporal       csAccumulate: rough surfaces only
+ scene: reflections               psComposite: swaps the environment's share of the ambient specular term
+```
+
+- **Shared code.** `iroha/rays.slang` (ray queries, alpha test, triangles) with gi.slang, and
+  `iroha/screen_trace.slang` (the march) with reflections.slang. `GpuGi` carries the structure's address,
+  the index buffer and the lights also when global illumination is off (`cascadeCount` 0).
+- **Masks.** Global illumination leaves vegetation out unless asked, reflections keep it. One
+  structure serves both: each instance's mask says which rays, and which shadow rays, meet it.
+- **Back faces.** Single-sided triangles seen from behind are not drawn, so a ray goes on
+  through them (up to 7 times), by the same winding test as global illumination.
+- **Shading like the draw pass.** The same BRDF and ambient functions, from vertices fetched by
+  hand and textures read at the mip of a ray cone. Shadow maps come first where they cover the hit: they cost
+  less than a ray, and the shadow in the mirror is then the one beside it. All lights share one loop: with
+  separate loops there were five ray queries in the shader, which crashed llvmpipe, and a GPU runs
+  less code, too.
+- **Reusing the screen.** Accepted only if the depth agrees within a pixel and both the camera and the ray look at the
+  surface at more than about 10 degrees. A looser test let a skirt show through the cape over it.
+- **What the rays do not know.** Strands, displaced meshes and (with `vegetation` off) plants
+  write 0 to the alpha of the reflection normal target. The march through the depth buffer runs only when the scene
+  has such things, and only hits on them count.
+- **History.** What a mirror shows moves as if it stood behind the glass. csAccumulate reprojects that virtual point for
+  smooth lobes and the surface for rough ones, and the smoothest have no history at all.
+
+`--mirror-test` compares the picture in a mirror with the same room seen from behind the mirror,
+swapped left and right: 0.6 % of the pixels differ by more than 16 of 255 beyond a pixel's shift. With
+global illumination it is 4 %, since the probe grids stand elsewhere around the other camera.
+
 ## Sound (M36)
 
 `Audio` (`engine/src/audio/audio.cpp`) is built on miniaudio, compiled in one file with

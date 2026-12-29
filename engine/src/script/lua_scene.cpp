@@ -229,6 +229,10 @@ int getVisible(Call& c) { return getMeshFlag(c, &MeshRenderer::visible); }
 int setVisible(Call& c) { return setMeshFlag(c, &MeshRenderer::visible, "visible"); }
 int getCastShadows(Call& c) { return getMeshFlag(c, &MeshRenderer::castShadows); }
 int setCastShadows(Call& c) { return setMeshFlag(c, &MeshRenderer::castShadows, "castShadows"); }
+int getVisibleToCamera(Call& c) { return getMeshFlag(c, &MeshRenderer::visibleToCamera); }
+int setVisibleToCamera(Call& c) { return setMeshFlag(c, &MeshRenderer::visibleToCamera, "visibleToCamera"); }
+int getVisibleInReflections(Call& c) { return getMeshFlag(c, &MeshRenderer::visibleInReflections); }
+int setVisibleInReflections(Call& c) { return setMeshFlag(c, &MeshRenderer::visibleInReflections, "visibleInReflections"); }
 
 // -- Entities: methods --------------------------------------------------------------------------
 
@@ -615,7 +619,9 @@ void installScene(lua_State* L, Vm& vm) {
                                          {"up", call<getUp>},
                                          {"parent", call<getParent>},
                                          {"visible", call<getVisible>},
-                                         {"castShadows", call<getCastShadows>}};
+                                         {"castShadows", call<getCastShadows>},
+                                         {"visibleToCamera", call<getVisibleToCamera>},
+                                         {"visibleInReflections", call<getVisibleInReflections>}};
     static constexpr Entry kSetters[] = {{"name", call<setName>},
                                          {"position", call<setPosition>},
                                          {"rotation", call<setRotation>},
@@ -624,7 +630,9 @@ void installScene(lua_State* L, Vm& vm) {
                                          {"worldPosition", call<setWorldPosition>},
                                          {"parent", call<setParent>},
                                          {"visible", call<setVisible>},
-                                         {"castShadows", call<setCastShadows>}};
+                                         {"castShadows", call<setCastShadows>},
+                                         {"visibleToCamera", call<setVisibleToCamera>},
+                                         {"visibleInReflections", call<setVisibleInReflections>}};
     static constexpr Entry kMeta[] = {{"__tostring", call<show>}};
 
     lua_newtable(L); // the metatable

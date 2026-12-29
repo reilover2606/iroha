@@ -20,8 +20,11 @@ namespace iroha {
 
 class RayScene {
 public:
-    static constexpr u32 kMaskVisible = 1; ///< every instance
-    static constexpr u32 kMaskShadow = 2;  ///< instances that cast shadows
+    // Which rays meet an instance (MASK_... in iroha/rays.slang).
+    static constexpr u32 kMaskVisible = 1;         ///< those of global illumination
+    static constexpr u32 kMaskShadow = 2;          ///< its shadow rays
+    static constexpr u32 kMaskReflected = 4;       ///< those of reflections
+    static constexpr u32 kMaskReflectedShadow = 8; ///< their shadow rays
 
     /// A triangle mesh in the scene's buffers.
     struct Geometry {
@@ -39,7 +42,7 @@ public:
         glm::vec4 transform[3]; ///< rows, object to world
         u32 id = 0;             ///< what CandidateInstanceID reads (24 bits)
         bool opaque = true;     ///< false: hits are candidates for the shader's alpha test
-        bool castsShadows = true;
+        u32 mask = kMaskVisible | kMaskShadow; ///< kMask...
     };
     struct Stats {
         u32 geometries = 0;     ///< bottom-level structures

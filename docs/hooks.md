@@ -149,7 +149,7 @@ renderer and the window are destroyed.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `device.rayTracing` | `true` | Use the GPU's ray queries if it has them ([global illumination](#global-illumination)). |
+| `device.rayTracing` | `true` | Use the GPU's ray queries if it has them ([global illumination](#global-illumination), [reflections](#ray-traced-reflections)). |
 | `device.validation` | on in debug builds | Enable `VK_LAYER_KHRONOS_validation` if installed (a warning is logged if not). |
 | `device.preferDiscreteGpu` | `true` | Rank discrete GPUs above integrated ones. |
 | `device.applicationName` | window title | Reported to the driver. |
@@ -1149,6 +1149,8 @@ returns false.
 | `defaultMaterial()` | White dielectric, roughness 0.5. Never destroyed. |
 | `materials()` | Every live material, for editors. |
 | `addInstance(mesh, material, transform)` | Place a mesh. An invalid material means the default. |
+| `setVisibleToCamera(instance, bool)`, `setVisibleInReflections(instance, bool)` | Leave an instance out of the camera's view alone (it still casts shadows and shows in probes and [ray-traced reflections](#ray-traced-reflections)), or out of those reflections alone. Both true by default. |
+| `rayTracingSupported()` | The GPU has the ray queries that `ReflectionSettings::rayTraced` needs. |
 | `setTransform`, `transform`, `setMaterial`, `setVisible`, `setCastShadows`, `removeInstance` | Per-instance edits; all O(1). Hidden instances keep their data but are not sent to the GPU. Instances cast shadows by default; blended and transmissive materials never do. |
 | `setSkinPose(instance, joints)`, `skinPose(instance)` | Pose an instance of a skinned mesh with joint matrices (mesh space to the instance's object space). See [Skinning and morph targets](#26-skinning-and-morph-targets). |
 | `setVertices(instance, positions, normals = {}, tangents = {})` | For an instance of a dynamic mesh: one position per vertex, in object space, and as many normals and tangents, or none. Uploaded with the next frame (two times 48 bytes per vertex); one that is not set again costs nothing. Culling, shadows, motion blur, TAA and ray-traced light follow. False for the wrong number or another kind of mesh. |
@@ -1249,7 +1251,7 @@ Per-frame input to `addPasses`:
 | `clouds` | `CloudSettings`: see [Clouds](#clouds). Off by default. |
 | `transparency` | `TransparencySettings`: see [Transparency](#transparency). |
 | `subsurface` | `SubsurfaceSettings`: see [Subsurface scattering](#subsurface-scattering-and-diffuse-transmission). On by default. |
-| `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections). On by default. |
+| `reflections` | `ReflectionSettings`: see [Screen-space reflections](#screen-space-reflections), and [Ray-traced reflections](#ray-traced-reflections) (off by default). On by default. |
 | `probes` | `ReflectionProbeSettings`: see [Reflection probes](#reflection-probes). On by default. |
 | `globalIllumination` | `GlobalIlluminationSettings`: see [Global illumination](#global-illumination). Off by default. |
 | `caustics` | `CausticSettings`: see [Caustics](#caustics). On by default. |
@@ -1677,6 +1679,73 @@ more than the base, else the base's. The reflected color carries the fog
 between the camera and what is hit, not between the surface and what is hit. Needs a GPU
 with 6 color attachments (desktop GPUs have 8); with fewer, reflections stay off (logged
 once).
+
+### Ray-traced reflections
+
+Mirrors that show what is off screen, behind the camera and behind the things in front: on
+the same surfaces as screen-space reflections, whose settings struct and debug view they
+share. Off by default.
+
+```cpp
+if (gpu->rayTracingSupported()) {
+    auto& r = scene.settings.reflections;
+    r.rayTraced = true;
+    r.bounces = 2;                 // a mirror seen in a mirror
+}
+```
+
+A mirror is any opaque material with `metallicFactor` 1 and `roughnessFactor` 0. Polished
+floors (dielectric, low roughness), chrome, satin metals and clear coats reflect the same way.
+Global illumination need not be on; with it, what a mirror shows is lit by its probes, too.
+
+**What a ray does.** Smooth surfaces (roughness up to 0.12) trace one ray per pixel at full
+resolution: no noise and nothing averaged over frames, so what moves in a mirror stays sharp.
+Rougher ones trace a random direction of their lobe, a quarter of the pixels per frame with
+`halfResolution`, then a filter as wide as the lobe is there (narrow near a contact, wide for
+what is far off) and the earlier frames even them out. Above `rayRoughness` the march through
+the depth buffer takes over, blending over the last quarter below it. Where a ray ends:
+
+- *On something the camera sees face-on as well*, with `reuseScreen`: its color comes from the
+  screen, without the camera's fog.
+- *On anything else*: the hit is shaded with its textures (at the mip that suits the ray's
+  width), normal map, metallic, sheen, clear coat and diffuse transmission, all directional
+  lights and the `GlobalIlluminationSettings::maxLights` brightest lamps, ambient light and
+  probe grids. Shadows come from the shadow maps where they reach and from rays elsewhere.
+- *On another mirror* (roughness below 0.3), with `bounces` left: it goes on from there.
+  The last one shows the environment.
+- *Nowhere*: the sky, sharp in smooth surfaces unless there are clouds, which come from the
+  environment map.
+
+Height fog lies on the way of the ray, too.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `rayTraced` | false | On. Without ray queries on the GPU it has no effect, and the screen is traced as before. |
+| `rayRoughness` | 0.4 | Rougher surfaces use the screen alone. Lower is cheaper: rough floors fill the screen and reflect little. |
+| `bounces` | 2 | Mirrors deep (1 to 8). Costs only where mirrors face each other. |
+| `shadowRays` | 4 | Lamps per hit that get a shadow ray if they have no shadow map (0 to 15): those with at least 5 % of the lamps' light there. |
+| `rayDistance` | 1000 | Rays end here and see the sky (meters). |
+| `reuseScreen` | true | Take the color of what is on screen from there. Cheaper, and shows custom surface shaders. Off: every hit is shaded anew. |
+| `vegetation` | true | Reflect what sways in the wind, in its rest pose. Off: only where it is on screen, and dense grass costs the rays nothing. |
+
+**Who is seen.** Two switches per instance (and per `MeshRenderer`, and in Lua):
+`setVisibleToCamera(instance, false)` hides it from the camera but not from mirrors, and it
+still casts shadows: the body of a first-person player.
+`setVisibleInReflections(instance, false)` leaves it out of ray-traced reflections: the arms
+and tools drawn for that player's view.
+
+**Cost.** The acceleration structures are those of global illumination, built once for both.
+On top come `scene: reflection rays`, `scene: reflection filter` and `scene: reflection temporal`.
+The rays cost by the pixels that reflect and by the lights at the hits. To spend less: lower
+`rayRoughness` first, then `vegetation`, `bounces` and `shadowRays`. While something is posed or
+moves, the structures follow every frame.
+
+Limitations: see-through, transmissive and ocean surfaces neither show nor are seen in
+these reflections; hair of strands and particles are not seen in them. Displaced surfaces are
+seen without their displacement, except where the screen shows them; custom surface shaders likewise show
+the material's own colors. Rays meet the full mesh, not its detail levels. Meshes whose
+structure is not built yet (`rayTrianglesPerFrame`) are missing. `stats().rayTracedReflections`
+tells whether the last frame traced rays.
 
 ### Reflection probes
 
@@ -2350,6 +2419,7 @@ own, physical but coarse (froxel-sized) shafts in the lit air; the two add up.
 | `scene: refraction background` | Transfer, with `refraction` on and transmissive draws (or blended ones with transmission) present, or with screen-space reflections: blit `color` into a transient image of the same format with a full mip chain, then blit the chain down. |
 | `scene: depth pyramid` | Compute, with screen-space reflections, one pass per level: the largest (closest, reverse-Z) depth of each 2 × 2 of the level above (`depth` for the first), into transient `R32F` images, down to 1 × 1 or 11 levels. |
 | `scene: reflection trace` | Compute, at the trace resolution: one ray per pixel through the pyramid; premultiplied reflected radiance and confidence into a transient `RGBA16F` image. |
+| `scene: reflection rays`, `scene: reflection filter` | Compute, in place of the trace with `rayTraced` (at full resolution): one ray per smooth pixel, and per traced pixel of rougher surfaces, and what it meets; then the gathering over the lobe's width. |
 | `scene: reflection temporal` | Compute, with `temporal`: blends the trace with last frame's result (reprojected by `velocity`, clamped to the 3 × 3 neighborhood) into a persistent `RGBA16F` image (two, alternating between frames). |
 | `scene: reflections` | Graphics, full-screen triangle over `color`, additive (opaque in the `Reflections` debug view): gathers the result around each reflecting pixel and swaps it for the environment's share of the ambient specular term. |
 | `scene: refraction depth` | Compute, when surfaces refract the background (or transmissive draws exist and ocean waves are set): copy `depth` (the opaque scene) into a transient `R32F` image. Refracting surfaces use it to leave out what stands in front of them, the ocean also for its water depth under each pixel. |
@@ -2470,7 +2540,7 @@ the first four components below to every entity.
 | `Transform` | `position`, `rotation` (quaternion), `scale` | Local, relative to the parent. `matrix()` (T·R·S), `forward()` (-Z), `right()`, `up()`; `Transform::fromMatrix(m)` decomposes a matrix; `Transform::fromEuler({pitch, yaw, roll})` and `toEuler(q)` convert Euler angles (radians, yaw then pitch then roll). |
 | `Hierarchy` | `parent`, `children` | Maintained by the Scene; change it with `setParent`. |
 | `WorldTransform` | `matrix` | Local-to-world, written by `update()`. Read-only. |
-| `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
+| `MeshRenderer` | `mesh`, `material` (invalid = default), `visible`, `castShadows`, `visibleToCamera`, `visibleInReflections` | Drawn at the entity's world transform. `instance` and `syncedMesh` are managed. |
 | `Skin` | `joints` (entities), `inverseBindMatrices` (one per joint), `outlines` (per joint, the outermost vertices that move with it; for ragdolls, may be empty) | Deforms the entity's skinned mesh (its `MeshRenderer`) by the joint entities; see [Skinning](#26-skinning-and-morph-targets). A `kNullEntity` (or destroyed) joint keeps its bind pose. |
 | `Vehicle` | `desc` (a `VehicleDesc`), `input`, `wheels` | The entity drives, beside a Dynamic `RigidBody`. `vehicle` is managed. See [Vehicles](#vehicles). |
 | `RigidBody` | `desc` (a `BodyDesc`) | The entity is solid. `body` is managed: its handle in the `Physics`. See [Bodies in a scene](#bodies-in-a-scene). |

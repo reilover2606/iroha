@@ -73,6 +73,7 @@ The same entity is always the same value, so it compares with `==` and works as 
 | `worldRotation`, `forward`, `right`, `up` | In the world. Read-only. |
 | `parent` | An entity or nil. Setting it keeps the entity where it is. |
 | `visible`, `castShadows` | Of its meshes and those below it: a whole model at once. |
+| `visibleToCamera`, `visibleInReflections` | The same: false leaves it out of the camera's view alone (its shadow and mirror image stay), or out of ray-traced reflections alone. |
 | `velocity`, `angularVelocity`, `mass` | With a body or as a character. `mass` is read-only, and nil before the first physics step. |
 
 | Method | |

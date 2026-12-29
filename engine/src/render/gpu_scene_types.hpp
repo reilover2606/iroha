@@ -47,6 +47,7 @@ inline constexpr u32 kCausticFixedScale = 1024; ///< accumulation buffers hold i
 // Draw::material
 inline constexpr u32 kDrawMaterialMask = 0x00FFFFFFu;
 inline constexpr u32 kDrawNoShadow = 1u << 31;
+inline constexpr u32 kDrawNoCamera = 1u << 29; ///< the camera does not see it
 inline constexpr u32 kDrawMoving = 1u << 30; ///< drawn over the resting casters in split shadow maps
 
 inline constexpr u32 kLightDirectional = 0;
@@ -153,7 +154,7 @@ struct Draw {
     u32 baseVertex;
     u32 firstIndex;
     u32 indexCount;
-    u32 material; ///< material index | kDrawNoShadow | kDrawMoving
+    u32 material; ///< material index | kDraw...
     glm::vec4 prevModel[3]; ///< model matrix rows of the previous frame (velocity)
     u32 prevBaseVertex;     ///< vertices of the previous frame (skinned draws), else baseVertex
     f32 strandRootWidth;    ///< strand meshes: ribbon width at the root (mesh units), 0 = not strands
@@ -369,7 +370,7 @@ struct Gi {
     u32 rayCount, fixedRayCount, localLightCount, frame;
     f32 intensity, hysteresis, rayDistance, normalBias, viewBias, maxRadiance;
     u32 specularOcclusion;
-    u32 pad;
+    u32 vegetation;
     u64 probeLight;
     u64 pad1;
 };
@@ -673,6 +674,57 @@ struct ReflectionPush {
     f32 historyScale;  ///< pre-exposure change since last frame
 };
 static_assert(sizeof(ReflectionPush) == 128);
+
+/// Ray-traced reflections (passes/ray_reflections.slang), csTrace.
+struct RayReflectionPush {
+    u32 pyramid[12];   ///< as in ReflectionPush
+    u64 globals;
+    u32 levels;
+    u32 color;
+    u32 colorLevels;
+    u32 depth;
+    u32 normal;        ///< a: 0 = the acceleration structure does not know this surface
+    u32 weight;
+    u32 target;        ///< storage: radiance and confidence
+    u32 distanceOut;   ///< storage: how far away what is reflected is (m)
+    glm::uvec2 size;
+    u32 frame;
+    u32 steps;         ///< of the march through the depth buffer
+    f32 thickness;
+    f32 maxRoughness;
+    f32 rayRoughness;  ///< rougher surfaces march alone
+    u32 flags;         ///< bits 0-3: bounces, 4-7: shadow rays per hit, then kRayReflection...
+    f32 rayDistance;
+    u32 pad;
+};
+static_assert(sizeof(RayReflectionPush) == 128);
+inline constexpr u32 kRayReflectionHalf = 1u << 8;     ///< rough surfaces trace one pixel of each 2 x 2
+inline constexpr u32 kRayReflectionReuse = 1u << 9;    ///< take what is on screen from there
+inline constexpr u32 kRayReflectionUnknown = 1u << 10; ///< there are surfaces the rays do not know
+
+/// The same file's csFilter, csAccumulate and psComposite.
+struct RayReflectionFilterPush {
+    u64 globals;
+    u32 depth;
+    u32 normal;
+    u32 weight;
+    u32 source;        ///< sampled: radiance and confidence
+    u32 distanceIn;    ///< sampled
+    u32 target;        ///< storage
+    u32 distanceOut;   ///< storage (csFilter)
+    u32 velocity;      ///< sampled (csAccumulate)
+    u32 history;       ///< sampled (csAccumulate)
+    f32 feedback;
+    f32 historyScale;
+    f32 maxRoughness;
+    f32 rayRoughness;
+    u32 frame;
+    u32 flags;
+    u32 pad;
+    glm::uvec2 size;
+    glm::uvec2 pad1;
+};
+static_assert(sizeof(RayReflectionFilterPush) == 88);
 
 struct SkinPush {
     u64 vertices;   ///< the scene vertex buffer

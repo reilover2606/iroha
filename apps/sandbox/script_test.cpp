@@ -394,6 +394,9 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
             check(a.visible and a.castShadows, "a mesh to see")
             a.visible = false; a.castShadows = false
             check(not a.visible and not a.castShadows, "hidden")
+            check(a.visibleToCamera and a.visibleInReflections, "seen by the camera and in mirrors")
+            a.visibleToCamera = false; a.visibleInReflections = false
+            check(not a.visibleToCamera and not a.visibleInReflections, "left out of both")
             fails("an unknown mesh", "there is no mesh 'bax'", a.setMesh, a, "bax")
             fails("materials without a hook", "gives scripts no materials", a.setMaterial, a, "red")
             a:setLight{type = "spot", color = {1, 0, 0}, intensity = 5, outerAngle = 0.6}

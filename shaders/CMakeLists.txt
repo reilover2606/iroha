@@ -33,6 +33,7 @@ set(engine_passes
     passes/subsurface.slang
     passes/light_sources.slang
     passes/reflections.slang
+    passes/ray_reflections.slang
     passes/gi.slang
     passes/wind.slang
 )
@@ -61,6 +62,8 @@ target_sources(iroha_engine_shaders PRIVATE
     iroha/cloud_density.slang
     iroha/cloud_shadows.slang
     iroha/gi.slang
+    iroha/rays.slang
+    iroha/screen_trace.slang
     iroha/caustics.slang
     iroha/tonemap.slang
     iroha/display.slang

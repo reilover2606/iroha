@@ -69,6 +69,8 @@ struct MeshRenderer {
     MaterialHandle material; ///< invalid = the GpuScene's default material
     bool visible = true;
     bool castShadows = true;
+    bool visibleToCamera = true;      ///< false: only its shadow, and in mirrors (GpuScene::setVisibleToCamera)
+    bool visibleInReflections = true; ///< in ray-traced reflections
 
     // Managed by Scene.
     InstanceHandle instance;

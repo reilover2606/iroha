@@ -101,6 +101,8 @@ jobs:
           # Geometry memory in blocks, given back when empty; then the self-test with copied buffers
           ${{ matrix.sandbox }} --strict --no-gui --geometry-test --size 160x90
           ${{ matrix.sandbox }} --frames 42 --strict --no-gui --self-test --no-sparse-geometry
+          # A mirror's picture against the room seen from behind the mirror (ray-traced reflections)
+          ${{ matrix.sandbox }} --strict --no-gui --mirror-test --size 480x270
           # GPU culling over a 10 x 10 grid of the test scene (2100 draws).
           ${{ matrix.sandbox }} --frames 10 --strict --no-gui --grid 10
           # Clustered lighting with 1000 random point lights, at night.

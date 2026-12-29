@@ -208,6 +208,9 @@ Slang library. It is built first, and every `.slang` entry-point module becomes 
 | `--shadow-detail N` | `ShadowSettings::detailError` alone. |
 | `--no-clusters` | Draw meshes as a whole (`SceneView::clusterCulling`). |
 | `--cluster-commands N` | `GpuSceneConfig::maxClusterCommands`. |
+| `--ray-reflections` | [Ray-traced reflections](hooks.md#ray-traced-reflections) (needs a GPU with ray queries). `--reflection-bounces N`: mirrors deep. `--shade-reflections`: shade every hit anew, also what is on screen. |
+| `--mirrors` | A room with facing mirrors, a polished floor, metals, someone walking, and the viewer, whom only the mirrors show. `--mirrors-behind`: the big mirror's picture seen directly. |
+| `--mirror-test` | Compare the two and quit (exit code 4 if they differ). |
 | `--geometry-test` | Create, replace and destroy 24 large meshes, and check that the memory of the vertex and index buffers follows. Quits when it is done, after about 300 frames. Exits with code 4 on a failed check. |
 | `--no-sparse-geometry` | `GpuSceneConfig::sparseGeometry` off: those buffers are copied to larger and smaller ones. |
 | `--shadow-test` | Implies `--hall --paused`. Change one thing every third frame (a figure, its material, a candle, the camera) and check that the shadow maps showing it, and no others, are drawn again; then let a figure pace, move a wall behind it, turn the sun slowly and walk the camera. Exits with code 4 if too much or too little is drawn. Use with `--frames 128`, with `--preset night` for the strictest checks. |

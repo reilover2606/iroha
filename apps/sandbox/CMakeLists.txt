@@ -10,7 +10,7 @@ iroha_add_shaders(iroha_sandbox_shaders
 )
 
 add_executable(iroha_sandbox main.cpp cloth_demo.cpp cloth_demo.hpp cloth_test.cpp cloth_test.hpp cloud_test.cpp cloud_test.hpp float_demo.cpp float_demo.hpp fly_camera.hpp garment_demo.cpp garment_demo.hpp garment_test.cpp
-    geometry_test.cpp garment_test.hpp mannequin.cpp mannequin.hpp ocean_test.cpp ocean_test.hpp physics_demo.cpp physics_demo.hpp physics_test.cpp physics_test.hpp ragdoll_demo.cpp ragdoll_demo.hpp ragdoll_test.cpp ragdoll_test.hpp ruins.cpp ruins.hpp sound_demo.cpp sound_demo.hpp vehicle_demo.cpp vehicle_demo.hpp
+    geometry_test.cpp garment_test.hpp mannequin.cpp mannequin.hpp mirror_demo.cpp mirror_demo.hpp ocean_test.cpp ocean_test.hpp physics_demo.cpp physics_demo.hpp physics_test.cpp physics_test.hpp ragdoll_demo.cpp ragdoll_demo.hpp ragdoll_test.cpp ragdoll_test.hpp ruins.cpp ruins.hpp sound_demo.cpp sound_demo.hpp vehicle_demo.cpp vehicle_demo.hpp
     vehicle_test.cpp vehicle_test.hpp)
 target_link_libraries(iroha_sandbox PRIVATE iroha::iroha)
 target_compile_definitions(iroha_sandbox PRIVATE
