@@ -191,7 +191,7 @@
 //                   culling, then again without, and compare every frame, lit and as normals;
 //                   needs --frames 110. Exits with code 4 when a pixel differs
 //   --geometry-test  create and destroy meshes, and check the memory of the vertex and index buffers;
-//                   needs --frames 310 (more while meshes are split)
+//                   quits when it is done, about 300 frames. Exits with code 4 on a failed check
 //   --no-sparse-geometry  GpuSceneConfig::sparseGeometry off: copy those buffers to larger and smaller ones
 //   --cluster-commands N  GpuSceneConfig::maxClusterCommands: few of them, and meshes are drawn as a whole
 //   --no-clusters   draw meshes as a whole (SceneView::clusterCulling)
@@ -1011,9 +1011,8 @@ protected:
         }
         if (options_.clusterTest) runClusterTestStep();
         if (options_.geometryTest) {
-            const bool before = geometryTest_.done();
             geometryTest_.step(*gpu_);
-            if (!before && geometryTest_.done()) check(geometryTest_.failed() == 0, "geometry test");
+            if (geometryTest_.done()) requestQuit(geometryTest_.failed() == 0 ? 0 : 4);
         }
         else if (ruins_ && options_.ruinsPose != kNoPose && gpu_->stats().clustersPending > 0)
             std::this_thread::sleep_for(std::chrono::seconds(1)); // for pictures and numbers of the clusters, not of whole walls
@@ -1254,7 +1253,7 @@ protected:
     void onShutdown() override {
         Renderer& r = *renderer();
         reportSteadiness();
-        if (options_.geometryTest) check(geometryTest_.done(), "geometry test: finished (it needs --frames 310)");
+        if (options_.geometryTest) check(geometryTest_.done(), "geometry test: finished");
         if (options_.clusterTest && !clusterReported_) log::error("Cluster test: not finished, it needs --frames 160");
         if (cloudTest_) {
             check(cloudTest_->done() && cloudTest_->failures() == 0, "cloud test or gallery (they need --frames 500 and 200)");
