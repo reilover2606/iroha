@@ -20,6 +20,7 @@ inline constexpr u32 kMaterialTransmissive = 1u << 2; ///< transmission > 0 and 
 inline constexpr u32 kMaterialOcean = 1u << 3;        ///< Material::oceanSurface
 inline constexpr u32 kMaterialSubsurface = 1u << 4;   ///< subsurface > 0 (opaque or masked)
 inline constexpr u32 kMaterialHair = 1u << 5;         ///< Material::hair: the hair BSDF
+inline constexpr u32 kMaterialWindWhole = 1u << 6;    ///< Material::windWhole
 inline constexpr u32 kOceanMaxCascades = 4;
 
 // SceneGlobals::flags

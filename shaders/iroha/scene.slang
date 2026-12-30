@@ -24,6 +24,7 @@ public static const uint MATERIAL_TRANSMISSIVE = 1u << 2; // transmission > 0 an
 public static const uint MATERIAL_OCEAN = 1u << 3;        // Material::oceanSurface: GpuOcean waves, world-space UVs
 public static const uint MATERIAL_SUBSURFACE = 1u << 4;   // subsurface > 0, opaque or masked: scattered on screen
 public static const uint MATERIAL_HAIR = 1u << 5;         // Material::hair: shaded by the hair BSDF
+public static const uint MATERIAL_WIND_WHOLE = 1u << 6;   // Material::windWhole: the wind at the root for every vertex
 
 public static const uint SCENE_ORTHOGRAPHIC = 1u << 0; // SceneGlobals.flags
 public static const uint SCENE_CAPTURE = 1u << 1;      // a reflection probe's picture
@@ -1039,7 +1040,8 @@ public float windRippleShare(float2 velocity) { return 1.0 - 0.9 * smoothstep(0.
 /// world normal, `vertexId` its index in the mesh (Material::windGroup's stems);
 /// `previous`: last frame's (for motion vectors). The mesh bends over its root, the
 /// object's origin, along an arc, pushed by the wind field (windField) where the vertex
-/// is. Each stem sways at the material's frequency (its own phase, pace and stiffness),
+/// is (at the root for all of them with Material::windWhole). Each stem sways at the
+/// material's frequency (its own phase, pace and stiffness),
 /// the top lagging behind the base, with a faster second mode that whips the tip and,
 /// near the camera, a sway across the wind; leaves flutter along their normal.
 public float3 windOffset(SceneGlobals* g, GpuDraw draw, float3 p, float3 rest, float3 normal, uint vertexId,
@@ -1056,13 +1058,16 @@ public float3 windOffset(SceneGlobals* g, GpuDraw draw, float3 p, float3 rest, f
     float H = windHeight(m, draw);
     float h = clamp(p.y / H, 0.0, kWindMaxHeight);
 
+    // Where it feels the wind: gusts that differ across a trunk would squeeze it.
+    float3 felt = (m.flags & MATERIAL_WIND_WHOLE) != 0 ? root : rest;
+
     // Full detail near the camera, fading out over the last quarter of the distance.
     float detail = 1.0;
     if (g.windDetailDistance > 0.0) {
-        float d = length(rest - g.windEye.xyz);
+        float d = length(felt - g.windEye.xyz);
         detail = saturate((g.windDetailDistance - d) / (0.25 * g.windDetailDistance));
     }
-    WindSample field = windField(g, previous, rest.xz, detail);
+    WindSample field = windField(g, previous, felt.xz, detail);
     float2 dir = field.dir;
     float2 side = float2(-dir.y, dir.x);
 

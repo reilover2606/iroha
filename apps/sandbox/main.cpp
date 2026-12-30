@@ -4026,7 +4026,8 @@ private:
         auto canopyMesh = gpu_->createMesh(vertices, indices, "canopy");
         // Both parts bend with the same settings (the leaves also flutter).
         Material bark{.name = "bark", .baseColorFactor = {0.2f, 0.13f, 0.08f, 1.f}, .metallicFactor = 0.f,
-                      .roughnessFactor = 0.9f, .windBend = 0.05f, .windFrequency = 0.35f, .windHeight = 4.f};
+                      .roughnessFactor = 0.9f, .windBend = 0.05f, .windFrequency = 0.35f, .windHeight = 4.f,
+                      .windWhole = true};
         Material leaves = bark;
         leaves.name = "tree leaves";
         leaves.baseColorFactor = {0.1f, 0.3f, 0.05f, 1.f};
@@ -6497,6 +6498,7 @@ private:
             m.windGroup = static_cast<u32>(std::max(group, 0));
             changed = true;
         }
+        changed |= ImGui::Checkbox("one gust for the whole plant", &m.windWhole);
         ImGui::TextDisabled("textures: %s%s%s%s%s%s%s%s%s%s", m.baseColorTexture.texture.valid() ? "base " : "",
                             m.metallicRoughnessTexture.texture.valid() ? "mr " : "",
                             m.normalTexture.texture.valid() ? "normal " : "",
