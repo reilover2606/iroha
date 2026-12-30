@@ -129,6 +129,8 @@ Scene::Scene(GpuScene& gpu) : gpu_(gpu) {
     registry_.on_destroy<RigidBody>().connect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().connect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().connect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<RailCar>().connect<&Scene::onRailCarDestroyed>(*this);
+    registry_.on_destroy<OwnMesh>().connect<&Scene::onOwnMeshDestroyed>(*this);
     registry_.on_destroy<VehicleLights>().connect<&Scene::onVehicleLightsDestroyed>(*this);
     registry_.on_destroy<Damage>().connect<&Scene::onDamageDestroyed>(*this);
     registry_.on_destroy<Dentable>().connect<&Scene::onDentableDestroyed>(*this);
@@ -155,7 +157,9 @@ Scene::~Scene() {
         if (p.handle.valid()) gpu_.removeReflectionProbe(p.handle);
     }
     setAudio(nullptr);
+    setRailway(nullptr);
     setPhysics(nullptr);
+    for (auto [e, m] : registry_.view<OwnMesh>().each()) gpu_.destroyMesh(m.mesh);
     for (auto [e, c] : registry_.view<Cloth>().each()) {
         if (c.ownMesh.valid()) gpu_.destroyMesh(c.ownMesh);
     }
@@ -174,6 +178,8 @@ Scene::~Scene() {
     registry_.on_destroy<RigidBody>().disconnect<&Scene::onRigidBodyDestroyed>(*this);
     registry_.on_destroy<CharacterController>().disconnect<&Scene::onCharacterDestroyed>(*this);
     registry_.on_destroy<Vehicle>().disconnect<&Scene::onVehicleDestroyed>(*this);
+    registry_.on_destroy<RailCar>().disconnect<&Scene::onRailCarDestroyed>(*this);
+    registry_.on_destroy<OwnMesh>().disconnect<&Scene::onOwnMeshDestroyed>(*this);
     registry_.on_destroy<VehicleLights>().disconnect<&Scene::onVehicleLightsDestroyed>(*this);
     registry_.on_destroy<Damage>().disconnect<&Scene::onDamageDestroyed>(*this);
     registry_.on_destroy<Dentable>().disconnect<&Scene::onDentableDestroyed>(*this);

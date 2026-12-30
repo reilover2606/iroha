@@ -14,4 +14,7 @@ int testScripts();
 /// no Physics of its own. `model` has the clips. Returns the number of failures.
 int testSceneScripts(iroha::Scene& scene, iroha::MeshHandle box, iroha::ModelHandle model);
 
+/// The same for trains. The scene has no Physics of its own.
+int testRailScripts(iroha::Scene& scene, iroha::MeshHandle box);
+
 } // namespace sandbox

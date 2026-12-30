@@ -31,6 +31,11 @@ std::optional<PhysicsShape> meshBox(const GpuScene& gpu, const entt::registry& r
 
 void Scene::setPhysics(Physics* physics) {
     if (physics == physics_) return;
+    forgetRailCars();
+    for (const CollisionGeometryHandle h : trackShapes_) {
+        if (physics_) physics_->destroyGeometry(h);
+    }
+    trackShapes_.clear();
     for (auto [e, rb] : registry_.view<RigidBody>().each()) {
         if (physics_) physics_->destroyBody(rb.body);
         rb.body = {};
@@ -348,6 +353,8 @@ void Scene::stepPhysics(f32 dt) {
         if (registry_.all_of<RigidBody>(e)) syncRigidBody(e, dt);
     }
     registry_.clear<BodyMoved>();
+    for (const CollisionGeometryHandle h : trackShapes_) physics_->destroyGeometry(h); // the bodies have them now
+    trackShapes_.clear();
     syncVehicles();
     readyDamage();
     syncRagdolls();
@@ -374,6 +381,7 @@ void Scene::stepPhysics(f32 dt) {
     }
 
     syncCloths(dt);
+    stepRailway(dt);
 
     physics_->step(dt);
     physicsTime_ += dt;
@@ -412,6 +420,7 @@ void Scene::applyPhysics(f32 alpha) {
         c.synced = position;
     }
     poseWheels(alpha);
+    poseRailCars(alpha);
     poseRagdolls();
 }
 

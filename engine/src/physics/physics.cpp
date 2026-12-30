@@ -2789,7 +2789,7 @@ void moveCharacter(JPH::PhysicsSystem& system, JPH::TempAllocator& temporary, Ch
     c.onGround = standing;
 
     glm::vec3 velocity;
-    glm::vec3 floor(0.f), expected(0.f);
+    glm::vec3 floor(0.f), expected(0.f), pull = gravity;
     if (c.input.floating) {
         const glm::vec3 before(c.walk.x, vertical, c.walk.z);
         velocity = approach(before, c.input.velocity, c.desc.airAcceleration * dt);
@@ -2820,13 +2820,15 @@ void moveCharacter(JPH::PhysicsSystem& system, JPH::TempAllocator& temporary, Ch
                 } else {
                     expected = along;
                 }
+                // Straight into the ground: feet do not creep downhill, or to the low side of a banked train.
+                if (up.y > 0.f && glm::dot(up, c.groundNormal) > 0.99f) pull = up * glm::dot(gravity, up);
                 c.groundNormal = up;
                 velocity += ground;
             }
         } else {
             velocity.y = vertical;
         }
-        velocity += gravity * dt;
+        velocity += pull * dt;
         if (v.GetGroundState() == JPH::CharacterBase::EGroundState::OnSteepGround) velocity = fromJolt(v.CancelVelocityTowardsSteepSlopes(toJolt(velocity)));
     }
     c.jumpFor = std::max(c.jumpFor - dt, 0.f);

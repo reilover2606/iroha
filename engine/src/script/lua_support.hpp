@@ -37,7 +37,7 @@ template <class... Args>
     throw ScriptError(std::format(fmt, std::forward<Args>(args)...));
 }
 
-enum class LuaEvent : u8 { Update, FixedUpdate, Touch, TouchEnd, AnimationEnd, Destroy, Break, Damage };
+enum class LuaEvent : u8 { Update, FixedUpdate, Touch, TouchEnd, AnimationEnd, Destroy, Break, Damage, Rail };
 
 /// A Lua function that waits for something.
 struct Callback {
@@ -301,6 +301,7 @@ void installMath(lua_State* L, Vm& vm);
 void installScene(lua_State* L, Vm& vm);   ///< and entities
 void installPhysics(lua_State* L, Vm& vm); ///< and what entities do with it: after installScene
 void installCloth(lua_State* L, Vm& vm);   ///< likewise
+void installRail(lua_State* L, Vm& vm);    ///< likewise
 void installSound(lua_State* L, Vm& vm);   ///< likewise
 void installInput(lua_State* L, Vm& vm);
 void installWorld(lua_State* L, Vm& vm);
@@ -311,5 +312,7 @@ void pushEntityPart(lua_State* L, Vm& vm, const char* part);
 
 /// Make what waited for the bodies (joints, pushes), and see which joints broke.
 void updatePhysics(Vm& vm);
+/// Tell what happened on the rails.
+void updateRail(Vm& vm);
 
 } // namespace iroha::script

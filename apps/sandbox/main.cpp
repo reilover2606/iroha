@@ -133,6 +133,10 @@
 //   --ragdolls      robots that are knocked down, fall down stairs, hang from a bar, and get up again
 //   --ragdoll-test  check ragdolls (needs a graphics card), and quit
 //   --crash N       --vehicles, with the car going into a concrete block at N m/s
+//   --trains        an oval of track with a platform and a siding, a passenger train and a shunter
+//   --rush N        --trains, at N m/s without stopping: from 21 or so they leave the curve
+//   --train-time N  --trains, N seconds later
+//   --wreck         --trains, with the switches set to the siding where the freight cars stand
 //   --vehicles      a car, a motorcycle and a truck with a trailer on a course with a jump, crates, gravel
 //                   and snow (arrows: drive, Space: hand brake, C: the next one, R: back on the wheels)
 //   --script F      run a Lua file with the engine's functions (docs/scripting.md), e.g. assets/scripts/guard.lua
@@ -144,6 +148,8 @@
 //   --vehicle-scene-test  check vehicles' lamps, tracks and damage in a scene, and exit; part of --self-test
 //   --clothes-scene-test  check Scene::dress and what is drawn of it, and exit; part of --self-test
 //   --cloth-scene-test  check cloth that is an entity, and what is drawn of it, and exit; part of --self-test
+//   --rail-test     tracks, switches, couplers, brakes and derailments, and exit (no window)
+//   --rail-scene-test  check cars, tracks and switches in a scene, and exit; part of --self-test
 //   --vehicle-test  accelerate, brake, turn, climb, jump and lean, and exit (no window)
 //   --sound-test    measure the mixer's output and exit (no window, no sound device)
 //   --sound-demo F  mix three minutes of examples into the WAV file F and exit
@@ -247,6 +253,8 @@
 #include "ragdoll_demo.hpp"
 #include "ragdoll_test.hpp"
 #include "ruins.hpp"
+#include "rail_demo.hpp"
+#include "rail_test.hpp"
 #include "vehicle_demo.hpp"
 #include "vehicle_test.hpp"
 #include "sound_demo.hpp"
@@ -365,6 +373,8 @@ const glm::vec3 kStagePosition(-90.f, 0.f, 45.f);
 const glm::vec3 kWardrobePosition(-90.f, 0.f, 104.f);
 /// Center of the --cloth stage.
 const glm::vec3 kLinenPosition(-90.f, 0.f, 80.f);
+/// Center of the --trains oval.
+const glm::vec3 kRailPosition(0.f, 0.f, -270.f);
 /// Center of the --vehicles course.
 const glm::vec3 kCoursePosition(-90.f, 0.f, -90.f);
 // Sea level with --ocean: under the 24 m platform, clear of its waves.
@@ -454,6 +464,11 @@ struct SandboxOptions {
     bool faucet = false;
     bool wading = false;
     bool physics = false;
+    bool trains = false;
+    f32 rush = 0.f;
+    f32 trainTime = 0.f;
+    bool wreck = false;
+    bool railSceneTest = false;
     bool vehicles = false;
     bool drift = false;            ///< --drift: the car of --vehicles turns on the spot
     bool groundEffects = true;
@@ -619,6 +634,15 @@ protected:
         if (options_.ragdollTest) {
             const bool good = testSceneRagdolls();
             requestQuit(good ? 0 : 4);
+            return true;
+        }
+
+        if (options_.railSceneTest) {
+            int failed = sandbox::testRailScene(*gpu_, boxMesh());
+#if SANDBOX_HAS_LUA
+            failed += sandbox::testRailScripts(*scene_, boxMesh());
+#endif
+            requestQuit(failed == 0 ? 0 : 4);
             return true;
         }
 
@@ -957,6 +981,11 @@ protected:
             if (!options_.view) lookFrom(kWardrobePosition + glm::vec3(0.f, 2.f, 7.5f), kWardrobePosition + glm::vec3(0.f, 0.8f, 0.f));
         }
 
+        if (options_.trains) {
+            createRails();
+            if (rails_ && options_.view) rails_->free();
+        }
+
         if (options_.vehicles) {
             createCourse();
             if (course_ && options_.view) course_->free();
@@ -1019,6 +1048,7 @@ protected:
         if (stage_) stage_->beforeStep(h);
         if (linen_) linen_->beforeStep(h);
         if (course_) course_->beforeStep(h);
+        if (rails_) rails_->beforeStep(h);
         if (pool_) {
             throwFloaters(h);
             waterPhysics_->couple(*pool_, glm::translate(glm::mat4(1.f), kPoolPosition), h);
@@ -1030,6 +1060,7 @@ protected:
         if (stage_) stage_->afterStep(h);
         if (linen_) linen_->afterStep(h);
         if (course_) course_->afterStep(h);
+        if (rails_) rails_->afterStep();
 #if SANDBOX_HAS_LUA
         if (script_) script_->fixedUpdate(h);
 #endif
@@ -1071,11 +1102,15 @@ protected:
             if (stage_) stage_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (linen_) linen_->update(input(), scene_->worldMatrix(scene_->activeCamera()));
             if (course_) course_->update(input());
+            if (rails_) rails_->update(input());
             if (mirrors_) mirrors_->update(options_.mirrorTest ? 0.f : static_cast<f32>(time().delta), fly_.worldMatrix());
             if (wardrobe_) wardrobe_->update(static_cast<f32>(time().delta));
             scene_->applyPhysics(static_cast<f32>(time().interpolationAlpha));
             if (course_) {
                 if (const auto v = course_->chase(static_cast<f32>(time().delta))) lookFrom(v->eye, v->target);
+            }
+            if (rails_) {
+                if (const auto v = rails_->look()) lookFrom(v->eye, v->target);
             }
             if (pool_) movePool(static_cast<f32>(time().delta));
             cueCharacters();
@@ -1360,6 +1395,7 @@ protected:
         if (wardrobe_) wardrobe_->report();
         if (afloat_ && ocean_) afloat_->report(*ocean_, *waterPhysics_);
         if (course_) course_->report();
+        if (rails_) rails_->report();
         if (pool_ && physics_) {
             for (const Floater& f : floaters_) {
                 const BodyHandle b = scene_->body(f.entity);
@@ -2183,6 +2219,14 @@ private:
         scene_->setRigidBody(shoreEntity_, solid);
     }
 
+    void createRails() {
+        if (rails_ || !startPhysics()) return;
+        rails_ = std::make_unique<sandbox::RailDemo>(*scene_, boxMesh(), kRailPosition);
+        if (options_.rush > 0.f) rails_->rush(options_.rush);
+        if (options_.wreck) rails_->wreck();
+        rails_->skip(options_.trainTime);
+    }
+
     void createCourse() {
         if (course_ || !startPhysics()) return;
         course_ = std::make_unique<sandbox::VehicleDemo>(*scene_, boxMesh(), robotModel(), kCoursePosition);
@@ -2244,6 +2288,9 @@ private:
         ImGui::SeparatorText("Vehicles");
         if (!course_ && ImGui::Button("create course")) createCourse();
         if (course_) course_->gui();
+        ImGui::SeparatorText("Trains");
+        if (!rails_ && ImGui::Button("lay tracks")) createRails();
+        if (rails_) rails_->gui();
         if (groundEffects_) {
             GroundEffectsSettings& gs = groundEffects_->settings;
             const GroundEffectsStats& st = groundEffects_->stats();
@@ -2269,6 +2316,7 @@ private:
         wardrobe_.reset();
         afloat_.reset();
         course_.reset();
+        rails_.reset();
         groundEffects_.reset();
         waterPhysics_.reset();
         physics_.reset();
@@ -3406,6 +3454,7 @@ private:
         const auto robot = data ? gpu_->uploadModel(*data) : Expected<ModelHandle>(Unexpected(data.error()));
         if (!check(robot.has_value(), "a model for scripts")) return;
         check(sandbox::testSceneScripts(*scene_, boxMesh(), *robot) == 0, "scripts in a scene");
+        check(sandbox::testRailScripts(*scene_, boxMesh()) == 0, "scripts on rails");
         gpu_->destroyModel(*robot);
         scene_->setPhysics(physics_.get());
     }
@@ -4772,6 +4821,7 @@ private:
             }
             check(sandbox::testVehicleEffects(*renderer(), *gpu_, boxMesh()) == 0, "vehicles' lamps, tracks and dust");
             check(sandbox::testVehicleDamage(*renderer(), *gpu_) == 0, "vehicles' damage");
+            check(sandbox::testRailScene(*gpu_, boxMesh()) == 0, "trains");
             startFloatTest();
             // Still water in walls: only the wind can move it.
             if (auto windy = ShallowWater::create(*renderer(), *gpu_,
@@ -6919,6 +6969,7 @@ private:
     std::unique_ptr<sandbox::ClothDemo> linen_;
     std::unique_ptr<sandbox::GarmentDemo> wardrobe_;
     std::unique_ptr<sandbox::VehicleDemo> course_;
+    std::unique_ptr<sandbox::RailDemo> rails_;
     std::unique_ptr<GroundEffects> groundEffects_;
     std::unique_ptr<sandbox::FloatDemo> afloat_;
     std::unique_ptr<sandbox::OceanTest> oceanTest_;
@@ -7213,16 +7264,16 @@ int main(int argc, char** argv) {
             return sandbox::testSound() == 0 ? 0 : 4;
         } else if (arg == "--sound-demo" && i + 1 < argc) {
             return sandbox::renderSoundDemo(argv[++i]);
-        } else if (arg == "--vehicle-test") {
-            return sandbox::testVehicles() == 0 ? 0 : 4;
+        } else if (arg == "--vehicle-test" || arg == "--rail-test") {
+            return (arg == "--rail-test" ? sandbox::testRailway() : sandbox::testVehicles()) == 0 ? 0 : 4;
         } else if (arg == "--cloth") {
             options.cloth = true;
         } else if (arg == "--clothes") {
             options.clothes = true;
         } else if (arg == "--ragdolls") {
             options.ragdolls = true;
-        } else if (arg == "--vehicle-scene-test") {
-            options.vehicleSceneTest = true;
+        } else if (arg == "--vehicle-scene-test" || arg == "--rail-scene-test") {
+            (arg == "--rail-scene-test" ? options.railSceneTest : options.vehicleSceneTest) = true;
         } else if (arg == "--clothes-scene-test") {
             options.clothesSceneTest = true;
         } else if (arg == "--cloth-scene-test") {
@@ -7244,6 +7295,12 @@ int main(int argc, char** argv) {
             options.wetness = 1.f;
         } else if (arg == "--vehicles") {
             options.vehicles = true;
+        } else if (arg == "--trains" || arg == "--wreck") {
+            options.trains = true;
+            options.wreck |= arg == "--wreck";
+        } else if ((arg == "--rush" || arg == "--train-time") && i + 1 < argc) {
+            options.trains = true;
+            parseNumber(argv[++i], arg == "--rush" ? options.rush : options.trainTime);
         } else if (arg == "--physics") {
             options.physics = true;
         } else if (arg == "--wading") {

@@ -1924,6 +1924,27 @@ leaning, trailers, and the same drive with one thread and four.
   that corner. The vehicle itself stays as it is: nothing is rebuilt in a crash.
 - `repair` puts back meshes, parents and transforms as they were when the body was first stepped.
 
+### Trains (M55)
+
+- **Along the track, not on wheels.** A car has one coordinate, its distance along the rails; pose, bogies and wheels follow from the track. Contacts of wheels and flanges
+  would need tiny steps and still jump off on rough tracks. What makes trains behave as they do is computed along that line.
+- **Track** (`rail_track.cpp`). A cubic spline with continuous curvature through the points, resampled about every half meter; everything reads the table. Banking follows
+  from the smoothed curvature and `cantSpeed`.
+- **Network.** Tips of tracks lead to other tips, or through a switch to one of several. A switch does not move while a car stands on it, so no train is
+  torn between two ways.
+- **Couplers** are springs and dampers with play, solved implicitly for the whole train at once (a tridiagonal system, four times a step), so stiff couplers between heavy cars do not
+  explode, and a hundred cars cost little more than a hundred times one.
+- **Brakes** run down the train: each car is behind the one before by its `brakeDelay`. Friction holds a standing train to the spot instead of pulling it back and forth.
+- **Grip.** Engine and brakes together get at most the weight on their wheels times the adhesion; past that the wheels spin or lock, and grip a little less.
+- **Tipping.** A car leaves the rails when the push to the side, with the banking, takes its weight off the inner rail, or when a blow takes too much of its speed. Then its Kinematic body
+  becomes Dynamic with the speed it had.
+- **Sway** is a damped oscillator about the length of the car, pushed by curves and by the track's roughness, which is a function of the place: every car rocks at the same spot.
+- **Tracks to see** (`rail_mesh.cpp`). Near a switch the inner rails become blades with a taper, and both tracks share long sleepers.
+- **People aboard.** The controller let someone who stands on a tilted floor creep down it by a little gravity each step. In a banked curve that adds up to most of a meter per lap, so
+  a standing character is now pulled straight into its ground.
+
+`--rail-test` measures all of it without a GPU.
+
 ### Cloth (M49)
 
 On Jolt's soft bodies: XPBD, in which each iteration is a small step of its own. `cloth_solver.cpp` adds what they lack.
