@@ -2131,7 +2131,7 @@ struct GpuScene::Impl {
     }
     /// Whether the two give the shadow passes the same shape.
     static bool sameShape(const gpu::Material& a, const gpu::Material& b) {
-        constexpr u32 kFlags = gpu::kMaterialTransmissive | gpu::kMaterialOcean;
+        constexpr u32 kFlags = gpu::kMaterialTransmissive | gpu::kMaterialOcean | gpu::kMaterialWindWhole;
         return (a.flags & kFlags) == (b.flags & kFlags) && a.alphaMode == b.alphaMode && a.alphaCutoff == b.alphaCutoff &&
                a.baseColorFactor.a == b.baseColorFactor.a && a.baseColorTexture == b.baseColorTexture &&
                a.displacementTexture == b.displacementTexture && a.displacementScale == b.displacementScale &&
@@ -2340,7 +2340,8 @@ struct GpuScene::Impl {
         const f32 transmission = std::clamp(m.transmissionFactor, 0.f, 1.f);
         const bool transmissive = transmission > 0.f && m.alphaMode != AlphaMode::Blend && !m.unlit;
         g.flags = (m.doubleSided ? gpu::kMaterialDoubleSided : 0u) | (m.unlit ? gpu::kMaterialUnlit : 0u) |
-                  (transmissive ? gpu::kMaterialTransmissive : 0u) | (m.oceanSurface ? gpu::kMaterialOcean : 0u);
+                  (transmissive ? gpu::kMaterialTransmissive : 0u) | (m.oceanSurface ? gpu::kMaterialOcean : 0u) |
+                  (m.windWhole ? gpu::kMaterialWindWhole : 0u);
         g.transmissionTexture = resolveTexture(m.transmissionTexture);
         g.ior = std::max(m.ior, 1.f);
         g.transmission = transmission;

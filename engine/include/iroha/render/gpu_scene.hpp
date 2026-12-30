@@ -219,6 +219,11 @@ struct Material {
     /// neighbors together. 0 = the whole mesh is one stem (a tree, or the pieces of one
     /// plant, which must keep 0 to bend together).
     u32 windGroup = 0;
+    /// The whole instance feels the wind where its root stands. Otherwise each vertex feels
+    /// it where it is itself: right for a field of grass in one mesh, but across a trunk the
+    /// gusts differ a little, and it grows thicker and thinner. For single trees and shrubs;
+    /// all the parts of one plant alike.
+    bool windWhole = false;
     /// Water: ripples the global wind raises on a level surface (up to 50 cm long, finer
     /// than any mesh), tilting its normal in the shading and in the caustics it casts.
     /// They run downwind, rougher in gusts and where the wind is stronger, smoother in

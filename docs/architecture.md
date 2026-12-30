@@ -1371,6 +1371,10 @@ about joints or blend shapes.
   other component turns the local direction. Evaluated per vertex at its world xz, so a
   long object samples one smooth field and stays coherent. Gradient noise rather than
   value noise: value noise showed grid-aligned blocks in the field.
+- **One gust for a tree** (`Material::windWhole`, `MATERIAL_WIND_WHOLE`). The offset grows with the
+  gust, so where the field differs across a trunk the trunk's two sides move apart: a tenth of its
+  thickness in a gale. With the flag the field (and the distance's detail) is taken at the root, and
+  the offset depends on the height alone: each level slice of the plant moves rigidly.
 - **Wind map.** The field takes six gradient noises, and every vertex of every pass took them, twice in
   the draw pass (motion vectors). It hardly changes within a meter, so `passes/wind.slang`
   computes it once per frame into a camera-centered `RGBA16F` map (fronts, finer octave, direction)

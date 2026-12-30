@@ -2061,6 +2061,7 @@ view.wind = {.speed = 8.f, .direction = 30.f, .gustStrength = 0.5f, .turbulence 
 | `windFrequency` | 1 | Sway frequency, Hz: about 0.3 for trees, 1 for shrubs, 2 for grass. Flutter runs 8 times faster. |
 | `windHeight` | 0 | Height above the root (mesh units) at which the lean is `windBend`; 0 = the top of the mesh's bounds. Set it per plant type for a mesh of many plants (a field of grass: the blade height), so every blade bends by its own height. |
 | `windGroup` | 0 | Vertices per stem: runs of this many consecutive vertices (by index in the mesh's vertex buffer) sway independently. 0 = one stem (whole plants; keep 0 on the parts of one plant). Gusts still move neighbouring stems together. |
+| `windWhole` | false | The whole instance feels the wind at its root. Otherwise every vertex feels it at its own place, as a field of grass in one mesh must; across a trunk the gusts then differ a little, and it visibly grows thicker and thinner in a strong wind. Set it on single trees and shrubs, alike on all the parts of one plant. Not read from glTF extras. |
 
 glTF has no wind extension: the loader reads these from the material's extras,
 `"iroha_wind": {"bend": .., "flutter": .., "frequency": .., "height": .., "group": ..}` (each optional),
