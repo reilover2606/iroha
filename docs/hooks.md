@@ -2551,6 +2551,7 @@ the first four components below to every entity.
 | `Cloth` | `desc` (a `ClothDesc`), `ties`, `uvs`, `pulls` | The entity is cloth; its dynamic mesh follows. `cloth` is managed. See [Cloth](#cloth). |
 | `Garment` | `mesh`, `desc` (a `GarmentDesc`), `active` | The skinned mesh is worn as cloth. The rest is managed. See [Clothes](#clothes). |
 | `ClothSurface` | `mesh` | Garments lie on it. See [Clothes](#clothes). |
+| `RailCar` | `desc`, `input`, `place`, `parts` | The entity runs on rails; the rest is managed. See [Trains](#trains). |
 | `CharacterController` | `desc`, `input` | The entity walks. `character` is managed. See [Characters](#characters). |
 | `SoundSource` | `sound`, `volume`, `loop`, `playing`, distances, ... | A sound at the entity's position. See [Sound sources in a scene](#sound-sources-in-a-scene). |
 | `MorphWeights` | `weights` (one per target) | The morph weights of the entity's mesh, handed to its instance by every `update()` (unchanged weights cost nothing), so they can be edited directly or with `patch`. |
@@ -2586,6 +2587,7 @@ components can live in the same registry (`scene.registry()`).
 | `setActiveCamera(e)`, `activeCamera()`, `cameras()` | `cameras()` is in creation order. Destroying the active camera makes the first remaining one active. |
 | `instantiate(model, transform, parent)` | Entities for a model uploaded with `GpuScene::uploadModel`: a root named after the model, and one child per glTF node with its local transform. Each node's first mesh goes on its entity and further meshes on children named `"<node>#<k>"`. glTF lights become `Light` components (without shadows) and glTF cameras become `Camera` components. A node's skinned meshes get a `Skin` whose joints are the entities of the skin's joint nodes, and its meshes with morph targets a `MorphWeights` (the node's weights, else the mesh's defaults). If the model has animations, the root gets an `Animator`. Returns the root. |
 | `animate(dt)`, `playAnimation`, `stopAnimation`, `animation` | glTF animations: see [Animations](#animations). Call `animate(dt)` once per frame before `update()`. |
+| `setRailway`, `setRailCar`, `removeRailCar`, `railInput`, `railCar`, `measureRailCar`, `createTrack` | See [Trains](#trains). |
 | `setPhysics`, `setRigidBody`, `setCharacter`, `setVehicle`, `vehicleInput`, `measureWheel`, `setRagdoll`, `measureRagdoll`, `goLimp`, `recover`, `ragdollState`, `ragdollBody`, `boneOf`, `createCloth`, `setCloth`, `removeCloth`, `cloth`, `dress`, `setGarment`, `removeGarment`, `setClothSurface`, `garmentCloth`, `stepGarments`, `body`, `entityOf`, `stepPhysics`, `applyPhysics` | See [Physics](#29-physics). |
 | `update()` | Call once per frame before rendering: recomputes world transforms of changed subtrees, pushes changed meshes, lights, fog volumes and reflection probes to the `GpuScene`, poses every skinned mesh from its joints and hands every `MorphWeights` to its instance (an unchanged pose or set of weights costs no GPU work). |
 | `view(aspect)`, `view(camera, aspect)` | A `SceneView` from the active (or given) camera: view and projection matrices, near and far, `ev100`, and the scene's `settings`. Adjust it (debug view, culling, `resetHistory` on a camera switch) before `addPasses`. |
@@ -4224,6 +4226,80 @@ reads it. An entity with `Damage` sets this itself, so do not do both.
 
 Limits: no tracks (tanks); wheels push what they stand on, but things that lie on the ground are met by the chassis or driven over, not
 squeezed. `contacts()` tells of the chassis only.
+
+### Trains
+
+Rails, switches and everything that runs on them: trains, trams, subways, minecarts, roller coasters. A `Railway` holds them; cars are not
+balanced on their wheels but go along the track, so long and heavy trains run smoothly on tracks of any form.
+
+```cpp
+railway_ = iroha::Railway::create(physics_.get());
+scene_->setRailway(railway_.get());                             // after setPhysics; stepPhysics steps it from now on
+
+iroha::RailPath path(start, 0.f);                               // heading 0 = toward -Z
+path.straight(300.f).turn(200.f, glm::pi<f32>()).straight(300.f).turn(200.f, glm::pi<f32>()); // angle above 0 = left
+const iroha::TrackHandle oval = *railway_->addTrack({.name = "oval", .points = path.points(), .loop = true, .cantSpeed = 25.f});
+scene_->createTrack("oval", oval, {.rails = steel, .sleepers = wood, .bed = gravel}); // rails, sleepers and ballast to see and to walk on
+
+const iroha::Entity loco = scene_->instantiate(locoModel, {});
+scene_->setRigidBody(loco, {.type = iroha::BodyType::Kinematic, .shapes = {iroha::PhysicsShape::box({1.4f, 1.6f, 9.f}, {0.f, 2.2f, 0.f})}});
+iroha::RailCarDesc desc = scene_->measureRailCar(loco, wheels); // length, width, bogies, wheels from the meshes
+desc.mass = 80000.f;
+desc.power = 2e6f;                                              // W, and
+desc.force = 2.5e5f;                                            // N at most: cars that are pulled have neither
+scene_->setRailCar(loco, desc, {oval, 60.f}, {.bogies = bogies, .wheels = wheels}); // 60 m from the start of the track
+
+iroha::RailInput& driver = *scene_->railInput(loco);            // holds until changed; the whole train obeys
+driver = {.on = true, .speed = 15.f};                           // keep 15 m/s, or .throttle and .brake by hand
+```
+
+**Tracks** (`TrackDesc`). `points`: a smooth curve is laid through them, on top of the rails. `RailPath` makes them from `straight`, `turn(radius, angle)`,
+`grade(rise)` (0.02 = 2 m up in 100) and `ease(length)`, over which curves begin and end; or take them from your editor or your terrain. `loop`.
+`startDirection` and `endDirection` (from `Railway::direction(tip)`) go on straight from another track. `gauge` (1.435).
+`cantSpeed`: curves are banked so that nobody is pushed aside at this speed, up to `maxCant`; `cants` or `ups`, one per point, bank by hand, up to loops
+and corkscrews. `roughness` (1): how much cars shake. `stop`: `Buffers` at ends that lead nowhere, or `Open`.
+
+| `Railway` | |
+|---|---|
+| `addTrack`, `removeTrack`, `findTrack(name)`, `tracks()`, `length`, `description` | |
+| `sample(track, distance)` | `position` (midway between the tops of the rails), `direction`, `up`, `curvature`: also for signs, masts and cameras along the line. |
+| `nearest(point, reach)`, `along(place, distance)` | The place on the rails near a point; the one so many meters on, through switches as they are set. |
+| `connect(tip, tip)`, `disconnect` | A `TrackTip` is `{track, end}` (`end = false`: its start). False if they are more than 0.5 m or 10 degrees apart. |
+| `split(track, at)` | Cut it in two, to put a switch there. A loop opens instead. |
+| `addSwitch(stem, branches, name)` | 2 or more tracks that begin where `stem` ends. `setSwitch(s, branch)` moves it (false while a car stands on it), `branch`, `occupied`. From the wrong branch a train pushes it over (`SwitchForced`). |
+| `addCar(desc, place, body)`, `removeCar`, `place`, `setMass`, `addForce`, `setSpeed`, `derail` | Without a Scene. `place` also puts a derailed car back. |
+| `setInput`, `state(car)`, `pose(car, alpha)`, `bogie`, `wheelAngle` | See `RailInput` and `RailCarState`: speed, acceleration, what engine and brakes do, slip of the wheels, `side` (m/s² a passenger feels), pulls in the couplers, place, neighbors. |
+| `train(car)`, `driver(car)` | All cars coupled to it, from front to rear. |
+| `couple(car, front, reach)`, `uncouple(car, front, brake)` | Cars also couple by themselves when they touch gently. The part without a driver brakes, or rolls on if `brake` is false. |
+| `events()` | Since the last step: `Coupled`, `Uncoupled`, `CouplerBroke`, `Bumped`, `Collided`, `Derailed`, `Obstacle`, `SwitchForced`, with cars, place and speed. Read them in `onFixedUpdate`. |
+
+**Cars** (`RailCarDesc`). Size: `length` (coupler to coupler), `width`, `middle`, `forward`, `rail` (height of the rails in the model), `bogies` (where it stands on the
+rails, front to rear; axles if it has none), `wheelRadius`: `measureRailCar` finds them. Weight: `mass`, `centerHeight` (high ones tip over sooner). Engine:
+`power`, `force`, `maxSpeed`, `throttleTime`, `driven` (part of the weight on driven wheels). Brakes: `brake` (m/s²), `brakeTime`,
+`brakeDelay` (seconds later than the car before it, as with air brakes; 0 = all at once). Running: `rolling`, `drag`. Couplers: `slack` (0.02 m; 0.1 clanks), `strength`,
+`autoCouple`. Body: `sway`, `swayFrequency`, `tilt` (tilting trains), `clamped` (roller coasters: cannot leave the rails). New cars stand with their brakes on until
+someone drives.
+
+**Driving** (`RailInput`): `on`, `throttle` (-1 to 1), `brake`, `engineBrake`, `emergency`, `sand` (grip in the wet), `speed` (keep it). With several drivers in a train the
+first one counts, and all engines of the train pull.
+
+**`Railway::settings`**: `adhesion` (dry 0.3, wet 0.18, leaves 0.08: heavy trains start slowly and brake long in the rain), `antiSlip`, `derail`, `coupleSpeed` (2.5 m/s),
+`crashSpeed` (7), `bufferSpeed` (4), `derailBlow` (2.5).
+
+**Accidents.** Too fast in a curve, hit hard, or through the buffers, a car leaves the rails, becomes a `Dynamic` body and tumbles. `settings.derail = false`, or `clamped`
+for a car, prevents it. With [`Damage`](#damage) on the car it gets dents, too.
+
+**What it looks like.** `createTrack` makes entities in pieces of 40 m, for culling, and the blades of switches, which move. Make the switches first. Steep or odd ground:
+the ballast goes `mesh.bedDepth` down. `mesh` (`TrackMeshDesc`) has the sizes, and `sleepers = false` or `bed = false` leave them out (rails in a street). `solid = false`: nothing
+to walk on. `buildTrackMeshes` gives you the `MeshData` instead, on any thread. Bogies turn with the track under them, wheels roll.
+
+**Passengers.** Trains are moving ground: characters stand and walk in them, and bodies ride along.
+
+**Cost.** 200 cars in 10 trains take about 1.5 ms a step in a Debug build, on one thread. Call from the main thread.
+
+Limits: a train on the rails is moved, not pushed, so it does not notice static things on the track (a wall, terrain): keep them clear. Dynamic bodies it hits slow it down. Derailed
+cars are not held together by their couplers. Cars without a body never derail. Only the ballast is solid, not the rails. Tracks may cross on the level, and trains
+that meet there collide, but the rails drawn have no gaps for it; no turntables. No sounds, signals or timetables yet.
 
 ### Damage
 

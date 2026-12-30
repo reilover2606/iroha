@@ -59,7 +59,9 @@ Each milestone is pushed separately and reviewed before the next one starts.
 | **M52** | Ray-traced reflections: true mirrors, polished floors and metals show what is off screen and behind the camera; instances that only mirrors show | done |
 | **M53** | Tracks and effects of vehicles: skid marks, ruts in soft ground, smoke, dust, spray, stones, dirty tires; lamps that follow brakes and gears | done |
 | **M54** | Damage: dents where something was hit, parts that hang loose and fall off, breaking glass and lamps, bent, flat and lost wheels, weak engines; repair | done |
+| **M55** | Rails and trains: smooth, banked tracks with switches, couplers with play, brakes that work down the train, grip, swaying cars, derailments; meshes for tracks; for scripts too | done |
+| **M56** | Trains, continued: sounds of rails, engines and couplers, signals, trains that drive by themselves | proposed |
 
 ## Later
 
-Not in order: trains on rails (with boats, aircraft and tracked vehicles as other kinds of vehicle); soft, prefiltered detail for distant foliage (thinning with area kept, dithered edges). More ideas are listed under [planned hooks](hooks.md#32-planned-hooks).
+Not in order: other kinds of vehicle (boats, aircraft, tracked vehicles); soft, prefiltered detail for distant foliage (thinning with area kept, dithered edges). More ideas are listed under [planned hooks](hooks.md#32-planned-hooks).

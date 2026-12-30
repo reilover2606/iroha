@@ -152,6 +152,30 @@ three; and `drive`, `steer` (radians), `brake`, `handBrake`, `grip`, `springFreq
 `antiRoll`, `drag`, `downforce`, `steerTime`, `steerAssist`, `antiLock`, `antiSpin`, `antiSkid`, `hold`, `leans`, `maxLean`, `softGround` (true: wheels sink into snow, sand and dirt). What they mean:
 [hooks.md](hooks.md#vehicles).
 
+### Trains
+
+For a scene with a railway (`Scene::setRailway`). Tracks and switches: [`iroha.rail`](#iroharail).
+
+| | |
+|---|---|
+| `setRailCar{track = "main", distance = 60, ...}`, `setRailCar(nil)` | Puts it on the rails, its middle `distance` meters from the start of the track; `reversed = true`: facing back. Give it a `"kinematic"` body first if it should be solid. |
+| `driveTrain(throttle, brake)`, `driveTrain{...}`, `driveTrain()` | From this car, for the whole train, until told otherwise: `throttle` -1 to 1, `brake` 0 to 1. The table also takes `speed` (keep it, m/s), `engineBrake`, `emergency`, `sand`. Without anything: nobody drives. |
+| `railCar()` | nil, or `{speed, acceleration, throttle, force, brake, slip, side, grade, radius, derailed, track, distance, reversed, front, rear}`; `front` and `rear` are the cars coupled to it. |
+| `train()` | A list of all its cars, from front to rear. |
+| `couple("rear", reach)`, `uncouple("rear", brake)` | Or `"front"`. False if there is nothing. `brake = false`: what is let go rolls on. |
+| `derail()`, `placeOnRails(track, distance, reversed)` | Off, and (back) on. |
+
+```lua
+loco:setBody{type = "kinematic", shape = "box", size = {2.8, 3.2, 18}, offset = {0, 2.2, 0}}
+loco:setRailCar{track = "main", distance = 60, mass = 80000, power = 2e6, force = 2.5e5, wheels = wheels, bogieEntities = bogies}
+loco:driveTrain{speed = 15}
+loco:on("rail", function(e) if e.kind == "derailed" then print("oh no") end end)
+```
+
+Measured from the meshes unless given: `length`, `width`, `middle`, `rail`, `bogies` (a list of meters from the origin), `wheelRadius`. The rest: `forward`, `mass`,
+`centerHeight`, `power`, `force`, `maxSpeed`, `throttleTime`, `driven`, `brake`, `brakeTime`, `brakeDelay`, `rolling`, `drag`, `slack`, `strength`, `autoCouple`, `sway`,
+`tilt`, `clamped`. What they mean: [hooks.md](hooks.md#trains).
+
 ### Ragdolls
 
 | | |
@@ -243,6 +267,21 @@ A `filter` is `{ignore = entity, layers = {0, 2}, sensors = true, cloth = true}`
 A joint has `valid()`, `value()` (angle, position or distance; nil once it is gone), `motor(speed, strength)`,
 `moveTo(value, strength)`, `release()` (motor off), `onBreak(function)` and `remove()`.
 
+## iroha.rail
+
+For a scene with a railway. Tracks and switches go by their names. An end of a track is `{"name", "start"}` or `{"name", "end"}`.
+
+| | |
+|---|---|
+| `addTrack(name, points, {loop, cantSpeed, gauge, roughness, open})` | A smooth curve through the points, on top of the rails. `open`: no buffers at its ends. |
+| `show(name, {rails, sleepers, bed, solid})` | An entity that shows it; the first three are names of materials. Make its switches first. |
+| `connect(a, b)` | Trains go on from the end of `a` to the start of `b`, or between other ends. False if they do not meet. |
+| `split(name, distance)` | Cut it in two; returns the name of the second part. |
+| `addSwitch(name, stem, {a, b, ...})` | From the end of `stem` to the start of one of the others. |
+| `setSwitch(name, 2)`, `switch(name)` | Counted from 1. False while a car stands on it. `switch` returns the branch, and whether it is occupied. |
+| `length(name)`, `at(name, distance)`, `nearest(point, reach)` | `at`: position, direction, up. `nearest`: the track and the distance along it, or nil. |
+| `grip(value)` | Of wheels on rails: dry 0.3, wet 0.18. Without a value: reads it. |
+
 ## iroha.sound
 
 | | |
@@ -293,6 +332,7 @@ Keys are named after their place on a US keyboard, in any case: `"A"` to `"Z"`, 
 | `"touch"` | an entity | `other` (nil if it has no entity), `{position, normal, speed, mass, surface, sensor}`: `normal` points toward this entity, `speed` is how hard they met (m/s), `surface` is the other's |
 | | `iroha` | `a`, `b` and the same: every touch in the scene; `normal` points from `a` to `b`, `surface` is `b`'s |
 | `"touchEnd"` | both | the same without the details, only `{sensor}` |
+| `"rail"` | an entity, or `iroha.on` | `{kind, entity, other, position, speed}`; `kind`: `"coupled"`, `"uncoupled"`, `"couplerBroke"`, `"bumped"`, `"collided"`, `"derailed"`, `"obstacle"`, `"switchForced"` |
 | `"damage"` | an entity, or `iroha.on` | `{kind, entity, part, position, normal, strength, surface}`; `kind`: `"blow"`, `"scrape"`, `"partLoose"`, `"partLost"`, `"glassBroke"`, `"lampBroke"`, `"wheelBent"`, `"tireBurst"`, `"wheelLost"`, `"engineDied"` |
 | `"animationEnd"` | an entity | the clip's name, when one that does not loop is over |
 | `"destroy"` | an entity | the entity, which is gone by then |

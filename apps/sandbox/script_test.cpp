@@ -743,4 +743,108 @@ int testSceneScripts(Scene& scene, MeshHandle box, ModelHandle model) {
     return check.failed;
 }
 
+int testRailScripts(Scene& scene, MeshHandle box) {
+    Checks check;
+    auto made = Physics::create({.threads = 0});
+    if (!made) return 1;
+    const std::unique_ptr<Physics> physics = std::move(*made);
+    const auto railway = Railway::create(physics.get());
+    const usize entities = scene.entityCount();
+    scene.setPhysics(physics.get());
+    {
+        State s(check);
+        std::vector<std::string> errors;
+        const auto api = install(s, {.scene = &scene, .mesh = [&](std::string_view n) { return n == "box" ? box : MeshHandle{}; }, .onError = [&](std::string_view m) { errors.emplace_back(m); }});
+        if (!api) return check.failed + 1;
+        const auto step = [&](f32 seconds) {
+            constexpr f32 dt = 1.f / 60.f;
+            for (int k = 0; k < static_cast<int>(std::lround(seconds / dt)); ++k) {
+                scene.stepPhysics(dt);
+                api->fixedUpdate(dt);
+                scene.applyPhysics();
+                api->update(dt);
+            }
+        };
+        s.run(R"lua(fails("rails without a railway", "has no railway", iroha.rail.addTrack, "a", {{0, 0, 0}, {0, 0, -9}}))lua");
+        scene.setRailway(railway.get());
+        s.run(R"lua(
+            local rail = iroha.rail
+            rail.addTrack("line", {{0, 0, 0}, {0, 0, -100}, {0, 0, -200}}, {cantSpeed = 10})
+            fails("the same name again", "that no other one has", rail.addTrack, "line", {{0, 0, 0}, {0, 0, -9}})
+            fails("one point", "at least 2 points", rail.addTrack, "dot", {{0, 0, 0}})
+            fails("a typo", "there is no option 'lop'", rail.addTrack, "typo", {{0, 0, 0}, {0, 0, -9}}, {lop = true})
+            check(near(rail.length("line"), 200, 1e-2), "its length")
+            local at, ahead, up = rail.at("line", 50)
+            check(nearv(at, 0, 0, -50) and nearv(ahead, 0, 0, -1) and nearv(up, 0, 1, 0), "a place on it")
+            local track, distance = rail.nearest({2, 0, -70})
+            check(track == "line" and near(distance, 70, 0.01), "the nearest place")
+            check(rail.nearest({0, 90, 0}) == nil, "nothing there")
+            check(rail.split("line", 120) == "line 2", "cut in two")
+            rail.addTrack("side", {{0, 0, -120}, {0, 0, -130}, {1, 0, -145}, {4, 0, -165}, {8, 0, -190}})
+            rail.addSwitch("yard", "line", {"line 2", "side"})
+            fails("a switch of nothing", "there is no track 'nowhere'", rail.addSwitch, "other", "line", {"nowhere", "side"})
+            fails("a wrong end", "a 'start' and an 'end'", rail.connect, {"line", "middle"}, "side")
+            check(rail.switch("yard") == 1 and rail.setSwitch("yard", 2) and rail.switch("yard") == 2, "a switch")
+            fails("a third branch", "must be 1 to 2", rail.setSwitch, "yard", 3)
+            shown = rail.show("line", {solid = false})
+            check(shown.name == "line", "and something to see")
+            check(near(rail.grip(), 0.3) and near(rail.grip(0.2), 0.2, 1e-5), "the grip of the rails")
+
+            cars = {}
+            for k = 1, 2 do
+                local e = iroha.scene.create("script car " .. k)
+                e:setMesh("box")
+                e:setBody{type = "kinematic", shape = "box", size = {2, 2, 9}}
+                fails("a car without a track", "needs a track", e.setRailCar, e, {length = 10})
+                e:setRailCar{track = "line", distance = 60 - 10.2 * (k - 1), length = 10, bogies = {3, -3}, mass = 20000, force = k == 1 and 60000 or 0, power = k == 1 and 5e5 or 0}
+                cars[k] = e
+            end
+            check(floorless == nil and cars[1]:railCar().speed == 0, "not yet on the rails")
+            heard = {}
+            cars[1]:on("rail", function(e) heard[#heard + 1] = e.kind end)
+            all = 0
+            iroha.on("rail", function(e) all = all + 1 end)
+        )lua");
+        step(0.1f);
+        s.run(R"lua(
+            check(nearv(cars[1].position, 0, 0.5, -60, 1e-2), "where it was put")
+            check(cars[1]:couple("rear") and #cars[1]:train() == 2 and cars[1]:train()[2] == cars[2], "coupled")
+            check(cars[1]:railCar().rear == cars[2] and cars[2]:railCar().front == cars[1] and cars[1]:railCar().front == nil, "to each other")
+            cars[1]:driveTrain{speed = 6}
+        )lua");
+        step(16.f);
+        s.run(R"lua(
+            check(heard[1] == "coupled" and all == 1, "told, once each: " .. all)
+            local s = cars[1]:railCar()
+            check(near(s.speed, 6, 0.5) and s.track == "side" and not s.derailed, "driven to the side at a speed: " .. s.speed)
+            cars[1]:driveTrain(0, 1)
+        )lua");
+        step(8.f);
+        s.run(R"lua(
+            check(cars[1]:railCar().speed == 0, "and stopped")
+            check(cars[2]:uncouple("front") and #cars[1]:train() == 1, "uncoupled")
+            cars[2]:placeOnRails("line", 30, true)
+            check(cars[2]:railCar().reversed and near(cars[2]:railCar().distance, 30), "put elsewhere, facing back")
+            cars[1]:derail()
+            check(cars[1]:railCar().derailed, "derailed")
+            fails("a thing that is no car", "is no rail car", shown.train, shown)
+            cars[2]:setRailCar(nil)
+            check(cars[2]:railCar() == nil, "no car any more")
+        )lua");
+        step(0.1f);
+        s.run(R"lua(
+            check(heard[#heard] == "derailed", "and told: " .. heard[#heard])
+            for _, e in ipairs{cars[1], cars[2], shown} do e:destroy() end
+        )lua");
+        api->update(0.f);
+        check(errors.empty(), errors.empty() ? "" : errors[0]);
+        check(railway->cars().empty(), "gone");
+    }
+    check(scene.entityCount() == entities, "nothing is left over");
+    scene.setRailway(nullptr);
+    scene.setPhysics(nullptr);
+    log::info("script test: {} of {} checks passed on rails", check.done - check.failed, check.done);
+    return check.failed;
+}
+
 } // namespace sandbox

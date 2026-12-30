@@ -15,6 +15,9 @@ add_library(iroha STATIC
     src/core/paths.cpp
     src/core/time.cpp
     src/physics/physics_geometry.cpp
+    src/physics/rail_mesh.cpp
+    src/physics/rail_track.cpp
+    src/physics/railway.cpp
     src/physics/water_physics.cpp
     src/platform/event_bus.cpp
     src/platform/input.cpp
@@ -39,6 +42,7 @@ add_library(iroha STATIC
     src/scene/scene_garment.cpp
     src/scene/scene_ragdoll.cpp
     src/scene/scene_vehicle.cpp
+    src/scene/scene_rail.cpp
     src/scene/dents.cpp
     src/scene/scene_damage.cpp
     src/render/gui_layer.cpp
@@ -163,6 +167,7 @@ if(IROHA_LUA)
         src/script/lua_math.cpp
         src/script/lua_cloth.cpp
         src/script/lua_physics.cpp
+        src/script/lua_rail.cpp
         src/script/lua_scene.cpp
         src/script/lua_sound.cpp
         src/script/lua_support.cpp)

@@ -25,7 +25,7 @@ struct EventName {
 constexpr EventName kEvents[] = {{"update", LuaEvent::Update, true, false},       {"fixedUpdate", LuaEvent::FixedUpdate, true, false},
                                  {"touch", LuaEvent::Touch, true, true},          {"touchEnd", LuaEvent::TouchEnd, true, true},
                                  {"animationEnd", LuaEvent::AnimationEnd, false, true}, {"destroy", LuaEvent::Destroy, false, true},
-                                 {"damage", LuaEvent::Damage, true, true}};
+                                 {"damage", LuaEvent::Damage, true, true},           {"rail", LuaEvent::Rail, true, true}};
 
 LuaEvent eventNamed(std::string_view name, bool entity) {
     std::string all;
@@ -159,6 +159,7 @@ int install(lua_State* L) {
         lua_pop(L, 1);
         if (vm.desc.physics) installPhysics(L, vm);
         if (vm.desc.physics) installCloth(L, vm);
+        if (vm.desc.physics) installRail(L, vm);
         if (vm.desc.world) installWorld(L, vm);
     }
     if (vm.desc.audio) installSound(L, vm);
@@ -368,6 +369,7 @@ void LuaApi::fixedUpdate(f32 dt) {
     Vm& vm = *impl_;
     if (!vm.main) return;
     updatePhysics(vm);
+    updateRail(vm);
     vm.emit(LuaEvent::FixedUpdate, kNullEntity, [dt](lua_State* L) {
         lua_pushnumber(L, dt);
         return 1;

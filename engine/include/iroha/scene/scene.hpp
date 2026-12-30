@@ -33,6 +33,7 @@
 #include "iroha/scene/damage.hpp"
 #include "iroha/scene/garment.hpp"
 #include "iroha/scene/ragdoll.hpp"
+#include "iroha/scene/rail.hpp"
 
 #include <entt/entity/registry.hpp>
 
@@ -225,6 +226,27 @@ public:
     /// @brief Sparks, bits of glass and paint, and the smoke of weak engines: once per frame, after update().
     void showDamage(GroundEffects& effects, f32 deltaTime) const;
 
+    // -- Trains (see railway.hpp and rail.hpp) ----------------------------------------------
+    /// @brief The tracks that RailCars run on (nullptr: no more). It must have been made with this scene's Physics and outlive
+    /// the Scene, or be taken away first. stepPhysics steps it.
+    void setRailway(Railway* railway);
+    [[nodiscard]] Railway* railway() const { return railway_; }
+    /// @brief Add or replace the entity's RailCar: from the next stepPhysics on it stands at `place`. Give it a Kinematic RigidBody
+    /// first if it should be solid. `parts` are entities below it that turn.
+    void setRailCar(Entity entity, const RailCarDesc& desc, const RailPosition& place, RailCarParts parts = {});
+    void removeRailCar(Entity entity);
+    /// @brief What the driver in this car does now (nullptr: it is no rail car).
+    [[nodiscard]] RailInput* railInput(Entity entity);
+    /// @brief Its car, once made by stepPhysics: for Railway::state, train, couple.
+    [[nodiscard]] RailCarHandle railCar(Entity entity) const;
+    [[nodiscard]] Entity entityOf(RailCarHandle car) const;
+    /// @brief Length, width, height of the rails, bogies and size of the wheels, from the meshes below `car` and of its
+    /// `wheels` (each wheel or axle an entity); the rest as in RailCarDesc.
+    [[nodiscard]] RailCarDesc measureRailCar(Entity car, std::span<const Entity> wheels, const glm::vec3& forward = {0.f, 0.f, -1.f}) const;
+    /// @brief New entities that show a track, with the blades of its switches: make those first. kNullEntity if there is no such track.
+    /// The meshes go with the entities; the track does not.
+    Entity createTrack(std::string_view name, TrackHandle track, const RailTrackLook& look = {}, Entity parent = kNullEntity);
+
     // -- Cloth ----------------------------------------------------------------------
     /// @brief New entity with a Cloth of this mesh, drawn with `material` (a double-sided one). `desc.vertices` and `desc.indices`
     /// come from the mesh: clothSheet(), or any other.
@@ -388,6 +410,12 @@ private:
     [[nodiscard]] f64 drawnTime() const { return physicsTime_ - (1.0 - physicsAlpha_) * physicsStep_; }
     void syncVehicles();
     void poseWheels(f32 alpha);
+    void onRailCarDestroyed(entt::registry& r, Entity e);
+    void onOwnMeshDestroyed(entt::registry& r, Entity e);
+    void forgetRailCars();
+    void readyRailCar(Entity e, RailCar& c);
+    void stepRailway(f32 dt);
+    void poseRailCars(f32 alpha);
     void onVehicleLightsDestroyed(entt::registry& r, Entity e);
     void makeVehicleLights(Entity e, VehicleLights& l);
     void lightVehicles();
@@ -416,6 +444,8 @@ private:
     Entity activeCamera_ = kNullEntity;
     Audio* audio_ = nullptr;
     Physics* physics_ = nullptr;
+    Railway* railway_ = nullptr;
+    std::vector<CollisionGeometryHandle> trackShapes_; ///< until their bodies are made
     f64 wornTime_ = 0.0;     ///< drawnTime that clothes were stepped to
     bool clothWind_ = false; ///< the Physics asks this scene for the wind
     f64 physicsTime_ = 0.0;   ///< s stepped so far
