@@ -40,8 +40,7 @@ public float3 octDecode(float2 e) {
 
 /// Place of lattice cell `cell` in the grid's storage.
 public uint3 giSlot(GpuGi* gi, int3 cell) {
-    int3 n = int3(gi.counts);
-    return uint3(((cell % n) + n) % n);
+    return uint3(wrapped(cell, int3(gi.counts)));
 }
 
 public uint giProbeIndex(GpuGi* gi, uint cascade, uint3 slot) {
