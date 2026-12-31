@@ -26,6 +26,13 @@ public float max3(float3 v) {
     return max(v.x, max(v.y, v.z));
 }
 
+/// `v` modulo `n` (> 0): 0 to n - 1, for negative `v` too. Not `%` alone: Vulkan leaves its result
+/// undefined where a side is negative, and NVIDIA's is then the remainder of the unsigned number.
+public int3 wrapped(int3 v, int3 n) {
+    int3 m = select(v < 0, -1 - v, v) % n;
+    return select(v < 0, n - 1 - m, m);
+}
+
 /// Rec.709 luminance of a linear color.
 public float luminance(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));

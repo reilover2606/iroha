@@ -55,7 +55,7 @@ uint3 hash3(uint3 v) { // PCG 3D (Jarzynski and Olano 2020)
 }
 
 float3 random3(int3 cell, int3 period, uint seed) {
-    int3 w = ((cell % period) + period) % period;
+    int3 w = wrapped(cell, period);
     return float3(hash3(uint3(w) + uint3(seed, seed * 7u, seed * 13u)) >> 8u) * (1.0 / 16777216.0);
 }
 
