@@ -431,8 +431,8 @@ struct ShadowSettings {
     /// With `reuse`, the third and the fourth sun cascade follow moving casters (vegetation,
     /// characters) every second and every fourth frame.
     bool staggerCascades = true;
-    /// With `reuse`, the maps of all but the four nearest point lights follow moving casters every fourth frame,
-    /// taking turns.
+    /// With `reuse`, the maps of all but the four nearest point lights follow vegetation in the wind every
+    /// fourth frame, taking turns. Characters and other things that move show at once.
     bool staggerPoints = true;
 };
 

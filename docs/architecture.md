@@ -339,6 +339,9 @@ Each layer may depend only on the layers below it.
   run out at once. Where it is does not depend on `reuse`, so images with and without it are
   the same. Changes of moving casters only mark a face stale: with `staggerCascades` the
   third and the fourth cascade act on that in every second and fourth frame.
+- **Point lights that take turns.** With `staggerPoints` the maps of all but the four nearest
+  point lights act on plants that sway in every fourth frame. They do not wait when an instance
+  moved: walking away from a lamp, it would stand in its own old shadow and flicker.
 - **Sun steps.** Each cascade keeps the sun direction it was fitted to until the sun is
   `sunStepDegrees` away or it is fitted anew; one cascade steps per frame. Shading uses the
   exact direction.

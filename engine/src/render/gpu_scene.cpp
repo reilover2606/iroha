@@ -3829,7 +3829,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     /// Add the pass of `map`, held by `image`, with the views of what is to be drawn. Its
     /// base goes to `bases[slot]`.
     auto addShadowPass = [&](ShadowCache::Map& map, const Image& image, std::vector<Image>& bases, u32 slot,
-                             std::span<const gpu::View> faceViews, const char* name, bool holds = false, bool defer = false) {
+                             std::span<const gpu::View> faceViews, const char* name, bool holds = false,
+                             ShadowCache::Defer defer = ShadowCache::Defer::No) {
         ShadowPass pass;
         pass.image = image;
         pass.layers = static_cast<u32>(faceViews.size());
@@ -3970,7 +3971,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             shadows.push_back({held.matrices.vp, img->sampledIndex, held.texel, gpu::kShadowOrthographic, 0.f,
                                held.matrices.origin});
             // The far cascades take turns with what moves in them, never two in one frame.
-            const bool defer = sh.staggerCascades && ((c == 2 && turn % 2 != 0) || (c == 3 && turn % 4 != 1));
+            const bool wait = sh.staggerCascades && ((c == 2 && turn % 2 != 0) || (c == 3 && turn % 4 != 1));
+            const auto defer = wait ? ShadowCache::Defer::Moving : ShadowCache::Defer::No;
             addShadowPass(s.shadowCache.cascades[c], *img, s.cascadeBases, c, {&held.view, 1},
                           "scene: sun shadow cascade", margin > 0.f, defer);
             splits[static_cast<int>(c)] = d1;
@@ -4058,7 +4060,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             shadows.push_back(
                 {params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f, glm::vec4(0.f)});
             addShadowPass(s.shadowCache.points[slots[k]], *img, s.pointBases, slots[k], faceViews, "scene: point shadow",
-                          false, sh.staggerPoints && k >= 4 && (shadowFrame + slots[k]) % 4 != 0);
+                          false, sh.staggerPoints && k >= 4 && (shadowFrame + slots[k]) % 4 != 0
+                                     ? ShadowCache::Defer::Wind : ShadowCache::Defer::No);
             l.shadow = static_cast<i32>(shadows.size() - 1);
             ++pointShadowMaps;
         }
