@@ -4057,7 +4057,8 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
             params[0] = glm::vec4(-proj[2][2], proj[3][2], zNear, zFar);
             shadows.push_back(
                 {params, img->sampledIndex, 2.f / static_cast<f32>(res), gpu::kShadowCube, 0.f, glm::vec4(0.f)});
-            addShadowPass(s.shadowCache.points[slots[k]], *img, s.pointBases, slots[k], faceViews, "scene: point shadow");
+            addShadowPass(s.shadowCache.points[slots[k]], *img, s.pointBases, slots[k], faceViews, "scene: point shadow",
+                          false, sh.staggerPoints && k >= 4 && (shadowFrame + slots[k]) % 4 != 0);
             l.shadow = static_cast<i32>(shadows.size() - 1);
             ++pointShadowMaps;
         }

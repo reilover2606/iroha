@@ -1302,6 +1302,7 @@ Per-frame input to `addPasses`:
 | `sunStepDegrees` | 0.1 | With `reuse`: while a cascade stays in place, its shadows follow the sun (or the moon) in steps of this many degrees, one cascade a frame, so that a day and night cycle does not redraw them all the time. A step moves the shadow of something 10 m up by 2 cm. 0 = follow it exactly, every frame. |
 | `cascadeMargin` | 0.2 | Sun cascades cover this fraction more than the camera needs, and stay where they are until it walks or turns out of that, instead of following it every frame. Their texels, and the softness of sun shadows, grow by as much. 0 = follow the camera, for the sharpest shadows. |
 | `staggerCascades` | true | With `reuse`: the third and the fourth sun cascade follow what moves in them (vegetation, characters) every second and every fourth frame, never both in the same one. Far shadows lag by up to three frames. Changes of still casters show at once in every cascade. |
+| `staggerPoints` | true | With `reuse`: the maps of all but the four nearest point lights follow what moves in them every fourth frame, taking turns. Their shadows of it lag by up to three frames. Changes of still casters show at once. |
 
 With `reuse`, a map (for a point light, each of the six faces) is drawn again only when:
 
