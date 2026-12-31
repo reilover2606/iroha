@@ -96,7 +96,10 @@ void ShadowCache::applyChanges() {
                     if (!(c.map && (map.valid & bit)) && !(c.base && (map.baseValid & bit))) continue;
                     if (!sees(map.views[f], {glm::vec3(c.bounds), glm::vec3(c.bounds.w), c.bounds.w})) continue;
                     if (c.map && c.base) map.valid &= ~bit;
-                    else if (c.map) map.stale |= bit;
+                    else if (c.map) {
+                        map.stale |= bit;
+                        map.moved |= bit;
+                    }
                     if (c.base) map.baseValid &= ~bit;
                 }
             }
@@ -107,7 +110,7 @@ void ShadowCache::applyChanges() {
 }
 
 ShadowCache::Work ShadowCache::update(Map& map, std::span<const gpu::View> views, const WindState& wind, u64 frame,
-                                      bool split, bool holds, bool defer) {
+                                      bool split, bool holds, Defer defer) {
     if (frame - map.lastUsed > kMaxIdleFrames) map.valid = 0;
     if (frame - map.baseLastUsed > kMaxIdleFrames || !split) map.baseValid = 0;
     map.lastUsed = frame;
@@ -131,16 +134,20 @@ ShadowCache::Work ShadowCache::update(Map& map, std::span<const gpu::View> views
         }
         ++map.age[f];
         if ((map.valid & bit) != 0) {
-            if ((map.stale & bit) == 0 && ((windChanged && visible(vegetation_)) || visible(displaced_)))
+            if ((map.moved & bit) == 0 && visible(displaced_)) {
                 map.stale |= bit;
+                map.moved |= bit;
+            }
+            if ((map.stale & bit) == 0 && windChanged && visible(vegetation_)) map.stale |= bit;
             if ((map.stale & bit) == 0) {
                 map.streak[f] = 0;
                 continue;
             }
-            if (defer) continue;
+            if (defer == Defer::Moving || (defer == Defer::Wind && (map.moved & bit) == 0)) continue;
         }
         map.valid |= bit;
         map.stale &= ~bit;
+        map.moved &= ~bit;
         if ((map.baseValid & bit) != 0) {
             work.over |= bit;
         } else if (split && map.streak[f] >= kSplitAfter) {
