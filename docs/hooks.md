@@ -1089,7 +1089,7 @@ class Game : public iroha::Application {
 | `reflectionProbeShadowResolution` | 1024 | Size of the sun shadow map each probe capture renders (one per capture of a frame, at most 4). |
 | `giProbes` | (20, 10, 20) | Probes of each [global illumination](#global-illumination) grid (x, height, z; at least 4). About 1.6 KB per probe and grid, for 6 grids (38 MB), created when it first runs. |
 | `rayTrianglesPerFrame` | 2000000 | Triangles whose acceleration structures are built per frame, at least one mesh. |
-| `maxClusterCommands` | 262144 | For [cluster culling](#cluster-culling): the most clusters of the objects a view sees, per kind of material: the camera; half as many for a sun cascade, an eighth for other views. Objects beyond that are drawn as a whole. 20 bytes each, taken only as far as the scene has clusters. 0 = no clusters. |
+| `maxClusterCommands` | 262144 | For [cluster culling](#cluster-culling): the most clusters of the objects a view sees, per kind of material: the camera; half as many for a sun cascade, an eighth for other views (with more than eight of those, they share that of eight, down to a 64th each). Objects beyond that are drawn as a whole. 20 bytes each, taken only as far as the scene has clusters. 0 = no clusters. |
 
 The depth target must be `GpuScene::kDepthFormat` (`D32_SFLOAT`). Destroy the scene
 (reset the `unique_ptr`) in `onShutdown`, before the renderer shuts down.

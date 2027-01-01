@@ -883,7 +883,7 @@ struct GpuSceneConfig {
     /// spreads the work of loading a scene. Meshes not built yet block and bounce no light.
     u32 rayTrianglesPerFrame = 2'000'000;
     /// Most draw commands of mesh clusters per view and material kind: the camera; a sun cascade
-    /// gets half as many, any other view an eighth. Meshes beyond that are drawn as a whole. 20 bytes
+    /// gets half as many, any other view an eighth (fewer when there are many). Meshes beyond that are drawn as a whole. 20 bytes
     /// each, taken only as far as the scene has clusters.
     u32 maxClusterCommands = 1u << 18;
 };
