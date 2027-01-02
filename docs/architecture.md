@@ -1635,7 +1635,10 @@ about joints or blend shapes.
   sets opaque or alpha-tested, since meshes are shared between materials. A skinned or
   morphed instance has its own, refitted from the skinning pass's vertices on frames that posed it
   and rebuilt every 60 refits. The TLAS is rebuilt when draws or materials changed. All
-  builds go into the frame's command buffer, within a triangle budget. BLASes are not compacted yet.
+  builds go into the frame's command buffer, within a triangle budget. A mesh's BLAS
+  is compacted some frames after its build, once the GPU has told the size it needs (a query per
+  structure): 172 instead of 399 MB for 5,700 meshes of iroha-world. At most 128 per frame; posed
+  instances' are not, since they are refitted.
 - **Grids.** A cascade is a window onto a world-aligned lattice, addressed modulo its size:
   the camera's movement only brings new probes in at the edges (found by comparing with the last
   update's window), and nothing is copied. A window moves only when its cascade is updated.

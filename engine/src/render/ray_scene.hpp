@@ -6,13 +6,18 @@
 // top-level structure (TLAS) over the instances, rebuilt when any of them changed. Builds
 // are recorded into the frame's command buffer; meshes wait their turn within a budget of
 // triangles per frame, and join the TLAS once built.
+//
+// A mesh's BLAS gets as much memory as it could need at most. Once the GPU has told how much it
+// took (some frames later), it is copied into one of that size, and the first one is freed.
 
 #include "iroha/core/types.hpp"
 #include "iroha/render/device.hpp"
 
 #include <glm/vec4.hpp>
 
+#include <deque>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -63,6 +68,8 @@ public:
                                                                         u64 trianglesPerFrame);
     /// Some instances still wait for their geometry: call update again next frame.
     [[nodiscard]] bool pending() const { return stats_.pending > 0; }
+    /// Some structures can be made smaller now: call update, though nothing changed.
+    [[nodiscard]] bool compactable() const;
     /// The geometry is gone (its last user was a frame already recorded).
     void remove(u64 key);
     /// Free everything (deferred until the GPU is done).
@@ -79,7 +86,24 @@ private:
         u32 refits = 0;
         u32 order = 0; ///< Geometry::order when built
         u64 turn = 0; ///< the update that last met it
+        u64 serial = 0; ///< of its own: tells whether a measured size is still this one's
     };
+    /// Built in one frame: how large each has to be, as the GPU writes it.
+    struct Measured {
+        VkQueryPool pool = VK_NULL_HANDLE;
+        std::vector<std::pair<u64, u64>> of; ///< key and serial
+        u64 frame = 0;
+        std::shared_ptr<bool> recorded;
+    };
+    struct Smaller {
+        u64 key = 0, serial = 0, size = 0;
+    };
+    struct Copy {
+        VkAccelerationStructureKHR from, to;
+    };
+    void readMeasured();
+    /// Replace structures by smaller ones. Returns what to copy, before the top level is built.
+    [[nodiscard]] std::vector<Copy> compact();
     Expected<Structure> create(VkAccelerationStructureTypeKHR type, u64 size, const char* name);
     void destroy(Structure& s);
     bool ensureBuffer(Buffer& buffer, u64 size, VkBufferUsageFlags usage, MemoryUsage memory, const char* name);
@@ -91,6 +115,9 @@ private:
     Buffer scratch_;
     std::vector<VkAccelerationStructureInstanceKHR> topInstances_; ///< scratch of update
     u64 turn_ = 0;
+    u64 serial_ = 0;
+    std::deque<Measured> measured_;  ///< the GPU may still be at it; oldest first
+    std::deque<Smaller> smaller_;    ///< to be compacted
     std::vector<Buffer> instanceBuffers_; ///< per frame slot
     Stats stats_;
 };

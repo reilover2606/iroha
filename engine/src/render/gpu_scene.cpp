@@ -505,6 +505,8 @@ struct GpuScene::Impl {
     Buffer commands, counts;
     Buffer clusterLights, clusterCounts;
     u64 commandCapacity = 0; ///< in commands
+    u64 commandsRoomySince = 0; ///< the frame since when less than half of them was asked for (0: more is)
+    u64 commandsWanted = 0;     ///< the most asked for since then
 
     PipelineHandle cullPso, cullLatePso, cullClustersPso, occlusionPyramidPso, clusterPso, skyPso;
     /// The mesh draw pipelines of one surface module (createMeshPipelines).
@@ -1697,9 +1699,23 @@ struct GpuScene::Impl {
     }
 
     /// Make room for `count` indirect commands (all views together).
+    static constexpr u64 kRoomyFrames = 240;
     Expected<void> ensureCommandCapacity(u64 count) {
-        if (count <= commandCapacity) return {};
-        const u64 capacity = std::max<u64>(count, commandCapacity * 2);
+        // A third more than is asked for. Far too large for a while (a place with many shadowed lights was
+        // left): a smaller one.
+        const u64 now = device.currentFrameValue();
+        if (count <= commandCapacity) {
+            if (count > commandCapacity / 2) {
+                commandsRoomySince = 0;
+                return {};
+            }
+            if (commandsRoomySince == 0) commandsRoomySince = now, commandsWanted = 0;
+            commandsWanted = std::max(commandsWanted, count);
+            if (now - commandsRoomySince < kRoomyFrames) return {};
+            count = commandsWanted;
+        }
+        commandsRoomySince = 0;
+        const u64 capacity = count + count / 3;
         auto cmds = device.createBuffer({capacity * sizeof(gpu::DrawCommand),
                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
                                          MemoryUsage::GpuOnly, "scene draw commands"});
@@ -4286,7 +4302,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const bool same = for2[0] == s.rayFor[0] && for2[1] == s.rayFor[1] && vegetation[0] == s.rayVegetation[0] &&
                           vegetation[1] == s.rayVegetation[1];
         const bool posed = !skinJobs.empty() || !supplied.empty();
-        if (s.rayScene->address() == 0 || s.rayScene->pending() || posed || s.rayPosesMissed ||
+        if (s.rayScene->address() == 0 || s.rayScene->pending() || s.rayScene->compactable() || posed || s.rayPosesMissed ||
             s.rayDrawsVersion != s.drawsVersion || s.rayMaterialsVersion != s.materialsVersion || !same) {
             std::copy(for2, for2 + 2, s.rayFor);
             std::copy(vegetation, vegetation + 2, s.rayVegetation);
@@ -4367,6 +4383,10 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
     if (occlusion) views.push_back(gpu::View(views[0]));
     const u32 viewCount = static_cast<u32>(views.size());
     // Each view has room for every draw as a whole and for some commands of clusters.
+    // Of the views that are neither the camera's nor a cascade's there can be hundreds (six per shadowed point
+    // light), each of a small place: with more than eight, they share what eight have.
+    const u32 smallViews = static_cast<u32>(std::ranges::count_if(views, [](const gpu::View& v) { return (v.flags & (gpu::kViewNoNear | gpu::kViewNoCull | gpu::kViewCaustic)) == 0; }));
+    const u64 smallRoom = std::max<u64>((s.config.maxClusterCommands >> 3) * u64(8) / std::max(smallViews, 8u), s.config.maxClusterCommands >> 6);
     const bool clusterCulling = view.clusterCulling && s.config.maxClusterCommands > 0 &&
                                 std::any_of(s.bucketClusters.begin(), s.bucketClusters.end(), [](u64 n) { return n > 0; });
     u64 commandCount = 0;
@@ -4375,7 +4395,7 @@ void GpuScene::addPasses(FrameContext& frame, const SceneView& view, GraphImage 
         const bool camera = v == 0 || (occlusion && v == lateView);
         u64 room = 0;
         if (clusterCulling && (views[v].flags & (gpu::kViewNoCull | gpu::kViewCaustic)) == 0) {
-            const u64 most = s.config.maxClusterCommands >> (camera ? 0 : (views[v].flags & gpu::kViewNoNear) != 0 ? 1 : 3);
+            const u64 most = camera ? s.config.maxClusterCommands : (views[v].flags & gpu::kViewNoNear) != 0 ? s.config.maxClusterCommands >> 1 : smallRoom;
             for (u32 b = 0; b < 4; ++b) {
                 views[v].clusterCommands[static_cast<int>(b)] = static_cast<u32>(std::min(s.bucketClusters[b], most));
                 room += views[v].clusterCommands[static_cast<int>(b)];

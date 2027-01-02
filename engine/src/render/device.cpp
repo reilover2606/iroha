@@ -262,6 +262,8 @@ Expected<void> Device::init(const DeviceConfig& config, Window& window) {
     ai.device = device_;
     ai.instance = instance_;
     ai.vulkanApiVersion = VK_API_VERSION_1_3;
+    // (Instead of 256 MiB: a block stays as long as anything at all is in it.)
+    ai.preferredLargeHeapBlockSize = 64ull << 20;
     ai.pVulkanFunctions = &vmaFns;
     IROHA_VK_TRY(vmaCreateAllocator(&ai, &allocator_));
 
